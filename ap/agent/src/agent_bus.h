@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "pb.h"
 
 /*
  * Non-blocking client for the controller's framed mTLS agent bus
@@ -30,6 +31,13 @@ bool agent_bus_request(const char *method, const char *path,
 bool agent_bus_request_to(int idx, const char *method, const char *path,
 			  const char *body, size_t body_len,
 			  agent_bus_cb_t cb, void *ctx);
+/* Typed protobuf body (body_format=1). `msg` is encoded with `fields`. */
+bool agent_bus_request_pb(const char *method, const char *path,
+			  const void *msg, const pb_msgdesc_t *fields,
+			  agent_bus_cb_t cb, void *ctx);
+bool agent_bus_request_pb_to(int idx, const char *method, const char *path,
+			     const void *msg, const pb_msgdesc_t *fields,
+			     agent_bus_cb_t cb, void *ctx);
 bool agent_bus_ready(void);
 bool agent_bus_ready_to(int idx);
 

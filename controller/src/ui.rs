@@ -568,14 +568,12 @@ fn ap_effective_country(fleet: &crate::fleet::FleetConfig, ap: &crate::fleet::Ap
 
 fn planned_ap_map(store: &StateStore) -> HashMap<String, PlannedAp> {
     let mut out = HashMap::new();
-    for u in store.snapshot(now_ms()) {
-        if let StateKey::UserField { client, field } = &u.key {
+    for (client, field, value) in store.control_prefix_entries("planned_ap:", now_ms()) {
+        if field == "config" {
             if let Some(name) = client.strip_prefix("planned_ap:") {
-                if field == "config" {
-                    if let Ok(mut pa) = serde_json::from_value::<PlannedAp>(u.value.clone()) {
-                        pa.name = name.to_string();
-                        out.insert(name.to_string(), pa);
-                    }
+                if let Ok(mut pa) = serde_json::from_value::<PlannedAp>(value) {
+                    pa.name = name.to_string();
+                    out.insert(name.to_string(), pa);
                 }
             }
         }
@@ -630,19 +628,20 @@ pub(crate) fn ap_placements_snapshot(
     store: &StateStore,
     at: u64,
 ) -> HashMap<String, (String, ApPlacement)> {
-    let snap = store.snapshot(at);
     let mut fleet_aps: HashMap<String, serde_json::Value> = HashMap::new();
-    for u in &snap {
-        if let StateKey::UserField { client, field } = &u.key {
-            if let Some(name) = client.strip_prefix("ap:") {
-                if field == "fleet" {
-                    fleet_aps.insert(name.to_string(), u.value.clone());
-                }
-            }
+    for name in store.ap_names() {
+        if let Some(v) = store.get(
+            &StateKey::UserField {
+                client: format!("ap:{name}"),
+                field: "fleet".into(),
+            },
+            at,
+        ) {
+            fleet_aps.insert(name, v);
         }
     }
     let floors = crate::rf::load_floorplans(store, at);
-    ap_placements_with_fallback(&snap, fleet_aps, &floors)
+    ap_placements_with_fallback(&[], fleet_aps, &floors)
 }
 
 fn gather_ap_inputs(store: &StateStore, floors: &[Floorplan], fleet: Option<&crate::fleet::FleetConfig>) -> Vec<ApRfInput> {

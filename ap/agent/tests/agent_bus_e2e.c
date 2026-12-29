@@ -31,6 +31,7 @@
 #include <libubox/uloop.h>
 #include <json-c/json.h>
 #include "agent_bus.h"
+#include "agent_bus.pb.h"
 #include "lb_proxy_pkt.h"
 
 static int g_rc = 4;
@@ -712,6 +713,30 @@ int main(int argc, char **argv)
 		agent_bus_init(0, "127.0.0.1", port, cert, key, ca, "ap1");
 		if (!agent_bus_request(method, path, body, strlen(body), single_cb, NULL)) {
 			fprintf(stderr, "enqueue failed\n");
+			return 3;
+		}
+		uloop_run();
+		uloop_done();
+		return g_rc;
+	}
+	if (argc == 8 && !strcmp(argv[1], "--pb-binding")) {
+		int port = atoi(argv[2]);
+		const char *cert = argv[3], *key = argv[4], *ca = argv[5];
+		const char *mac = argv[6], *ip = argv[7];
+		if (port <= 0)
+			return 2;
+		uloop_init();
+		g_timeout_ms = 5000;
+		g_timeout.cb = timeout_cb;
+		uloop_timeout_set(&g_timeout, (int)g_timeout_ms);
+		agent_bus_init(0, "127.0.0.1", port, cert, key, ca, "ap1");
+		wifictl_BindingReport msg = wifictl_BindingReport_init_zero;
+		snprintf(msg.mac, sizeof(msg.mac), "%s", mac);
+		snprintf(msg.ipv4, sizeof(msg.ipv4), "%s", ip);
+		if (!agent_bus_request_pb("POST", "/v1/agent/binding", &msg,
+					  wifictl_BindingReport_fields,
+					  single_cb, NULL)) {
+			fprintf(stderr, "pb enqueue failed\n");
 			return 3;
 		}
 		uloop_run();

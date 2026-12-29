@@ -123,8 +123,25 @@ fn check_uplink_health() -> bool {
     false
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn Error>> {
+fn main() -> Result<(), Box<dyn Error>> {
+    // Bound blocking-pool growth: EAP/RADIUS and agent-bus traffic are async
+    // tasks, so only rare control-plane helpers use spawn_blocking. A fixed
+    // small cap (well under 4) keeps thread count flat under client storms.
+    const MAX_BLOCKING_THREADS: usize = 3;
+    // The controller has 2 CPU cores and reserves 1 for the dataplane worker,
+    // so the control-plane runtime gets the remaining core instead of
+    // num_cpus/available_parallelism (which is 12 on a dev box).
+    const CONTROL_PLANE_WORKERS: usize = 1;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(CONTROL_PLANE_WORKERS)
+        .max_blocking_threads(MAX_BLOCKING_THREADS)
+        .enable_all()
+        .build()?;
+    rt.block_on(async_main())
+}
+
+async fn async_main() -> Result<(), Box<dyn Error>> {
+    wifictl_core::eap_relay::capture_runtime_handle();
     let mut args = std::env::args().skip(1);
     let config_path = match args.next() {
         Some(flag) if flag == "--config" => args
@@ -355,7 +372,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             timeout: proxy.timeout,
         };
         wifictl_core::eap_relay::init(relay_cfg);
-        wifictl_core::eap_relay::warm_up();
+        wifictl_core::eap_relay::warm_up().await;
         wifictl_core::eap_relay::spawn_accounting(store.clone());
         if let Some(listen) = cfg.radius_listen.clone() {
             let addr: SocketAddr = listen.parse()?;

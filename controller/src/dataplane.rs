@@ -1048,8 +1048,8 @@ pub(crate) fn handle_raw_eapol_frame(
             if let Some((ap_cn, iface)) = keyed {
                 // Async dispatch: duplicate/retransmitted frames for a client
                 // with an exchange in flight are dropped (supplicant
-                // retransmit covers it); under thread-spawn failure or the
-                // in-flight cap, fall back to inline so EAP never stalls.
+                // retransmit covers it); only a missing runtime handle (sync
+                // tests/early startup) falls back to inline processing.
                 let dispatched = crate::eap_relay::submit_async(
                     store.clone(),
                     ap_cn.clone(),
@@ -1059,7 +1059,7 @@ pub(crate) fn handle_raw_eapol_frame(
                     eapol[4..].to_vec(),
                 );
                 if !dispatched {
-                    for out in crate::eap_relay::submit(
+                    for out in crate::eap_relay::submit_blocking(
                         &store,
                         &ap_cn,
                         &iface,

@@ -326,12 +326,59 @@ pub fn plan_from_store(
 
 /// True when this controller currently plans to originate a local Type-2
 /// route for `mac` (used by the binding API response and diagnostics).
+/// Direct per-client dictionary lookups only: no full EVPN plan/snapshot on
+/// every DHCP binding.
 pub fn local_route_present(store: &StateStore, local_controller: &str, mac: &str) -> bool {
     let now = now_ms();
-    plan_from_store(store, local_controller, now, &[])
-        .routes
+    let get = |field: &str| {
+        store.get(
+            &StateKey::UserField { client: mac.to_string(), field: field.into() },
+            now,
+        )
+    };
+    let Some(ap) = get("ap").and_then(|v| v.as_str().map(String::from)) else {
+        return false;
+    };
+    let owner = get("owner")
+        .and_then(|v| v.as_str().map(String::from))
+        .or_else(|| {
+            store
+                .get(
+                    &StateKey::UserField { client: format!("ap:{ap}"), field: "pair".into() },
+                    now,
+                )
+                .and_then(|v| serde_json::from_value::<Vec<String>>(v).ok())
+                .and_then(|p| ha::select_owner(&p, mac).ok().map(String::from))
+        });
+    let Some(owner) = owner else { return false };
+    let tunnel_ok = |ctl: &str| {
+        store
+            .get(
+                &StateKey::UserField {
+                    client: format!("ap:{ap}"),
+                    field: format!("bfd:{ctl}"),
+                },
+                now,
+            )
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true)
+    };
+    if tunnel_ok(&owner) {
+        return owner == local_controller;
+    }
+    let pair = store
+        .get(
+            &StateKey::UserField { client: format!("ap:{ap}"), field: "pair".into() },
+            now,
+        )
+        .and_then(|v| serde_json::from_value::<Vec<String>>(v).ok())
+        .unwrap_or_default();
+    let mut candidates: Vec<&String> = pair
         .iter()
-        .any(|r| r.mac == mac)
+        .filter(|c| c.as_str() != owner && tunnel_ok(c))
+        .collect();
+    candidates.sort();
+    candidates.first().map(|c| c.as_str() == local_controller).unwrap_or(false)
 }
 
 /// Apply many bridge/ip commands through one `-batch -` process. Avoids

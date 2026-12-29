@@ -539,6 +539,7 @@ impl CompiledAcl {
 /// role definitions change.
 pub struct AclCache {
     seq: u64,
+    compiled_roles: HashMap<String, Arc<CompiledAcl>>,
     policies: HashMap<[u8; 6], Arc<CompiledAcl>>,
 }
 
@@ -548,23 +549,39 @@ impl Default for AclCache {
 
 impl AclCache {
     pub fn new() -> Self {
-        Self { seq: u64::MAX, policies: HashMap::new() }
+        Self { seq: u64::MAX, compiled_roles: HashMap::new(), policies: HashMap::new() }
     }
 
     pub fn set_snapshot(&mut self, roles: &[(String, crate::fleet::ClientRoleConfig)], clients: &[(String, String)]) {
         self.policies.clear();
-        let mut compiled: HashMap<String, Arc<CompiledAcl>> = HashMap::new();
+        self.compiled_roles.clear();
         for (name, cfg) in roles {
             if let Ok(c) = CompiledAcl::compile(cfg) {
                 if c.is_restricted() {
-                    compiled.insert(name.clone(), Arc::new(c));
+                    self.compiled_roles.insert(name.clone(), Arc::new(c));
                 }
             }
         }
-        if compiled.is_empty() { return; }
         for (client, role) in clients {
-            if let (Some(mac), Some(policy)) = (crate::splitmac::parse_mac(client), compiled.get(role)) {
+            if let (Some(mac), Some(policy)) =
+                (crate::splitmac::parse_mac(client), self.compiled_roles.get(role))
+            {
                 self.policies.insert(mac, policy.clone());
+            }
+        }
+    }
+
+    /// Apply per-client role changes without rebuilding the 80k-client map.
+    pub fn apply_delta(&mut self, clients: &[(String, Option<String>)]) {
+        for (client, role) in clients {
+            let Some(mac) = crate::splitmac::parse_mac(client) else { continue };
+            match role.as_deref().and_then(|r| self.compiled_roles.get(r)) {
+                Some(policy) => {
+                    self.policies.insert(mac, policy.clone());
+                }
+                None => {
+                    self.policies.remove(&mac);
+                }
             }
         }
     }
@@ -573,24 +590,24 @@ impl AclCache {
         let seq = store.acl_mutation_seq();
         if seq == self.seq { return; }
         self.seq = seq;
-        let snap = store.snapshot(at);
         let mut roles: Vec<(String, crate::fleet::ClientRoleConfig)> = Vec::new();
-        let mut clients: Vec<(String, String)> = Vec::new();
-        for u in &snap {
-            if let StateKey::UserField { client, field } = &u.key {
-                if field == "config" {
-                    if let Some(name) = client.strip_prefix("client-role:") {
-                        if let Ok(cfg) = serde_json::from_value::<crate::fleet::ClientRoleConfig>(u.value.clone()) {
-                            roles.push((name.to_string(), cfg));
-                        }
-                    }
-                } else if field == "client_role" {
-                    if let Some(name) = u.value.as_str() {
-                        clients.push((client.clone(), name.to_string()));
+        for (client, field, value) in store.control_prefix_entries("client-role:", at) {
+            if field == "config" {
+                if let Some(name) = client.strip_prefix("client-role:") {
+                    if let Ok(cfg) = serde_json::from_value::<crate::fleet::ClientRoleConfig>(value) {
+                        roles.push((name.to_string(), cfg));
                     }
                 }
             }
         }
+        let clients: Vec<(String, String)> = store
+            .client_field_snapshot("client_role", at)
+            .into_iter()
+            .filter_map(|u| {
+                let StateKey::UserField { client, .. } = u.key else { return None };
+                u.value.as_str().map(|role| (client, role.to_string()))
+            })
+            .collect();
         self.set_snapshot(&roles, &clients);
     }
 

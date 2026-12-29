@@ -19,6 +19,7 @@
 use crate::{StateKey, StateStore};
 use ring::digest;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 fn hex_encode(b: &[u8]) -> String {
     let mut s = String::with_capacity(b.len() * 2);
@@ -89,6 +90,9 @@ fn mac_str(m: &[u8; 6]) -> String {
     )
 }
 
+pub(crate) type ProfileTargets = Vec<(String, String, [u8; 6], ProfileInfo)>;
+pub(crate) type ProfileTargetResult = (Arc<ProfileInfo>, Arc<ProfileTargets>);
+
 #[derive(Clone, Debug)]
 pub(crate) struct ProfileInfo {
     pub ssid: String,
@@ -102,6 +106,8 @@ pub(crate) struct ProfileInfo {
     /// Effective mobility domain hex: explicit `mobility-domain` on the
     /// profile if set, else the SSID-derived default.
     pub md_hex: String,
+    /// Cached dynamic/static VLAN policy from the same profile JSON.
+    pub dynamic_vlan: Option<crate::fleet::DynamicVlanPolicy>,
 }
 
 fn profile_from_value(v: &serde_json::Value) -> Option<ProfileInfo> {
@@ -141,19 +147,57 @@ fn profile_from_value(v: &serde_json::Value) -> Option<ProfileInfo> {
             .unwrap_or_else(|| mobility_domain_hex(
                 v.get("ssid").and_then(|x| x.as_str()).unwrap_or(""),
             )),
+        dynamic_vlan: crate::fleet::profile_dynamic_vlan_policy(v),
     })
 }
 
-pub(crate) fn profile_for(store: &StateStore, ap_cn: &str, iface: &str, at: u64) -> Option<ProfileInfo> {
-    find_profile(store, ap_cn, iface, at)
+pub(crate) fn profile_for(store: &StateStore, ap_cn: &str, iface: &str, at: u64) -> Option<Arc<ProfileInfo>> {
+    let seq = store.config_mutation_seq();
+    if let Ok(guard) = store.ft_profile_cache.lock() {
+        if let Some((s, map)) = guard.as_ref() {
+            if *s == seq {
+                if let Some(v) = map.get(ap_cn).and_then(|m| m.get(iface)) {
+                    return v.clone();
+                }
+            }
+        }
+    }
+    let value = find_profile(store, ap_cn, iface, at).map(Arc::new);
+    if let Ok(mut guard) = store.ft_profile_cache.lock() {
+        if guard.as_ref().map(|(s, _)| *s != seq).unwrap_or(true) {
+            *guard = Some((seq, std::collections::HashMap::new()));
+        }
+        if let Some((_, map)) = guard.as_mut() {
+            map.entry(ap_cn.to_string())
+                .or_default()
+                .insert(iface.to_string(), value.clone());
+        }
+    }
+    value
 }
 
 fn find_profile(store: &StateStore, ap_cn: &str, iface: &str, at: u64) -> Option<ProfileInfo> {
+    if let Some(value) = store.ap_profile_by_iface(ap_cn, iface, at) {
+        return profile_from_value(&value);
+    }
+    // Match ptk::find_ap_profile_details: phyN-apM falls back to
+    // default_radioN, then to any profile whose ifname/ifaces matches.
+    let want = iface
+        .strip_prefix("phy")
+        .and_then(|rest| rest.split('-').next())
+        .map(|n| format!("default_radio{n}"));
+    if let Some(want) = want {
+        if let Some(value) = store.ap_profile_by_iface(ap_cn, &want, at) {
+            return profile_from_value(&value);
+        }
+    }
     for (_field, value) in store.ap_user_fields(ap_cn, "profile:", at) {
         let matches = value.get("ifname").and_then(|v| v.as_str()) == Some(iface)
             || value.get("ifaces").and_then(|v| v.as_str()) == Some(iface);
         if matches {
-            return profile_from_value(&value);
+            if let Some(p) = profile_from_value(&value) {
+                return Some(p);
+            }
         }
     }
     None
@@ -198,16 +242,14 @@ pub(crate) fn bssid_for(
     iface: &str,
     at: u64,
 ) -> Option<[u8; 6]> {
-    if let Some(b) = bss_map_for_ap(store, ap_cn, at).get(iface).copied() {
-        return Some(b);
+    if let Some(mac) = store.ap_field_str_in_map(ap_cn, "bss_map", iface, at) {
+        if let Some(b) = parse_mac(&mac) {
+            return Some(b);
+        }
     }
-    let key = StateKey::UserField {
-        client: format!("ap:{ap_cn}"),
-        field: "keyed_bss".into(),
-    };
     store
-        .get(&key, at)
-        .and_then(|v| v.get(iface).and_then(|m| m.as_str()).and_then(parse_mac))
+        .ap_field_str_in_map(ap_cn, "keyed_bss", iface, at)
+        .and_then(|m| parse_mac(&m))
 }
 
 fn same_profile(a: &ProfileInfo, b: &ProfileInfo) -> bool {
@@ -372,6 +414,43 @@ fn set_if_changed(
     store.set_local(key, value, expires);
 }
 
+type TargetCache = Option<(
+    u64,
+    std::collections::HashMap<String, std::collections::HashMap<String, Option<Arc<ProfileTargetResult>>>>,
+)>;
+
+fn target_cache_get(
+    cache: &std::sync::Mutex<TargetCache>,
+    seq: u64,
+    ap: &str,
+    iface: &str,
+) -> Option<Option<Arc<ProfileTargetResult>>> {
+    let guard = cache.lock().ok()?;
+    let (s, map) = guard.as_ref()?;
+    if *s != seq {
+        return None;
+    }
+    map.get(ap)?.get(iface).cloned()
+}
+
+fn target_cache_put(
+    cache: &std::sync::Mutex<TargetCache>,
+    seq: u64,
+    ap: &str,
+    iface: &str,
+    value: &Option<Arc<ProfileTargetResult>>,
+) {
+    let Ok(mut guard) = cache.lock() else { return };
+    if guard.as_ref().map(|(s, _)| *s != seq).unwrap_or(true) {
+        *guard = Some((seq, std::collections::HashMap::new()));
+    }
+    if let Some((_, map)) = guard.as_mut() {
+        map.entry(ap.to_string())
+            .or_default()
+            .insert(iface.to_string(), value.clone());
+    }
+}
+
 /// Resolve the anchor profile and same-SSID target BSSes (floorplan neighbors
 /// plus other radios on the same AP) for OKC PMKSA distribution.
 pub(crate) fn okc_targets(
@@ -379,35 +458,44 @@ pub(crate) fn okc_targets(
     ap_cn: &str,
     iface: &str,
     at: u64,
-) -> Option<(ProfileInfo, Vec<(String, String, [u8; 6], ProfileInfo)>)> {
-    let profile = find_profile(store, ap_cn, iface, at)?;
-    if !profile.okc || profile.controller_keyed {
-        return None;
+) -> Option<ProfileTargetResult> {
+    let seq = store.config_mutation_seq();
+    if let Some(hit) = target_cache_get(&store.okc_target_cache, seq, ap_cn, iface) {
+        return hit.map(|r| (r.0.clone(), r.1.clone()));
     }
-    let neighbors = neighbor_aps(store, ap_cn, at);
-    let neighbor_set: std::collections::HashSet<&str> =
-        neighbors.iter().map(|s| s.as_str()).collect();
-    let all_aps = store.ap_names();
-    let mut targets = Vec::new();
-    for peer_ap in all_aps {
-        if peer_ap != ap_cn && !neighbor_set.contains(peer_ap.as_str()) {
-            continue;
+    let result = (|| {
+        let profile = Arc::new(find_profile(store, ap_cn, iface, at)?);
+        if !profile.okc || profile.controller_keyed {
+            return None;
         }
-        let map = bss_map_for_ap(store, &peer_ap, at);
-        for (peer_iface, peer_prof) in profiles_for_ap(store, &peer_ap, at) {
-            if !peer_prof.okc || peer_prof.controller_keyed || !same_profile(&profile, &peer_prof) {
+        let neighbors = neighbor_aps(store, ap_cn, at);
+        let neighbor_set: std::collections::HashSet<&str> =
+            neighbors.iter().map(|s| s.as_str()).collect();
+        let all_aps = store.ap_names();
+        let mut targets = Vec::new();
+        for peer_ap in all_aps {
+            if peer_ap != ap_cn && !neighbor_set.contains(peer_ap.as_str()) {
                 continue;
             }
-            if peer_ap == ap_cn && peer_iface == iface {
-                continue;
+            let map = bss_map_for_ap(store, &peer_ap, at);
+            for (peer_iface, peer_prof) in profiles_for_ap(store, &peer_ap, at) {
+                if !peer_prof.okc || peer_prof.controller_keyed || !same_profile(&profile, &peer_prof) {
+                    continue;
+                }
+                if peer_ap == ap_cn && peer_iface == iface {
+                    continue;
+                }
+                let Some(bssid) = map.get(&peer_iface).copied() else {
+                    continue;
+                };
+                targets.push((peer_ap.clone(), peer_iface, bssid, peer_prof));
             }
-            let Some(bssid) = map.get(&peer_iface).copied() else {
-                continue;
-            };
-            targets.push((peer_ap.clone(), peer_iface, bssid, peer_prof));
         }
-    }
-    Some((profile, targets))
+        Some((profile, Arc::new(targets)))
+    })();
+    let cached = result.as_ref().map(|(p, t)| Arc::new((p.clone(), t.clone())));
+    target_cache_put(&store.okc_target_cache, seq, ap_cn, iface, &cached);
+    result
 }
 
 /// All controller-keyed BSSes in the same SSID/profile as the anchor. Used
@@ -418,32 +506,41 @@ pub(crate) fn keyed_targets(
     ap_cn: &str,
     iface: &str,
     at: u64,
-) -> Option<(ProfileInfo, Vec<(String, String, [u8; 6], ProfileInfo)>)> {
-    let profile = find_profile(store, ap_cn, iface, at)?;
-    if !profile.controller_keyed || !profile.ft {
-        return None;
+) -> Option<ProfileTargetResult> {
+    let seq = store.config_mutation_seq();
+    if let Some(hit) = target_cache_get(&store.keyed_target_cache, seq, ap_cn, iface) {
+        return hit.map(|r| (r.0.clone(), r.1.clone()));
     }
-    let neighbors = neighbor_aps(store, ap_cn, at);
-    let neighbor_set: std::collections::HashSet<&str> =
-        neighbors.iter().map(|s| s.as_str()).collect();
-    let all_aps = store.ap_names();
-    let mut targets = Vec::new();
-    for peer_ap in all_aps {
-        if peer_ap != ap_cn && !neighbor_set.contains(peer_ap.as_str()) {
-            continue;
+    let result = (|| {
+        let profile = Arc::new(find_profile(store, ap_cn, iface, at)?);
+        if !profile.controller_keyed || !profile.ft {
+            return None;
         }
-        let map = bss_map_for_ap(store, &peer_ap, at);
-        for (peer_iface, peer_prof) in profiles_for_ap(store, &peer_ap, at) {
-            if !peer_prof.controller_keyed || !peer_prof.ft || !same_profile(&profile, &peer_prof) {
+        let neighbors = neighbor_aps(store, ap_cn, at);
+        let neighbor_set: std::collections::HashSet<&str> =
+            neighbors.iter().map(|s| s.as_str()).collect();
+        let all_aps = store.ap_names();
+        let mut targets = Vec::new();
+        for peer_ap in all_aps {
+            if peer_ap != ap_cn && !neighbor_set.contains(peer_ap.as_str()) {
                 continue;
             }
-            let Some(bssid) = map.get(&peer_iface).copied() else {
-                continue;
-            };
-            targets.push((peer_ap.clone(), peer_iface, bssid, peer_prof));
+            let map = bss_map_for_ap(store, &peer_ap, at);
+            for (peer_iface, peer_prof) in profiles_for_ap(store, &peer_ap, at) {
+                if !peer_prof.controller_keyed || !peer_prof.ft || !same_profile(&profile, &peer_prof) {
+                    continue;
+                }
+                let Some(bssid) = map.get(&peer_iface).copied() else {
+                    continue;
+                };
+                targets.push((peer_ap.clone(), peer_iface, bssid, peer_prof));
+            }
         }
-    }
-    Some((profile, targets))
+        Some((profile, Arc::new(targets)))
+    })();
+    let cached = result.as_ref().map(|(p, t)| Arc::new((p.clone(), t.clone())));
+    target_cache_put(&store.keyed_target_cache, seq, ap_cn, iface, &cached);
+    result
 }
 
 /// Build the hostapd FT peer configuration for one BSS, or None when the
@@ -490,19 +587,10 @@ pub fn ft_peer_config(
 
     let mut r0kh: Vec<String> = Vec::new();
     let mut r1kh: Vec<String> = Vec::new();
-    let mut all_aps: Vec<String> = Vec::new();
-    for u in store.snapshot(at) {
-        if let StateKey::UserField { client, field } = &u.key {
-            if field == "fleet" || field.starts_with("profile:") || field == "bss_map" {
-                if let Some(ap) = client.strip_prefix("ap:") {
-                    all_aps.push(ap.to_string());
-                }
-            }
-        }
-    }
-    all_aps.sort();
-    all_aps.dedup();
-    for peer_ap in all_aps {
+    // AP-scoped state only: never snapshot the full client state map here.
+    // This function runs for every association report; cloning 1024 clients'
+    // telemetry on each assoc saturates the controller during join storms.
+    for peer_ap in store.ap_names() {
         let map = bss_map_for_ap(store, &peer_ap, at);
         for (peer_iface, peer_prof) in profiles_for_ap(store, &peer_ap, at) {
             if !peer_prof.ft || peer_prof.controller_keyed {
@@ -640,10 +728,25 @@ pub fn on_client_assoc(
     _new_assoc: bool,
     at: u64,
 ) {
+    let seq = store.config_mutation_seq();
     let mut aps = vec![ap_cn.to_string()];
     aps.extend(neighbor_aps(store, ap_cn, at));
+    if let Ok(cache) = store.ft_peer_cache.lock() {
+        let fresh = aps.iter().all(|ap| {
+            cache
+                .get(ap)
+                .map(|(s, t)| *s == seq && at < t.saturating_add(23 * 3600 * 1000))
+                .unwrap_or(false)
+        });
+        if fresh {
+            return;
+        }
+    }
     for ap in aps {
         refresh_peers_for_ap(store, &ap, at);
+        if let Ok(mut cache) = store.ft_peer_cache.lock() {
+            cache.insert(ap, (seq, at));
+        }
     }
 }
 
@@ -842,6 +945,52 @@ mod tests {
             )
             .is_some(),
             "neighbor peer config also refreshed");
+    }
+
+    #[test]
+    fn association_refresh_stays_cheap_with_many_clients() {
+        let s = store();
+        profile(&s, "ap1", "w2v5", "ssid", "sae", true, false);
+        profile(&s, "ap2", "w2v5", "ssid", "sae", true, false);
+        bss(&s, "ap1", "w2v5", "02:00:00:00:03:01");
+        bss(&s, "ap2", "w2v5", "02:00:00:00:03:02");
+        place(&s, "1", 0.0, "ap1", 1.0, 1.0);
+        place(&s, "1", 0.0, "ap2", 2.0, 1.0);
+        for ap in ["ap1", "ap2"] {
+            s.set_local(
+                StateKey::UserField { client: format!("ap:{ap}"), field: "fleet".into() },
+                serde_json::json!({}),
+                None,
+            );
+        }
+        let now = crate::now_ms();
+        // Populate a full 1024-client state map with several fields each;
+        // association refresh must not clone or scan any of it.
+        for i in 0..1024u32 {
+            let mac = format!("02:aa:bb:00:{:02x}:{:02x}", (i >> 8) & 0xff, i & 0xff);
+            for (field, value) in [
+                ("ap", serde_json::json!("ap1")),
+                ("last_seen", serde_json::json!(now)),
+                ("rx_octets", serde_json::json!(i)),
+                ("tx_octets", serde_json::json!(i)),
+            ] {
+                s.set_local(
+                    StateKey::UserField { client: mac.clone(), field: field.into() },
+                    value,
+                    None,
+                );
+            }
+        }
+        let start = std::time::Instant::now();
+        for i in 0..100u32 {
+            let mac = format!("02:aa:bb:00:00:{:02x}", i);
+            on_client_assoc(&s, "ap1", "w2v5", &mac, true, now);
+        }
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "100 association refreshes with 1024 clients took {elapsed:?} (full-state snapshot regression?)"
+        );
     }
 
     #[test]

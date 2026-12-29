@@ -26,11 +26,13 @@ define Build/Prepare
 endef
 
 define Build/Compile
-	$(TARGET_CC) $(TARGET_CFLAGS) $(TARGET_LDFLAGS) -o $(PKG_BUILD_DIR)/wifictl-agent \
+	$(TARGET_CC) $(TARGET_CFLAGS) $(TARGET_LDFLAGS) -I$(PKG_BUILD_DIR) -o $(PKG_BUILD_DIR)/wifictl-agent \
 		$(PKG_BUILD_DIR)/agent.c $(PKG_BUILD_DIR)/agent_bus.c $(PKG_BUILD_DIR)/lb_proxy_agent.c \
 		$(PKG_BUILD_DIR)/lb_proxy_pkt.c $(PKG_BUILD_DIR)/arp_snoop_pkt.c \
 		$(PKG_BUILD_DIR)/bfd_pkt.c \
 		$(PKG_BUILD_DIR)/probe_pkt.c $(PKG_BUILD_DIR)/ops_probe.c \
+		$(PKG_BUILD_DIR)/agent_bus.pb.c $(PKG_BUILD_DIR)/pb_common.c \
+		$(PKG_BUILD_DIR)/pb_decode.c $(PKG_BUILD_DIR)/pb_encode.c \
 		-lubus -lubox -lblobmsg_json -lssl -lcrypto -ljson-c
 endef
 

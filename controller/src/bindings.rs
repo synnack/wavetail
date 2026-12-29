@@ -33,13 +33,17 @@ pub fn record_client_addr(
         Some(serde_json::Value::String(s)) => vec![s],
         _ => Vec::new(),
     };
+    let mut changed = false;
     if !list.iter().any(|x| x == addr) {
         if list.len() >= cap {
             list.remove(0); // oldest by insertion order
         }
         list.push(addr.to_string());
+        changed = true;
     }
-    store.set_local(key, serde_json::to_value(list).unwrap_or_default(), expires);
+    if changed {
+        store.set_local(key, serde_json::to_value(list).unwrap_or_default(), expires);
+    }
 }
 
 /// First address of a (possibly legacy single-string) client field — what
@@ -325,6 +329,21 @@ fn controller_underlay_mtu_comes_from_inventory() {
     assert!(base.contains("net.ipv4.ip_forward = 1"), "base role must enable IPv4 forwarding for L3 routed interfaces");
     assert!(base.contains("net.ipv6.conf.all.forwarding = 1"), "base role must enable IPv6 forwarding for L3 routed interfaces");
     assert!(base.contains("net.ipv6.conf.all.accept_ra = 2"), "IPv6 forwarding must preserve RA acceptance on the underlay");
+    for marker in [
+        "net.ipv4.neigh.default.gc_thresh1 = 2048",
+        "net.ipv4.neigh.default.gc_thresh2 = 4096",
+        "net.ipv4.neigh.default.gc_thresh3 = 8192",
+        "net.ipv6.neigh.default.gc_thresh1 = 2048",
+        "net.ipv6.neigh.default.gc_thresh2 = 4096",
+        "net.ipv6.neigh.default.gc_thresh3 = 8192",
+    ] {
+        assert!(base.contains(marker), "base role must size neighbour tables for 1024 clients: {marker}");
+    }
+    let ts = include_str!("../src/tunnel_state.rs");
+    assert!(ts.contains("NEIGH_GC_THRESH3: u32 = 8192") &&
+            ts.contains("fn tune_neighbor_tables()") &&
+            ts.contains("tune_neighbor_tables();"),
+            "controller reconcile must apply neighbour table limits at startup");
 }
 
 #[test]
@@ -628,7 +647,7 @@ fn controller_keyed_uci_layer_is_wired() {
     // ifname. The agent must try each keyed BSS (hostapd returns NOT_FOUND
     // for a station on another BSS), not compare the client MAC to the BSS
     // MAC (which never matched).
-    let ra = src.find("static void run_authorize").expect("run_authorize");
+    let ra = src.find("static void authorize_client").expect("authorize_client");
     let ra_end = src[ra..].find("\n}\n").map(|o| ra + o).unwrap_or(src.len());
     let ra_body = &src[ra..ra_end];
     assert!(!ra_body.contains("!strcasecmp(g_keyed_map[j].mac, mac)"),
@@ -659,7 +678,7 @@ fn controller_keyed_uci_layer_is_wired() {
     let api = include_str!("../src/api.rs");
     assert!(api.contains("eap_active || (fresh_tk && tk_age_ms < 1000)"),
             "new_assoc must not disturb an in-flight or just-completed EAP handshake");
-    assert!(src.contains("\\\"new_assoc\\\":true"), "agent report must carry new_assoc flag");
+    assert!(src.contains("msg.new_assoc = new_assoc"), "agent report must carry new_assoc flag");
     assert!(src.contains("post_assoc(ifname, addr, true, true, false, false, 0, authorized_ms)"),
             "sta-authorized event must bypass the poll dedup");
     let api = include_str!("../src/api.rs");
@@ -1225,6 +1244,8 @@ fn ft_eap_psk_sae_neighbor_preprovisioning_is_wired() {
     for marker in ["/v1/agent/bss", "apply_profile_peers", "on_client_assoc"] {
         assert!(api.contains(marker), "controller FT API marker missing: {marker}");
     }
+    assert!(!ft.contains("store.snapshot(at)"),
+            "FT peer refresh must not snapshot full client state per association");
     let fleet = include_str!("../src/fleet.rs");
     assert!(fleet.contains("pub ft: bool"), "ssid-profile FT flag missing");
     let agent = include_str!("../../ap/agent/src/agent.c");
@@ -1286,7 +1307,7 @@ fn controller_keyed_ft_and_okc_are_wired() {
         "run_pmksa", "PMKSA_ADD", "wifictl_pmksa_del", "g_pmksa_applied",
         "query_sta_key", "post_keyed_tk", "report_sta_pmk",
         "wifictl_sta_info", "wifictl_sta_pmk", "g_sae_ifnames",
-        "auth_cache='1'", "ft_field", "sta_key_info(ifname, mac, &ft, &akm, NULL, 0)",
+        "auth_cache='1'", "wifictl_ClientAssocReport", "sta_key_info(ifname, mac, &ft, &akm, NULL, 0)",
         "desired_profile_hash", "fetch_pmksa_on_demand", "wifictl_pmksa_add",
         "ifname_is_pmksa", "g_pmksa_ifnames", "g_ondemand_pmksa",
         "ondemand_pmksa_forget", "authorize %s on %s method=%s",
@@ -1452,7 +1473,7 @@ fn client_blacklist_and_kick_reauth_are_wired() {
     let relay = include_str!("eap_relay.rs");
     assert!(relay.contains("generation_of(&client) != gen_before") &&
             relay.contains("session_generation") &&
-            relay.contains("blacklist_key_for_canonical"),
+            relay.contains("control_field(\"blacklist\""),
             "in-flight EAP exchange must be cancelled by blacklist/reauth");
     let radius_proxy = include_str!("radius_proxy.rs");
     assert!(radius_proxy.contains("session_generation") &&
@@ -1727,18 +1748,21 @@ fn agent_bus_is_nonblocking_and_used_for_auth_and_eap() {
     assert!(bus.contains("uloop_fd_add") && bus.contains("SSL_connect") &&
             bus.contains("SSL_ERROR_WANT_READ") && bus.contains("SSL_ERROR_WANT_WRITE"),
             "agent bus client must be a non-blocking uloop/OpenSSL state machine");
-    assert!(bus.contains("\\\"t\\\":\\\"Request\\\"") && bus.contains("BUS_PROTO 1"),
-            "agent bus client must speak the existing framed protocol");
+    assert!(bus.contains("wifictl_AgentBusMessage_fields") && bus.contains("pb_encode") &&
+            bus.contains("BUS_PROTO 1"),
+            "agent bus client must speak the protobuf framed protocol");
     assert!(header.contains("agent_bus_request") && header.contains("agent_bus_cb_t") &&
             header.contains("agent_bus_set_push_handler"));
     assert!(agent.contains("agent_push_cb") &&
             agent.contains("/v1/agent/authorize"),
             "agent must handle controller bus authorize pushes immediately");
     let dp = include_str!("../src/dataplane.rs");
-    assert!(dp.contains("agent_by_cn") && dp.contains("/v1/agent/authorize"),
+    assert!(dp.contains("queue_push") && dp.contains("/v1/agent/authorize"),
             "keyed M2 must push authorize over the agent bus, not wait for desired poll");
-    assert!(makefile.contains("agent_bus.c") && build_pkg.contains("agent_bus.c"),
-            "agent_bus.c must be linked into the agent");
+    assert!(makefile.contains("agent_bus.c") && build_pkg.contains("agent_bus.c") &&
+            makefile.contains("agent_bus.pb.c") && makefile.contains("pb_encode.c") &&
+            build_pkg.contains("agent_bus.pb.c") && build_pkg.contains("pb_encode.c"),
+            "agent_bus.c and nanopb codec must be linked into the agent");
     let harness = include_str!("../../ap/agent/tests/agent_bus_e2e.c");
     let e2e = include_str!("../src/agent_bus_tests.rs");
     assert!(harness.contains("--storm") && harness.contains("/v1/agent/eap") &&
@@ -1797,4 +1821,103 @@ fn agent_client_poll_is_a_30s_full_sweep_not_a_500ms_auth_timer() {
     let client_tick = &tick_rest[..tick_end];
     assert!(client_tick.contains("uloop_timeout_set(timer, 30000)"),
             "client poll must run every 30 seconds");
+}
+
+#[test]
+fn agent_poll_copies_ubus_message_strings_before_nested_invoke() {
+    let agent = include_str!("../../ap/agent/src/agent.c");
+    let clients_start = agent.find("static void clients_cb(").expect("clients_cb");
+    let clients_rest = &agent[clients_start..];
+    let clients_end = clients_rest.find("\n}\n").expect("clients_cb end");
+    let clients = &clients_rest[..clients_end];
+    let collect = clients.find("blobmsg_for_each_attr(cattr, tb[CL_CLIENTS], rem)")
+        .expect("clients_cb collect pass");
+    let post_call = clients.find("post_assoc(cc->iface, pc->mac, pc->authorized")
+        .expect("clients_cb post_assoc call");
+    assert!(collect < post_call, "clients_cb must collect msg fields before nested ubus calls");
+    for marker in [
+        "struct polled_client {",
+        "char mac[18];",
+        "bool authorized;",
+        "bool has_signal;",
+        "int32_t signal;",
+        "bool rrm;",
+        "snprintf(pc->mac, sizeof(pc->mac), \"%s\", mac_attr);",
+        "pc->authorized =",
+        "pc->has_signal =",
+        "pc->signal =",
+        "pc->rrm = client_rrm_capable(c[C_RRM]);",
+    ] {
+        let pos = clients.find(marker).unwrap_or_else(|| panic!("missing {marker}"));
+        assert!(pos < post_call,
+                "clients_cb must copy/extract {marker} before post_assoc nested ubus calls");
+    }
+    assert!(clients[post_call..].find("blobmsg_for_each_attr").is_none() &&
+            !clients[post_call..].contains("tb[CL_CLIENTS]"),
+            "clients_cb must not touch the ubus message after post_assoc nested ubus calls");
+    assert!(!clients.contains("post_assoc(cc->iface, mac_attr"),
+            "clients_cb must not pass a pointer into the ubus message to post_assoc");
+
+    let post_start = agent.rfind("static void post_assoc(").expect("post_assoc definition");
+    let post_rest = &agent[post_start..];
+    let post_end = post_rest.find("\n}\n").expect("post_assoc end");
+    let post = &post_rest[..post_end];
+    let nested = post.find("sta_key_info(ifname, mac").expect("post_assoc sta_key_info");
+    for marker in [
+        "char ifname_buf[IFNAMSIZ];",
+        "char mac_buf[18];",
+        "snprintf(ifname_buf, sizeof(ifname_buf), \"%s\", ifname);",
+        "snprintf(mac_buf, sizeof(mac_buf), \"%s\", mac);",
+        "ifname = ifname_buf;",
+        "mac = mac_buf;",
+    ] {
+        let pos = post.find(marker).unwrap_or_else(|| panic!("missing {marker}"));
+        assert!(pos < nested,
+                "post_assoc must copy {marker} before nested ubus calls");
+    }
+}
+
+#[test]
+fn agent_bus_requests_use_worker_tasks_not_threads_runtimes_or_forks() {
+    let bus = include_str!("agent_bus.rs");
+    assert!(!bus.contains("spawn_blocking"),
+            "agent bus requests must run on Tokio workers, not blocking-pool threads");
+    assert!(!bus.contains("thread_local!"),
+            "agent bus must not create a runtime per worker thread");
+    assert!(!bus.contains("new_current_thread"),
+            "agent bus must not create per-request runtimes");
+    assert!(!bus.contains("Command::new") && !bus.contains("fork("),
+            "agent bus must not fork/spawn a process per request");
+    assert!(bus.contains("tokio::spawn(async move {\n                    let out = crate::api::route("),
+            "agent bus must spawn async request tasks on the worker runtime");
+    assert!(!bus.contains("block_in_place"),
+            "agent bus must not park Tokio workers on blocking EAP exchanges");
+}
+
+#[test]
+fn controller_threads_and_eap_relay_are_bounded_async_workers() {
+    let main = include_str!("bin/wifictl-controller.rs");
+    assert!(main.contains("const MAX_BLOCKING_THREADS: usize = 3"),
+            "controller blocking pool must be bounded below 4 threads");
+    assert!(main.contains(".max_blocking_threads(MAX_BLOCKING_THREADS)"),
+            "controller runtime must apply the blocking thread bound");
+    assert!(!main.contains("#[tokio::main]"),
+            "controller main must build the bounded runtime explicitly");
+    assert!(main.contains("capture_runtime_handle()"),
+            "controller main must capture the runtime handle before dataplane threads start");
+    let relay = include_str!("eap_relay.rs");
+    assert!(relay.contains("tokio::net::UdpSocket::bind"),
+            "EAP relay upstream sockets must be async Tokio sockets");
+    assert!(relay.contains("tokio::time::timeout(remaining, sock.recv"),
+            "EAP relay exchange must await with an async timeout");
+    assert!(!relay.contains("eap-exchange"),
+            "EAP relay must not spawn a thread per client exchange");
+    assert!(!relay.contains("eap-acct"),
+            "accounting sweep must run as an async task, not a dedicated thread");
+    assert!(relay.contains("handle.spawn(async move {") &&
+            relay.contains("let out = handle_eap_response_inner("),
+            "dataplane EAP dispatch must spawn async tasks on the runtime");
+    let ansible = include_str!("../../ansible/roles/wifictl/tasks/main.yml");
+    assert!(ansible.contains("LimitNOFILE=65536"),
+            "controller service must allow 1024-client EAP sessions and sockets");
 }

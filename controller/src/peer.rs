@@ -121,7 +121,7 @@ mod tests {
             client: "aa:bb".into(),
             pmkid: "p1".into(),
         };
-        let update = a.set_local(k.clone(), json!("pmk"), Some(now_ms() + 60_000));
+        let update = a.set_local_update(k.clone(), json!("pmk"), Some(now_ms() + 60_000));
         let replies = PeerSync::handle(&b, PeerMessage::Update(update), now_ms());
         assert!(matches!(replies.as_slice(), [PeerMessage::Ack { .. }]));
         assert_eq!(b.get(&k, now_ms()), Some(json!("pmk")));

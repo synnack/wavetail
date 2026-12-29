@@ -1296,9 +1296,32 @@ fn reconcile_vlans(
     Ok(())
 }
 
+/// Per-VLAN routed interfaces hold one kernel neighbour per client (and
+/// IPv6 clients have both a link-local and a global entry). The kernel
+/// defaults (1024 max) overflow during a 1024-client join storm, dropping
+/// NA/ARP and spamming ndisc_cache overflow warnings. Size the tables for
+/// well over the per-controller client population.
+const NEIGH_GC_THRESH1: u32 = 2048;
+const NEIGH_GC_THRESH2: u32 = 4096;
+const NEIGH_GC_THRESH3: u32 = 8192;
+
+fn tune_neighbor_tables() {
+    for family in ["ipv4", "ipv6"] {
+        for (name, value) in [
+            ("gc_thresh1", NEIGH_GC_THRESH1),
+            ("gc_thresh2", NEIGH_GC_THRESH2),
+            ("gc_thresh3", NEIGH_GC_THRESH3),
+        ] {
+            let path = format!("/proc/sys/net/{family}/neigh/default/{name}");
+            let _ = std::fs::write(path, format!("{value}\n"));
+        }
+    }
+}
+
 fn reconcile_blocking(store: &Arc<StateStore>, my_lan_ip: &str) -> Result<(), String> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = LOCK.lock().map_err(|_| "tunnel reconcile lock")?;
+    tune_neighbor_tables();
     let peers = transport::peers(store, my_lan_ip)?;
     transport::guard(&peers)?;
     let ipsec = apply_ipsec_config(&peers);

@@ -25,25 +25,43 @@ pub fn shard_for_mac(mac: &[u8; 6], shards: usize) -> usize {
     }
 }
 
-pub fn hex_encode(bytes: &[u8]) -> String {
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(&mut s, "{b:02x}");
+const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+
+#[inline]
+fn hex_nibble(c: u8) -> Option<u8> {
+    match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
     }
-    s
+}
+
+pub fn hex_encode_into(bytes: &[u8], out: &mut Vec<u8>) {
+    out.reserve(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX_DIGITS[(b >> 4) as usize]);
+        out.push(HEX_DIGITS[(b & 0x0f) as usize]);
+    }
+}
+
+pub fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = Vec::with_capacity(bytes.len() * 2);
+    hex_encode_into(bytes, &mut out);
+    // Every byte pushed came from HEX_DIGITS, so the buffer is valid UTF-8.
+    unsafe { String::from_utf8_unchecked(out) }
 }
 
 pub fn hex_decode(s: &str) -> Option<Vec<u8>> {
-    if s.len() % 2 != 0 {
+    let b = s.as_bytes();
+    if b.len() % 2 != 0 {
         return None;
     }
-    let mut out = Vec::with_capacity(s.len() / 2);
-    let b = s.as_bytes();
-    for i in (0..b.len()).step_by(2) {
-        let hi = (b[i] as char).to_digit(16)?;
-        let lo = (b[i + 1] as char).to_digit(16)?;
-        out.push(((hi << 4) | lo) as u8);
+    let mut out = Vec::with_capacity(b.len() / 2);
+    for chunk in b.chunks_exact(2) {
+        let hi = hex_nibble(chunk[0])?;
+        let lo = hex_nibble(chunk[1])?;
+        out.push((hi << 4) | lo);
     }
     Some(out)
 }
@@ -82,9 +100,16 @@ pub enum WorkerMsg {
 pub enum CtrlMsg {
     Ifaces { gen: u64, active: Vec<(String, i32)> },
     Crypto { entries: Vec<CryptoEntry> },
+    CryptoDelta {
+        entries: Vec<CryptoEntry>,
+        removed: Vec<String>,
+    },
     Acl {
         roles: Vec<(String, crate::fleet::ClientRoleConfig)>,
         clients: Vec<(String, String)>,
+    },
+    AclDelta {
+        clients: Vec<(String, Option<String>)>,
     },
     Shutdown,
 }

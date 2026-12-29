@@ -2012,7 +2012,6 @@ fn supervisor(store: Arc<StateStore>, controller_id: String) {
     }
     let mut spawned: HashMap<(String, i32), Arc<AtomicU16>> = HashMap::new();
     let mut solicited_vlans: HashSet<u16> = HashSet::new();
-    let mut last_seq = u64::MAX;
     loop {
         let wired = build_wired_map();
         let split_vlan = crate::dataplane::read_split_default_vlan_opt();
@@ -2023,10 +2022,16 @@ fn supervisor(store: Arc<StateStore>, controller_id: String) {
                 sh.split_default_vlan = v;
             }
         }
-        let seq = store.client_mutation_seq();
-        if seq != last_seq {
+        let (changed, ra_keys, full) = store.take_proxy_dirty();
+        if full {
             engine.lock().unwrap().sync_from_store(&store);
-            last_seq = seq;
+        } else if !changed.is_empty() || !ra_keys.is_empty() {
+            engine
+                .lock()
+                .unwrap()
+                .apply_client_changes(&store, &changed, &ra_keys, crate::now_ms());
+        }
+        if full || !changed.is_empty() || !ra_keys.is_empty() {
             emit_ownership_announcements(&engine, &shared);
         }
         {

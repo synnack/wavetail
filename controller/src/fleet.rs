@@ -295,12 +295,10 @@ pub fn private_psks_for_iface(
     iface: &str,
     at: u64,
 ) -> Vec<PrivatePskConfig> {
-    for (_field, value) in store.ap_user_fields(ap_cn, "profile:", at) {
-        if profile_matches_iface(&value, iface) {
-            return profile_private_psks(&value);
-        }
-    }
-    Vec::new()
+    store
+        .ap_profile_by_iface(ap_cn, iface, at)
+        .map(|value| profile_private_psks(&value))
+        .unwrap_or_default()
 }
 
 pub fn private_psk_for_mac<'a>(
@@ -361,12 +359,9 @@ pub fn dynamic_vlan_policy_for_profile(
     iface: &str,
     at: u64,
 ) -> Option<DynamicVlanPolicy> {
-    for (_field, value) in store.ap_user_fields(ap_cn, "profile:", at) {
-        if profile_matches_iface(&value, iface) {
-            return profile_dynamic_vlan_policy(&value);
-        }
-    }
-    None
+    store
+        .ap_profile_by_iface(ap_cn, iface, at)
+        .and_then(|value| profile_dynamic_vlan_policy(&value))
 }
 
 /// Resolve the dynamic-VLAN policy for a RADIUS Access-Accept arriving from
@@ -434,15 +429,12 @@ pub fn dynamic_vlan_policy_for_bss(
     }
     let ssid = ssid?;
     let mut policies: Vec<DynamicVlanPolicy> = Vec::new();
-    for u in store.snapshot(at) {
-        if let StateKey::UserField { field, .. } = &u.key {
-            if !field.starts_with("profile:") {
+    for ap in store.ap_names() {
+        for (_field, value) in store.ap_user_fields(&ap, "profile:", at) {
+            if value.get("ssid").and_then(|v| v.as_str()) != Some(ssid) {
                 continue;
             }
-            if u.value.get("ssid").and_then(|v| v.as_str()) != Some(ssid) {
-                continue;
-            }
-            if let Some(p) = profile_dynamic_vlan_policy(&u.value) {
+            if let Some(p) = profile_dynamic_vlan_policy(&value) {
                 if !policies.contains(&p) {
                     policies.push(p);
                 }
@@ -501,11 +493,13 @@ pub struct AreaConfig {
 #[derive(Debug, Clone)]
 pub struct MdnsDeviceConfig {
     pub mac: String,
+    /// The single VLAN this entry lives on. The same MAC on another VLAN is
+    /// a separate mDNS identity with its own entry. None = legacy entry,
+    /// unrestricted.
+    pub vlan: Option<u16>,
+    /// Empty = global (published to every AP).
     pub lookup_areas: Vec<String>,
     pub services: Vec<String>,
-    /// VLANs the device was observed on (from its mdns state record).
-    /// Empty = unrestricted / not yet observed.
-    pub vlans: Vec<u16>,
 }
 
 #[derive(Debug, Clone)]
@@ -2090,7 +2084,7 @@ pub fn parse_kdl(text: &str) -> Result<FleetConfig, String> {
         let mut mac: Option<String> = None;
         let mut lookup_areas: Vec<String> = Vec::new();
         let mut services: Vec<String> = Vec::new();
-        let mut vlans: Vec<u16> = Vec::new();
+        let mut vlan: Option<u16> = None;
         if let Some(children) = node.children() {
             for child in children.nodes() {
                 match child.name().value() {
@@ -2111,6 +2105,10 @@ pub fn parse_kdl(text: &str) -> Result<FleetConfig, String> {
                         services.push(crate::mdns::canonical_service(&s).map_err(|e| format!("mdns-device '{name}': {e}"))?);
                     }
                     "vlan" => {
+                        // One VLAN per entry: the same MAC on another VLAN is
+                        // a different mDNS identity and gets its own entry,
+                        // with its own lookup areas.
+                        if vlan.is_some() { return Err(format!("mdns-device '{name}': duplicate vlan (one entry per device + vlan)")); }
                         let v: u16 = node_arg_string(child, 0)
                             .ok_or_else(|| format!("mdns-device '{name}': vlan value required"))?
                             .parse()
@@ -2118,7 +2116,7 @@ pub fn parse_kdl(text: &str) -> Result<FleetConfig, String> {
                         if !(1..=4094).contains(&v) {
                             return Err(format!("mdns-device '{name}': vlan {v} out of range"));
                         }
-                        vlans.push(v);
+                        vlan = Some(v);
                     }
                     other => return Err(format!("mdns-device '{name}': unknown child node '{other}'")),
                 }

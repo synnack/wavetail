@@ -206,6 +206,7 @@
       RuntimeDirectoryMode=0750
       Restart=on-failure
       RestartSec=2
+      LimitNOFILE=65536
       NoNewPrivileges=true
       ProtectSystem=strict
       ProtectHome=true

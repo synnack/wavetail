@@ -56,60 +56,81 @@ fn expire_key(store: &StateStore, client: &str, field: &str) {
     );
 }
 
+fn apply_crypto_entry(shared: &Shared, e: &CryptoEntry) -> Option<[u8; 6]> {
+    let mac = crate::splitmac::parse_mac(&e.mac)?;
+    let client = e.mac.clone();
+    if e.vlan != 0 {
+        shared.store.replace_local(
+            StateKey::UserField { client: client.clone(), field: "vlan".into() },
+            serde_json::json!(e.vlan),
+            Some(e.expires_at_ms),
+        );
+    } else {
+        expire_key(&shared.store, &client, "vlan");
+    }
+    shared.store.replace_local(
+        StateKey::UserField { client: client.clone(), field: "raw_chunk_size".into() },
+        serde_json::json!(e.raw_chunk_size),
+        Some(e.expires_at_ms),
+    );
+    match e.kind.as_str() {
+        "open" => {
+            expire_key(&shared.store, &client, "tk");
+            shared.store.replace_local(
+                StateKey::UserField { client, field: "open_bss".into() },
+                serde_json::json!({"bssid": e.aa}),
+                Some(e.expires_at_ms),
+            );
+        }
+        kind => {
+            expire_key(&shared.store, &client, "open_bss");
+            shared.store.replace_local(
+                StateKey::UserField { client, field: "tk".into() },
+                serde_json::json!({
+                    "kck_verified": true,
+                    "tk": e.tk,
+                    "aa": e.aa,
+                    "suite": if kind == "gcmp" { "gcmp" } else { "ccmp" },
+                }),
+                Some(e.expires_at_ms),
+            );
+        }
+    }
+    Some(mac)
+}
+
+fn expire_crypto_client(shared: &Shared, client: &str) {
+    expire_key(&shared.store, client, "tk");
+    expire_key(&shared.store, client, "open_bss");
+    expire_key(&shared.store, client, "vlan");
+    expire_key(&shared.store, client, "raw_chunk_size");
+}
+
 fn apply_crypto_snapshot(shared: &Shared, entries: &[CryptoEntry], known: &mut HashSet<[u8; 6]>) {
     let mut new_clients = HashSet::new();
     for e in entries {
-        let Some(mac) = crate::splitmac::parse_mac(&e.mac) else { continue };
-        new_clients.insert(mac);
-        let client = e.mac.clone();
-        if e.vlan != 0 {
-            shared.store.replace_local(
-                StateKey::UserField { client: client.clone(), field: "vlan".into() },
-                serde_json::json!(e.vlan),
-                Some(e.expires_at_ms),
-            );
-        } else {
-            expire_key(&shared.store, &client, "vlan");
-        }
-        shared.store.replace_local(
-            StateKey::UserField { client: client.clone(), field: "raw_chunk_size".into() },
-            serde_json::json!(e.raw_chunk_size),
-            Some(e.expires_at_ms),
-        );
-        match e.kind.as_str() {
-            "open" => {
-                expire_key(&shared.store, &client, "tk");
-                shared.store.replace_local(
-                    StateKey::UserField { client, field: "open_bss".into() },
-                    serde_json::json!({"bssid": e.aa}),
-                    Some(e.expires_at_ms),
-                );
-            }
-            kind => {
-                expire_key(&shared.store, &client, "open_bss");
-                shared.store.replace_local(
-                    StateKey::UserField { client, field: "tk".into() },
-                    serde_json::json!({
-                        "kck_verified": true,
-                        "tk": e.tk,
-                        "aa": e.aa,
-                        "suite": if kind == "gcmp" { "gcmp" } else { "ccmp" },
-                    }),
-                    Some(e.expires_at_ms),
-                );
-            }
+        if let Some(mac) = apply_crypto_entry(shared, e) {
+            new_clients.insert(mac);
         }
     }
     for mac in known.iter() {
         if !new_clients.contains(mac) {
-            let client = crate::splitmac::mac_str(mac);
-            expire_key(&shared.store, &client, "tk");
-            expire_key(&shared.store, &client, "open_bss");
-            expire_key(&shared.store, &client, "vlan");
-            expire_key(&shared.store, &client, "raw_chunk_size");
+            expire_crypto_client(shared, &crate::splitmac::mac_str(mac));
         }
     }
     *known = new_clients;
+}
+
+fn refresh_cached_entry(w: &mut Worker, e: &CryptoEntry, now: u64) {
+    let Some(mac) = crate::splitmac::parse_mac(&e.mac) else { return };
+    match crate::splitmac::load_client_crypto(&w.shared.store, &e.mac, now) {
+        Some(c) if now < c.expires_at_ms => {
+            w.crypto_cache.insert(mac, c);
+        }
+        _ => {
+            w.crypto_cache.remove(&mac);
+        }
+    }
 }
 
 fn handle_ctrl_msg(w: &mut Worker, msg: CtrlMsg) -> bool {
@@ -127,10 +148,38 @@ fn handle_ctrl_msg(w: &mut Worker, msg: CtrlMsg) -> bool {
         }
         CtrlMsg::Crypto { entries } => {
             apply_crypto_snapshot(&w.shared, &entries, &mut w.known_clients);
+            w.crypto_cache.clear();
+            let now = crate::now_ms_coarse();
+            for e in &entries {
+                refresh_cached_entry(w, e, now);
+            }
+            w.crypto_seq = w.shared.store.crypto_mutation_seq();
+            true
+        }
+        CtrlMsg::CryptoDelta { entries, removed } => {
+            for mac_s in &removed {
+                if let Some(mac) = crate::splitmac::parse_mac(mac_s) {
+                    expire_crypto_client(&w.shared, mac_s);
+                    w.crypto_cache.remove(&mac);
+                    w.known_clients.remove(&mac);
+                }
+            }
+            let now = crate::now_ms_coarse();
+            for e in &entries {
+                if let Some(mac) = apply_crypto_entry(&w.shared, e) {
+                    w.known_clients.insert(mac);
+                    refresh_cached_entry(w, e, now);
+                }
+            }
+            w.crypto_seq = w.shared.store.crypto_mutation_seq();
             true
         }
         CtrlMsg::Acl { roles, clients } => {
             w.acl_cache.set_snapshot(&roles, &clients);
+            true
+        }
+        CtrlMsg::AclDelta { clients } => {
+            w.acl_cache.apply_delta(&clients);
             true
         }
         CtrlMsg::Shutdown => false,

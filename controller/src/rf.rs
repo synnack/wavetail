@@ -188,14 +188,12 @@ pub fn load_materials(store: &StateStore, at_ms: u64) -> HashMap<String, Materia
         .into_iter()
         .map(|m| (m.id.clone(), m))
         .collect();
-    for u in store.snapshot(at_ms) {
-        if let StateKey::UserField { client, field } = &u.key {
+    for (client, field, value) in store.control_prefix_entries("material:", at_ms) {
+        if field == "config" {
             if let Some(id) = client.strip_prefix("material:") {
-                if field == "config" {
-                    if let Ok(mut m) = serde_json::from_value::<Material>(u.value.clone()) {
-                        m.id = id.to_string();
-                        out.insert(id.to_string(), m);
-                    }
+                if let Ok(mut m) = serde_json::from_value::<Material>(value) {
+                    m.id = id.to_string();
+                    out.insert(id.to_string(), m);
                 }
             }
         }
@@ -208,14 +206,12 @@ pub fn load_wall_profiles(store: &StateStore, at_ms: u64) -> HashMap<String, Wal
         .into_iter()
         .map(|p| (p.name.clone(), p))
         .collect();
-    for u in store.snapshot(at_ms) {
-        if let StateKey::UserField { client, field } = &u.key {
+    for (client, field, value) in store.control_prefix_entries("wallprofile:", at_ms) {
+        if field == "config" {
             if let Some(name) = client.strip_prefix("wallprofile:") {
-                if field == "config" {
-                    if let Ok(mut p) = serde_json::from_value::<WallProfile>(u.value.clone()) {
-                        p.name = name.to_string();
-                        out.insert(name.to_string(), p);
-                    }
+                if let Ok(mut p) = serde_json::from_value::<WallProfile>(value) {
+                    p.name = name.to_string();
+                    out.insert(name.to_string(), p);
                 }
             }
         }

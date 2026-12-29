@@ -10,6 +10,7 @@ use crate::dp_protocol::{
 use crate::dataplane::FastMap;
 use crate::splitmac::{self, CryptoKind};
 use crate::StateStore;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, RwLock};
@@ -24,9 +25,9 @@ struct CtrlState {
     ready: Vec<bool>,
     ifaces: Vec<(String, i32)>,
     iface_gen: u64,
-    crypto: Vec<Vec<CryptoEntry>>,
+    crypto: Vec<HashMap<[u8; 6], CryptoEntry>>,
     acl_roles: Vec<(String, crate::fleet::ClientRoleConfig)>,
-    acl_clients: Vec<(String, String)>,
+    acl_clients: HashMap<String, String>,
 }
 
 fn crypto_entry(mac: &[u8; 6], c: &splitmac::ClientCrypto) -> CryptoEntry {
@@ -46,37 +47,41 @@ fn crypto_entry(mac: &[u8; 6], c: &splitmac::ClientCrypto) -> CryptoEntry {
     }
 }
 
-fn crypto_snapshots(store: &StateStore, shards: usize) -> Vec<Vec<CryptoEntry>> {
+fn crypto_snapshots(store: &StateStore, shards: usize) -> Vec<HashMap<[u8; 6], CryptoEntry>> {
     let now = crate::now_ms();
-    let mut out = vec![Vec::new(); shards];
+    let mut out = vec![HashMap::new(); shards];
     for (mac, c) in splitmac::list_clients_crypto(store, now) {
         if !splitmac::client_is_splitmac(store, &splitmac::mac_str(&mac), now) {
             continue;
         }
         let s = shard_for_mac(&mac, shards);
-        out[s].push(crypto_entry(&mac, &c));
+        out[s].insert(mac, crypto_entry(&mac, &c));
     }
     out
 }
 
-fn acl_snapshot(store: &StateStore, at: u64) -> (Vec<(String, crate::fleet::ClientRoleConfig)>, Vec<(String, String)>) {
+fn acl_snapshot(
+    store: &StateStore,
+    at: u64,
+) -> (Vec<(String, crate::fleet::ClientRoleConfig)>, HashMap<String, String>) {
     let mut roles = Vec::new();
-    let mut clients = Vec::new();
-    for u in store.snapshot(at) {
-        if let crate::StateKey::UserField { client, field } = &u.key {
-            if field == "config" {
-                if let Some(name) = client.strip_prefix("client-role:") {
-                    if let Ok(cfg) = serde_json::from_value::<crate::fleet::ClientRoleConfig>(u.value.clone()) {
-                        roles.push((name.to_string(), cfg));
-                    }
-                }
-            } else if field == "client_role" {
-                if let Some(name) = u.value.as_str() {
-                    clients.push((client.clone(), name.to_string()));
+    for (client, field, value) in store.control_prefix_entries("client-role:", at) {
+        if field == "config" {
+            if let Some(name) = client.strip_prefix("client-role:") {
+                if let Ok(cfg) = serde_json::from_value::<crate::fleet::ClientRoleConfig>(value) {
+                    roles.push((name.to_string(), cfg));
                 }
             }
         }
     }
+    let clients: HashMap<String, String> = store
+        .client_field_snapshot("client_role", at)
+        .into_iter()
+        .filter_map(|u| {
+            let crate::StateKey::UserField { client, .. } = u.key else { return None };
+            u.value.as_str().map(|name| (client, name.to_string()))
+        })
+        .collect();
     (roles, clients)
 }
 
@@ -322,10 +327,16 @@ async fn handle_conn(
                                     gen: st.iface_gen,
                                     active: st.ifaces.clone(),
                                 },
-                                CtrlMsg::Crypto { entries: st.crypto[shard].clone() },
+                                CtrlMsg::Crypto {
+                                    entries: st.crypto[shard].values().cloned().collect(),
+                                },
                                 CtrlMsg::Acl {
                                     roles: st.acl_roles.clone(),
-                                    clients: st.acl_clients.clone(),
+                                    clients: st
+                                        .acl_clients
+                                        .iter()
+                                        .map(|(k, v)| (k.clone(), v.clone()))
+                                        .collect(),
                                 },
                             )
                         };
@@ -344,17 +355,11 @@ async fn handle_conn(
                     }
                     WorkerMsg::Eapol { raw } => {
                         if let Some(raw) = hex_decode(&raw) {
-                            // Off the select loop: the RADIUS exchange blocks
-                            // (per-session sockets make concurrent exchanges
-                            // independent) and the supervisor must keep
-                            // reading worker messages.
-                            let store = store.clone();
-                            let spawned = tokio::task::spawn_blocking(move || {
-                                crate::dataplane::handle_raw_eapol_frame(store, &raw)
-                            });
-                            if let Err(e) = spawned.await.unwrap_or_else(|e| {
-                                Err(format!("eapol task join: {e}"))
-                            }) {
+                            // EAP exchange work is spawned as an async task
+                            // by the relay; this call only parses and
+                            // dispatches, so the supervisor loop never blocks
+                            // on RADIUS and keeps reading worker messages.
+                            if let Err(e) = crate::dataplane::handle_raw_eapol_frame(store.clone(), &raw) {
                                 eprintln!("dp-supervisor: worker[{shard}] eapol error: {e}");
                             }
                         }
@@ -404,8 +409,6 @@ pub async fn spawn_with_socket(
         let _ = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600));
     }
 
-    let initial_crypto_seq = store.crypto_mutation_seq();
-    let initial_acl_seq = store.acl_mutation_seq();
     let crypto = crypto_snapshots(&store, shards);
     let (acl_roles, acl_clients) = acl_snapshot(&store, crate::now_ms());
     let ifaces = scan_active_ifaces();
@@ -489,20 +492,50 @@ pub async fn spawn_with_socket(
             let mut last_iface_scan = Instant::now() - Duration::from_secs(1);
             let mut last_tap_attach = Instant::now() - Duration::from_secs(1);
             let mut last_child_check = Instant::now() - Duration::from_secs(1);
-            let mut last_crypto_seq = initial_crypto_seq;
-            let mut last_acl_seq = initial_acl_seq;
             loop {
                 tick.tick().await;
                 let now = Instant::now();
 
-                let aseq = store.acl_mutation_seq();
-                if aseq != last_acl_seq {
-                    last_acl_seq = aseq;
+                let (dirty_acl, roles_dirty) = store.take_acl_dirty();
+                if roles_dirty {
                     let (roles, clients) = acl_snapshot(&store, crate::now_ms());
                     let mut st = state.lock().unwrap();
                     st.acl_roles = roles.clone();
-                    st.acl_clients = clients.clone();
-                    let msg = CtrlMsg::Acl { roles, clients };
+                    st.acl_clients = clients.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                    let msg = CtrlMsg::Acl {
+                        roles,
+                        clients: clients.into_iter().collect(),
+                    };
+                    for s in 0..shards {
+                        if let Some((_, tx)) = &st.workers[s] {
+                            let _ = tx.send(msg.clone());
+                        }
+                    }
+                } else if !dirty_acl.is_empty() {
+                    let now_ms = crate::now_ms();
+                    let mut deltas = Vec::with_capacity(dirty_acl.len());
+                    let mut st = state.lock().unwrap();
+                    for client in dirty_acl {
+                        let role = store
+                            .get(
+                                &crate::StateKey::UserField {
+                                    client: client.clone(),
+                                    field: "client_role".into(),
+                                },
+                                now_ms,
+                            )
+                            .and_then(|v| v.as_str().map(String::from));
+                        match &role {
+                            Some(r) => {
+                                st.acl_clients.insert(client.clone(), r.clone());
+                            }
+                            None => {
+                                st.acl_clients.remove(&client);
+                            }
+                        }
+                        deltas.push((client, role));
+                    }
+                    let msg = CtrlMsg::AclDelta { clients: deltas };
                     for s in 0..shards {
                         if let Some((_, tx)) = &st.workers[s] {
                             let _ = tx.send(msg.clone());
@@ -510,15 +543,41 @@ pub async fn spawn_with_socket(
                     }
                 }
 
-                let seq = store.crypto_mutation_seq();
-                if seq != last_crypto_seq {
-                    last_crypto_seq = seq;
-                    let snaps = crypto_snapshots(&store, shards);
+                let dirty_crypto = store.take_crypto_dirty();
+                if !dirty_crypto.is_empty() {
+                    let now_ms = crate::now_ms();
+                    let mut upserts: Vec<Vec<CryptoEntry>> = vec![Vec::new(); shards];
+                    let mut removed: Vec<Vec<String>> = vec![Vec::new(); shards];
                     let mut st = state.lock().unwrap();
-                    st.crypto = snaps.clone();
+                    for mac_s in dirty_crypto {
+                        let Some(mac) = splitmac::parse_mac(&mac_s) else { continue };
+                        let s = shard_for_mac(&mac, shards);
+                        let entry = if splitmac::client_is_splitmac(&store, &mac_s, now_ms) {
+                            splitmac::load_client_crypto(&store, &mac_s, now_ms)
+                                .map(|c| crypto_entry(&mac, &c))
+                        } else {
+                            None
+                        };
+                        match entry {
+                            Some(e) => {
+                                st.crypto[s].insert(mac, e.clone());
+                                upserts[s].push(e);
+                            }
+                            None => {
+                                st.crypto[s].remove(&mac);
+                                removed[s].push(mac_s);
+                            }
+                        }
+                    }
                     for s in 0..shards {
+                        if upserts[s].is_empty() && removed[s].is_empty() {
+                            continue;
+                        }
                         if let Some((_, tx)) = &st.workers[s] {
-                            let _ = tx.send(CtrlMsg::Crypto { entries: snaps[s].clone() });
+                            let _ = tx.send(CtrlMsg::CryptoDelta {
+                                entries: std::mem::take(&mut upserts[s]),
+                                removed: std::mem::take(&mut removed[s]),
+                            });
                         }
                     }
                 }
@@ -637,7 +696,10 @@ mod tests {
             crate::ptk::store_tk(&store, &cmac, aa, "s", true, &tk, &[0x66u8; 16], "ccmp");
         }
         let snaps = crypto_snapshots(&store, 5);
-        let all: Vec<String> = snaps.into_iter().flatten().map(|e| e.mac).collect();
+        let all: Vec<String> = snaps
+            .into_iter()
+            .flat_map(|m| m.into_values().map(|e| e.mac))
+            .collect();
         assert_eq!(all, vec![splitmac::mac_str(&split)]);
     }
 
@@ -663,7 +725,7 @@ mod tests {
         }
         let snaps = crypto_snapshots(&store, shards);
         for (s, snap) in snaps.iter().enumerate() {
-            let mut got: Vec<String> = snap.iter().map(|e| e.mac.clone()).collect();
+            let mut got: Vec<String> = snap.values().map(|e| e.mac.clone()).collect();
             got.sort();
             let mut want = expected[s].clone();
             want.sort();
@@ -698,7 +760,7 @@ mod tests {
             iface_gen: 2,
             crypto: crypto_snapshots(&store, shards),
             acl_roles: Vec::new(),
-            acl_clients: Vec::new(),
+            acl_clients: HashMap::new(),
         }));
         let (server, client_sock) = std::os::unix::net::UnixStream::pair().unwrap();
         server.set_nonblocking(true).unwrap();

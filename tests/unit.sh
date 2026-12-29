@@ -100,6 +100,8 @@ trap 'rm -f "$lb_tmp" "$arp_tmp" "$bp_tmp" "$bo_tmp" "$ic_tmp" "$cp_tmp" "$bus_t
 if [ -n "$sdkhost" ]; then
   cc -O2 -Wall -Wextra -Werror -Iap/agent/src -I"$sdkhost/include" -o "$bus_tmp" \
     ap/agent/tests/agent_bus_e2e.c ap/agent/src/agent_bus.c ap/agent/src/lb_proxy_pkt.c \
+    ap/agent/src/agent_bus.pb.c ap/agent/src/pb_common.c ap/agent/src/pb_decode.c \
+    ap/agent/src/pb_encode.c \
     "$sdkhost/lib/libjson-c.a" "$sdkhost/lib/libubox.a" \
     "$sdkhost/lib/libssl.a" "$sdkhost/lib/libcrypto.a" -ldl -lpthread -lm
   export WIFICTL_AGENT_BUS_HARNESS="$bus_tmp"

@@ -55,6 +55,8 @@
 #include "bfd_pkt.h"
 #include "ops_probe.h"
 #include "agent_bus.h"
+#include "agent_bus.pb.h"
+#include <pb_decode.h>
 static volatile int g_bindings_dirty;
 static struct ubus_context *g_ubus;
 static void controller_host_from_url(const char *url, char *out, size_t outlen);
@@ -348,6 +350,48 @@ static void assoc_schedule_post(const char *ifname, const char *mac)
 /// Execute `{"authorize":[{"mac":"…"}]}` actions from a controller response:
 /// set the mac80211 authorized flag for controller-keyed STAs via the
 /// patched hostapd's ubus method (same call wpa_auth makes post-handshake).
+static void authorize_client(const char *mac, const char *method)
+{
+	if (!method || !*method)
+		method = "unknown";
+	unsigned int m[6];
+	char extra[2];
+	if (!mac || !*mac)
+		return;
+	if (sscanf(mac, "%2x:%2x:%2x:%2x:%2x:%2x%1s",
+		   &m[0], &m[1], &m[2], &m[3], &m[4], &m[5], extra) != 6)
+		return;
+	if (m[0] > 0xff || m[1] > 0xff || m[2] > 0xff ||
+	    m[3] > 0xff || m[4] > 0xff || m[5] > 0xff)
+		return;
+	char cmac[18];
+	snprintf(cmac, sizeof(cmac), "%02x:%02x:%02x:%02x:%02x:%02x",
+		 m[0], m[1], m[2], m[3], m[4], m[5]);
+	for (int j = 0; j < g_keyed_n; j++) {
+		if (!g_ubus || !safe_ft_token(g_keyed_map[j].ifname))
+			continue;
+		char obj[64];
+		snprintf(obj, sizeof(obj), "hostapd.%s", g_keyed_map[j].ifname);
+		uint32_t id = 0;
+		if (ubus_lookup_id(g_ubus, obj, &id) != 0)
+			continue;
+		struct blob_buf b = {0};
+		blob_buf_init(&b, 0);
+		blobmsg_add_string(&b, "addr", cmac);
+		int ret = ubus_invoke(g_ubus, id, "wifictl_authorize",
+				      b.head, NULL, NULL, 50);
+		blob_buf_free(&b);
+		if (ret == 0) {
+			fprintf(stderr, "authorize %s on %s method=%s\n",
+				cmac, g_keyed_map[j].ifname, method);
+			break;
+		}
+	}
+}
+
+/* Execute `{"authorize":[{"mac":"…"}]}` actions from a controller response:
+ * set the mac80211 authorized flag for controller-keyed STAs via the
+ * patched hostapd's ubus method (same call wpa_auth makes post-handshake). */
 static void run_authorize(const char *resp)
 {
 	json_object *root, *arr;
@@ -356,11 +400,6 @@ static void run_authorize(const char *resp)
 	root = json_tokener_parse(resp);
 	if (!root)
 		return;
-	/* Group keys are NOT installed here. Under RSNA the client protects
-	 * its group-addressed uplink with its PTK (RA = BSSID, station WCID),
-	 * so the AP never needs the GTK; the GTK/IGTK ride M3 to the clients
-	 * (the GTK KDE is mandatory in M3). The wifictl_group_key ubus method
-	 * stays available as dormant tooling for exotic contexts (mesh/WDS). */
 	if (json_object_object_get_ex(root, "authorize", &arr) &&
 	    json_object_get_type(arr) == json_type_array) {
 		size_t n = json_object_array_length(arr);
@@ -368,55 +407,24 @@ static void run_authorize(const char *resp)
 			json_object *e = json_object_array_get_idx(arr, i);
 			const char *mac = json_get_string(e, "mac");
 			const char *method = json_get_string(e, "method");
-			if (!method || !*method)
-				method = "unknown";
-			unsigned int m[6];
-			char extra[2];
-			if (!mac || !*mac)
-				continue;
-			/* Validate the controller-supplied MAC before it goes
-			 * into a command line and use the canonical lowercase
-			 * form. */
-			if (sscanf(mac, "%2x:%2x:%2x:%2x:%2x:%2x%1s",
-				   &m[0], &m[1], &m[2], &m[3], &m[4], &m[5],
-				   extra) != 6)
-				continue;
-			if (m[0] > 0xff || m[1] > 0xff || m[2] > 0xff ||
-			    m[3] > 0xff || m[4] > 0xff || m[5] > 0xff)
-				continue;
-			char cmac[18];
-			snprintf(cmac, sizeof(cmac),
-				 "%02x:%02x:%02x:%02x:%02x:%02x",
-				 m[0], m[1], m[2], m[3], m[4], m[5]);
-			/* The authorize action carries the client MAC, while
-			 * g_keyed_map holds BSS MAC -> ifname. Try each of our
-			 * keyed BSSes: wifictl_authorize returns NOT_FOUND on
-			 * BSSes where the station is not associated, so the
-			 * first success is the right one. */
-			for (int j = 0; j < g_keyed_n; j++) {
-				if (!g_ubus || !safe_ft_token(g_keyed_map[j].ifname))
-					continue;
-				char obj[64];
-				snprintf(obj, sizeof(obj), "hostapd.%s",
-					 g_keyed_map[j].ifname);
-				uint32_t id = 0;
-				if (ubus_lookup_id(g_ubus, obj, &id) != 0)
-					continue;
-				struct blob_buf b = {0};
-				blob_buf_init(&b, 0);
-				blobmsg_add_string(&b, "addr", cmac);
-				int ret = ubus_invoke(g_ubus, id, "wifictl_authorize",
-						      b.head, NULL, NULL, 50);
-				blob_buf_free(&b);
-				if (ret == 0) {
-					fprintf(stderr, "authorize %s on %s method=%s\n",
-						cmac, g_keyed_map[j].ifname, method);
-					break;
-				}
-			}
+			authorize_client(mac, method);
 		}
 	}
 	json_object_put(root);
+}
+
+static void assoc_bus_cb_pb(void *ctx, bool ok, const char *status,
+			    const char *body, size_t body_len)
+{
+	(void)ctx; (void)status;
+	if (!ok || !body || !body_len)
+		return;
+	wifictl_EapolResponse msg = wifictl_EapolResponse_init_zero;
+	pb_istream_t stream = pb_istream_from_buffer((const pb_byte_t *)body, body_len);
+	if (!pb_decode(&stream, wifictl_EapolResponse_fields, &msg))
+		return;
+	for (pb_size_t i = 0; i < msg.authorize_count; i++)
+		authorize_client(msg.authorize[i].mac, msg.authorize[i].method);
 }
 
 static bool agent_push_cb(const char *path, const char *body, size_t body_len)
@@ -889,6 +897,24 @@ static int notify_cb(struct ubus_context *ctx, struct ubus_object *obj,
 			(tb[EV_MAC] ? blobmsg_get_string(tb[EV_MAC]) : NULL);
 		const char *frame_hex = tb[EV_FRAME] ? blobmsg_get_string(tb[EV_FRAME]) : NULL;
 		unsigned reason = tb[EV_REASON] ? blobmsg_get_u32(tb[EV_REASON]) : 0;
+		/* Nested ubus calls below can reuse the notification buffer. */
+		char method_buf[64] = "";
+		char ifname_buf[IFNAMSIZ] = "";
+		char addr_buf[18] = "";
+		snprintf(method_buf, sizeof(method_buf), "%s", method);
+		method = method_buf;
+		if (ifname) {
+			if (strlen(ifname) >= sizeof(ifname_buf))
+				return 0;
+			snprintf(ifname_buf, sizeof(ifname_buf), "%s", ifname);
+			ifname = ifname_buf;
+		}
+		if (addr) {
+			if (strlen(addr) >= sizeof(addr_buf))
+				return 0;
+			snprintf(addr_buf, sizeof(addr_buf), "%s", addr);
+			addr = addr_buf;
+		}
 		if (ifname && addr && frame_hex && !strcmp(method, "wifictl-auth")) {
 			relay_wifictl_auth(ifname, addr, frame_hex);
 			return 0;
@@ -1093,31 +1119,46 @@ static void clients_cb(struct ubus_request *req, int type, struct blob_attr *msg
 	struct blob_attr *cattr;
 	int rem;
 	time_t now = time(NULL);
-	static char present[MAX_CLIENTS][18];
-	int present_n = 0;
+	/* Copy everything out of the ubus message before invoking any nested
+	 * ubus method: libubus reuses its receive buffer, invalidating msg and
+	 * the blobmsg iteration cursor for the next callback call. */
+	struct polled_client {
+		char mac[18];
+		bool authorized;
+		bool has_signal;
+		int32_t signal;
+		bool rrm;
+	};
+	static struct polled_client polled[MAX_CLIENTS];
+	int polled_n = 0;
 	blobmsg_for_each_attr(cattr, tb[CL_CLIENTS], rem) {
 		if (blobmsg_type(cattr) != BLOBMSG_TYPE_TABLE)
 			continue;
-		const char *mac = blobmsg_name(cattr);
-		if (!mac || !*mac)
+		const char *mac_attr = blobmsg_name(cattr);
+		if (!mac_attr || !*mac_attr)
 			continue;
-		if (present_n < (int)(sizeof(present) / sizeof(present[0])))
-			snprintf(present[present_n++], sizeof(present[0]), "%s", mac);
+		if (polled_n >= MAX_CLIENTS)
+			break;
+		struct polled_client *pc = &polled[polled_n++];
+		snprintf(pc->mac, sizeof(pc->mac), "%s", mac_attr);
 		struct blob_attr *c[__C_MAX] = {0};
 		blobmsg_parse(cp, __C_MAX, c, blobmsg_data(cattr), blobmsg_len(cattr));
-		post_assoc(cc->iface, mac,
-			   c[C_AUTHORIZED] ? blobmsg_get_bool(c[C_AUTHORIZED]) : false,
-			   false, false, false, 0, 0);
-		bool rrm = client_rrm_capable(c[C_RRM]);
-		struct client_state *st = find_client(mac, rrm);
+		pc->authorized = c[C_AUTHORIZED] ? blobmsg_get_bool(c[C_AUTHORIZED]) : false;
+		pc->has_signal = c[C_SIGNAL] != NULL;
+		pc->signal = pc->has_signal ? (int32_t)blobmsg_get_u32(c[C_SIGNAL]) : 0;
+		pc->rrm = client_rrm_capable(c[C_RRM]);
+	}
+	for (int pi = 0; pi < polled_n; pi++) {
+		struct polled_client *pc = &polled[pi];
+		post_assoc(cc->iface, pc->mac, pc->authorized, false, false, false, 0, 0);
+		struct client_state *st = find_client(pc->mac, pc->rrm);
 		if (st) {
 			st->last_seen = now;
 			snprintf(st->iface, sizeof(st->iface), "%s", cc->iface);
 		}
-		if (!rrm || !st)
+		if (!pc->rrm || !st)
 			continue;
-		int32_t signal = c[C_SIGNAL] ? (int32_t)blobmsg_get_u32(c[C_SIGNAL]) : 0;
-		if (!g_cfg.all_clients && (!c[C_SIGNAL] || signal > g_cfg.low_snr_threshold_dbm))
+		if (!g_cfg.all_clients && (!pc->has_signal || pc->signal > g_cfg.low_snr_threshold_dbm))
 			continue;
 		if (st->pending && now >= st->pending_until) {
 			st->pending = false;
@@ -1141,7 +1182,7 @@ static void clients_cb(struct ubus_request *req, int type, struct blob_attr *msg
 		st->pending = true;
 		st->pending_until = now + g_cfg.report_timeout_s;
 		st->next_request = now + g_cfg.interval_s;
-		send_beacon_req(iface_id, cc, mac);
+		send_beacon_req(iface_id, cc, pc->mac);
 	}
 	/* Poll-based disconnect fallback: a station that disappeared from this
 	 * BSS since the previous poll was not caught by a ubus event (or the
@@ -1149,8 +1190,8 @@ static void clients_cb(struct ubus_request *req, int type, struct blob_attr *msg
 	for (int i = 0; i < g_seen_clients_n; ) {
 		if (!strcmp(g_seen_clients[i].iface, cc->iface)) {
 			bool found = false;
-			for (int j = 0; j < present_n; j++) {
-				if (!strcasecmp(g_seen_clients[i].mac, present[j])) {
+			for (int j = 0; j < polled_n; j++) {
+				if (!strcasecmp(g_seen_clients[i].mac, polled[j].mac)) {
 					found = true;
 					break;
 				}
@@ -1163,11 +1204,11 @@ static void clients_cb(struct ubus_request *req, int type, struct blob_attr *msg
 		}
 		i++;
 	}
-	for (int j = 0; j < present_n; j++) {
+	for (int j = 0; j < polled_n; j++) {
 		bool found = false;
 		for (int i = 0; i < g_seen_clients_n; i++) {
 			if (!strcmp(g_seen_clients[i].iface, cc->iface) &&
-			    !strcasecmp(g_seen_clients[i].mac, present[j])) {
+			    !strcasecmp(g_seen_clients[i].mac, polled[j].mac)) {
 				found = true;
 				break;
 			}
@@ -1176,7 +1217,7 @@ static void clients_cb(struct ubus_request *req, int type, struct blob_attr *msg
 			snprintf(g_seen_clients[g_seen_clients_n].iface,
 				 sizeof(g_seen_clients[0].iface), "%s", cc->iface);
 			snprintf(g_seen_clients[g_seen_clients_n].mac,
-				 sizeof(g_seen_clients[0].mac), "%s", present[j]);
+				 sizeof(g_seen_clients[0].mac), "%s", polled[j].mac);
 			g_seen_clients_n++;
 		}
 	}
@@ -2989,6 +3030,17 @@ static void post_assoc(const char *ifname, const char *mac, bool authorized,
 {
 	if (!ifname || !mac || !*mac)
 		return;
+	/* Copy caller strings: ubus callbacks may pass pointers into a libubus
+	 * message buffer, which nested ubus_invoke() calls in sta_key_info()
+	 * can reuse before we finish building the association event. */
+	char ifname_buf[IFNAMSIZ];
+	char mac_buf[18];
+	if (strlen(ifname) >= sizeof(ifname_buf) || strlen(mac) >= sizeof(mac_buf))
+		return;
+	snprintf(ifname_buf, sizeof(ifname_buf), "%s", ifname);
+	snprintf(mac_buf, sizeof(mac_buf), "%s", mac);
+	ifname = ifname_buf;
+	mac = mac_buf;
 	uint64_t assoc_ms = new_assoc ? event_ms : 0;
 	uint64_t authorized_ms = authorized && !new_assoc ? event_ms : 0;
 	seen_client_add(ifname, mac);
@@ -3028,43 +3080,36 @@ static void post_assoc(const char *ifname, const char *mac, bool authorized,
 		return;
 	const char *band = !strncmp(ifname, "w6", 2) ? "6g"
 			: !strncmp(ifname, "w5", 2) ? "5g" : "2g";
-	char ft_field[64] = "";
+	wifictl_ClientAssocReport msg = wifictl_ClientAssocReport_init_zero;
+	snprintf(msg.mac, sizeof(msg.mac), "%s", mac);
+	msg.vlan = vlan;
+	snprintf(msg.band, sizeof(msg.band), "%s", band);
+	snprintf(msg.iface, sizeof(msg.iface), "%s", ifname);
+	msg.authorized = authorized;
+	msg.new_assoc = new_assoc;
 	if (new_assoc && ifname_is_keyed(ifname)) {
+		msg.ft = ft;
 		if (akm)
-			snprintf(ft_field, sizeof(ft_field), ",\"ft\":%s,\"akm\":%u",
-				 ft ? "true" : "false", akm);
-		else
-			snprintf(ft_field, sizeof(ft_field), ",\"ft\":%s", ft ? "true" : "false");
+			msg.akm = akm;
 	}
 	char psk_name[32] = "";
 	(void)sta_key_info(ifname, mac, NULL, NULL, psk_name, sizeof(psk_name));
-	char psk_field[64] = "";
 	if (psk_name[0])
-		snprintf(psk_field, sizeof(psk_field), ",\"psk_name\":\"%s\"", psk_name);
-	char authorized_field[48] = "";
+		snprintf(msg.psk_name, sizeof(msg.psk_name), "%s", psk_name);
+	if (assoc_ms) {
+		msg.assoc_mono_ms = assoc_ms;
+		msg.sent_mono_ms = now_ms();
+		if (g_boot_id[0])
+			snprintf(msg.boot_id, sizeof(msg.boot_id), "%s", g_boot_id);
+	}
 	if (authorized_ms)
-		snprintf(authorized_field, sizeof(authorized_field),
-			 ",\"authorized_mono_ms\":%llu", (unsigned long long)authorized_ms);
-	char assoc_field[160] = "", body[700];
-	if (assoc_ms)
-		snprintf(assoc_field, sizeof(assoc_field),
-			 ",\"assoc_mono_ms\":%llu,\"sent_mono_ms\":%llu%s%s%s",
-			 (unsigned long long)assoc_ms, (unsigned long long)now_ms(),
-			 g_boot_id[0] ? ",\"boot_id\":\"" : "",
-			 g_boot_id[0] ? g_boot_id : "",
-			 g_boot_id[0] ? "\"" : "");
-	int n = snprintf(body, sizeof(body),
-			 "{\"mac\":\"%s\",\"vlan\":%d,\"band\":\"%s\",\"iface\":\"%s\",\"authorized\":%s%s%s%s%s%s}",
-			 mac, vlan, band, ifname, authorized ? "true" : "false",
-			 new_assoc ? ",\"new_assoc\":true" : "", ft_field, psk_field,
-			 assoc_field, authorized_field);
-	if (n <= 0 || n >= (int)sizeof(body))
-		return;
+		msg.authorized_mono_ms = authorized_ms;
 	/* Both controllers see the association so the active/active owner
 	 * generates the M1 matching the L2-hashed raw M2 path. */
 	for (int i = 0; i < g_cfg.controller_count; i++)
-		agent_bus_request_to(i, "POST", "/v1/agent/client", body, (size_t)n,
-				     assoc_bus_cb, NULL);
+		agent_bus_request_pb_to(i, "POST", "/v1/agent/client",
+					&msg, wifictl_ClientAssocReport_fields,
+					NULL, NULL);
 }
 
 static void post_bfd_state(const char *ip, bool up)
@@ -3460,6 +3505,15 @@ static bool ip_excluded(const char *ip)
 
 static bool post_binding(const char *ip, const char *mac)
 {
+	wifictl_BindingReport msg = wifictl_BindingReport_init_zero;
+	snprintf(msg.mac, sizeof(msg.mac), "%s", mac);
+	snprintf(msg.ipv4, sizeof(msg.ipv4), "%s", ip);
+	for (int i = 0; i < g_cfg.controller_count; i++) {
+		if (agent_bus_request_pb_to(i, "POST", "/v1/agent/binding",
+					    &msg, wifictl_BindingReport_fields,
+					    NULL, NULL))
+			return true;
+	}
 	char body[256];
 	int n = snprintf(body, sizeof(body), "{\"mac\":\"%s\",\"ipv4\":\"%s\"}", mac, ip);
 	if (n <= 0 || n >= (int)sizeof(body))
@@ -3477,10 +3531,17 @@ static bool post_binding(const char *ip, const char *mac)
 	return false;
 }
 
-/* The binding API takes one address per call; a client's full address set
- * (up to 8 v4 + 32 v6) is a series of posts with the same MAC. */
 static bool post_binding6(const char *ip6, const char *mac)
 {
+	wifictl_BindingReport msg = wifictl_BindingReport_init_zero;
+	snprintf(msg.mac, sizeof(msg.mac), "%s", mac);
+	snprintf(msg.ipv6, sizeof(msg.ipv6), "%s", ip6);
+	for (int i = 0; i < g_cfg.controller_count; i++) {
+		if (agent_bus_request_pb_to(i, "POST", "/v1/agent/binding",
+					    &msg, wifictl_BindingReport_fields,
+					    NULL, NULL))
+			return true;
+	}
 	char body[300];
 	int n = snprintf(body, sizeof(body), "{\"mac\":\"%s\",\"ipv6\":\"%s\"}", mac, ip6);
 	if (n <= 0 || n >= (int)sizeof(body))
@@ -3807,28 +3868,38 @@ struct auth_req_ctx {
 	char mac[18];
 };
 
-static void auth_bus_cb(void *vctx, bool ok, const char *status,
-			const char *body, size_t body_len)
+static void auth_bus_cb_pb(void *vctx, bool ok, const char *status,
+			   const char *body, size_t body_len)
 {
-	(void)status; (void)body_len;
+	(void)status;
 	struct auth_req_ctx *ctx = vctx;
 	if (!ctx)
 		return;
-	if (!ok || !body) {
+	if (!ok || !body || !body_len) {
 		fprintf(stderr, "auth bus failed for %s on %s\n",
 			ctx->mac, ctx->ifname);
 		return;
 	}
-	json_object *root = json_tokener_parse(body);
-	if (!root)
+	wifictl_AuthResponse msg = wifictl_AuthResponse_init_zero;
+	pb_istream_t stream = pb_istream_from_buffer((const pb_byte_t *)body, body_len);
+	if (!pb_decode(&stream, wifictl_AuthResponse_fields, &msg))
 		return;
-	const char *out = json_get_string(root, "frame");
-	if (auth_hex_ok(out, 30, 512)) {
+	char out[1024];
+	if (msg.frame.size > 0 &&
+	    hex_encode(msg.frame.bytes, (int)msg.frame.size, out, sizeof(out)) >= 0 &&
+	    auth_hex_ok(out, 30, 512)) {
 		if (!hostapd_auth_tx_ubus(ctx->ifname, ctx->mac, out))
 			fprintf(stderr, "auth tx ubus failed for %s on %s\n",
 				ctx->mac, ctx->ifname);
 	}
-	json_object_put(root);
+}
+
+static int hex_nibble(char c)
+{
+	if (c >= '0' && c <= '9') return c - '0';
+	if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+	if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+	return -1;
 }
 
 static void relay_wifictl_auth(const char *ifname, const char *mac, const char *frame_hex)
@@ -3836,19 +3907,27 @@ static void relay_wifictl_auth(const char *ifname, const char *mac, const char *
 	if (!ifname || !safe_ft_token(ifname) || !mac || !safe_mac_addr(mac) ||
 	    !auth_hex_ok(frame_hex, 30, 512))
 		return;
-	char body[1400];
-	int n = snprintf(body, sizeof(body),
-		"{\"mac\":\"%s\",\"iface\":\"%s\",\"frame\":\"%s\"}",
-		mac, ifname, frame_hex);
-	if (n <= 0 || n >= (int)sizeof(body))
+	size_t hlen = strlen(frame_hex);
+	if (hlen % 2 || hlen / 2 > sizeof(((wifictl_AuthReport *)0)->frame.bytes))
 		return;
+	wifictl_AuthReport msg = wifictl_AuthReport_init_zero;
+	snprintf(msg.mac, sizeof(msg.mac), "%s", mac);
+	snprintf(msg.iface, sizeof(msg.iface), "%s", ifname);
+	msg.frame.size = (pb_size_t)(hlen / 2);
+	for (size_t i = 0; i < msg.frame.size; i++) {
+		int hi = hex_nibble(frame_hex[i * 2]);
+		int lo = hex_nibble(frame_hex[i * 2 + 1]);
+		if (hi < 0 || lo < 0)
+			return;
+		msg.frame.bytes[i] = (pb_byte_t)((hi << 4) | lo);
+	}
 	struct auth_req_ctx *ctx = calloc(1, sizeof(*ctx));
 	if (!ctx)
 		return;
 	snprintf(ctx->ifname, sizeof(ctx->ifname), "%s", ifname);
 	snprintf(ctx->mac, sizeof(ctx->mac), "%s", mac);
-	agent_bus_request("POST", "/v1/agent/auth", body, (size_t)n,
-			  auth_bus_cb, ctx);
+	agent_bus_request_pb("POST", "/v1/agent/auth", &msg,
+			     wifictl_AuthReport_fields, auth_bus_cb_pb, ctx);
 }
 
 /* Report an EAPoL-Key frame found in a raw 802.11 data frame. */
@@ -3891,16 +3970,17 @@ static void eapol_report_80211(const unsigned char *f, int len, const char *ifac
 	 * otherwise a monitor report is attributed to the wrong AP's iface. */
 	if (!bss_iface[0]) return;
 	iface = bss_iface;
-	char frame_hex[600];
-	if (hex_encode(eapol, eapol_len, frame_hex, sizeof(frame_hex)) < 0) return;
-
-	char body[1200];
-	int n = snprintf(body, sizeof(body),
-		"{\"src\":\"%s\",\"dst\":\"%s\",\"iface\":\"%s\",\"frame\":\"%s\"}",
-		src, dst, iface ? iface : "", frame_hex);
-	if (n > 0 && n < (int)sizeof(body))
-		agent_bus_request("POST", "/v1/agent/eapol", body, (size_t)n,
-				  assoc_bus_cb, NULL);
+	if (eapol_len > (int)sizeof(((wifictl_EapolReport *)0)->frame.bytes))
+		return;
+	wifictl_EapolReport msg = wifictl_EapolReport_init_zero;
+	snprintf(msg.src, sizeof(msg.src), "%s", src);
+	snprintf(msg.dst, sizeof(msg.dst), "%s", dst);
+	if (iface && iface[0])
+		snprintf(msg.iface, sizeof(msg.iface), "%s", iface);
+	msg.frame.size = (pb_size_t)eapol_len;
+	memcpy(msg.frame.bytes, eapol, (size_t)eapol_len);
+	agent_bus_request_pb("POST", "/v1/agent/eapol", &msg,
+			     wifictl_EapolReport_fields, assoc_bus_cb_pb, NULL);
 }
 
 static void eapol_sniff_read(int fd)

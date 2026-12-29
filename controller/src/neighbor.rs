@@ -98,19 +98,12 @@ pub fn ap_bss(store: &StateStore, ap: &str, at: u64) -> Vec<BssEntry> {
 /// Every AP's stored BSS inventory: (ap name, entries).
 pub fn all_ap_bss(store: &StateStore, at: u64) -> Vec<(String, Vec<BssEntry>)> {
     let mut out = Vec::new();
-    for u in store.snapshot(at) {
-        if let StateKey::UserField { client: c, field } = &u.key {
-            if field == "bss" {
-                if let Some(name) = c.strip_prefix("ap:") {
-                    let entries = parse_bss_map(&u.value);
-                    if !entries.is_empty() {
-                        out.push((name.to_string(), entries));
-                    }
-                }
-            }
+    for name in store.ap_names() {
+        let entries = ap_bss(store, &name, at);
+        if !entries.is_empty() {
+            out.push((name, entries));
         }
     }
-    out.sort_by(|a, b| a.0.cmp(&b.0));
     out
 }
 
@@ -169,21 +162,13 @@ pub fn mode_from_htmode(htmode: &str) -> String {    if htmode.starts_with("EHT"
 /// iface, e.g. "wifictl_5g_100").
 pub fn ap_htmodes(store: &StateStore, ap: &str, at: u64) -> HashMap<String, String> {
     let mut out = HashMap::new();
-    let prefix = format!("ap:{ap}");
-    for u in store.snapshot(at) {
-        let StateKey::UserField { client: c, field } = &u.key else { continue };
-        if c != &prefix {
-            continue;
-        }
-        if field.starts_with("profile:") {
-            if let Some(h) = u.value.get("htmode").and_then(|v| v.as_str()) {
-                let key = u
-                    .value
-                    .get("ifname")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(field.strip_prefix("profile:").unwrap_or(""));
-                out.insert(key.to_string(), h.to_string());
-            }
+    for (field, value) in store.ap_user_fields(ap, "profile:", at) {
+        if let Some(h) = value.get("htmode").and_then(|v| v.as_str()) {
+            let key = value
+                .get("ifname")
+                .and_then(|v| v.as_str())
+                .unwrap_or(field.strip_prefix("profile:").unwrap_or(""));
+            out.insert(key.to_string(), h.to_string());
         }
     }
     out
@@ -225,27 +210,20 @@ pub fn desired_neighbors(
     let mut by_ssid: HashMap<String, Vec<NeighborEntry>> = HashMap::new();
     let my_bsses = ap_bss(store, ap, at);
     // Every distinct AP name that has a stored bss map.
-    let mut others: Vec<String> = Vec::new();
-    for u in store.snapshot(at) {
-        if let StateKey::UserField { client: c, field } = &u.key {
-            if field == "bss" {
-                if let Some(name) = c.strip_prefix("ap:") {
-                    if name != ap {
-                        others.push(name.to_string());
-                    }
-                }
-            }
+    for other in store.ap_names() {
+        if other == ap {
+            continue;
         }
-    }
-    others.sort();
-    others.dedup();
-    for other in others {
+        let other_bss = ap_bss(store, &other, at);
+        if other_bss.is_empty() {
+            continue;
+        }
         let Some(&(ref o_floor, ox, oy)) = positions.get(other.as_str()) else { continue };
         if !is_neighbor((my_floor, mx, my), (o_floor, ox, oy), floor_z) {
             continue;
         }
         let o_htmodes = ap_htmodes(store, &other, at);
-        for b in ap_bss(store, &other, at) {
+        for b in other_bss {
             if b.channel == 0 || b.op_class == 0 || b.bssid.is_empty() {
                 continue;
             }

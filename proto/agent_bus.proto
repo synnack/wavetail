@@ -1,0 +1,129 @@
+syntax = "proto3";
+
+package wifictl;
+
+// Framed agent bus envelope. Wire framing remains 4-byte big-endian length
+// followed by one encoded AgentBusMessage.
+message Hello {
+  string ap = 1;
+  uint32 proto = 2;
+}
+
+message Request {
+  uint64 id = 1;
+  string method = 2;
+  string path = 3;
+  bytes body = 4;
+  // 0 = legacy JSON body, 1 = typed protobuf payload for the hot API.
+  uint32 body_format = 5;
+}
+
+message Response {
+  uint64 id = 1;
+  string status = 2;
+  bytes body = 3;
+}
+
+message Push {
+  uint64 id = 1;
+  string path = 2;
+  bytes body = 3;
+}
+
+message BusPing {}
+message BusPong {}
+
+message AgentBusMessage {
+  oneof kind {
+    Hello hello = 1;
+    Request request = 2;
+    Response response = 3;
+    Push push = 4;
+    BusPing ping = 5;
+    BusPong pong = 6;
+  }
+}
+
+// Typed hot-path agent API payloads (body_format = 1).
+message EapolReport {
+  string src = 1;
+  string dst = 2;
+  bytes frame = 3;
+  string iface = 4;
+}
+
+message EapReport {
+  bytes frame = 1;
+  string iface = 2;
+}
+
+message ClientAssocReport {
+  string mac = 1;
+  int32 vlan = 2;
+  string band = 3;
+  string ssid = 4;
+  string iface = 5;
+  bool authorized = 6;
+  bool new_assoc = 7;
+  uint64 assoc_mono_ms = 8;
+  uint64 sent_mono_ms = 9;
+  uint64 authorized_mono_ms = 10;
+  string boot_id = 11;
+  bool ft = 12;
+  uint32 akm = 13;
+  string psk_name = 14;
+}
+
+message BindingReport {
+  string mac = 1;
+  string ipv4 = 2;
+  string ipv6 = 3;
+  string ap_ip = 4;
+  uint64 ttl_ms = 5;
+}
+
+message AuthReport {
+  string mac = 1;
+  string iface = 2;
+  bytes frame = 3;
+}
+
+message AuthorizeAction {
+  string mac = 1;
+  string method = 2;
+}
+
+message EapolResponse {
+  bool ok = 1;
+  string detail = 2;
+  repeated AuthorizeAction authorize = 3;
+}
+
+message EapResponse {
+  bool ok = 1;
+  repeated bytes frames = 2;
+}
+
+message ClientResponse {
+  bool ok = 1;
+  string mac = 2;
+  string owner = 3;
+  uint64 owner_epoch = 4;
+  bool m1_sent = 5;
+}
+
+message BindingResponse {
+  bool ok = 1;
+  bool programmed = 2;
+  string mac = 3;
+  string ip = 4;
+  string ap_ip = 5;
+  string owner = 6;
+  uint64 owner_epoch = 7;
+  string upstream = 8;
+}
+
+message AuthResponse {
+  bool ok = 1;
+  bytes frame = 2;
+}

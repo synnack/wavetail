@@ -123,7 +123,7 @@ fn apply_loaded_row(store: &StateStore, row: &Value, now_ms: u64) -> bool {
                 .get("version_controller")
                 .and_then(Value::as_str)
                 .unwrap_or("")
-                .to_string(),
+                .into(),
             seq: as_u64_flex(row.get("version_seq")).unwrap_or(0),
         },
         expires_at_ms,

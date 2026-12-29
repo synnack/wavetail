@@ -84,6 +84,85 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn typed_protobuf_request_routes_hot_agent_api() {
+        use crate::agent_bus_pb as pb;
+        use prost::Message as _;
+        const CN: &str = "ap-1-pb";
+        let (client, server) = connect_pair().await;
+        let store = Arc::new(StateStore::new("controller0"));
+        tokio::spawn(serve_session(server, store, CN.into(), false));
+        let mut c = client;
+        write_to(&mut c, &AgentBusMessage::Hello { ap: CN.into(), proto: PROTO }).await;
+        let _ = read_from(&mut c).await;
+
+        let bind = pb::BindingReport {
+            mac: "02:00:00:00:00:11".into(),
+            ipv4: "10.0.0.11".into(),
+            ipv6: String::new(),
+            ap_ip: String::new(),
+            ttl_ms: 0,
+        };
+        write_to(
+            &mut c,
+            &AgentBusMessage::RequestPb {
+                id: 101,
+                method: "POST".into(),
+                path: "/v1/agent/binding".into(),
+                body: bind.encode_to_vec(),
+            },
+        )
+        .await;
+        match read_from(&mut c).await {
+            AgentBusMessage::Response { id, status, body } => {
+                assert_eq!(id, 101);
+                assert_eq!(status, "200 OK");
+                let msg = pb::BindingResponse::decode(&body[..]).unwrap();
+                assert!(msg.ok);
+                assert_eq!(msg.mac, "02:00:00:00:00:11");
+                assert_eq!(msg.ip, "10.0.0.11");
+            }
+            other => panic!("expected Response, got {other:?}"),
+        }
+
+        let assoc = pb::ClientAssocReport {
+            mac: "02:00:00:00:00:12".into(),
+            vlan: 100,
+            band: "2g".into(),
+            ssid: String::new(),
+            iface: "w2v5".into(),
+            authorized: false,
+            new_assoc: true,
+            assoc_mono_ms: 0,
+            sent_mono_ms: 0,
+            authorized_mono_ms: 0,
+            boot_id: String::new(),
+            ft: false,
+            akm: 0,
+            psk_name: String::new(),
+        };
+        write_to(
+            &mut c,
+            &AgentBusMessage::RequestPb {
+                id: 102,
+                method: "POST".into(),
+                path: "/v1/agent/client".into(),
+                body: assoc.encode_to_vec(),
+            },
+        )
+        .await;
+        match read_from(&mut c).await {
+            AgentBusMessage::Response { id, status, body } => {
+                assert_eq!(id, 102);
+                assert_eq!(status, "200 OK");
+                let msg = pb::ClientResponse::decode(&body[..]).unwrap();
+                assert!(msg.ok);
+                assert_eq!(msg.mac, "02:00:00:00:00:12");
+            }
+            other => panic!("expected Response, got {other:?}"),
+        }
+    }
+
     /// The storm property at the bus level: many requests in flight on one
     /// connection are all answered — the reader never blocks on a slow
     /// route, and the writer keeps the pipe drained. Slow-poll route
@@ -194,13 +273,16 @@ mod tests {
 /// budget sustains real concurrency above the old 256 cap — the design
 /// storm needs 1024 on one connection. The 500 ms silent-socket timeout is
 /// what makes the requests overlap; without it they'd complete instantly
-/// and never exercise the budget.
-#[tokio::test]
+/// and never exercise the budget. The bus routes requests as async worker
+/// tasks and the relay exchange is async UDP I/O, so two Tokio workers (the
+/// controller's core count) overlap all 300 slow upstream exchanges without
+/// growing the thread count.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_eap_requests_all_answered_not_busy() {
     const CN: &str = "ap-1-storm";
     let _g = crate::eap_relay::test_lock();
-    // Silent upstream: bind and never read. The relay's exchange blocks on
-    // its recv timeout, holding a blocking-pool thread per request.
+    // Silent upstream: bind and never read. The relay's async recv timeout
+    // parks a task, not a thread.
     let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let addr = silent.local_addr().unwrap();
     crate::eap_relay::test_init_timeout(addr, std::time::Duration::from_millis(500));
@@ -376,6 +458,10 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
                     "-o", out.to_str()?,
                     root.join("ap/agent/tests/agent_bus_e2e.c").to_str()?,
                     root.join("ap/agent/src/agent_bus.c").to_str()?,
+                    root.join("ap/agent/src/agent_bus.pb.c").to_str()?,
+                    root.join("ap/agent/src/pb_common.c").to_str()?,
+                    root.join("ap/agent/src/pb_decode.c").to_str()?,
+                    root.join("ap/agent/src/pb_encode.c").to_str()?,
                     root.join("ap/agent/src/lb_proxy_pkt.c").to_str()?,
                     host.join("lib/libjson-c.a").to_str()?,
                     host.join("lib/libubox.a").to_str()?,
@@ -1619,6 +1705,35 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
         run_real_eap_method(EapMethod::Gtc).await;
     }
 
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn c_agent_bus_e2e_protobuf_binding_request() {
+        let _g = crate::eap_relay::test_lock();
+        let Some(harness) = agent_bus_harness() else {
+            eprintln!("skipping C agent bus e2e: no harness/SDK host");
+            return;
+        };
+        let certs = make_certs();
+        let store = Arc::new(StateStore::new("controller0"));
+        let addr = start_bus_server(store, &certs).await;
+        let cert = certs.cli_crt.to_string_lossy().to_string();
+        let key = certs.cli_key.to_string_lossy().to_string();
+        let ca = certs.ca.to_string_lossy().to_string();
+        let port = addr.port().to_string();
+        let out = tokio::task::spawn_blocking(move || {
+            Command::new(&harness)
+                .args(["--pb-binding", &port, &cert, &key, &ca,
+                       "02:00:00:00:00:91", "10.9.0.91"])
+                .output()
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        assert_eq!(out.status.code(), Some(0), "pb binding failed: {}",
+                   String::from_utf8_lossy(&out.stderr));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("STATUS 200 OK"), "unexpected status: {stdout}");
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn c_agent_bus_e2e_long_path_request_builds_safely() {

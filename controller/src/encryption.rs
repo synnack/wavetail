@@ -31,51 +31,63 @@ pub fn canonical(input: &str) -> Option<&'static str> {
     }
 }
 
-/// OWE transition pair: one visible open BSS plus one hidden OWE BSS.
-pub fn is_transition(enc: &str) -> bool {
-    lower(enc) == "open+enhanced-open"
+/// Case-insensitive substring test without allocating a lowercase copy.
+pub(crate) fn contains_ci(haystack: &str, needle: &str) -> bool {
+    let needle = needle.as_bytes();
+    if needle.is_empty() {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
 }
 
-fn lower(enc: &str) -> String {
-    enc.to_ascii_lowercase()
+fn eq_ci(haystack: &str, needle: &str) -> bool {
+    haystack.as_bytes().eq_ignore_ascii_case(needle.as_bytes())
+}
+
+/// OWE transition pair: one visible open BSS plus one hidden OWE BSS.
+pub fn is_transition(enc: &str) -> bool {
+    eq_ci(enc, "open+enhanced-open")
 }
 
 /// Open / unencrypted BSS (no WPA/RSN, no pairwise key).
 pub fn is_open(enc: &str) -> bool {
-    matches!(lower(enc).as_str(), "open" | "public" | "none")
+    eq_ci(enc, "open") || eq_ci(enc, "public") || eq_ci(enc, "none")
 }
 
 /// Opportunistic Wireless Encryption (OWE): encrypted public network.
 pub fn is_owe(enc: &str) -> bool {
-    let e = lower(enc);
-    e == "enhanced-open" || e.contains("owe")
+    eq_ci(enc, "enhanced-open") || contains_ci(enc, "owe")
 }
 
 pub fn is_sae(enc: &str) -> bool {
-    lower(enc).contains("sae")
+    contains_ci(enc, "sae")
 }
 
 /// WPA2/WPA3 Personal PSK (excludes SAE and enterprise profiles).
 pub fn is_psk(enc: &str) -> bool {
-    let e = lower(enc);
-    e.contains("psk") && !e.contains("eap") && !e.contains("enterprise") && !e.contains("sae")
+    contains_ci(enc, "psk")
+        && !contains_ci(enc, "eap")
+        && !contains_ci(enc, "enterprise")
+        && !contains_ci(enc, "sae")
 }
 
 /// 802.1X / WPA-Enterprise (WPA2, WPA3, mixed enterprise).
 pub fn is_enterprise(enc: &str) -> bool {
-    let e = lower(enc);
-    if e.contains("enterprise") || e.contains("eap") {
+    if contains_ci(enc, "enterprise") || contains_ci(enc, "eap") {
         return true;
     }
-    (e.contains("wpa2") || e.contains("wpa3"))
-        && !e.contains("psk")
-        && !e.contains("sae")
-        && !e.contains("owe")
+    (contains_ci(enc, "wpa2") || contains_ci(enc, "wpa3"))
+        && !contains_ci(enc, "psk")
+        && !contains_ci(enc, "sae")
+        && !contains_ci(enc, "owe")
         && !is_open(enc)
 }
 
 pub fn is_wpa3(enc: &str) -> bool {
-    lower(enc).contains("wpa3")
+    contains_ci(enc, "wpa3")
 }
 
 /// PMF (802.11w) is required for WPA3, SAE and OWE.
@@ -99,12 +111,11 @@ pub fn supports_okc(enc: &str) -> bool {
 }
 
 pub fn is_mixed_sae(enc: &str) -> bool {
-    is_sae(enc) && lower(enc).contains("mixed")
+    is_sae(enc) && contains_ci(enc, "mixed")
 }
 
 pub fn is_mixed_enterprise(enc: &str) -> bool {
-    let e = lower(enc);
-    e.contains("wpa3-mixed") || e.contains("eap-eap2")
+    contains_ci(enc, "wpa3-mixed") || contains_ci(enc, "eap-eap2")
 }
 
 #[cfg(test)]

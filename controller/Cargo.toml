@@ -7,8 +7,9 @@ license = "GPL-2.0-or-later"
 [dependencies]
 dashmap = "6"
 rustici = "1.1"
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
+prost = "0.13"
 toml = "0.8"
 kdl = "=6.5.0"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

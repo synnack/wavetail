@@ -60,8 +60,8 @@ pub fn akmp_for_encryption(enc: &str) -> u32 {
     } else if crate::encryption::is_owe(enc) {
         WPA_KEY_MGMT_OWE
     } else if crate::encryption::is_wpa3(enc)
-        || enc.to_ascii_lowercase().contains("eap2")
-        || enc.to_ascii_lowercase().contains("sha256")
+        || crate::encryption::contains_ci(enc, "eap2")
+        || crate::encryption::contains_ci(enc, "sha256")
     {
         WPA_KEY_MGMT_IEEE8021X_SHA256
     } else {
@@ -120,25 +120,30 @@ fn lookup_pmk(store: &StateStore, client_s: &str, ssid: &str, at: u64) -> Option
 }
 
 fn clear_client(store: &StateStore, client_s: &str, at: u64) {
-    let prefix = format!("{PMKSA_PREFIX}{client_s}:");
-    let keys = store.ap_user_field_keys(&prefix, at);
-    for key in keys {
+    for key in store.pmksa_keys_for_client(client_s, at) {
         store.set_local(key, serde_json::Value::Null, None);
     }
 }
 
-fn prune(store: &StateStore, client_s: &str, keep: &HashSet<(String, String)>, at: u64) {
-    let prefix = format!("{PMKSA_PREFIX}{client_s}:");
+fn prune(store: &StateStore, client_s: &str, targets: &crate::ft::ProfileTargets, at: u64) {
     let mut remove = Vec::new();
-    for key in store.ap_user_field_keys(&prefix, at) {
+    for key in store.pmksa_keys_for_client(client_s, at) {
         let StateKey::UserField { client, field } = &key else {
             continue;
         };
         let Some(ap_cn) = client.strip_prefix("ap:") else {
             continue;
         };
-        let iface = field.strip_prefix(&prefix).unwrap_or("").to_string();
-        if !keep.contains(&(ap_cn.to_string(), iface)) {
+        let Some(rest) = field.strip_prefix(PMKSA_PREFIX) else {
+            continue;
+        };
+        let Some((mac, iface)) = rest.rsplit_once(':') else {
+            continue;
+        };
+        if mac != client_s {
+            continue;
+        }
+        if !targets.iter().any(|(ta, ti, _, _)| ta == ap_cn && ti == iface) {
             remove.push(key);
         }
     }
@@ -156,10 +161,21 @@ pub fn update_neighbors(
     client_s: &str,
     at: u64,
 ) -> usize {
+    update_neighbors_inner(store, ap_cn, iface, client_s, at, None)
+}
+
+fn update_neighbors_inner(
+    store: &StateStore,
+    ap_cn: &str,
+    iface: &str,
+    client_s: &str,
+    at: u64,
+    known_pmk: Option<&[u8]>,
+) -> usize {
     let Some(client_mac) = parse_mac(client_s) else {
         return 0;
     };
-    let Some((profile, targets)) = crate::ft::okc_targets(store, ap_cn, iface, at) else {
+    let Some(profile) = crate::ft::profile_for(store, ap_cn, iface, at) else {
         clear_client(store, client_s, at);
         return 0;
     };
@@ -167,37 +183,43 @@ pub fn update_neighbors(
         clear_client(store, client_s, at);
         return 0;
     }
-    let Some(pmk) = lookup_pmk(store, client_s, &profile.ssid, at) else {
+    let Some((profile, targets)) = crate::ft::okc_targets(store, ap_cn, iface, at) else {
         clear_client(store, client_s, at);
         return 0;
     };
+    let pmk = match known_pmk {
+        Some(p) if p.len() == 32 => p.to_vec(),
+        _ => match lookup_pmk(store, client_s, &profile.ssid, at) {
+            Some(p) => p,
+            None => {
+                clear_client(store, client_s, at);
+                return 0;
+            }
+        },
+    };
     let akmp = akmp_for_encryption(&profile.encryption);
-    let mut keep = HashSet::new();
     let mut written = 0usize;
-    for (target_ap, target_iface, bssid, target_prof) in targets {
-        let pmkid = derive_pmkid(&pmk, &bssid, &client_mac, akmp);
-        keep.insert((target_ap.clone(), target_iface.clone()));
-        store.set_local(
-            StateKey::UserField {
-                client: format!("ap:{target_ap}"),
-                field: format!("{PMKSA_PREFIX}{client_s}:{target_iface}"),
+    for (target_ap, target_iface, bssid, _target_prof) in targets.iter() {
+        let pmkid = derive_pmkid(&pmk, bssid, &client_mac, akmp);
+        store.set_pmksa_record(
+            target_ap,
+            client_s,
+            target_iface,
+            crate::PmksaRecord {
+                iface: target_iface.to_string(),
+                mac: client_s.to_string(),
+                pmk: pmk.clone(),
+                pmkid,
+                akmp,
+                expires_s: PMKSA_EXPIRES_S,
             },
-            serde_json::json!({
-                "iface": target_iface,
-                "mac": client_s,
-                "ssid": target_prof.ssid,
-                "pmk": hex_encode(&pmk),
-                "pmkid": hex_encode(&pmkid),
-                "akmp": akmp,
-                "expires_s": PMKSA_EXPIRES_S,
-                "source_ap": ap_cn,
-                "at_ms": at,
-            }),
             Some(at + PMKSA_TTL_MS),
         );
         written += 1;
     }
-    prune(store, client_s, &keep, at);
+    if store.pmksa_count_for_client(client_s) > targets.len() {
+        prune(store, client_s, &targets, at);
+    }
     written
 }
 
@@ -245,50 +267,118 @@ pub(crate) fn lookup_xxkey(store: &StateStore, client_s: &str, ssid: &str, enc: 
 /// PMK-R1/PTK for its own BSSID. The controller still owns the dataplane TK
 /// (reported back by the agent via `/v1/agent/tk`).
 pub fn update_keyed_pmksa(store: &StateStore, client_s: &str, at: u64) -> usize {
+    update_keyed_pmksa_inner(store, client_s, at, None, None)
+}
+
+fn update_keyed_pmksa_inner(
+    store: &StateStore,
+    client_s: &str,
+    at: u64,
+    known_xxkey: Option<&[u8]>,
+    known_ap_iface: Option<(&str, &str)>,
+) -> usize {
     let Some(client_mac) = parse_mac(client_s) else {
         return 0;
     };
-    let ap = store
-        .get(&StateKey::UserField { client: client_s.to_string(), field: "ap".into() }, at)
-        .and_then(|v| v.as_str().map(String::from));
-    let iface = store
-        .get(&StateKey::UserField { client: client_s.to_string(), field: "iface".into() }, at)
-        .and_then(|v| v.as_str().map(String::from));
-    let (Some(ap), Some(iface)) = (ap, iface) else { return 0 };
-    let Some((profile, targets)) = crate::ft::keyed_targets(store, &ap, &iface, at) else {
+    let ap_owned;
+    let iface_owned;
+    let (ap, iface): (&str, &str) = match known_ap_iface {
+        Some(pair) => pair,
+        None => {
+            ap_owned = match store
+                .get(&StateKey::UserField { client: client_s.to_string(), field: "ap".into() }, at)
+                .and_then(|v| v.as_str().map(String::from))
+            {
+                Some(v) => v,
+                None => return 0,
+            };
+            iface_owned = match store
+                .get(&StateKey::UserField { client: client_s.to_string(), field: "iface".into() }, at)
+                .and_then(|v| v.as_str().map(String::from))
+            {
+                Some(v) => v,
+                None => return 0,
+            };
+            (&ap_owned, &iface_owned)
+        }
+    };
+    let Some((profile, targets)) = crate::ft::keyed_targets(store, ap, iface, at) else {
         return 0;
     };
-    let Some(xxkey) = lookup_xxkey(store, client_s, &profile.ssid, &profile.encryption, &profile.key, at) else {
-        return 0;
+    let xxkey = match known_xxkey {
+        Some(k) if k.len() == 32 => k.to_vec(),
+        _ => match lookup_xxkey(store, client_s, &profile.ssid, &profile.encryption, &profile.key, at) {
+            Some(k) => k,
+            None => return 0,
+        },
     };
-    let akmp = akmp_for_keyed_ft(&profile.encryption);
-    let mut keep = HashSet::new();
+    write_keyed_pmksa_targets(
+        store,
+        client_s,
+        &client_mac,
+        &ap,
+        &xxkey,
+        &profile.encryption,
+        &targets,
+        at,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_keyed_pmksa_targets(
+    store: &StateStore,
+    client_s: &str,
+    client_mac: &[u8; 6],
+    ap: &str,
+    xxkey: &[u8],
+    encryption: &str,
+    targets: &crate::ft::ProfileTargets,
+    at: u64,
+) -> usize {
+    #[cfg(test)]
+    let misc_t0 = crate::eap_relay::thread_cpu_ns();
+    let akmp = akmp_for_keyed_ft(encryption);
     let mut written = 0usize;
-    for (target_ap, target_iface, bssid, _) in targets {
-        let pmkid = derive_pmkid(&xxkey, &bssid, &client_mac, akmp);
-        keep.insert((target_ap.clone(), target_iface.clone()));
-        store.set_local(
-            StateKey::UserField {
-                client: format!("ap:{target_ap}"),
-                field: format!("{PMKSA_PREFIX}{client_s}:{target_iface}"),
+    #[cfg(test)]
+    crate::eap_relay::OKC_MISC_NS.fetch_add(
+        crate::eap_relay::thread_cpu_ns().saturating_sub(misc_t0),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    for (target_ap, target_iface, bssid, _) in targets.iter() {
+        #[cfg(test)]
+        let derive_t0 = crate::eap_relay::thread_cpu_ns();
+        let pmkid = derive_pmkid(xxkey, bssid, client_mac, akmp);
+        #[cfg(test)]
+        crate::eap_relay::OKC_DERIVE_NS.fetch_add(
+            crate::eap_relay::thread_cpu_ns().saturating_sub(derive_t0),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        #[cfg(test)]
+        let json_t0 = crate::eap_relay::thread_cpu_ns();
+        store.set_pmksa_record(
+            target_ap,
+            client_s,
+            target_iface,
+            crate::PmksaRecord {
+                iface: target_iface.to_string(),
+                mac: client_s.to_string(),
+                pmk: xxkey.to_vec(),
+                pmkid,
+                akmp,
+                expires_s: PMKSA_EXPIRES_S,
             },
-            serde_json::json!({
-                "iface": target_iface,
-                "mac": client_s,
-                "ssid": profile.ssid,
-                "pmk": hex_encode(&xxkey),
-                "pmkid": hex_encode(&pmkid),
-                "akmp": akmp,
-                "expires_s": PMKSA_EXPIRES_S,
-                "source_ap": ap,
-                "keyed": true,
-                "at_ms": at,
-            }),
             Some(at + PMKSA_TTL_MS),
+        );
+        #[cfg(test)]
+        crate::eap_relay::OKC_JSON_NS.fetch_add(
+            crate::eap_relay::thread_cpu_ns().saturating_sub(json_t0),
+            std::sync::atomic::Ordering::Relaxed,
         );
         written += 1;
     }
-    prune(store, client_s, &keep, at);
+    if store.pmksa_count_for_client(client_s) > targets.len() {
+        prune(store, client_s, targets, at);
+    }
     written
 }
 
@@ -340,16 +430,89 @@ pub fn on_pmk_available(store: &StateStore, client_s: &str, at: u64) {
     update_keyed_pmksa(store, client_s, at);
 }
 
+/// Like `on_pmk_available`, but with the PMK/XXKey captured from the
+/// Access-Accept already in hand: avoids two store PMK reads + hex decodes
+/// on the accept hot path.
+pub fn on_pmk_available_with_keys(
+    store: &StateStore,
+    client_s: &str,
+    ap_cn: &str,
+    iface: &str,
+    at: u64,
+    pmk: &[u8; 32],
+    xxkey: Option<&[u8; 32]>,
+    known_profile: Option<&std::sync::Arc<crate::ft::ProfileInfo>>,
+    known_targets: Option<&crate::ft::ProfileTargetResult>,
+    client_mac: &[u8; 6],
+) {
+    if crate::users::is_client_blacklisted(store, client_s, at) {
+        clear_client(store, client_s, at);
+        return;
+    }
+    // Controller-keyed profiles do not use OKC neighbor PMKSAs; the keyed
+    // FT path below owns the PMKSA target set and prunes stale entries.
+    let controller_keyed = match known_profile {
+        Some(p) => p.controller_keyed,
+        None => crate::ft::profile_for(store, ap_cn, iface, at)
+            .map(|p| p.controller_keyed)
+            .unwrap_or(false),
+    };
+    if !controller_keyed {
+        update_neighbors_inner(store, ap_cn, iface, client_s, at, Some(pmk));
+    }
+    if let Some((profile, targets)) = known_targets {
+        update_keyed_pmksa_with_targets(
+            store,
+            client_s,
+            client_mac,
+            ap_cn,
+            at,
+            xxkey.map(|x| x.as_slice()),
+            profile,
+            targets,
+        );
+    } else {
+        update_keyed_pmksa_inner(
+            store,
+            client_s,
+            at,
+            xxkey.map(|x| x.as_slice()),
+            Some((ap_cn, iface)),
+        );
+    }
+}
+
+fn update_keyed_pmksa_with_targets(
+    store: &StateStore,
+    client_s: &str,
+    client_mac: &[u8; 6],
+    ap: &str,
+    at: u64,
+    known_xxkey: Option<&[u8]>,
+    profile: &crate::ft::ProfileInfo,
+    targets: &crate::ft::ProfileTargets,
+) -> usize {
+    let xxkey_owned: Vec<u8>;
+    let xxkey: &[u8] = match known_xxkey {
+        Some(k) if k.len() == 32 => k,
+        _ => match lookup_xxkey(store, client_s, &profile.ssid, &profile.encryption, &profile.key, at) {
+            Some(k) => {
+                xxkey_owned = k;
+                &xxkey_owned
+            }
+            None => return 0,
+        },
+    };
+    write_keyed_pmksa_targets(store, client_s, client_mac, ap, xxkey, &profile.encryption, targets, at)
+}
+
 /// Recompute OKC entries for all known clients on an AP (BSS map update).
 pub fn recompute_for_ap(store: &StateStore, ap_cn: &str, at: u64) {
     let mut clients = Vec::new();
-    for u in store.snapshot(at) {
-        let StateKey::UserField { client, field } = &u.key else {
+    for u in store.client_field_snapshot("ap", at) {
+        let StateKey::UserField { client, .. } = &u.key else {
             continue;
         };
-        if field != "ap" || parse_mac(client).is_none() {
-            continue;
-        }
         if u.value.as_str() != Some(ap_cn) {
             continue;
         }
@@ -430,15 +593,8 @@ pub fn pmksa_for_target(
 /// Build the desired-state `pmksa` array for one AP.
 pub fn desired_pmksa(store: &StateStore, ap_cn: &str, at: u64) -> Vec<serde_json::Value> {
     let mut out = Vec::new();
-    let ap_key = format!("ap:{ap_cn}");
-    for u in store.snapshot(at) {
-        let StateKey::UserField { client, field } = &u.key else {
-            continue;
-        };
-        if client != &ap_key || !field.starts_with(PMKSA_PREFIX) {
-            continue;
-        }
-        let v = &u.value;
+    for (_field, v) in store.ap_user_fields(ap_cn, PMKSA_PREFIX, at) {
+        let v = &v;
         let (Some(iface), Some(mac), Some(pmk), Some(pmkid)) = (
             v.get("iface").and_then(|x| x.as_str()),
             v.get("mac").and_then(|x| x.as_str()),

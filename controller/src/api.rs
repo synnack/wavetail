@@ -34,6 +34,17 @@ struct EapolReport {
     iface: Option<String>,
 }
 
+/// Lean borrowed body for `/v1/agent/eap`: only the frame and interface are
+/// needed, so per-round deserialization does not allocate the unused src/dst
+/// MACs or copy the hex frame.
+#[derive(Debug, Deserialize)]
+struct EapReport<'a> {
+    #[serde(borrow)]
+    frame: std::borrow::Cow<'a, str>,
+    #[serde(default, borrow)]
+    iface: Option<std::borrow::Cow<'a, str>>,
+}
+
 #[derive(Debug, Deserialize)]
 struct UplinkHealthRequest {
     healthy: bool,
@@ -196,8 +207,7 @@ struct SetRequest {
     ttl_ms: Option<u64>,
 }
 
-fn response(status: &str, body: &serde_json::Value) -> Vec<u8> {
-    let bytes = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
+fn response_bytes(status: &str, bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len() + 128);
     out.extend_from_slice(
         format!(
@@ -206,8 +216,13 @@ fn response(status: &str, body: &serde_json::Value) -> Vec<u8> {
         )
         .as_bytes(),
     );
-    out.extend_from_slice(&bytes);
+    out.extend_from_slice(bytes);
     out
+}
+
+fn response(status: &str, body: &serde_json::Value) -> Vec<u8> {
+    let bytes = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
+    response_bytes(status, &bytes)
 }
 
 fn error_response(status: &str, msg: impl Into<String>) -> Vec<u8> {
@@ -429,7 +444,7 @@ fn record_owner(store: &StateStore, mac: &str, owner: &str, expires: Option<u64>
         epoch = 1;
         store.set_local(epoch_key, serde_json::json!(epoch), expires);
     }
-    store.set_local(owner_key, serde_json::json!(owner), expires);
+    store.set_local_if_changed(owner_key, serde_json::json!(owner), expires);
     epoch
 }
 
@@ -452,6 +467,928 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
     route_inner(store, method, path, body, is_admin, client_cn, peer_ip, None).await
 }
 
+fn handle_agent_binding(
+    store: &StateStore,
+    req: BindingRequest,
+    is_admin: bool,
+    client_cn: Option<&str>,
+    peer_ip: Option<IpAddr>,
+    proto: bool,
+) -> Vec<u8> {
+    if client_cn.is_none() {
+        return error_response("403 Forbidden", "client certificate CN required");
+    }
+        let ap_ip_s = if is_admin {
+            req.ap_ip.clone().unwrap_or_default()
+        } else {
+            peer_ip.map(|ip| ip.to_string()).or(req.ap_ip.clone()).unwrap_or_default()
+        };
+        let ap_ip: Option<IpAddr> = if ap_ip_s.is_empty() && !is_admin && client_cn.is_some() {
+            None
+        } else {
+            match IpAddr::from_str(&ap_ip_s) {
+                Ok(ip) => Some(ip),
+                Err(_) => return error_response("400 Bad Request", "invalid or missing ap_ip"),
+            }
+        };
+        let ttl = req.ttl_ms.unwrap_or(3600_000);
+        let expires = Some(now_ms().saturating_add(ttl));
+        let mut stored_ip: Option<IpAddr> = None;
+        if let Some(v4) = req.ipv4.as_deref() {
+            let Ok(ip) = IpAddr::from_str(v4) else {
+                return error_response("400 Bad Request", "invalid ipv4");
+            };
+            crate::bindings::record_client_addr(
+                store, &req.mac, "ipv4", &ip.to_string(), expires,
+            );
+            crate::users::record_first_addr(store, &req.mac, "first_ipv4", now_ms());
+            stored_ip = Some(ip);
+        }
+        if let Some(v6) = req.ipv6.as_deref() {
+            let Ok(ip) = IpAddr::from_str(v6) else {
+                return error_response("400 Bad Request", "invalid ipv6");
+            };
+            crate::bindings::record_client_addr(
+                store, &req.mac, "ipv6", &ip.to_string(), expires,
+            );
+            crate::users::record_first_addr(store, &req.mac, "first_ipv6", now_ms());
+            if stored_ip.is_none() {
+                stored_ip = Some(ip);
+            }
+        }
+        let Some(ip) = stored_ip else {
+            return error_response("400 Bad Request", "ipv4 or ipv6 required");
+        };
+        // The AP's identity is its certificate CN (e.g. "ap1") —
+        // stable across DHCP changes, unlike its current IP. Admin/CLI
+        // binding-add supplies the AP's endpoint IP instead, so resolve
+        // that to the configured AP name before assigning ownership.
+        let ap_ip_s_resp = ap_ip.map(|ip| ip.to_string()).unwrap_or_default();
+        let ap_id = if is_admin {
+            let mut found = None;
+            for ap in store.ap_names() {
+                if store
+                    .get(
+                        &StateKey::UserField {
+                            client: format!("ap:{ap}"),
+                            field: "endpoint".into(),
+                        },
+                        now_ms(),
+                    )
+                    .and_then(|v| v.as_str().map(String::from))
+                    .as_deref()
+                    == Some(ap_ip_s_resp.as_str())
+                {
+                    found = Some(ap);
+                    break;
+                }
+            }
+            found.unwrap_or(ap_ip_s_resp.clone())
+        } else {
+            match client_cn {
+                Some(cn) => cn.to_string(),
+                None => ap_ip_s_resp.clone(),
+            }
+        };
+        store.set_local_if_changed(
+            StateKey::UserField { client: req.mac.clone(), field: "ap".into() },
+            serde_json::json!(ap_id),
+            expires,
+        );
+        store.set_local_if_changed(
+            StateKey::UserField { client: req.mac.clone(), field: "last_seen".into() },
+            serde_json::json!(now_ms()),
+            expires,
+        );
+        // Deterministic per-client owner: AP's controller pair + source-MAC hash.
+        let pair: Option<Vec<String>> = store
+            .get(
+                &StateKey::UserField { client: format!("ap:{ap_id}"), field: "pair".into() },
+                now_ms(),
+            )
+            .and_then(|v| serde_json::from_value(v).ok());
+        let owner = pair
+            .as_ref()
+            .and_then(|p| crate::ha::select_owner(p, &req.mac).ok().map(|s| s.to_string()));
+        let mut owner_epoch = 0u64;
+        if let Some(owner) = &owner {
+            owner_epoch = record_owner(store, &req.mac, owner, expires);
+        }
+        let upstream = if let Some(owner) = &owner {
+            let controllers: Vec<String> = store
+                .get(
+                    &StateKey::UserField { client: "ha".into(), field: "controllers".into() },
+                    now_ms(),
+                )
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default();
+            let mut health = std::collections::HashMap::new();
+            for id in &controllers {
+                if let Some(h) = store
+                    .get(
+                        &StateKey::UserField {
+                            client: format!("controller:{id}"),
+                            field: "uplink".into(),
+                        },
+                        now_ms(),
+                    )
+                    .and_then(|v| v.as_bool())
+                {
+                    health.insert(id.clone(), h);
+                }
+            }
+            match crate::ha::choose_upstream_proxy(owner, &controllers, &health) {
+                crate::ha::UpstreamDecision::Local => serde_json::json!("local"),
+                crate::ha::UpstreamDecision::ForwardVia(c) => {
+                    serde_json::json!({"forward_via": c})
+                }
+                crate::ha::UpstreamDecision::Unavailable => {
+                    serde_json::json!("unavailable")
+                }
+            }
+        } else {
+            serde_json::Value::Null
+        };
+        // The binding lives in the user table; the EVPN reconcile loop
+        // programs the local Type-2 route when this controller is the
+        // current attachment. Report the immediate plan result.
+        let programmed = crate::evpn::local_route_present(store, store.controller_id(), &req.mac);
+        if proto {
+            let upstream_s = match &upstream {
+                serde_json::Value::String(v) => v.clone(),
+                serde_json::Value::Object(m) => m
+                    .get("forward_via")
+                    .and_then(|v| v.as_str())
+                    .map(|c| format!("forward_via:{c}"))
+                    .unwrap_or_default(),
+                _ => String::new(),
+            };
+            let msg = crate::agent_bus_pb::BindingResponse {
+                ok: true,
+                programmed,
+                mac: req.mac.clone(),
+                ip: ip.to_string(),
+                ap_ip: ap_ip_s_resp,
+                owner: owner.clone().unwrap_or_default(),
+                owner_epoch,
+                upstream: upstream_s,
+            };
+            return response_bytes("200 OK", &prost::Message::encode_to_vec(&msg));
+        }
+        response(
+            "200 OK",
+            &serde_json::json!({
+                "ok": true,
+                "programmed": programmed,
+                "mac": req.mac,
+                "ip": ip.to_string(),
+                "ap_ip": ap_ip_s_resp,
+                "owner": owner,
+                "owner_epoch": owner_epoch,
+                "upstream": upstream,
+            }),
+        )
+}
+
+fn handle_agent_client(
+    store: &StateStore,
+    req: ClientAssocRequest,
+    client_cn: Option<&str>,
+    proto: bool,
+) -> Vec<u8> {
+    let Some(cn) = client_cn else {
+        return error_response("403 Forbidden", "client certificate CN required");
+    };
+        if crate::ha::parse_mac(&req.mac).is_err() {
+            return error_response("400 Bad Request", "invalid mac");
+        }
+        let assoc_now = now_ms();
+        let blacklisted = crate::users::is_client_blacklisted(store, &req.mac, assoc_now);
+        if blacklisted && req.new_assoc {
+            // Defense in depth: the AP ban list should already reject the
+            // association; if a report slips through, make every AP kick
+            // the client again on the next desired poll.
+            let _ = crate::users::queue_client_action(store, &req.mac, "kick", "blacklist", assoc_now);
+        }
+        let expires = Some(now_ms().saturating_add(3_600_000));
+        let ap_id = cn.to_string();
+        // Roam-back detection for BTM steering: a client that returns to
+        // the AP we steered it away from ping-pongs — blacklist it from
+        // further BTMs for an hour.
+        {
+            let ap_key = StateKey::UserField { client: req.mac.clone(), field: "ap".into() };
+            let prev_ap = store.get(&ap_key, now_ms()).and_then(|v| v.as_str().map(String::from));
+            if prev_ap.as_deref() != Some(ap_id.as_str()) {
+                if let Some(last) = store.get(
+                    &StateKey::UserField { client: req.mac.clone(), field: "btm_last".into() },
+                    now_ms(),
+                ) {
+                    let from = last.get("from").and_then(|v| v.as_str());
+                    let to = last.get("to").and_then(|v| v.as_str());
+                    if from == Some(ap_id.as_str()) && to == prev_ap.as_deref() {
+                        store.set_local(
+                            StateKey::UserField {
+                                client: req.mac.clone(),
+                                field: "btm_blacklist_until".into(),
+                            },
+                            serde_json::json!(now_ms() + 3_600_000),
+                            Some(now_ms() + 3_600_000),
+                        );
+                    }
+                }
+            }
+        }
+        store.set_local_if_changed(
+            StateKey::UserField { client: req.mac.clone(), field: "ap".into() },
+            serde_json::json!(ap_id),
+            expires,
+        );
+        let profile_policy = req.iface.as_deref().and_then(|iface| {
+            crate::fleet::dynamic_vlan_policy_for_profile(store, cn, iface, assoc_now)
+        });
+        let validated_reported = match (req.vlan, &profile_policy) {
+            (Some(v), Some(p)) => {
+                if Some(v) == p.static_vlan || (p.dynamic_vlan && p.allowed.contains(&v)) {
+                    Some(v)
+                } else {
+                    p.static_vlan
+                }
+            }
+            (v, _) => v,
+        };
+        let effective_vlan = crate::users::radius_vlan_for(store, &req.mac, assoc_now)
+            .or(validated_reported);
+        if let Some(vlan) = effective_vlan {
+            store.set_local_if_changed(
+                StateKey::UserField { client: req.mac.clone(), field: "vlan".into() },
+                serde_json::json!(vlan),
+                expires,
+            );
+        }
+        if let Some(band) = req.band {
+            store.set_local_if_changed(
+                StateKey::UserField { client: req.mac.clone(), field: "band".into() },
+                serde_json::json!(band),
+                expires,
+            );
+        }
+        // Serving channel + width, for the band/Ch/W client display and
+        // steering records. Channel/op-class come from the AP's own BSS
+        // inventory (same ifname the client associated on); width from
+        // the resolved profile htmode. Both optional: a client that
+        // associates before the inventory lands keeps the old value.
+        if let Some(iface) = req.iface.as_deref().filter(|i| !i.is_empty()) {
+            if let Some(b) = crate::neighbor::ap_bss(store, cn, now_ms())
+                .into_iter()
+                .find(|b| b.iface == iface)
+            {
+                store.set_local_if_changed(
+                    StateKey::UserField { client: req.mac.clone(), field: "channel".into() },
+                    serde_json::json!(b.channel),
+                    expires,
+                );
+            }
+            let ht = store
+                .ap_profile_by_iface(cn, iface, now_ms())
+                .and_then(|v| v.get("htmode").and_then(|h| h.as_str()).map(String::from));
+            if let Some(w) = ht.as_deref().and_then(crate::neighbor::htmode_width_mhz) {
+                store.set_local_if_changed(
+                    StateKey::UserField { client: req.mac.clone(), field: "channel_width_mhz".into() },
+                    serde_json::json!(w),
+                    expires,
+                );
+            }
+        }
+        if let Some(ssid) = req.ssid {
+            store.set_local_if_changed(
+                StateKey::UserField { client: req.mac.clone(), field: "ssid".into() },
+                serde_json::json!(ssid),
+                expires,
+            );
+        }
+        store.set_local_if_changed(
+            StateKey::UserField { client: req.mac.clone(), field: "last_seen".into() },
+            serde_json::json!(now_ms()),
+            expires,
+        );
+        if req.new_assoc || req.ft.is_some() {
+            store.set_local_if_changed(
+                StateKey::UserField { client: req.mac.clone(), field: "assoc_ft".into() },
+                serde_json::json!(req.ft.unwrap_or(false)),
+                expires,
+            );
+        }
+        if req.new_assoc || req.akm.is_some() {
+            store.set_local_if_changed(
+                StateKey::UserField { client: req.mac.clone(), field: "assoc_akm".into() },
+                serde_json::json!(req.akm.unwrap_or(0)),
+                expires,
+            );
+        }
+        let pair: Option<Vec<String>> = store
+            .get(
+                &StateKey::UserField { client: format!("ap:{ap_id}"), field: "pair".into() },
+                now_ms(),
+            )
+            .and_then(|v| serde_json::from_value(v).ok());
+        let owner = pair
+            .as_ref()
+            .and_then(|p| crate::ha::select_owner(p, &req.mac).ok().map(|s| s.to_string()));
+        let owner_epoch = if let Some(owner) = &owner {
+            record_owner(store, &req.mac, owner, expires)
+        } else {
+            0
+        };
+        if req.new_assoc {
+            if let Some(d) = store.get(
+                &StateKey::UserField { client: req.mac.clone(), field: "last_disconnect".into() },
+                assoc_now,
+            ) {
+                if let Some(at) = d.get("at_ms").and_then(|v| v.as_u64()) {
+                    if assoc_now.saturating_sub(at) <= 30_000 {
+                        crate::users::bump_counter(store, &req.mac, "fast_reconnects");
+                    }
+                }
+            }
+        }
+        // Periodic get_clients snapshots are evidence of liveness only.
+        // The AP can cancel the delayed new_assoc control action when
+        // the port opens early, but still reports the original event.
+        let clock = req.assoc_mono_ms.zip(req.sent_mono_ms);
+        let legacy = req.assoc_mono_ms.is_none() && req.sent_mono_ms.is_none();
+        if !blacklisted && ((req.new_assoc && legacy)
+            || ((req.new_assoc || req.authorized) && clock.is_some()))
+        {
+            crate::users::record_association(store, &req.mac, cn, assoc_now, clock, req.boot_id.as_deref());
+        }
+        if req.authorized && !blacklisted {
+            if let Some(at) = req.authorized_mono_ms.and_then(|t| {
+                crate::users::ap_event_time(store, &req.mac, cn, t, assoc_now)
+            }) {
+                crate::users::record_first_ts(store, &req.mac, "authorized_at_ms", at);
+            }
+        }
+        // Open (unencrypted) raw split-MAC BSS: remember the client's
+        // BSSID so the controller dataplane can exchange unprotected
+        // 802.11 frames. Hostapd auto-authorizes open BSSes; there is no
+        // 4-way handshake or M1.
+        let mut is_open_bss = false;
+        if let Some(iface) = req.iface.as_deref() {
+            if let Some((_, _, enc)) =
+                crate::ptk::find_ap_profile(&store, cn, Some(iface), assoc_now)
+            {
+                is_open_bss = crate::encryption::is_open(&enc);
+                let open_key = StateKey::UserField {
+                    client: req.mac.clone(),
+                    field: "open_bss".into(),
+                };
+                if is_open_bss {
+                    if !blacklisted {
+                        if let Some(bssid) =
+                            crate::ptk::keyed_bssid_for(&store, cn, iface, assoc_now)
+                        {
+                            store.set_local(
+                                open_key,
+                                serde_json::json!({
+                                    "bssid": crate::splitmac::mac_str(&bssid),
+                                    "iface": iface,
+                                    "ap": cn,
+                                    "at_ms": assoc_now,
+                                }),
+                                expires,
+                            );
+                        }
+                    }
+                } else if req.new_assoc || req.authorized {
+                    store.set_local(open_key, serde_json::Value::Null, None);
+                }
+            }
+        }
+        // Controller-keyed BSS: the controller is the authenticator.
+        // Association is the trigger to start the 4-way handshake with
+        // our own M1 (raw inject). Silently skipped for non-keyed BSSes.
+        let mut m1_sent = false;
+        if is_open_bss {
+            // Open BSS: no 4-way handshake; hostapd authorizes the port.
+        } else if blacklisted {
+            // The queued kick action deauths the client; don't start a
+            // new handshake for a blocked MAC.
+        } else if req.authorized {
+            // Already port-authorized: keep the live PTK, no new M1.
+        } else if let (Some(iface), Ok(client_mac)) =
+            (&req.iface, crate::ha::parse_mac(&req.mac))
+        {
+            // In active/active, the AP posts association to both
+            // controllers but raw M2 is L2-hashed to the client's owner.
+            // Only the owner generates M1 so the ANonce state lives on
+            // the same controller that verifies M2.
+            let i_am_owner = owner
+                .as_deref()
+                .map(|o| o == store.controller_id())
+                .unwrap_or(true);
+            if !i_am_owner {
+                // Still record any M1/assoc-independent state above; the
+                // owner controller injects M1 and authorizes the port.
+            } else {
+            let now = now_ms();
+            let bssid = crate::ptk::keyed_bssid_for(&store, cn, iface, now);
+            let is_keyed = bssid.is_some();
+            let is_psk = crate::ptk::find_ap_profile(&store, cn, Some(iface), now)
+                .map(|(_, _, enc)| crate::encryption::is_psk(&enc))
+                .unwrap_or(false);
+            // If the current handshake already produced a verified TK
+            // for this BSS, don't rotate M1 on every 30s poll while the
+            // AP-side authorize is still pending.
+            let mut fresh_tk = false;
+            let mut tk_age_ms = u64::MAX;
+            if let (Some(tk), Some(bssid)) = (
+                store.get(
+                    &StateKey::UserField { client: req.mac.clone(), field: "tk".into() },
+                    now,
+                ),
+                bssid,
+            ) {
+                let kck = tk
+                    .get("kck_verified")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let aa_ok = tk
+                    .get("aa")
+                    .and_then(|v| v.as_str())
+                    .map(|a| a.eq_ignore_ascii_case(&crate::splitmac::mac_str(&bssid)))
+                    .unwrap_or(false);
+                let tk_at = tk.get("at_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+                let m1_at = crate::ptk::m1_at_ms(&store, &req.mac, now);
+                if kck && aa_ok && (m1_at == 0 || tk_at >= m1_at) {
+                    fresh_tk = true;
+                    tk_age_ms = now.saturating_sub(tk_at);
+                }
+            }
+            let eap_active = crate::eap_relay::session_active(&client_mac);
+            let assoc_ft = req.ft.unwrap_or(false);
+            let mut skip_m1 = false;
+            if req.new_assoc {
+                if is_keyed && is_psk {
+                    // Keyed PSK: the client waits for M1; discard the old
+                    // session and start a fresh 4-way handshake.
+                    crate::ptk::invalidate_client_handshake(&store, &req.mac);
+                    crate::eap_relay::reset_session(&client_mac);
+                    crate::users::clear_client_role(store, &req.mac);
+                    crate::users::apply_radius_vlan(store, &req.mac, profile_policy.as_ref(), None, assoc_now);
+                } else if is_keyed {
+                    // Keyed EAP/SAE: EAPOL-Start normally already started
+                    // the exchange. Only clear stale state and send an
+                    // identity request if no EAP exchange is in flight and
+                    // no just-completed TK exists; otherwise a delayed
+                    // new_assoc report would race EAP and wipe the new TK.
+                    // FT initial associations run EAP/SAE fresh; non-FT
+                    // EAP keeps a same-SSID cached RADIUS PMK so OKC
+                    // clients can complete M1/M2 without re-running EAP.
+                    if eap_active || (fresh_tk && tk_age_ms < 1000) {
+                        skip_m1 = true;
+                    } else if assoc_ft {
+                        crate::ptk::invalidate_client_handshake(&store, &req.mac);
+                        crate::eap_relay::reset_session(&client_mac);
+                        crate::users::clear_client_role(store, &req.mac);
+                        crate::users::apply_radius_vlan(store, &req.mac, profile_policy.as_ref(), None, assoc_now);
+                    } else {
+                        let ssid = crate::ptk::find_ap_profile(
+                            &store, cn, Some(iface), now,
+                        )
+                        .map(|(s, _, _)| s);
+                        crate::ptk::invalidate_client_handshake_keep_pmk(
+                            &store, &req.mac, ssid.as_deref(),
+                        );
+                        crate::eap_relay::reset_session(&client_mac);
+                        crate::users::clear_client_role(store, &req.mac);
+                        crate::users::apply_radius_vlan(store, &req.mac, profile_policy.as_ref(), None, assoc_now);
+                    }
+                }
+            } else if fresh_tk {
+                // Periodic poll while the AP-side authorize is pending.
+                skip_m1 = true;
+            }
+            if !skip_m1 {
+                match crate::ptk::handle_assoc_keyed(&store, cn, &client_mac, iface, now) {
+                    Some(f) => {
+                        crate::dataplane::send_raw_client_frame(f);
+                        m1_sent = true;
+                    }
+                    None => {}
+                }
+            }
+            }
+        }
+        // Private PSK policy: hostapd names the matched PPSK for
+        // AP-authenticated BSSes; controller-side SAE stores the matched
+        // name at auth completion; keyed WPA2-PSK is resolved during M2
+        // MIC verification. All paths apply role/VLAN like RADIUS.
+        let profile_psks = req
+            .iface
+            .as_deref()
+            .map(|iface| crate::fleet::private_psks_for_iface(store, cn, iface, assoc_now))
+            .unwrap_or_default();
+        let keyed_sae = req
+            .iface
+            .as_deref()
+            .map(|iface| {
+                crate::ptk::find_ap_profile(&store, cn, Some(iface), assoc_now)
+                    .map(|(_, _, enc)| crate::encryption::is_sae(&enc))
+                    .unwrap_or(false)
+                    && crate::ptk::keyed_bssid_for(&store, cn, iface, assoc_now).is_some()
+            })
+            .unwrap_or(false);
+        let preserved_psk_name = if req.new_assoc && keyed_sae {
+            store
+                .get(
+                    &StateKey::UserField { client: req.mac.clone(), field: "psk_name".into() },
+                    assoc_now,
+                )
+                .and_then(|v| v.as_str().map(String::from))
+        } else {
+            None
+        };
+        if !profile_psks.is_empty() && req.new_assoc {
+            crate::users::clear_client_role(store, &req.mac);
+            crate::users::clear_private_psk(store, &req.mac);
+            crate::users::apply_radius_vlan(
+                store,
+                &req.mac,
+                profile_policy.as_ref(),
+                None,
+                assoc_now,
+            );
+        }
+        let apply_psk_name = req.psk_name.as_deref().or(preserved_psk_name.as_deref());
+        if let Some(name) = apply_psk_name {
+            if let Some(psk) = crate::fleet::private_psk_by_name(&profile_psks, name) {
+                let mac_ok = psk
+                    .mac
+                    .as_ref()
+                    .map(|m| m.eq_ignore_ascii_case(&req.mac))
+                    .unwrap_or(true);
+                if mac_ok {
+                    crate::users::apply_private_psk(
+                        store,
+                        cn,
+                        req.iface.as_deref(),
+                        &req.mac,
+                        psk,
+                        assoc_now,
+                    );
+                }
+            }
+        }
+        // 802.11r: every association report recomputes this client's
+        // floorplan neighbors and replaces the preprovisioned PMK-R1
+        // set on those APs. Controller-keyed BSSes need no neighbor keys.
+        if let Some(iface) = req.iface.as_deref() {
+            store.set_local_if_changed(
+                StateKey::UserField { client: req.mac.clone(), field: "iface".into() },
+                serde_json::json!(iface),
+                expires,
+            );
+            if !blacklisted {
+                crate::ft::on_client_assoc(
+                    store,
+                    cn,
+                    iface,
+                    &req.mac,
+                    req.new_assoc,
+                    now_ms(),
+                );
+                crate::okc::on_client_assoc(
+                    store,
+                    cn,
+                    iface,
+                    &req.mac,
+                    req.new_assoc,
+                    now_ms(),
+                );
+            }
+        }
+        if proto {
+            let msg = crate::agent_bus_pb::ClientResponse {
+                ok: true,
+                mac: req.mac.clone(),
+                owner: owner.clone().unwrap_or_default(),
+                owner_epoch,
+                m1_sent,
+            };
+            return response_bytes("200 OK", &prost::Message::encode_to_vec(&msg));
+        }
+        response(
+            "200 OK",
+            &serde_json::json!({"ok": true, "mac": req.mac, "owner": owner, "owner_epoch": owner_epoch, "m1_sent": m1_sent}),
+        )
+}
+
+fn parse_agent_mac(s: &str) -> Option<[u8; 6]> {
+    let parts: Vec<&str> = s.split(':').collect();
+    if parts.len() != 6 {
+        return None;
+    }
+    let mut out = [0u8; 6];
+    for (i, part) in parts.iter().enumerate() {
+        out[i] = u8::from_str_radix(part, 16).ok()?;
+    }
+    Some(out)
+}
+
+async fn handle_agent_eapol(
+    store: &StateStore,
+    cn: &str,
+    src: [u8; 6],
+    dst: [u8; 6],
+    frame: Vec<u8>,
+    iface: Option<&str>,
+    proto: bool,
+) -> Vec<u8> {
+        if crate::users::is_client_blacklisted(store, &crate::splitmac::mac_str(&src), now_ms()) {
+            if proto {
+                let msg = crate::agent_bus_pb::EapolResponse {
+                    ok: true,
+                    detail: String::new(),
+                    authorize: Vec::new(),
+                };
+                return response_bytes("200 OK", &prost::Message::encode_to_vec(&msg));
+            }
+            return response("200 OK", &serde_json::json!({"ok": true}));
+        }
+        match crate::ptk::handle_eapol(store, cn, &src, &dst, &frame, iface) {
+            Ok(result) => {
+                if proto {
+                    let ok = result.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let detail = result
+                        .get("detail")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let authorize = result
+                        .get("authorize")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|e| {
+                                    let mac = e.get("mac")?.as_str()?.to_string();
+                                    let method = e
+                                        .get("method")
+                                        .and_then(|m| m.as_str())
+                                        .unwrap_or("")
+                                        .to_string();
+                                    Some(crate::agent_bus_pb::AuthorizeAction { mac, method })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let msg = crate::agent_bus_pb::EapolResponse { ok, detail, authorize };
+                    return response_bytes("200 OK", &prost::Message::encode_to_vec(&msg));
+                }
+                response("200 OK", &result)
+            }
+            Err(e) => error_response("400 Bad Request", e),
+        }
+}
+
+async fn handle_agent_eap_raw(
+    store: &StateStore,
+    cn: &str,
+    raw: &[u8],
+    iface: Option<&str>,
+    proto: bool,
+) -> Vec<u8> {
+        let Some((ta, ra, eap)) = crate::eap_relay::parse_eapol_from_80211(&raw) else {
+            return error_response("400 Bad Request", "not an EAPoL frame");
+        };
+        if crate::users::is_client_blacklisted(store, &crate::splitmac::mac_str(&ta), now_ms()) {
+            if proto {
+                let msg = crate::agent_bus_pb::EapResponse { ok: true, frames: Vec::new() };
+                return response_bytes("200 OK", &prost::Message::encode_to_vec(&msg));
+            }
+            return response_bytes("200 OK", b"{\"ok\":true,\"frames\":[]}");
+        }
+        // The relay exchange is async (per-session Tokio UDP socket):
+        // awaiting yields the worker task instead of parking a thread,
+        // so a slow upstream never grows the OS thread count.
+        let out = crate::eap_relay::submit(
+            store, cn, iface.unwrap_or(""), ta, ra, eap,
+        ).await;
+        if proto {
+            let msg = crate::agent_bus_pb::EapResponse { ok: true, frames: out };
+            return response_bytes("200 OK", &prost::Message::encode_to_vec(&msg));
+        }
+        // Build the JSON response directly; frames are hex so no escaping
+        // is needed and no intermediate String/Value map is allocated.
+        let mut json = Vec::with_capacity(32 + out.len() * 130);
+        json.extend_from_slice(b"{\"ok\":true,\"frames\":[");
+        for (i, f) in out.iter().enumerate() {
+            if i > 0 {
+                json.push(b',');
+            }
+            json.push(b'"');
+            crate::dp_protocol::hex_encode_into(f, &mut json);
+            json.push(b'"');
+        }
+        json.extend_from_slice(b"]}");
+        response_bytes("200 OK", &json)
+}
+
+fn handle_agent_auth_raw(
+    store: &StateStore,
+    cn: &str,
+    iface: &str,
+    mac: [u8; 6],
+    raw: Vec<u8>,
+    proto: bool,
+) -> Vec<u8> {
+        let now = now_ms();
+        let Some(bssid) = crate::ptk::keyed_bssid_for(store, cn, iface, now) else {
+            return error_response("400 Bad Request", "not a controller-keyed BSS");
+        };
+        let mut frame_mac = [0u8; 6];
+        frame_mac.copy_from_slice(&raw[10..16]);
+        if frame_mac != mac {
+            return error_response("400 Bad Request", "frame client mismatch");
+        }
+        let mut frame_bssid = [0u8; 6];
+        frame_bssid.copy_from_slice(&raw[4..10]);
+        if frame_bssid != bssid {
+            return error_response("400 Bad Request", "frame BSSID mismatch");
+        }
+        let mut frame_addr3 = [0u8; 6];
+        frame_addr3.copy_from_slice(&raw[16..22]);
+        if frame_addr3 != bssid {
+            return error_response("400 Bad Request", "frame BSSID addr3 mismatch");
+        }
+        let reply = match crate::sae::handle_auth_frame(store, cn, iface, &raw) {
+            Ok(r) => r,
+            Err(e) => return error_response("400 Bad Request", e),
+        };
+        if let Some(matched) = &reply.matched {
+            let mac_s = crate::splitmac::mac_str(&reply.client);
+            let profile = crate::ft::profile_for(store, cn, iface, now);
+            if let Some(profile) = &profile {
+                let xxkey_hex: String =
+                    matched.pmk.iter().map(|b| format!("{b:02x}")).collect();
+                store.set_local(
+                    StateKey::UserField { client: mac_s.clone(), field: "ft_xxkey".into() },
+                    serde_json::json!({
+                        "ssid": profile.ssid,
+                        "xxkey": xxkey_hex,
+                        "ap": cn,
+                        "iface": iface.to_string(),
+                        "at_ms": now,
+                    }),
+                    Some(now + 24 * 3600 * 1000),
+                );
+                store.set_local(
+                    StateKey::Pmk {
+                        client: mac_s.clone(),
+                        pmkid: profile.ssid.clone(),
+                    },
+                    serde_json::json!({"pmk": xxkey_hex, "msk": "", "pmkid": ""}),
+                    Some(now + 24 * 3600 * 1000),
+                );
+                crate::okc::on_pmk_available(store, &mac_s, now);
+                if profile.controller_keyed && profile.ft {
+                    crate::okc::update_keyed_pmksa(store, &mac_s, now);
+                }
+            }
+            if let Some(psk) = &matched.psk {
+                crate::users::apply_private_psk(
+                    store,
+                    cn,
+                    Some(iface),
+                    &mac_s,
+                    psk,
+                    now,
+                );
+            } else {
+                let policy = crate::fleet::dynamic_vlan_policy_for_profile(
+                    store,
+                    cn,
+                    iface,
+                    now,
+                );
+                crate::users::clear_client_role(store, &mac_s);
+                crate::users::clear_private_psk(store, &mac_s);
+                crate::users::apply_radius_vlan(store, &mac_s, policy.as_ref(), None, now);
+            }
+        }
+        if proto {
+            let msg = crate::agent_bus_pb::AuthResponse {
+                ok: true,
+                frame: reply.response_frame,
+            };
+            return response_bytes("200 OK", &prost::Message::encode_to_vec(&msg));
+        }
+        let frame_hex: String = reply
+            .response_frame
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        response("200 OK", &serde_json::json!({"ok": true, "frame": frame_hex}))
+}
+
+/// Typed protobuf hot-path route used by agents on the bus (body_format=1).
+/// Unknown paths fall back to the legacy JSON route only when explicitly
+/// requested by an old agent; the typed handlers never parse JSON bodies.
+pub(crate) async fn route_proto(
+    store: &StateStore,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    is_admin: bool,
+    client_cn: Option<&str>,
+    peer_ip: Option<IpAddr>,
+) -> Vec<u8> {
+    use prost::Message as _;
+    match (method, path) {
+        ("POST", "/v1/agent/eapol") => {
+            let Some(cn) = client_cn else {
+                return error_response("403 Forbidden", "client certificate CN required");
+            };
+            let req = match crate::agent_bus_pb::EapolReport::decode(body) {
+                Ok(r) => r,
+                Err(e) => return error_response("400 Bad Request", e.to_string()),
+            };
+            let Some(src) = parse_agent_mac(&req.src) else {
+                return error_response("400 Bad Request", "bad src mac");
+            };
+            let Some(dst) = parse_agent_mac(&req.dst) else {
+                return error_response("400 Bad Request", "bad dst mac");
+            };
+            let iface = if req.iface.is_empty() { None } else { Some(req.iface.as_str()) };
+            handle_agent_eapol(store, cn, src, dst, req.frame, iface, true).await
+        }
+        ("POST", "/v1/agent/eap") => {
+            let Some(cn) = client_cn else {
+                return error_response("403 Forbidden", "client certificate CN required");
+            };
+            let req = match crate::agent_bus_pb::EapReport::decode(body) {
+                Ok(r) => r,
+                Err(e) => return error_response("400 Bad Request", e.to_string()),
+            };
+            let iface = if req.iface.is_empty() { None } else { Some(req.iface.as_str()) };
+            handle_agent_eap_raw(store, cn, &req.frame, iface, true).await
+        }
+        ("POST", "/v1/agent/client") => {
+            let req = match crate::agent_bus_pb::ClientAssocReport::decode(body) {
+                Ok(r) => r,
+                Err(e) => return error_response("400 Bad Request", e.to_string()),
+            };
+            let conv = ClientAssocRequest {
+                mac: req.mac,
+                vlan: if req.vlan >= 0 { Some(req.vlan as u16) } else { None },
+                band: (!req.band.is_empty()).then_some(req.band),
+                ssid: (!req.ssid.is_empty()).then_some(req.ssid),
+                iface: (!req.iface.is_empty()).then_some(req.iface),
+                authorized: req.authorized,
+                new_assoc: req.new_assoc,
+                assoc_mono_ms: (req.assoc_mono_ms != 0).then_some(req.assoc_mono_ms),
+                sent_mono_ms: (req.sent_mono_ms != 0).then_some(req.sent_mono_ms),
+                authorized_mono_ms: (req.authorized_mono_ms != 0).then_some(req.authorized_mono_ms),
+                boot_id: (!req.boot_id.is_empty()).then_some(req.boot_id),
+                ft: if req.new_assoc || req.ft { Some(req.ft) } else { None },
+                akm: (req.akm != 0).then_some(req.akm),
+                psk_name: (!req.psk_name.is_empty()).then_some(req.psk_name),
+            };
+            handle_agent_client(store, conv, client_cn, true)
+        }
+        ("POST", "/v1/agent/binding") => {
+            let req = match crate::agent_bus_pb::BindingReport::decode(body) {
+                Ok(r) => r,
+                Err(e) => return error_response("400 Bad Request", e.to_string()),
+            };
+            let conv = BindingRequest {
+                mac: req.mac,
+                ipv4: (!req.ipv4.is_empty()).then_some(req.ipv4),
+                ipv6: (!req.ipv6.is_empty()).then_some(req.ipv6),
+                ap_ip: (!req.ap_ip.is_empty()).then_some(req.ap_ip),
+                ttl_ms: (req.ttl_ms != 0).then_some(req.ttl_ms),
+            };
+            handle_agent_binding(store, conv, is_admin, client_cn, peer_ip, true)
+        }
+        ("POST", "/v1/agent/auth") => {
+            let Some(cn) = client_cn else {
+                return error_response("403 Forbidden", "client certificate CN required");
+            };
+            let req = match crate::agent_bus_pb::AuthReport::decode(body) {
+                Ok(r) => r,
+                Err(e) => return error_response("400 Bad Request", e.to_string()),
+            };
+            let Ok(mac) = crate::ha::parse_mac(&req.mac) else {
+                return error_response("400 Bad Request", "invalid mac");
+            };
+            if req.frame.len() < 30 {
+                return error_response("400 Bad Request", "short auth frame");
+            }
+            handle_agent_auth_raw(store, cn, &req.iface, mac, req.frame, true)
+        }
+        _ => error_response("404 Not Found", "unknown protobuf route"),
+    }
+}
+
 async fn route_inner(
     store: &StateStore,
     method: &str,
@@ -469,11 +1406,20 @@ async fn route_inner(
         if let Some(cn) = client_cn {
             if !cn.starts_with("controller") {
                 let now = now_ms();
-                store.set_local(
-                    StateKey::UserField { client: format!("ap:{cn}"), field: "last_contact".into() },
-                    serde_json::json!(now),
-                    Some(now.saturating_add(300_000)),
-                );
+                // Heartbeat freshness only needs one write per second per AP;
+                // per-EAP-frame updates would queue a state write for every
+                // association round at scale.
+                let fresh = store
+                    .ap_field_get(cn, "last_contact", now)
+                    .and_then(|v| v.as_u64())
+                    .is_some_and(|last| now.saturating_sub(last) < 1_000);
+                if !fresh {
+                    let key = StateKey::UserField {
+                        client: format!("ap:{cn}"),
+                        field: "last_contact".into(),
+                    };
+                    store.set_local(key, serde_json::json!(now), Some(now.saturating_add(300_000)));
+                }
             }
         }
     }
@@ -544,7 +1490,7 @@ async fn route_inner(
                 Err(e) => return error_response("400 Bad Request", e.to_string()),
             };
             let expires = req.ttl_ms.map(|ttl| now_ms().saturating_add(ttl));
-            let update = store.set_local(req.key, req.value, expires);
+            let update = store.set_local_update(req.key, req.value, expires);
             response("200 OK", &serde_json::to_value(update).unwrap_or_default())
         }
         ("POST", "/v1/state/expire") => {
@@ -722,60 +1668,62 @@ async fn route_inner(
             let mut all_vlans: std::collections::HashMap<String, serde_json::Value> = std::collections::HashMap::new();
             let mut controller_ips: std::collections::HashMap<String, String> = std::collections::HashMap::new();
             let mut controller_health: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
-            for update in store.snapshot(at) {
-                if let StateKey::UserField { client: c, field } = &update.key {
-                    if let Some(vid) = c.strip_prefix("vlan:") {
-                        if field == "config" {
-                            all_vlans.insert(vid.to_string(), update.value.clone());
-                        }
-                        continue;
-                    }
-                    if let Some(cid) = c.strip_prefix("controller:") {
-                        if field == "local_ip" {
-                            if let Some(ip) = update.value.as_str() {
-                                controller_ips.insert(cid.to_string(), ip.to_string());
-                            }
-                        } else if field == "uplink" {
-                            if let Some(h) = update.value.as_bool() {
-                                controller_health.insert(cid.to_string(), h);
-                            }
-                        }
-                        continue;
-                    }
-                    if c != &client {
-                        continue;
-                    }
-                    if let Some(iface) = field.strip_prefix("profile:") {
-                        // Per-interface resolved profile (from fleet.toml)
-                        let mut v = update.value.clone();
-                        if let Some(obj) = v.as_object_mut() {
-                            obj.insert("ifaces".into(), serde_json::json!(iface));
-                            let keyed = obj
-                                .get("controller_keyed")
-                                .and_then(|x| x.as_bool())
-                                .unwrap_or(false);
-                            let enc = obj
-                                .get("encryption")
-                                .and_then(|x| x.as_str())
-                                .unwrap_or("");
-                            if keyed && (crate::encryption::is_psk(enc) || crate::encryption::is_sae(enc)) {
-                                // The controller owns all PSK/SAE key material
-                                // for split-MAC BSSes; the AP agent/hostapd must
-                                // never receive keys or private PSK entries.
-                                obj.insert("key".into(), serde_json::json!(""));
-                                obj.remove("private_psks");
-                            }
-                        }
-                        crate::ft::apply_profile_peers(store, cn, &mut v, at);
-                        profiles.push(v);
-                    } else if field == "profile" {
-                        let mut v = update.value;
-                        crate::ft::apply_profile_peers(store, cn, &mut v, at);
-                        profile = v;
-                    } else if field == "ap_info" {
-                        ap_info = update.value;
+            for (vid, field, value) in store.control_prefix_entries("vlan:", at) {
+                if field == "config" {
+                    if let Some(vid) = vid.strip_prefix("vlan:") {
+                        all_vlans.insert(vid.to_string(), value);
                     }
                 }
+            }
+            for (client_name, field, value) in store.control_prefix_entries("controller:", at) {
+                let Some(cid) = client_name.strip_prefix("controller:") else { continue };
+                if field == "local_ip" {
+                    if let Some(ip) = value.as_str() {
+                        controller_ips.insert(cid.to_string(), ip.to_string());
+                    }
+                } else if field == "uplink" {
+                    if let Some(h) = value.as_bool() {
+                        controller_health.insert(cid.to_string(), h);
+                    }
+                }
+            }
+            for (field, mut v) in store.ap_user_fields(cn, "profile:", at) {
+                if let Some(iface) = field.strip_prefix("profile:") {
+                    // Per-interface resolved profile (from fleet.toml)
+                    if let Some(obj) = v.as_object_mut() {
+                        obj.insert("ifaces".into(), serde_json::json!(iface));
+                        let keyed = obj
+                            .get("controller_keyed")
+                            .and_then(|x| x.as_bool())
+                            .unwrap_or(false);
+                        let enc = obj
+                            .get("encryption")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("");
+                        if keyed && (crate::encryption::is_psk(enc) || crate::encryption::is_sae(enc)) {
+                            // The controller owns all PSK/SAE key material
+                            // for split-MAC BSSes; the AP agent/hostapd must
+                            // never receive keys or private PSK entries.
+                            obj.insert("key".into(), serde_json::json!(""));
+                            obj.remove("private_psks");
+                        }
+                    }
+                    crate::ft::apply_profile_peers(store, cn, &mut v, at);
+                    profiles.push(v);
+                }
+            }
+            if let Some(mut v) = store.get(
+                &StateKey::UserField { client: client.clone(), field: "profile".into() },
+                at,
+            ) {
+                crate::ft::apply_profile_peers(store, cn, &mut v, at);
+                profile = v;
+            }
+            if let Some(v) = store.get(
+                &StateKey::UserField { client: client.clone(), field: "ap_info".into() },
+                at,
+            ) {
+                ap_info = v;
             }
             // Legacy single profile = first resolved binding (compat)
             if profile.is_null() {
@@ -793,15 +1741,12 @@ async fn route_inner(
             // Clients with a KCK-verified TK: the agent authorizes these on
             // its controller-keyed BSSes (MAC→BSS mapping is agent-side).
             let authorize: Vec<serde_json::Value> = store
-                .snapshot(at)
+                .client_field_snapshot("tk", at)
                 .into_iter()
                 .filter_map(|u| {
-                    let StateKey::UserField { client, field } = &u.key else {
+                    let StateKey::UserField { client, .. } = &u.key else {
                         return None;
                     };
-                    if field != "tk" {
-                        return None;
-                    }
                     if blacklisted.contains(&client.to_ascii_lowercase()) {
                         return None;
                     }
@@ -915,11 +1860,8 @@ async fn route_inner(
                 }
             }
             let band_rank = crate::neighbor::band_rank;
-            for (client, _) in store.snapshot(at).iter().filter_map(|u| {
-                let StateKey::UserField { client, field } = &u.key else { return None };
-                if field != "ap" {
-                    return None;
-                }
+            for (client, _) in store.client_field_snapshot("ap", at).iter().filter_map(|u| {
+                let StateKey::UserField { client, .. } = &u.key else { return None };
                 u.value.as_str().filter(|a| a == &cn).map(|_| (client.clone(), ()))
             }) {
                 if let Some(v) = store.get(
@@ -1003,31 +1945,30 @@ async fn route_inner(
             let mut beacon_snr_dbm: Option<i64> = None;
             let mut beacon_interval_s: Option<u64> = None;
             let mut beacon_all_clients: Option<bool> = None;
-            let mut loc_req = serde_json::Value::Null;
+            let mut loc_req = store
+                .get(
+                    &StateKey::UserField { client: client.clone(), field: "loc_req".into() },
+                    at,
+                )
+                .unwrap_or(serde_json::Value::Null);
             let mut mtu: Option<u32> = None;
             let mut extra_uci = serde_json::Map::new();
-            for update in store.snapshot(at) {
-                if let StateKey::UserField { client: c, field } = &update.key {
-                    if c == &client && field == "loc_req" {
-                        loc_req = update.value.clone();
-                        continue;
-                    }
-                    if c == &client && field == "fleet" {
-                        ap_ipsec = update.value.get("ap_ipsec").and_then(|v| v.as_bool()).unwrap_or(false);
-                        if let Some(v) = update.value.get("uci").and_then(|v| v.as_object()) {
-                            extra_uci = v.clone();
-                        }
-                        min_rate_2g = update.value.get("min_rate_2g").and_then(|v| v.as_u64()).map(|v| v as u32);
-                        min_rate_5g = update.value.get("min_rate_5g").and_then(|v| v.as_u64()).map(|v| v as u32);
-                        basic_rate_2g = update.value.get("basic_rate_2g").and_then(|v| v.as_u64()).map(|v| v as u32);
-                        basic_rate_5g = update.value.get("basic_rate_5g").and_then(|v| v.as_u64()).map(|v| v as u32);
-                        beacon_snr_dbm = update.value.get("beacon_snr_dbm").and_then(|v| v.as_i64());
-                        beacon_interval_s = update.value.get("beacon_report_interval_s").and_then(|v| v.as_u64());
-                        beacon_all_clients = update.value.get("beacon_all_clients").and_then(|v| v.as_bool());
-                        mtu = update.value.get("mtu").and_then(|v| v.as_u64()).map(|v| v as u32);
-                        break;
-                    }
+            if let Some(fleet_v) = store.get(
+                &StateKey::UserField { client: client.clone(), field: "fleet".into() },
+                at,
+            ) {
+                ap_ipsec = fleet_v.get("ap_ipsec").and_then(|v| v.as_bool()).unwrap_or(false);
+                if let Some(v) = fleet_v.get("uci").and_then(|v| v.as_object()) {
+                    extra_uci = v.clone();
                 }
+                min_rate_2g = fleet_v.get("min_rate_2g").and_then(|v| v.as_u64()).map(|v| v as u32);
+                min_rate_5g = fleet_v.get("min_rate_5g").and_then(|v| v.as_u64()).map(|v| v as u32);
+                basic_rate_2g = fleet_v.get("basic_rate_2g").and_then(|v| v.as_u64()).map(|v| v as u32);
+                basic_rate_5g = fleet_v.get("basic_rate_5g").and_then(|v| v.as_u64()).map(|v| v as u32);
+                beacon_snr_dbm = fleet_v.get("beacon_snr_dbm").and_then(|v| v.as_i64());
+                beacon_interval_s = fleet_v.get("beacon_report_interval_s").and_then(|v| v.as_u64());
+                beacon_all_clients = fleet_v.get("beacon_all_clients").and_then(|v| v.as_bool());
+                mtu = fleet_v.get("mtu").and_then(|v| v.as_u64()).map(|v| v as u32);
             }
             let mut probe_vlans: Vec<u32> = profiles
                 .iter()
@@ -1218,145 +2159,11 @@ async fn route_inner(
             response("200 OK", &serde_json::json!({"ok": true, "accepted": accepted}))
         }
         ("POST", "/v1/agent/binding") => {
-            if client_cn.is_none() {
-                return error_response("403 Forbidden", "client certificate CN required");
-            }
             let req: BindingRequest = match serde_json::from_slice(body) {
                 Ok(r) => r,
                 Err(e) => return error_response("400 Bad Request", e.to_string()),
             };
-            let ap_ip_s = if is_admin {
-                req.ap_ip.clone().unwrap_or_default()
-            } else {
-                peer_ip.map(|ip| ip.to_string()).or(req.ap_ip.clone()).unwrap_or_default()
-            };
-            let Ok(ap_ip) = IpAddr::from_str(&ap_ip_s) else {
-                return error_response("400 Bad Request", "invalid or missing ap_ip");
-            };
-            let ttl = req.ttl_ms.unwrap_or(3600_000);
-            let expires = Some(now_ms().saturating_add(ttl));
-            let mut stored_ip: Option<IpAddr> = None;
-            if let Some(v4) = req.ipv4.as_deref() {
-                let Ok(ip) = IpAddr::from_str(v4) else {
-                    return error_response("400 Bad Request", "invalid ipv4");
-                };
-                crate::bindings::record_client_addr(
-                    store, &req.mac, "ipv4", &ip.to_string(), expires,
-                );
-                crate::users::record_first_addr(store, &req.mac, "first_ipv4", now_ms());
-                stored_ip = Some(ip);
-            }
-            if let Some(v6) = req.ipv6.as_deref() {
-                let Ok(ip) = IpAddr::from_str(v6) else {
-                    return error_response("400 Bad Request", "invalid ipv6");
-                };
-                crate::bindings::record_client_addr(
-                    store, &req.mac, "ipv6", &ip.to_string(), expires,
-                );
-                crate::users::record_first_addr(store, &req.mac, "first_ipv6", now_ms());
-                if stored_ip.is_none() {
-                    stored_ip = Some(ip);
-                }
-            }
-            let Some(ip) = stored_ip else {
-                return error_response("400 Bad Request", "ipv4 or ipv6 required");
-            };
-            // The AP's identity is its certificate CN (e.g. "ap1") —
-            // stable across DHCP changes, unlike its current IP. Admin/CLI
-            // binding-add supplies the AP's endpoint IP instead, so resolve
-            // that to the configured AP name before assigning ownership.
-            let ap_id = if is_admin {
-                let mut found = None;
-                for u in store.snapshot(now_ms()) {
-                    if let StateKey::UserField { client, field } = &u.key {
-                        if let Some(ap) = client.strip_prefix("ap:") {
-                            if field == "endpoint" && u.value.as_str() == Some(ap_ip.to_string().as_str()) {
-                                found = Some(ap.to_string());
-                                break;
-                            }
-                        }
-                    }
-                }
-                found.unwrap_or_else(|| ap_ip.to_string())
-            } else {
-                match client_cn {
-                    Some(cn) => cn.to_string(),
-                    None => ap_ip.to_string(),
-                }
-            };
-            store.set_local(
-                StateKey::UserField { client: req.mac.clone(), field: "ap".into() },
-                serde_json::json!(ap_id),
-                expires,
-            );
-            store.set_local(
-                StateKey::UserField { client: req.mac.clone(), field: "last_seen".into() },
-                serde_json::json!(now_ms()),
-                expires,
-            );
-            // Deterministic per-client owner: AP's controller pair + source-MAC hash.
-            let pair: Option<Vec<String>> = store
-                .get(
-                    &StateKey::UserField { client: format!("ap:{ap_id}"), field: "pair".into() },
-                    now_ms(),
-                )
-                .and_then(|v| serde_json::from_value(v).ok());
-            let owner = pair
-                .as_ref()
-                .and_then(|p| crate::ha::select_owner(p, &req.mac).ok().map(|s| s.to_string()));
-            let mut owner_epoch = 0u64;
-            if let Some(owner) = &owner {
-                owner_epoch = record_owner(store, &req.mac, owner, expires);
-            }
-            let upstream = if let Some(owner) = &owner {
-                let controllers: Vec<String> = store
-                    .get(
-                        &StateKey::UserField { client: "ha".into(), field: "controllers".into() },
-                        now_ms(),
-                    )
-                    .and_then(|v| serde_json::from_value(v).ok())
-                    .unwrap_or_default();
-                let mut health = std::collections::HashMap::new();
-                for u in store.snapshot(now_ms()) {
-                    if let StateKey::UserField { client, field } = &u.key {
-                        if field == "uplink" {
-                            if let Some(id) = client.strip_prefix("controller:") {
-                                if let Some(h) = u.value.as_bool() {
-                                    health.insert(id.to_string(), h);
-                                }
-                            }
-                        }
-                    }
-                }
-                match crate::ha::choose_upstream_proxy(owner, &controllers, &health) {
-                    crate::ha::UpstreamDecision::Local => serde_json::json!("local"),
-                    crate::ha::UpstreamDecision::ForwardVia(c) => {
-                        serde_json::json!({"forward_via": c})
-                    }
-                    crate::ha::UpstreamDecision::Unavailable => {
-                        serde_json::json!("unavailable")
-                    }
-                }
-            } else {
-                serde_json::Value::Null
-            };
-            // The binding lives in the user table; the EVPN reconcile loop
-            // programs the local Type-2 route when this controller is the
-            // current attachment. Report the immediate plan result.
-            let programmed = crate::evpn::local_route_present(store, store.controller_id(), &req.mac);
-            response(
-                "200 OK",
-                &serde_json::json!({
-                    "ok": true,
-                    "programmed": programmed,
-                    "mac": req.mac,
-                    "ip": ip.to_string(),
-                    "ap_ip": ap_ip.to_string(),
-                    "owner": owner,
-                    "owner_epoch": owner_epoch,
-                    "upstream": upstream,
-                }),
-            )
+            handle_agent_binding(store, req, is_admin, client_cn, peer_ip, false)
         }
         ("POST", "/v1/agent/disconnect") => {
             let Some(cn) = client_cn else {
@@ -1406,433 +2213,11 @@ async fn route_inner(
             response("200 OK", &serde_json::json!({"ok": true}))
         }
         ("POST", "/v1/agent/client") => {
-            let Some(cn) = client_cn else {
-                return error_response("403 Forbidden", "client certificate CN required");
-            };
             let req: ClientAssocRequest = match serde_json::from_slice(body) {
                 Ok(r) => r,
                 Err(e) => return error_response("400 Bad Request", e.to_string()),
             };
-            if crate::ha::parse_mac(&req.mac).is_err() {
-                return error_response("400 Bad Request", "invalid mac");
-            }
-            let assoc_now = now_ms();
-            let blacklisted = crate::users::is_client_blacklisted(store, &req.mac, assoc_now);
-            if blacklisted && req.new_assoc {
-                // Defense in depth: the AP ban list should already reject the
-                // association; if a report slips through, make every AP kick
-                // the client again on the next desired poll.
-                let _ = crate::users::queue_client_action(store, &req.mac, "kick", "blacklist", assoc_now);
-            }
-            let expires = Some(now_ms().saturating_add(3_600_000));
-            let ap_id = cn.to_string();
-            // Roam-back detection for BTM steering: a client that returns to
-            // the AP we steered it away from ping-pongs — blacklist it from
-            // further BTMs for an hour.
-            {
-                let ap_key = StateKey::UserField { client: req.mac.clone(), field: "ap".into() };
-                let prev_ap = store.get(&ap_key, now_ms()).and_then(|v| v.as_str().map(String::from));
-                if prev_ap.as_deref() != Some(ap_id.as_str()) {
-                    if let Some(last) = store.get(
-                        &StateKey::UserField { client: req.mac.clone(), field: "btm_last".into() },
-                        now_ms(),
-                    ) {
-                        let from = last.get("from").and_then(|v| v.as_str());
-                        let to = last.get("to").and_then(|v| v.as_str());
-                        if from == Some(ap_id.as_str()) && to == prev_ap.as_deref() {
-                            store.set_local(
-                                StateKey::UserField {
-                                    client: req.mac.clone(),
-                                    field: "btm_blacklist_until".into(),
-                                },
-                                serde_json::json!(now_ms() + 3_600_000),
-                                Some(now_ms() + 3_600_000),
-                            );
-                        }
-                    }
-                }
-            }
-            store.set_local(
-                StateKey::UserField { client: req.mac.clone(), field: "ap".into() },
-                serde_json::json!(ap_id),
-                expires,
-            );
-            let profile_policy = req.iface.as_deref().and_then(|iface| {
-                crate::fleet::dynamic_vlan_policy_for_profile(store, cn, iface, assoc_now)
-            });
-            let validated_reported = match (req.vlan, &profile_policy) {
-                (Some(v), Some(p)) => {
-                    if Some(v) == p.static_vlan || (p.dynamic_vlan && p.allowed.contains(&v)) {
-                        Some(v)
-                    } else {
-                        p.static_vlan
-                    }
-                }
-                (v, _) => v,
-            };
-            let effective_vlan = crate::users::radius_vlan_for(store, &req.mac, assoc_now)
-                .or(validated_reported);
-            if let Some(vlan) = effective_vlan {
-                store.set_local(
-                    StateKey::UserField { client: req.mac.clone(), field: "vlan".into() },
-                    serde_json::json!(vlan),
-                    expires,
-                );
-            }
-            if let Some(band) = req.band {
-                store.set_local(
-                    StateKey::UserField { client: req.mac.clone(), field: "band".into() },
-                    serde_json::json!(band),
-                    expires,
-                );
-            }
-            // Serving channel + width, for the band/Ch/W client display and
-            // steering records. Channel/op-class come from the AP's own BSS
-            // inventory (same ifname the client associated on); width from
-            // the resolved profile htmode. Both optional: a client that
-            // associates before the inventory lands keeps the old value.
-            if let Some(iface) = req.iface.as_deref().filter(|i| !i.is_empty()) {
-                if let Some(b) = crate::neighbor::ap_bss(store, cn, now_ms())
-                    .into_iter()
-                    .find(|b| b.iface == iface)
-                {
-                    store.set_local(
-                        StateKey::UserField { client: req.mac.clone(), field: "channel".into() },
-                        serde_json::json!(b.channel),
-                        expires,
-                    );
-                }
-                let ht = store
-                    .ap_user_fields(cn, "profile:", now_ms())
-                    .into_iter()
-                    .find(|(_, v)| v.get("ifname").and_then(|f| f.as_str()) == Some(iface))
-                    .and_then(|(_, v)| {
-                        v.get("htmode").and_then(|h| h.as_str()).map(String::from)
-                    });
-                if let Some(w) = ht.as_deref().and_then(crate::neighbor::htmode_width_mhz) {
-                    store.set_local(
-                        StateKey::UserField { client: req.mac.clone(), field: "channel_width_mhz".into() },
-                        serde_json::json!(w),
-                        expires,
-                    );
-                }
-            }
-            if let Some(ssid) = req.ssid {
-                store.set_local(
-                    StateKey::UserField { client: req.mac.clone(), field: "ssid".into() },
-                    serde_json::json!(ssid),
-                    expires,
-                );
-            }
-            store.set_local(
-                StateKey::UserField { client: req.mac.clone(), field: "last_seen".into() },
-                serde_json::json!(now_ms()),
-                expires,
-            );
-            if req.new_assoc || req.ft.is_some() {
-                store.set_local(
-                    StateKey::UserField { client: req.mac.clone(), field: "assoc_ft".into() },
-                    serde_json::json!(req.ft.unwrap_or(false)),
-                    expires,
-                );
-            }
-            if req.new_assoc || req.akm.is_some() {
-                store.set_local(
-                    StateKey::UserField { client: req.mac.clone(), field: "assoc_akm".into() },
-                    serde_json::json!(req.akm.unwrap_or(0)),
-                    expires,
-                );
-            }
-            let pair: Option<Vec<String>> = store
-                .get(
-                    &StateKey::UserField { client: format!("ap:{ap_id}"), field: "pair".into() },
-                    now_ms(),
-                )
-                .and_then(|v| serde_json::from_value(v).ok());
-            let owner = pair
-                .as_ref()
-                .and_then(|p| crate::ha::select_owner(p, &req.mac).ok().map(|s| s.to_string()));
-            let owner_epoch = if let Some(owner) = &owner {
-                record_owner(store, &req.mac, owner, expires)
-            } else {
-                0
-            };
-            if req.new_assoc {
-                if let Some(d) = store.get(
-                    &StateKey::UserField { client: req.mac.clone(), field: "last_disconnect".into() },
-                    assoc_now,
-                ) {
-                    if let Some(at) = d.get("at_ms").and_then(|v| v.as_u64()) {
-                        if assoc_now.saturating_sub(at) <= 30_000 {
-                            crate::users::bump_counter(store, &req.mac, "fast_reconnects");
-                        }
-                    }
-                }
-            }
-            // Periodic get_clients snapshots are evidence of liveness only.
-            // The AP can cancel the delayed new_assoc control action when
-            // the port opens early, but still reports the original event.
-            let clock = req.assoc_mono_ms.zip(req.sent_mono_ms);
-            let legacy = req.assoc_mono_ms.is_none() && req.sent_mono_ms.is_none();
-            if !blacklisted && ((req.new_assoc && legacy)
-                || ((req.new_assoc || req.authorized) && clock.is_some()))
-            {
-                crate::users::record_association(store, &req.mac, cn, assoc_now, clock, req.boot_id.as_deref());
-            }
-            if req.authorized && !blacklisted {
-                if let Some(at) = req.authorized_mono_ms.and_then(|t| {
-                    crate::users::ap_event_time(store, &req.mac, cn, t, assoc_now)
-                }) {
-                    crate::users::record_first_ts(store, &req.mac, "authorized_at_ms", at);
-                }
-            }
-            // Open (unencrypted) raw split-MAC BSS: remember the client's
-            // BSSID so the controller dataplane can exchange unprotected
-            // 802.11 frames. Hostapd auto-authorizes open BSSes; there is no
-            // 4-way handshake or M1.
-            let mut is_open_bss = false;
-            if let Some(iface) = req.iface.as_deref() {
-                if let Some((_, _, enc)) =
-                    crate::ptk::find_ap_profile(&store, cn, Some(iface), assoc_now)
-                {
-                    is_open_bss = crate::encryption::is_open(&enc);
-                    let open_key = StateKey::UserField {
-                        client: req.mac.clone(),
-                        field: "open_bss".into(),
-                    };
-                    if is_open_bss {
-                        if !blacklisted {
-                            if let Some(bssid) =
-                                crate::ptk::keyed_bssid_for(&store, cn, iface, assoc_now)
-                            {
-                                store.set_local(
-                                    open_key,
-                                    serde_json::json!({
-                                        "bssid": crate::splitmac::mac_str(&bssid),
-                                        "iface": iface,
-                                        "ap": cn,
-                                        "at_ms": assoc_now,
-                                    }),
-                                    expires,
-                                );
-                            }
-                        }
-                    } else if req.new_assoc || req.authorized {
-                        store.set_local(open_key, serde_json::Value::Null, None);
-                    }
-                }
-            }
-            // Controller-keyed BSS: the controller is the authenticator.
-            // Association is the trigger to start the 4-way handshake with
-            // our own M1 (raw inject). Silently skipped for non-keyed BSSes.
-            let mut m1_sent = false;
-            if is_open_bss {
-                // Open BSS: no 4-way handshake; hostapd authorizes the port.
-            } else if blacklisted {
-                // The queued kick action deauths the client; don't start a
-                // new handshake for a blocked MAC.
-            } else if req.authorized {
-                // Already port-authorized: keep the live PTK, no new M1.
-            } else if let (Some(iface), Ok(client_mac)) =
-                (&req.iface, crate::ha::parse_mac(&req.mac))
-            {
-                // In active/active, the AP posts association to both
-                // controllers but raw M2 is L2-hashed to the client's owner.
-                // Only the owner generates M1 so the ANonce state lives on
-                // the same controller that verifies M2.
-                let i_am_owner = owner
-                    .as_deref()
-                    .map(|o| o == store.controller_id())
-                    .unwrap_or(true);
-                if !i_am_owner {
-                    // Still record any M1/assoc-independent state above; the
-                    // owner controller injects M1 and authorizes the port.
-                } else {
-                let now = now_ms();
-                let bssid = crate::ptk::keyed_bssid_for(&store, cn, iface, now);
-                let is_keyed = bssid.is_some();
-                let is_psk = crate::ptk::find_ap_profile(&store, cn, Some(iface), now)
-                    .map(|(_, _, enc)| crate::encryption::is_psk(&enc))
-                    .unwrap_or(false);
-                // If the current handshake already produced a verified TK
-                // for this BSS, don't rotate M1 on every 30s poll while the
-                // AP-side authorize is still pending.
-                let mut fresh_tk = false;
-                let mut tk_age_ms = u64::MAX;
-                if let (Some(tk), Some(bssid)) = (
-                    store.get(
-                        &StateKey::UserField { client: req.mac.clone(), field: "tk".into() },
-                        now,
-                    ),
-                    bssid,
-                ) {
-                    let kck = tk
-                        .get("kck_verified")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                    let aa_ok = tk
-                        .get("aa")
-                        .and_then(|v| v.as_str())
-                        .map(|a| a.eq_ignore_ascii_case(&crate::splitmac::mac_str(&bssid)))
-                        .unwrap_or(false);
-                    let tk_at = tk.get("at_ms").and_then(|v| v.as_u64()).unwrap_or(0);
-                    let m1_at = crate::ptk::m1_at_ms(&store, &req.mac, now);
-                    if kck && aa_ok && (m1_at == 0 || tk_at >= m1_at) {
-                        fresh_tk = true;
-                        tk_age_ms = now.saturating_sub(tk_at);
-                    }
-                }
-                let eap_active = crate::eap_relay::session_active(&client_mac);
-                let assoc_ft = req.ft.unwrap_or(false);
-                let mut skip_m1 = false;
-                if req.new_assoc {
-                    if is_keyed && is_psk {
-                        // Keyed PSK: the client waits for M1; discard the old
-                        // session and start a fresh 4-way handshake.
-                        crate::ptk::invalidate_client_handshake(&store, &req.mac);
-                        crate::eap_relay::reset_session(&client_mac);
-                        crate::users::clear_client_role(store, &req.mac);
-                        crate::users::apply_radius_vlan(store, &req.mac, profile_policy.as_ref(), None, assoc_now);
-                    } else if is_keyed {
-                        // Keyed EAP/SAE: EAPOL-Start normally already started
-                        // the exchange. Only clear stale state and send an
-                        // identity request if no EAP exchange is in flight and
-                        // no just-completed TK exists; otherwise a delayed
-                        // new_assoc report would race EAP and wipe the new TK.
-                        // FT initial associations run EAP/SAE fresh; non-FT
-                        // EAP keeps a same-SSID cached RADIUS PMK so OKC
-                        // clients can complete M1/M2 without re-running EAP.
-                        if eap_active || (fresh_tk && tk_age_ms < 1000) {
-                            skip_m1 = true;
-                        } else if assoc_ft {
-                            crate::ptk::invalidate_client_handshake(&store, &req.mac);
-                            crate::eap_relay::reset_session(&client_mac);
-                            crate::users::clear_client_role(store, &req.mac);
-                            crate::users::apply_radius_vlan(store, &req.mac, profile_policy.as_ref(), None, assoc_now);
-                        } else {
-                            let ssid = crate::ptk::find_ap_profile(
-                                &store, cn, Some(iface), now,
-                            )
-                            .map(|(s, _, _)| s);
-                            crate::ptk::invalidate_client_handshake_keep_pmk(
-                                &store, &req.mac, ssid.as_deref(),
-                            );
-                            crate::eap_relay::reset_session(&client_mac);
-                            crate::users::clear_client_role(store, &req.mac);
-                            crate::users::apply_radius_vlan(store, &req.mac, profile_policy.as_ref(), None, assoc_now);
-                        }
-                    }
-                } else if fresh_tk {
-                    // Periodic poll while the AP-side authorize is pending.
-                    skip_m1 = true;
-                }
-                if !skip_m1 {
-                    match crate::ptk::handle_assoc_keyed(&store, cn, &client_mac, iface, now) {
-                        Some(f) => {
-                            crate::dataplane::send_raw_client_frame(f);
-                            m1_sent = true;
-                            eprintln!(
-                                "keyed: {} on {iface} ({cn}): M1/identity injected",
-                                req.mac
-                            );
-                        }
-                        None => eprintln!("keyed: {} on {iface} ({cn}): no M1 (not keyed/no profile)", req.mac),
-                    }
-                }
-                }
-            }
-            // Private PSK policy: hostapd names the matched PPSK for
-            // AP-authenticated BSSes; controller-side SAE stores the matched
-            // name at auth completion; keyed WPA2-PSK is resolved during M2
-            // MIC verification. All paths apply role/VLAN like RADIUS.
-            let profile_psks = req
-                .iface
-                .as_deref()
-                .map(|iface| crate::fleet::private_psks_for_iface(store, cn, iface, assoc_now))
-                .unwrap_or_default();
-            let keyed_sae = req
-                .iface
-                .as_deref()
-                .map(|iface| {
-                    crate::ptk::find_ap_profile(&store, cn, Some(iface), assoc_now)
-                        .map(|(_, _, enc)| crate::encryption::is_sae(&enc))
-                        .unwrap_or(false)
-                        && crate::ptk::keyed_bssid_for(&store, cn, iface, assoc_now).is_some()
-                })
-                .unwrap_or(false);
-            let preserved_psk_name = if req.new_assoc && keyed_sae {
-                store
-                    .get(
-                        &StateKey::UserField { client: req.mac.clone(), field: "psk_name".into() },
-                        assoc_now,
-                    )
-                    .and_then(|v| v.as_str().map(String::from))
-            } else {
-                None
-            };
-            if !profile_psks.is_empty() && req.new_assoc {
-                crate::users::clear_client_role(store, &req.mac);
-                crate::users::clear_private_psk(store, &req.mac);
-                crate::users::apply_radius_vlan(
-                    store,
-                    &req.mac,
-                    profile_policy.as_ref(),
-                    None,
-                    assoc_now,
-                );
-            }
-            let apply_psk_name = req.psk_name.as_deref().or(preserved_psk_name.as_deref());
-            if let Some(name) = apply_psk_name {
-                if let Some(psk) = crate::fleet::private_psk_by_name(&profile_psks, name) {
-                    let mac_ok = psk
-                        .mac
-                        .as_ref()
-                        .map(|m| m.eq_ignore_ascii_case(&req.mac))
-                        .unwrap_or(true);
-                    if mac_ok {
-                        crate::users::apply_private_psk(
-                            store,
-                            cn,
-                            req.iface.as_deref(),
-                            &req.mac,
-                            psk,
-                            assoc_now,
-                        );
-                    }
-                }
-            }
-            // 802.11r: every association report recomputes this client's
-            // floorplan neighbors and replaces the preprovisioned PMK-R1
-            // set on those APs. Controller-keyed BSSes need no neighbor keys.
-            if let Some(iface) = req.iface.as_deref() {
-                store.set_local(
-                    StateKey::UserField { client: req.mac.clone(), field: "iface".into() },
-                    serde_json::json!(iface),
-                    expires,
-                );
-                if !blacklisted {
-                    crate::ft::on_client_assoc(
-                        store,
-                        cn,
-                        iface,
-                        &req.mac,
-                        req.new_assoc,
-                        now_ms(),
-                    );
-                    crate::okc::on_client_assoc(
-                        store,
-                        cn,
-                        iface,
-                        &req.mac,
-                        req.new_assoc,
-                        now_ms(),
-                    );
-                }
-            }
-            response(
-                "200 OK",
-                &serde_json::json!({"ok": true, "mac": req.mac, "owner": owner, "owner_epoch": owner_epoch, "m1_sent": m1_sent}),
-            )
+            handle_agent_client(store, req, client_cn, false)
         }
         ("POST", "/v1/agent/bss") => {
             // Agent reports every BSS netdev MAC after a profile apply, so
@@ -1995,10 +2380,6 @@ async fn route_inner(
             response("200 OK", &serde_json::json!({"ok": true}))
         }
         ("POST", "/v1/agent/auth") => {
-            // Controller-keyed SAE: hostapd relays 802.11 Authentication
-            // frames here; the controller derives PWE/PMK and returns the
-            // Authentication response frame for hostapd to transmit. No SAE
-            // password or PMK is stored on the AP.
             let Some(cn) = client_cn else {
                 return error_response("403 Forbidden", "client certificate CN required");
             };
@@ -2015,86 +2396,7 @@ async fn route_inner(
             if raw.len() < 30 {
                 return error_response("400 Bad Request", "short auth frame");
             }
-            let now = now_ms();
-            let Some(bssid) = crate::ptk::keyed_bssid_for(store, cn, &req.iface, now) else {
-                return error_response("400 Bad Request", "not a controller-keyed BSS");
-            };
-            let mut frame_mac = [0u8; 6];
-            frame_mac.copy_from_slice(&raw[10..16]);
-            if frame_mac != mac {
-                return error_response("400 Bad Request", "frame client mismatch");
-            }
-            let mut frame_bssid = [0u8; 6];
-            frame_bssid.copy_from_slice(&raw[4..10]);
-            if frame_bssid != bssid {
-                return error_response("400 Bad Request", "frame BSSID mismatch");
-            }
-            let mut frame_addr3 = [0u8; 6];
-            frame_addr3.copy_from_slice(&raw[16..22]);
-            if frame_addr3 != bssid {
-                return error_response("400 Bad Request", "frame BSSID addr3 mismatch");
-            }
-            let reply = match crate::sae::handle_auth_frame(store, cn, &req.iface, &raw) {
-                Ok(r) => r,
-                Err(e) => return error_response("400 Bad Request", e),
-            };
-            if let Some(matched) = &reply.matched {
-                let mac_s = crate::splitmac::mac_str(&reply.client);
-                let profile = crate::ft::profile_for(store, cn, &req.iface, now);
-                if let Some(profile) = &profile {
-                    let xxkey_hex: String =
-                        matched.pmk.iter().map(|b| format!("{b:02x}")).collect();
-                    store.set_local(
-                        StateKey::UserField { client: mac_s.clone(), field: "ft_xxkey".into() },
-                        serde_json::json!({
-                            "ssid": profile.ssid,
-                            "xxkey": xxkey_hex,
-                            "ap": cn,
-                            "iface": req.iface,
-                            "at_ms": now,
-                        }),
-                        Some(now + 24 * 3600 * 1000),
-                    );
-                    store.set_local(
-                        StateKey::Pmk {
-                            client: mac_s.clone(),
-                            pmkid: profile.ssid.clone(),
-                        },
-                        serde_json::json!({"pmk": xxkey_hex, "msk": "", "pmkid": ""}),
-                        Some(now + 24 * 3600 * 1000),
-                    );
-                    crate::okc::on_pmk_available(store, &mac_s, now);
-                    if profile.controller_keyed && profile.ft {
-                        crate::okc::update_keyed_pmksa(store, &mac_s, now);
-                    }
-                }
-                if let Some(psk) = &matched.psk {
-                    crate::users::apply_private_psk(
-                        store,
-                        cn,
-                        Some(&req.iface),
-                        &mac_s,
-                        psk,
-                        now,
-                    );
-                } else {
-                    let policy = crate::fleet::dynamic_vlan_policy_for_profile(
-                        store,
-                        cn,
-                        &req.iface,
-                        now,
-                    );
-                    crate::users::clear_client_role(store, &mac_s);
-                    crate::users::clear_private_psk(store, &mac_s);
-                    crate::users::apply_radius_vlan(store, &mac_s, policy.as_ref(), None, now);
-                }
-            }
-            let frame_hex: String = reply
-                .response_frame
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect();
-            response("200 OK", &serde_json::json!({"ok": true, "frame": frame_hex}))
+            handle_agent_auth_raw(store, cn, &req.iface, mac, raw, false)
         }
         ("POST", "/v1/agent/xxkey") => {
             // Agent reports the SAE PMK (XXKey) from hostapd after SAE auth.
@@ -2241,75 +2543,24 @@ async fn route_inner(
             response("200 OK", &serde_json::json!({"ok": true}))
         }
         ("POST", "/v1/agent/eap") => {
-            // EAPoL frame (full 802.11 MPDU, as the raw split-MAC path
-            // delivers) for a controller-keyed BSS: routed to the EAP
-            // relay. This is the agent's transport for EAPoL type 0 in
-            // keyed mode; the dataplane hook handles the in-band path.
             if client_cn.is_none() {
                 return error_response("403 Forbidden", "client certificate CN required");
             }
-            let cn = client_cn.unwrap().to_string();
-            let req: EapolReport = match serde_json::from_slice(body) {
+            let cn = client_cn.unwrap();
+            let req: EapReport<'_> = match serde_json::from_slice(body) {
                 Ok(r) => r,
                 Err(e) => return error_response("400 Bad Request", e.to_string()),
             };
-            let hex = |s: &str| -> Option<Vec<u8>> {
-                let s = s.trim();
-                if s.len() % 2 != 0 { return None; }
-                (0..s.len()).step_by(2)
-                    .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
-                    .collect()
-            };
-            let parse_mac = |s: &str| -> Option<[u8; 6]> {
-                let parts: Vec<&str> = s.split(':').collect();
-                if parts.len() != 6 { return None; }
-                let mut out = [0u8; 6];
-                for (i, p) in parts.iter().enumerate() {
-                    out[i] = u8::from_str_radix(p, 16).ok()?;
-                }
-                Some(out)
-            };
-            let Some(raw) = hex(&req.frame) else {
+            let Some(raw) = crate::dp_protocol::hex_decode(req.frame.trim()) else {
                 return error_response("400 Bad Request", "bad frame hex");
             };
-            let Some((ta, ra, eap)) = crate::eap_relay::parse_eapol_from_80211(&raw) else {
-                return error_response("400 Bad Request", "not an EAPoL frame");
-            };
-            if crate::users::is_client_blacklisted(store, &crate::splitmac::mac_str(&ta), now_ms()) {
-                return response("200 OK", &serde_json::json!({"ok": true, "frames": []}));
-            }
-            let _ = parse_mac; // (kept for symmetry with the eapol endpoint)
-            // The exchange blocks (per-session socket, up to proxy.timeout).
-            // On the HTTP path (multi-thread runtime) block_in_place parks
-            // this worker safely; on the bus path route() runs inside a
-            // per-request current-thread runtime on a blocking-pool thread,
-            // where block_in_place panics — but blocking is fine there, the
-            // thread is dedicated to this request.
-            let on_blocking_thread = tokio::runtime::Handle::try_current()
-                .map(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread)
-                .unwrap_or(true);
-            let out = if on_blocking_thread {
-                crate::eap_relay::submit(
-                    store, &cn, req.iface.as_deref().unwrap_or(""), ta, ra, eap,
-                )
-            } else {
-                tokio::task::block_in_place(|| {
-                    crate::eap_relay::submit(
-                        store, &cn, req.iface.as_deref().unwrap_or(""), ta, ra, eap,
-                    )
-                })
-            };
-            let frames: Vec<String> = out
-                .iter()
-                .map(|f| f.iter().map(|b| format!("{b:02x}")).collect())
-                .collect();
-            response("200 OK", &serde_json::json!({"ok": true, "frames": frames}))
+            handle_agent_eap_raw(store, cn, &raw, req.iface.as_deref(), false).await
         }
         ("POST", "/v1/agent/eapol") => {
             if client_cn.is_none() {
                 return error_response("403 Forbidden", "client certificate CN required");
             }
-            let cn = client_cn.unwrap().to_string();
+            let cn = client_cn.unwrap();
             let req: EapolReport = match serde_json::from_slice(body) {
                 Ok(r) => r,
                 Err(e) => return error_response("400 Bad Request", e.to_string()),
@@ -2339,12 +2590,7 @@ async fn route_inner(
             let Some(frame) = hex(&req.frame) else {
                 return error_response("400 Bad Request", "bad frame hex");
             };
-            if crate::users::is_client_blacklisted(store, &crate::splitmac::mac_str(&src), now_ms()) {
-                return response("200 OK", &serde_json::json!({"ok": true}));
-            }
-            match crate::ptk::handle_eapol(store, &cn, &src, &dst, &frame, req.iface.as_deref()) {                Ok(result) => response("200 OK", &result),
-                Err(e) => error_response("400 Bad Request", e),
-            }
+            handle_agent_eapol(store, cn, src, dst, frame, req.iface.as_deref(), false).await
         }
         ("POST", "/v1/agent/pmksa/get") => {
             // On-demand key service: target AP asks for the cached
@@ -3050,12 +3296,11 @@ mod tests {
     #[tokio::test]
     async fn pmk_lookup_is_available_to_ap_cert() {
         let store = StateStore::new("controller0");
-        let update = store.set_local(
+        store.set_local(
             StateKey::Pmk { client: "aa:bb".into(), pmkid: "deadbeef".into() },
             serde_json::json!({"pmk": "00"}),
             None,
         );
-        let _ = update;
         let body = br#"{"client":"aa:bb","pmkid":"deadbeef"}"#;
         let resp = route(&store, "POST", "/v1/pmk/get", body, false, Some("ap1"), None).await;
         assert!(status(&resp).contains("200"));

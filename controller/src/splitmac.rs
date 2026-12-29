@@ -314,19 +314,10 @@ pub fn client_is_splitmac(store: &StateStore, client: &str, at_ms: u64) -> bool 
     let (Some(iface), Some(ap)) = (get_str("iface"), get_str("ap")) else {
         return true;
     };
-    let mut saw_profile = false;
-    for (_field, value) in store.ap_user_fields(&ap, "profile:", at_ms) {
-        let matches = value.get("ifname").and_then(|v| v.as_str()) == Some(iface.as_str())
-            || value.get("ifaces").and_then(|v| v.as_str()) == Some(iface.as_str());
-        if !matches {
-            continue;
-        }
-        saw_profile = true;
-        if value.get("splitmac").and_then(|v| v.as_bool()).unwrap_or(false) {
-            return true;
-        }
+    match store.ap_profile_by_iface(&ap, &iface, at_ms) {
+        Some(value) => value.get("splitmac").and_then(|v| v.as_bool()).unwrap_or(false),
+        None => true,
     }
-    !saw_profile
 }
 
 fn raw_chunk_for_client(store: &StateStore, client: &str, at_ms: u64) -> u16 {
@@ -412,34 +403,29 @@ pub fn list_clients_crypto(store: &StateStore, at_ms: u64) -> Vec<([u8; 6], Clie
     let mut out: std::collections::HashMap<[u8; 6], ClientCrypto> =
         std::collections::HashMap::new();
     let mut vlans: std::collections::HashMap<[u8; 6], u16> = std::collections::HashMap::new();
-    for update in store.snapshot(at_ms) {
-        let StateKey::UserField { client, field } = update.key else {
-            continue;
-        };
+    for update in store.client_field_snapshot("vlan", at_ms) {
+        let StateKey::UserField { client, .. } = update.key else { continue };
+        let Some(mac) = parse_mac(&client) else { continue };
+        if let Some(v) = update.value.as_u64() {
+            if (1..=4094).contains(&v) {
+                vlans.insert(mac, v as u16);
+            }
+        }
+    }
+    for update in store.client_field_snapshot("tk", at_ms) {
+        let StateKey::UserField { client, .. } = update.key else { continue };
         let Some(mac) = parse_mac(&client) else { continue };
         let expires = update.expires_at_ms.unwrap_or(u64::MAX);
-        if expires <= at_ms {
-            continue;
+        if let Some(c) = parse_tk_update(&update.value, expires) {
+            out.insert(mac, c);
         }
-        match field.as_str() {
-            "tk" => {
-                if let Some(c) = parse_tk_update(&update.value, expires) {
-                    out.insert(mac, c);
-                }
-            }
-            "open_bss" => {
-                if let Some(open) = parse_open_value(&update.value) {
-                    out.entry(mac).or_insert_with(|| ClientCrypto::open(open.bssid, expires));
-                }
-            }
-            "vlan" => {
-                if let Some(v) = update.value.as_u64() {
-                    if (1..=4094).contains(&v) {
-                        vlans.insert(mac, v as u16);
-                    }
-                }
-            }
-            _ => {}
+    }
+    for update in store.client_field_snapshot("open_bss", at_ms) {
+        let StateKey::UserField { client, .. } = update.key else { continue };
+        let Some(mac) = parse_mac(&client) else { continue };
+        let expires = update.expires_at_ms.unwrap_or(u64::MAX);
+        if let Some(open) = parse_open_value(&update.value) {
+            out.entry(mac).or_insert_with(|| ClientCrypto::open(open.bssid, expires));
         }
     }
     for (mac, c) in out.iter_mut() {
@@ -474,11 +460,8 @@ pub fn lookup_tk(store: &StateStore, client: &str, at_ms: u64) -> Option<TkEntry
 /// broadcast/multicast downlink frames as per-client unicast MPDUs.
 pub fn list_tks(store: &StateStore, at_ms: u64) -> Vec<(String, TkEntry)> {
     let mut out = Vec::new();
-    for update in store.snapshot(at_ms) {
-        if let StateKey::UserField { client, field } = update.key {
-            if field != "tk" {
-                continue;
-            }
+    for update in store.client_field_snapshot("tk", at_ms) {
+        if let StateKey::UserField { client, .. } = update.key {
             if let Some(entry) = parse_tk_value(&update.value) {
                 out.push((client, entry));
             }
@@ -508,9 +491,9 @@ pub fn lookup_open(store: &StateStore, client: &str, at_ms: u64) -> Option<OpenE
 
 pub fn list_open(store: &StateStore, at_ms: u64) -> Vec<(String, OpenEntry)> {
     let mut out = Vec::new();
-    for update in store.snapshot(at_ms) {
-        if let StateKey::UserField { client, field } = update.key {
-            if field != "open_bss" || parse_mac(&client).is_none() {
+    for update in store.client_field_snapshot("open_bss", at_ms) {
+        if let StateKey::UserField { client, .. } = update.key {
+            if parse_mac(&client).is_none() {
                 continue;
             }
             if let Some(entry) = parse_open_value(&update.value) {

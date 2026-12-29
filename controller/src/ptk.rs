@@ -3307,7 +3307,7 @@ pub fn keyed_rsn_ie_for(enc: &str, ft: bool, pmkid: Option<&[u8; 16]>) -> Vec<u8
     let dual_pairwise = crate::encryption::ccmp_gcmp_pairwise(enc);
     let ft_ok = ft && crate::encryption::supports_ft(enc);
     let mut akms = Vec::new();
-    if crate::encryption::is_sae(enc) && enc.to_ascii_lowercase().contains("mixed") {
+    if crate::encryption::is_sae(enc) && crate::encryption::contains_ci(enc, "mixed") {
         akms.push(AKM_SAE);
         if ft_ok {
             akms.push(AKM_FT_SAE);
@@ -3483,6 +3483,48 @@ pub fn build_eapol_m1_pmkid(
     )
 }
 
+/// Build the controller-keyed M1 directly as an 802.11 FromDS data MPDU
+/// (avoids the intermediate KDE, Ethernet and 802.11 frame allocations on the
+/// EAP accept hot path).
+fn build_eapol_m1_pmkid_80211(
+    client: &[u8; 6],
+    bssid: &[u8; 6],
+    anonce: &[u8; 32],
+    replay_counter: u64,
+    descriptor_ver: u8,
+    pmkid: Option<&[u8; 16]>,
+) -> Vec<u8> {
+    let kde_len = if pmkid.is_some() { 22usize } else { 0 };
+    let body_len = 1 + 2 + 2 + 8 + 32 + 16 + 8 + 8 + 16 + 2 + kde_len;
+    let mut f = Vec::with_capacity(24 + 8 + 4 + body_len);
+    // 802.11 data, FromDS, unprotected.
+    f.extend_from_slice(&[0x08, 0x02, 0, 0]);
+    f.extend_from_slice(client); // addr1 = RA = client
+    f.extend_from_slice(bssid);  // addr2 = TA = BSSID
+    f.extend_from_slice(bssid);  // addr3 = SA = BSSID
+    f.extend_from_slice(&[0, 0]);
+    f.extend_from_slice(&[0xaa, 0xaa, 0x03, 0, 0, 0, 0x88, 0x8e]);
+    f.push(2); // EAPoL version
+    f.push(3); // EAPOL-Key
+    f.extend_from_slice(&(body_len as u16).to_be_bytes());
+    f.push(2); // RSN key descriptor type
+    let key_info = 0x0008 | 0x0080 | (descriptor_ver as u16);
+    f.extend_from_slice(&key_info.to_be_bytes());
+    f.extend_from_slice(&16u16.to_be_bytes());
+    f.extend_from_slice(&replay_counter.to_be_bytes());
+    f.extend_from_slice(anonce);
+    f.extend_from_slice(&[0u8; 16]); // IV
+    f.extend_from_slice(&[0u8; 8]);  // RSC
+    f.extend_from_slice(&[0u8; 8]);  // Key ID
+    f.extend_from_slice(&[0u8; 16]); // MIC (M1 has no MIC)
+    f.extend_from_slice(&(kde_len as u16).to_be_bytes());
+    if let Some(pmkid) = pmkid {
+        f.extend_from_slice(&[0xdd, 0x14, 0x00, 0x0f, 0xac, 0x04]);
+        f.extend_from_slice(pmkid);
+    }
+    f
+}
+
 /// Build an M3: dst = client, src = BSSID, key_info =
 /// ver|PAIRWISE|INSTALL|ACK|MIC|SECURE|ENCR_KEY_DATA, ANonce repeated, and
 /// RSN IE + GTK KDE (+ extra KDEs, e.g. IGTK) inside the AES-Key-Wrapped
@@ -3587,10 +3629,8 @@ pub fn keyed_bssid_for(
     iface: &str,
     at: u64,
 ) -> Option<[u8; 6]> {
-    keyed_bss_registry(store, ap_cn, at)
-        .into_iter()
-        .find(|(ifname, _)| ifname == iface)
-        .and_then(|(_, mac)| crate::ha::parse_mac(&mac).ok())
+    let mac = store.ap_field_str_in_map(ap_cn, "keyed_bss", iface, at)?;
+    crate::ha::parse_mac(&mac).ok()
 }
 
 /// True when the BSSID belongs to a controller-keyed BSS of this AP.
@@ -3635,9 +3675,16 @@ pub fn invalidate_client_handshake(store: &StateStore, client: &str) {
         serde_json::json!({"kck_verified": false, "at_ms": now}),
         None,
     );
+    let prev_rc = store
+        .get(
+            &StateKey::UserField { client: format!("eapol:{client}"), field: "m1".into() },
+            now,
+        )
+        .and_then(|v| v.get("rc").and_then(|r| r.as_u64()))
+        .unwrap_or(0);
     store.set_local(
         StateKey::UserField { client: format!("eapol:{client}"), field: "m1".into() },
-        serde_json::json!({"at_ms": 0}),
+        serde_json::json!({"at_ms": 0, "rc": prev_rc}),
         None,
     );
     // A new association starts a new EAP exchange. Drop cached RADIUS PMKs
@@ -3667,9 +3714,16 @@ pub fn invalidate_client_handshake_keep_pmk(
         serde_json::json!({"kck_verified": false, "at_ms": now}),
         None,
     );
+    let prev_rc = store
+        .get(
+            &StateKey::UserField { client: format!("eapol:{client}"), field: "m1".into() },
+            now,
+        )
+        .and_then(|v| v.get("rc").and_then(|r| r.as_u64()))
+        .unwrap_or(0);
     store.set_local(
         StateKey::UserField { client: format!("eapol:{client}"), field: "m1".into() },
-        serde_json::json!({"at_ms": 0}),
+        serde_json::json!({"at_ms": 0, "rc": prev_rc}),
         None,
     );
     for key in store.pmk_keys_for_client(client, now) {
@@ -3704,53 +3758,99 @@ pub fn handle_assoc_keyed(
     iface: &str,
     at: u64,
 ) -> Option<Vec<u8>> {
+    handle_assoc_keyed_inner(store, ap_cn, client, iface, at, None, None, None)
+}
+
+/// Like `handle_assoc_keyed`, but using the PMK just captured from the
+/// Access-Accept instead of re-reading and hex-decoding it from state.
+#[allow(clippy::too_many_arguments)]
+pub fn handle_assoc_keyed_with_pmk(
+    store: &StateStore,
+    ap_cn: &str,
+    client: &[u8; 6],
+    iface: &str,
+    at: u64,
+    pmk: &[u8; 32],
+    known_profile: Option<&std::sync::Arc<crate::ft::ProfileInfo>>,
+    known_targets: Option<&std::sync::Arc<crate::ft::ProfileTargets>>,
+) -> Option<Vec<u8>> {
+    handle_assoc_keyed_inner(
+        store,
+        ap_cn,
+        client,
+        iface,
+        at,
+        Some(pmk),
+        known_profile,
+        known_targets,
+    )
+}
+
+fn handle_assoc_keyed_inner(
+    store: &StateStore,
+    ap_cn: &str,
+    client: &[u8; 6],
+    iface: &str,
+    at: u64,
+    known_pmk: Option<&[u8; 32]>,
+    known_profile: Option<&std::sync::Arc<crate::ft::ProfileInfo>>,
+    known_targets: Option<&std::sync::Arc<crate::ft::ProfileTargets>>,
+) -> Option<Vec<u8>> {
     let now = crate::now_ms();
-    let bssid = keyed_bssid_for(store, ap_cn, iface, now)?;
+    let bssid = known_targets
+        .and_then(|targets| {
+            targets
+                .iter()
+                .find(|(ta, ti, _, _)| ta == ap_cn && ti == iface)
+                .map(|(_, _, bssid, _)| *bssid)
+        })
+        .or_else(|| keyed_bssid_for(store, ap_cn, iface, now))?;
     let client_s = mac_str(client);
-    let bl_key = crate::users::blacklist_key_for_canonical(&client_s);
-    if store.get(&bl_key, now).map(|v| !v.is_null()).unwrap_or(false) {
+    if crate::users::is_client_blacklisted(store, &client_s, now) {
         return None;
     }
     let bssid_s = mac_str(&bssid);
-    let (ssid, psk, enc) = find_ap_profile(store, ap_cn, Some(iface), now)?;
-    if crate::encryption::is_open(&enc) {
+    let profile = match known_profile {
+        Some(p) => p.clone(),
+        None => crate::ft::profile_for(store, ap_cn, iface, now)?,
+    };
+    let ssid = profile.ssid.as_str();
+    let psk = profile.key.as_str();
+    let enc = profile.encryption.as_str();
+    if crate::encryption::is_open(enc) {
         return None; // open BSS: no 4-way handshake or M1
     }
-    let is_psk = crate::encryption::is_psk(&enc);
-    let is_sae = crate::encryption::is_sae(&enc);
-    let is_owe = crate::encryption::is_owe(&enc);
+    let is_psk = crate::encryption::is_psk(enc);
+    let is_sae = crate::encryption::is_sae(enc);
+    let is_owe = crate::encryption::is_owe(enc);
     let assoc_ft = store
-        .get(
-            &StateKey::UserField { client: client_s.clone(), field: "assoc_ft".into() },
-            now,
-        )
-        .and_then(|v| v.as_bool())
+        .user_field_bool(&client_s, "assoc_ft", "", now)
         .unwrap_or(false);
     let pmk: [u8; 32] = if is_psk {
-        pmk_from_psk(&psk, &ssid)
+        pmk_from_psk(psk, ssid)
     } else if is_sae || is_owe {
         // SAE/OWE PMK is reported by the agent after hostapd completes the
         // SAE authentication or OWE Diffie-Hellman exchange.
-        match lookup_radius_pmk(store, &client_s, &ssid, now) {
+        match lookup_radius_pmk(store, &client_s, ssid, now) {
             Some(p) => p,
             None => return None,
         }
+    } else if let Some(p) = known_pmk {
+        *p
     } else {
         // Enterprise: EAP-Request/Identity goes out first; M1 only after the
         // relay's Access-Accept has captured the PMK. Without a captured PMK
         // there is nothing to derive from yet.
-        if lookup_radius_pmk(store, &client_s, &ssid, now).is_none() {
-            let eap: [u8; 5] = [1, 1, 0, 5, 1]; // EAP-Request/Identity
-            return Some(crate::eap_relay::eapol_frame(client, &bssid, &eap));
+        match lookup_radius_pmk(store, &client_s, ssid, now) {
+            Some(p) => p,
+            None => {
+                let eap: [u8; 5] = [1, 1, 0, 5, 1]; // EAP-Request/Identity
+                return Some(crate::eap_relay::eapol_frame(client, &bssid, &eap));
+            }
         }
-        lookup_radius_pmk(store, &client_s, &ssid, now)?
     };
     let assoc_akm = store
-        .get(
-            &StateKey::UserField { client: client_s.clone(), field: "assoc_akm".into() },
-            now,
-        )
-        .and_then(|v| v.as_u64())
+        .user_field_u64(&client_s, "assoc_akm", "", now)
         .unwrap_or(0) as u32;
     // OKC: for enterprise profiles advertise the target-BSS PMKID in M1 so a
     // client with a cached PMKSA can respond with M2 directly instead of
@@ -3778,70 +3878,57 @@ pub fn handle_assoc_keyed(
     // Reuse a very recent M1 (same ANonce/replay counter) so repeated
     // association polls or an Access-Accept/poll race don't rotate the
     // ANonce while the client is answering the previous M1.
-    if let Some(v) = store.get(
-        &StateKey::UserField { client: format!("eapol:{client_s}"), field: "m1".into() },
-        now,
-    ) {
-        let at_ms = v.get("at_ms").and_then(|x| x.as_u64()).unwrap_or(0);
+    let existing_m1 = store.m1_lookup(&client_s, now);
+    if let Some((anonce, rc, at_ms)) = existing_m1 {
         if at_ms > 0 && now.saturating_sub(at_ms) < 5_000 {
-            if let (Some(anonce_hex), Some(rc)) = (
-                v.get("anonce").and_then(|a| a.as_str()),
-                v.get("rc").and_then(|r| r.as_u64()),
-            ) {
-                if anonce_hex.len() == 64 {
-                    let mut anonce = [0u8; 32];
-                    let mut ok = true;
-                    for i in 0..32 {
-                        match u8::from_str_radix(&anonce_hex[i * 2..i * 2 + 2], 16) {
-                            Ok(b) => anonce[i] = b,
-                            Err(_) => {
-                                ok = false;
-                                break;
-                            }
-                        }
-                    }
-                    if ok {
-                        let m1 = build_eapol_m1_pmkid(
-                            client, &bssid, &anonce, rc, descriptor_ver, okc_pmkid.as_ref(),
-                        );
-                        return Some(eapol_eth_to_80211(&m1));
-                    }
-                }
-            }
+            return Some(build_eapol_m1_pmkid_80211(
+                client, &bssid, &anonce, rc, descriptor_ver, okc_pmkid.as_ref(),
+            ));
         }
     }
     use ring::rand::SecureRandom as _;
+    use std::cell::RefCell;
+    static RNG: std::sync::OnceLock<ring::rand::SystemRandom> = std::sync::OnceLock::new();
+    thread_local! {
+        // Bulk-fill 4 KiB per getrandom call instead of one syscall per M1.
+        static ANONCE_BUF: RefCell<([u8; 4096], usize)> = const { RefCell::new(([0u8; 4096], 4096)) };
+    }
     let mut anonce = [0u8; 32];
-    ring::rand::SystemRandom::new().fill(&mut anonce).ok()?;
+    ANONCE_BUF.with(|cell| -> Option<()> {
+        let mut g = cell.borrow_mut();
+        if g.1 + 32 > g.0.len() {
+            let rng = RNG.get_or_init(ring::rand::SystemRandom::new);
+            rng.fill(&mut g.0).ok()?;
+            g.1 = 0;
+        }
+        anonce.copy_from_slice(&g.0[g.1..g.1 + 32]);
+        g.1 += 32;
+        Some(())
+    })?;
     // Replay counter: monotonic per client, +1 per EAPoL-Key message sent.
-    let rc = store
-        .get(
-            &StateKey::UserField { client: format!("eapol:{client_s}"), field: "tx_replay".into() },
-            now,
-        )
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0)
-        + 1;
-    store.set_local(
-        StateKey::UserField { client: format!("eapol:{client_s}"), field: "tx_replay".into() },
-        serde_json::json!(rc),
-        Some(now + 300_000),
-    );
+    // The value is persisted by M3; M1 only needs the next value and records
+    // it in the m1 state record (saves a second state write per accept).
+    let tx_rc = store
+        .user_field_u64(&client_s, "tx_replay", "", now)
+        .unwrap_or(0);
+    let m1_rc = existing_m1.map(|(_, rc, _)| rc).unwrap_or(0);
+    let rc = tx_rc.max(m1_rc) + 1;
     // Record the M1 exactly as the sniffed-M1 branch does, so the M2 path
     // finds the ANonce it needs.
-    store.set_local(
-        StateKey::UserField { client: format!("eapol:{client_s}"), field: "m1".into() },
-        serde_json::json!({
-            "bssid": bssid_s,
-            "anonce": anonce.iter().map(|b| format!("{b:02x}")).collect::<String>(),
-            "client": client_s,
-            "rc": rc,
-            "at_ms": now,
-        }),
+    store.set_m1_record(
+        &client_s,
+        crate::M1Record {
+            bssid: bssid_s.clone(),
+            anonce,
+            client: client_s.clone(),
+            rc,
+            at_ms: now,
+        },
         Some(now + 300_000),
     );
-    let m1 = build_eapol_m1_pmkid(client, &bssid, &anonce, rc, descriptor_ver, okc_pmkid.as_ref());
-    Some(eapol_eth_to_80211(&m1))
+    Some(build_eapol_m1_pmkid_80211(
+        client, &bssid, &anonce, rc, descriptor_ver, okc_pmkid.as_ref(),
+    ))
 }
 
 pub fn store_tk(
@@ -4294,8 +4381,8 @@ mod eap_relay_tests {
         }
     }
 
-    #[test]
-    fn full_enterprise_keyed_flow() {
+    #[tokio::test]
+    async fn full_enterprise_keyed_flow() {
         let _g = crate::eap_relay::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let secret = b"testing123".to_vec();
         let mock = spawn_mock_radius(&secret);
@@ -4340,7 +4427,7 @@ mod eap_relay_tests {
         let eap_resp = eap_identity_resp(1, "user@example.org");
         let raw = eapol_80211(&client, &bssid, &eap_resp);
         let (ta, ra, eap) = crate::eap_relay::parse_eapol_from_80211(&raw).unwrap();
-        let out = crate::eap_relay::submit(&store, cn, "phy0-ap0", ta, ra, eap);
+        let out = crate::eap_relay::submit(&store, cn, "phy0-ap0", ta, ra, eap).await;
         assert_eq!(out.len(), 1, "one EAP-Request relayed back");
         assert_eq!(out[0][33], 0);
         assert_eq!(out[0][36], 1, "EAP code Request");
@@ -4364,7 +4451,7 @@ mod eap_relay_tests {
         let eap_md5: Vec<u8> = vec![2, 2, 0, 12, 4, 1, 2, 3, 4, 5, 6, 7];
         let raw = eapol_80211(&client, &bssid, &eap_md5);
         let (ta, ra, eap) = crate::eap_relay::parse_eapol_from_80211(&raw).unwrap();
-        let out = crate::eap_relay::submit(&store, cn, "phy0-ap0", ta, ra, eap);
+        let out = crate::eap_relay::submit(&store, cn, "phy0-ap0", ta, ra, eap).await;
         assert_eq!(out.len(), 1, "M1 emitted on accept");
         let ek = EapolKey::parse(&out[0][32..]).unwrap();
         assert_eq!(ek.key_info & 0x0080, 0x0080, "M1 has ACK");
@@ -4391,6 +4478,12 @@ mod eap_relay_tests {
             .get(&StateKey::UserField { client: client_s.into(), field: "acct".into() }, crate::now_ms())
             .expect("acct session opened");
         assert_eq!(acct["open"], true);
+        // Accounting Start is sent fire-and-forget on the accept hot path;
+        // give the mock server thread a bounded moment to receive it.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while mock.acct_log.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
         assert!(!mock.acct_log.lock().unwrap().is_empty(), "Start sent to RADIUS");
 
         // 4. M2 from the client (computed from the captured PMK) -> M3 +
@@ -4434,7 +4527,7 @@ mod eap_relay_tests {
         assert_eq!(tkv["kck_verified"], true);
 
         // 5. Accounting: immediate tick = no interim (within 5 min).
-        assert_eq!(crate::eap_relay::accounting_tick(&store, crate::now_ms()), 0);
+        assert_eq!(crate::eap_relay::accounting_tick(&store, crate::now_ms()).await, 0);
         // Kill the TK (client left): tick sends Stop with Idle Timeout.
         store.set_local(
             StateKey::UserField { client: client_s.into(), field: "tk".into() },
@@ -4442,7 +4535,7 @@ mod eap_relay_tests {
             Some(crate::now_ms()),
         );
         let before = mock.acct_log.lock().unwrap().len();
-        let sent = crate::eap_relay::accounting_tick(&store, crate::now_ms());
+        let sent = crate::eap_relay::accounting_tick(&store, crate::now_ms()).await;
         assert!(sent >= 1, "Stop must be sent");
         let acct = store
             .get(&StateKey::UserField { client: client_s.into(), field: "acct".into() }, crate::now_ms())
@@ -4469,13 +4562,13 @@ mod eap_relay_tests {
         let retrans_eap = eap_identity_resp(1, "retransmit@example.org");
         let raw = eapol_80211(&rclient, &bssid, &retrans_eap);
         let (ta, ra, eap) = crate::eap_relay::parse_eapol_from_80211(&raw).unwrap();
-        crate::eap_relay::submit(&store, cn, "phy0-ap0", ta, ra, eap.clone());
+        crate::eap_relay::submit(&store, cn, "phy0-ap0", ta, ra, eap.clone()).await;
         let first_len;
         {
             let log = mock.auth_log.lock().unwrap();
             first_len = log.len();
         }
-        crate::eap_relay::submit(&store, cn, "phy0-ap0", ta, ra, eap);
+        crate::eap_relay::submit(&store, cn, "phy0-ap0", ta, ra, eap).await;
         {
             let log = mock.auth_log.lock().unwrap();
             assert_eq!(log.len(), first_len + 1, "replay sends exactly one more request");
@@ -4494,7 +4587,7 @@ mod eap_relay_tests {
         let xs = "02:00:00:00:00:05";
         let raw = eapol_80211(&[0x02u8, 0, 0, 0, 0, 5], &bssid, &eap_identity_resp(1, "rejectme"));
         let (ta, ra, eap) = crate::eap_relay::parse_eapol_from_80211(&raw).unwrap();
-        let out = crate::eap_relay::submit(&store, cn, "phy0-ap0", ta, ra, eap);
+        let out = crate::eap_relay::submit(&store, cn, "phy0-ap0", ta, ra, eap).await;
         assert_eq!(out.len(), 1, "reject produces EAP-Failure");
         assert_eq!(out[0][33], 0); // EAPoL type EAP
         assert_eq!(out[0][36], 4); // EAP-Failure
@@ -4534,7 +4627,7 @@ mod eap_relay_tests {
             expires_at_ms: Some(now + 48 * 3600 * 1000),
         });
         let before = mock.acct_log.lock().unwrap().len();
-        let sent = crate::eap_relay::accounting_tick(&store, now);
+        let sent = crate::eap_relay::accounting_tick(&store, now).await;
         assert!(sent >= 1, "stale client with open session must get Stop");
         let log = mock.acct_log.lock().unwrap();
         let stop = log[before..].iter().find_map(|raw| {
@@ -5430,17 +5523,19 @@ pub fn handle_eapol(
         // src = BSSID (AP), dst = client
         let bssid = mac_str(src);
         let client = mac_str(dst);
-        let nonce_hex: String = ek.nonce.iter().map(|b| format!("{b:02x}")).collect();
-        let value = serde_json::json!({
-            "bssid": bssid,
-            "anonce": nonce_hex,
-            "client": client,
-            "rc": u64::from_be_bytes(ek.replay),
-            "at_ms": now,
-        });
-        store.set_local(
-            StateKey::UserField { client: format!("eapol:{client}"), field: "m1".into() },
-            value,
+        let mut anonce = [0u8; 32];
+        if ek.nonce.len() == 32 {
+            anonce.copy_from_slice(&ek.nonce);
+        }
+        store.set_m1_record(
+            &client,
+            crate::M1Record {
+                bssid,
+                anonce,
+                client: client.clone(),
+                rc: u64::from_be_bytes(ek.replay),
+                at_ms: now,
+            },
             Some(now + 300_000),
         );
         return Ok(report(true, "m1 recorded"));
@@ -5600,7 +5695,7 @@ pub fn handle_eapol(
                 || is_sae_profile
                 || is_owe_profile
                 || (ver == 0 && sae_akm)
-                || (ver != 2 && (crate::encryption::is_wpa3(&enc) || enc.to_ascii_lowercase().contains("sha256")));
+                || (ver != 2 && (crate::encryption::is_wpa3(&enc) || crate::encryption::contains_ci(&enc, "sha256")));
             let ptk = if let Some(ptk) = ft_ptk {
                 ptk
             } else if sha256_akm {
@@ -5801,25 +5896,18 @@ pub fn handle_eapol(
             Some(now + 24 * 3600 * 1000),
         );
         let radius_vlan = crate::users::radius_vlan_for(store, &client, now);
-        let profile_meta = store
-            .snapshot(now)
-            .into_iter()
-            .find_map(|u| match u.key {
-                StateKey::UserField { client: ref c, ref field }
-                    if c == &format!("ap:{ap_cn}") && field.starts_with("profile:") =>
-                {
-                    if u.value.get("ssid").and_then(|v| v.as_str()) == Some(ssid.as_str()) {
-                        Some((
-                            u.value.get("band").and_then(|v| v.as_str()).map(String::from),
-                            radius_vlan
-                                .or_else(|| u.value.get("vlan").and_then(|v| v.as_u64()).map(|v| v as u16)),
-                        ))
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            });
+        let profile_meta = iface.and_then(|ifn| {
+            let value = store.ap_profile_by_iface(ap_cn, ifn, now)?;
+            if value.get("ssid").and_then(|v| v.as_str()) != Some(ssid.as_str()) {
+                return None;
+            }
+            Some((
+                value.get("band").and_then(|v| v.as_str()).map(String::from),
+                radius_vlan.or_else(|| {
+                    value.get("vlan").and_then(|v| v.as_u64()).map(|v| v as u16)
+                }),
+            ))
+        });
         if let Some((band, vlan)) = profile_meta {
             if let Some(band) = band {
                 store.set_local(
@@ -5918,13 +6006,17 @@ pub fn handle_eapol(
                     now,
                 )
                 .and_then(|v| v.as_u64())
+                .or_else(|| {
+                    store
+                        .get(
+                            &StateKey::UserField { client: format!("eapol:{client}"), field: "m1".into() },
+                            now,
+                        )
+                        .and_then(|v| v.get("rc").and_then(|r| r.as_u64()))
+                })
                 .unwrap_or(0)
                 + 1;
-            store.set_local(
-                StateKey::UserField { client: format!("eapol:{client}"), field: "tx_replay".into() },
-                serde_json::json!(rc),
-                Some(now + 300_000),
-            );
+            store.set_tx_replay(&client, rc, Some(now + 300_000));
             let mut rsn_ie = keyed_m3_rsn_ie(
                 &enc,
                 ft_profile,
@@ -6047,6 +6139,37 @@ pub fn find_ap_profile(
         .map(|(ssid, key, enc, _)| (ssid, key, enc))
 }
 
+/// SSID of the live AP profile for an iface, without cloning the rest of
+/// the profile (the EAP relay needs only the SSID for Called-Station-ID on
+/// every round).
+pub fn find_ap_profile_ssid(
+    store: &StateStore,
+    ap_cn: &str,
+    iface: Option<&str>,
+    at_ms: u64,
+) -> Option<String> {
+    if let Some(iface) = iface {
+        if let Some(ssid) = store.ap_profile_str(ap_cn, iface, "ssid", at_ms) {
+            return Some(ssid);
+        }
+        let want = iface
+            .strip_prefix("phy")
+            .and_then(|rest| rest.split('-').next())
+            .map(|n| format!("default_radio{n}"));
+        if let Some(want) = want {
+            if let Some(ssid) = store.ap_profile_str(ap_cn, &want, "ssid", at_ms) {
+                return Some(ssid);
+            }
+        }
+    }
+    for (_field, value) in store.ap_user_fields(ap_cn, "profile:", at_ms) {
+        if let Some(ssid) = value.get("ssid").and_then(|v| v.as_str()) {
+            return Some(ssid.to_string());
+        }
+    }
+    None
+}
+
 /// Like `find_ap_profile`, but also returns the profile's private PSKs.
 pub fn find_ap_profile_details(
     store: &StateStore,
@@ -6054,45 +6177,41 @@ pub fn find_ap_profile_details(
     iface: Option<&str>,
     at_ms: u64,
 ) -> Option<(String, String, String, Vec<crate::fleet::PrivatePskConfig>)> {
-    let want = iface.and_then(|i| {
-        i.strip_prefix("phy")
-            .and_then(|rest| rest.split('-').next())
-            .map(|n| format!("default_radio{n}"))
-    });
-    let mut fallback = None;
-    for (_field, value) in store.ap_user_fields(ap_cn, "profile:", at_ms) {
-        let Some(ssid) = value.get("ssid").and_then(|v| v.as_str()).map(String::from)
-        else {
-            continue;
-        };
-        let Some(key) = value.get("key").and_then(|v| v.as_str()).map(String::from)
-        else {
-            continue;
-        };
+    let parse = |value: serde_json::Value| -> Option<(String, String, String, Vec<crate::fleet::PrivatePskConfig>)> {
+        let ssid = value.get("ssid").and_then(|v| v.as_str()).map(String::from)?;
+        let key = value.get("key").and_then(|v| v.as_str()).map(String::from)?;
         let enc = value
             .get("encryption")
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
         let psks = crate::fleet::profile_private_psks(&value);
-        let entry = (ssid, key, enc, psks);
-        if let Some(iface) = iface {
-            if value.get("ifname").and_then(|v| v.as_str()) == Some(iface)
-                || value.get("ifaces").and_then(|v| v.as_str()) == Some(iface)
-            {
+        Some((ssid, key, enc, psks))
+    };
+    if let Some(iface) = iface {
+        if let Some(value) = store.ap_profile_by_iface(ap_cn, iface, at_ms) {
+            if let Some(entry) = parse(value) {
                 return Some(entry);
             }
         }
-        if let Some(want) = &want {
-            if value.get("ifaces").and_then(|v| v.as_str()) == Some(want.as_str()) {
-                return Some(entry);
+        let want = iface
+            .strip_prefix("phy")
+            .and_then(|rest| rest.split('-').next())
+            .map(|n| format!("default_radio{n}"));
+        if let Some(want) = want {
+            if let Some(value) = store.ap_profile_by_iface(ap_cn, &want, at_ms) {
+                if let Some(entry) = parse(value) {
+                    return Some(entry);
+                }
             }
-        }
-        if fallback.is_none() {
-            fallback = Some(entry);
         }
     }
-    fallback
+    for (_field, value) in store.ap_user_fields(ap_cn, "profile:", at_ms) {
+        if let Some(entry) = parse(value) {
+            return Some(entry);
+        }
+    }
+    None
 }
 
 fn bssid_mac(s: &str) -> [u8; 6] {
@@ -6646,8 +6765,8 @@ mod socket_lifecycle_tests {
 #[cfg(test)]
 mod socket_lifecycle_tests2 {
     // Relay-path integration: submit through handle_eap_response and watch both sides.
-    #[test]
-    fn relay_exchange_with_mock() {
+    #[tokio::test]
+    async fn relay_exchange_with_mock() {
         let _g = crate::eap_relay::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let secret = b"testing123".to_vec();
         let mock = crate::ptk::eap_relay_tests::spawn_mock_radius(&secret);
@@ -6663,7 +6782,7 @@ mod socket_lifecycle_tests2 {
         let client = [0x02u8, 0, 0, 0, 0, 7];
         let bssid = [0x02u8, 0, 0, 0, 0, 2];
         let eap = vec![2u8, 1, 0, 17, 1];
-        let out = crate::eap_relay::submit(&store, "ap1", "phy0", client, bssid, eap.clone());
+        let out = crate::eap_relay::submit(&store, "ap1", "phy0", client, bssid, eap.clone()).await;
         println!("RELAY OUT: {} frames", out.len());
         {
             let log = mock.auth_log.lock().unwrap();

@@ -1,13 +1,14 @@
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub mod sae;
 pub mod api;
 pub mod agent_bus;
+pub mod agent_bus_pb;
 #[cfg(test)]
 mod agent_bus_tests;
 pub mod auth;
@@ -63,9 +64,66 @@ pub mod users;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Version {
     pub timestamp_ms: u64,
-    pub controller_id: String,
+    pub controller_id: Arc<str>,
     pub seq: u64,
 }
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FastHasher(u64);
+
+impl Default for FastHasher {
+    fn default() -> Self {
+        Self(0x51_7c_c1_b7_27_22_0a_95)
+    }
+}
+
+impl FastHasher {
+    #[inline]
+    fn add(&mut self, v: u64) {
+        const K: u64 = 0x51_7c_c1_b7_27_22_0a_95;
+        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(K);
+    }
+}
+
+impl std::hash::Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            self.add(u64::from_ne_bytes(bytes[..8].try_into().unwrap()));
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            self.add(u32::from_ne_bytes(bytes[..4].try_into().unwrap()) as u64);
+            bytes = &bytes[4..];
+        }
+        if bytes.len() >= 2 {
+            self.add(u16::from_ne_bytes(bytes[..2].try_into().unwrap()) as u64);
+            bytes = &bytes[2..];
+        }
+        if let Some(&b) = bytes.first() {
+            self.add(b as u64);
+        }
+    }
+    #[inline]
+    fn write_u8(&mut self, i: u8) { self.add(i as u64); }
+    #[inline]
+    fn write_u16(&mut self, i: u16) { self.add(i as u64); }
+    #[inline]
+    fn write_u32(&mut self, i: u32) { self.add(i as u64); }
+    #[inline]
+    fn write_u64(&mut self, i: u64) { self.add(i); }
+    #[inline]
+    fn write_usize(&mut self, i: usize) { self.add(i as u64); }
+    #[inline]
+    fn write_i64(&mut self, i: i64) { self.add(i as u64); }
+}
+
+pub(crate) type FastBuild = std::hash::BuildHasherDefault<FastHasher>;
+pub(crate) type FastMap<K, V> = dashmap::DashMap<K, V, FastBuild>;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -82,10 +140,422 @@ pub struct StateUpdate {
     pub expires_at_ms: Option<u64>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq)]
+pub struct IdentityRecord {
+    pub radius_user: Option<String>,
+    pub outer_identity: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PmkRecord {
+    pub pmk: [u8; 32],
+    pub msk: Vec<u8>,
+    pub pmkid: [u8; 16],
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PmksaRecord {
+    pub iface: String,
+    pub mac: String,
+    pub pmk: Vec<u8>,
+    pub pmkid: [u8; 16],
+    pub akmp: u32,
+    pub expires_s: u32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct M1Record {
+    pub bssid: String,
+    pub anonce: [u8; 32],
+    pub client: String,
+    pub rc: u64,
+    pub at_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AcctRecord {
+    pub session_id: String,
+    pub ap: String,
+    pub bssid: String,
+    pub ssid: String,
+    pub started_ms: u64,
+    pub base_in: u64,
+    pub base_out: u64,
+    pub last_ms: u64,
+    pub in_octets: u64,
+    pub out_octets: u64,
+    pub open: bool,
+    pub terminate_cause: Option<String>,
+    pub session_time_s: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RadiusSessionRecord {
+    pub status: String,
+    pub acct_session_id: String,
+    pub input_octets: u64,
+    pub output_octets: u64,
+    pub session_time_s: u64,
+    pub terminate_cause: Option<String>,
+}
+
+/// In-memory state value. Hot EAP/accounting records are stored as typed
+/// structs; cold/configuration records stay as generic JSON. JSON is only
+/// materialized at API/UI/peer-sync/ClickHouse boundaries.
+#[derive(Clone, Debug, PartialEq)]
+pub enum StateValue {
+    Json(serde_json::Value),
+    Null,
+    Bool(bool),
+    U64(u64),
+    Identity(IdentityRecord),
+    EapAuthAt(u64),
+    Pmk(PmkRecord),
+    Pmksa(PmksaRecord),
+    M1(M1Record),
+    TxReplay(u64),
+    Acct(AcctRecord),
+    RadiusSession(RadiusSessionRecord),
+}
+
+fn json_u64(v: &serde_json::Value, key: &str) -> Option<u64> {
+    v.get(key)?.as_u64()
+}
+fn json_opt_string(v: &serde_json::Value, key: &str) -> Option<Option<String>> {
+    match v.get(key) {
+        None | Some(serde_json::Value::Null) => Some(None),
+        Some(serde_json::Value::String(s)) => Some(Some(s.clone())),
+        _ => None,
+    }
+}
+fn hex_array<const N: usize>(s: &str) -> Option<[u8; N]> {
+    let bytes = crate::dp_protocol::hex_decode(s)?;
+    bytes.try_into().ok()
+}
+
+impl StateValue {
+    pub fn from_value(key: &StateKey, value: serde_json::Value) -> StateValue {
+        match key {
+            StateKey::Pmk { .. } => {
+                if let Some(obj) = value.as_object() {
+                    let keys_ok = obj.keys().all(|k| matches!(k.as_str(), "pmk" | "msk" | "pmkid"));
+                    if keys_ok {
+                        if let (Some(pmk), Some(pmkid)) = (
+                            obj.get("pmk").and_then(|v| v.as_str()).and_then(hex_array::<32>),
+                            obj.get("pmkid").and_then(|v| v.as_str()).and_then(hex_array::<16>),
+                        ) {
+                            let msk = obj
+                                .get("msk")
+                                .and_then(|v| v.as_str())
+                                .and_then(crate::dp_protocol::hex_decode)
+                                .unwrap_or_default();
+                            return StateValue::Pmk(PmkRecord { pmk, msk, pmkid });
+                        }
+                    }
+                }
+                StateValue::Json(value)
+            }
+            StateKey::UserField { client, field } => {
+                if field == "identity" {
+                    if let Some(obj) = value.as_object() {
+                        let keys_ok = obj.keys().all(|k| matches!(k.as_str(), "radius_user" | "outer_identity"));
+                        if keys_ok {
+                            if let (Some(ru), Some(oi)) = (
+                                json_opt_string(&value, "radius_user"),
+                                json_opt_string(&value, "outer_identity"),
+                            ) {
+                                return StateValue::Identity(IdentityRecord {
+                                    radius_user: ru,
+                                    outer_identity: oi,
+                                });
+                            }
+                        }
+                    }
+                } else if field == "eap_auth_at" {
+                    if let Some(n) = value.as_u64() {
+                        return StateValue::EapAuthAt(n);
+                    }
+                } else if field == "m1" && client.starts_with("eapol:") {
+                    if let Some(obj) = value.as_object() {
+                        let keys_ok = obj.keys().all(|k| matches!(k.as_str(), "bssid" | "anonce" | "client" | "rc" | "at_ms"));
+                        if keys_ok {
+                            if let (Some(bssid), Some(anonce), Some(client_s), Some(rc), Some(at_ms)) = (
+                                obj.get("bssid").and_then(|v| v.as_str()).map(String::from),
+                                obj.get("anonce").and_then(|v| v.as_str()).and_then(hex_array::<32>),
+                                obj.get("client").and_then(|v| v.as_str()).map(String::from),
+                                json_u64(&value, "rc"),
+                                json_u64(&value, "at_ms"),
+                            ) {
+                                return StateValue::M1(M1Record { bssid, anonce, client: client_s, rc, at_ms });
+                            }
+                        }
+                    }
+                } else if field == "tx_replay" && client.starts_with("eapol:") {
+                    if let Some(n) = value.as_u64() {
+                        return StateValue::TxReplay(n);
+                    }
+                } else if field == "acct" {
+                    if let Some(obj) = value.as_object() {
+                        let keys_ok = obj.keys().all(|k| matches!(k.as_str(),
+                            "session_id" | "ap" | "bssid" | "ssid" | "started_ms" | "base_in" | "base_out"
+                            | "last_ms" | "in_octets" | "out_octets" | "open" | "terminate_cause" | "session_time_s"));
+                        if keys_ok {
+                            if let (Some(session_id), Some(ap), Some(bssid), Some(ssid), Some(started_ms),
+                                Some(base_in), Some(base_out), Some(last_ms), Some(in_octets), Some(out_octets),
+                                Some(open)) = (
+                                obj.get("session_id").and_then(|v| v.as_str()).map(String::from),
+                                obj.get("ap").and_then(|v| v.as_str()).map(String::from),
+                                obj.get("bssid").and_then(|v| v.as_str()).map(String::from),
+                                obj.get("ssid").and_then(|v| v.as_str()).map(String::from),
+                                json_u64(&value, "started_ms"),
+                                json_u64(&value, "base_in"),
+                                json_u64(&value, "base_out"),
+                                json_u64(&value, "last_ms"),
+                                json_u64(&value, "in_octets"),
+                                json_u64(&value, "out_octets"),
+                                obj.get("open").and_then(|v| v.as_bool()),
+                            ) {
+                                let terminate_cause = obj.get("terminate_cause").and_then(|v| v.as_str()).map(String::from);
+                                let session_time_s = json_u64(&value, "session_time_s");
+                                return StateValue::Acct(AcctRecord {
+                                    session_id, ap, bssid, ssid, started_ms, base_in, base_out,
+                                    last_ms, in_octets, out_octets, open, terminate_cause, session_time_s,
+                                });
+                            }
+                        }
+                    }
+                } else if field == "radius_session" {
+                    if let Some(obj) = value.as_object() {
+                        let keys_ok = obj.keys().all(|k| matches!(k.as_str(),
+                            "status" | "acct_session_id" | "input_octets" | "output_octets"
+                            | "session_time_s" | "terminate_cause"));
+                        if keys_ok {
+                            if let (Some(status), Some(acct_session_id), Some(input_octets),
+                                Some(output_octets), Some(session_time_s)) = (
+                                obj.get("status").and_then(|v| v.as_str()).map(String::from),
+                                obj.get("acct_session_id").and_then(|v| v.as_str()).map(String::from),
+                                json_u64(&value, "input_octets"),
+                                json_u64(&value, "output_octets"),
+                                json_u64(&value, "session_time_s"),
+                            ) {
+                                let terminate_cause = obj.get("terminate_cause").and_then(|v| v.as_str()).map(String::from);
+                                return StateValue::RadiusSession(RadiusSessionRecord {
+                                    status, acct_session_id, input_octets, output_octets,
+                                    session_time_s, terminate_cause,
+                                });
+                            }
+                        }
+                    }
+                } else if client.starts_with("ap:") && field.starts_with("pmksa:") {
+                    if let Some(obj) = value.as_object() {
+                        let keys_ok = obj.keys().all(|k| matches!(k.as_str(),
+                            "iface" | "mac" | "pmk" | "pmkid" | "akmp" | "expires_s"));
+                        if keys_ok {
+                            if let (Some(iface), Some(mac), Some(pmk), Some(pmkid), Some(akmp), Some(expires_s)) = (
+                                obj.get("iface").and_then(|v| v.as_str()).map(String::from),
+                                obj.get("mac").and_then(|v| v.as_str()).map(String::from),
+                                obj.get("pmk").and_then(|v| v.as_str()).and_then(crate::dp_protocol::hex_decode),
+                                obj.get("pmkid").and_then(|v| v.as_str()).and_then(hex_array::<16>),
+                                json_u64(&value, "akmp").map(|n| n as u32),
+                                json_u64(&value, "expires_s").map(|n| n as u32),
+                            ) {
+                                return StateValue::Pmksa(PmksaRecord { iface, mac, pmk, pmkid, akmp, expires_s });
+                            }
+                        }
+                    }
+                }
+                match value {
+                    serde_json::Value::Null => StateValue::Null,
+                    serde_json::Value::Bool(b) => StateValue::Bool(b),
+                    serde_json::Value::Number(ref n) if n.as_u64().is_some() => {
+                        StateValue::U64(n.as_u64().unwrap())
+                    }
+                    other => StateValue::Json(other),
+                }
+            }
+        }
+    }
+
+    pub fn to_json(&self) -> serde_json::Value {
+        match self {
+            StateValue::Json(v) => v.clone(),
+            StateValue::Null => serde_json::Value::Null,
+            StateValue::Bool(b) => serde_json::Value::Bool(*b),
+            StateValue::U64(n) => serde_json::json!(n),
+            StateValue::EapAuthAt(n) => serde_json::json!(n),
+            StateValue::TxReplay(n) => serde_json::json!(n),
+            StateValue::Identity(r) => {
+                let mut m = serde_json::Map::new();
+                m.insert("radius_user".into(), r.radius_user.as_ref().map(|s| serde_json::json!(s)).unwrap_or(serde_json::Value::Null));
+                m.insert("outer_identity".into(), r.outer_identity.as_ref().map(|s| serde_json::json!(s)).unwrap_or(serde_json::Value::Null));
+                serde_json::Value::Object(m)
+            }
+            StateValue::Pmk(r) => {
+                let mut m = serde_json::Map::new();
+                m.insert("pmk".into(), serde_json::json!(crate::dp_protocol::hex_encode(&r.pmk)));
+                m.insert("msk".into(), serde_json::json!(crate::dp_protocol::hex_encode(&r.msk)));
+                m.insert("pmkid".into(), serde_json::json!(crate::dp_protocol::hex_encode(&r.pmkid)));
+                serde_json::Value::Object(m)
+            }
+            StateValue::Pmksa(r) => {
+                let mut m = serde_json::Map::new();
+                m.insert("iface".into(), serde_json::json!(r.iface));
+                m.insert("mac".into(), serde_json::json!(r.mac));
+                m.insert("pmk".into(), serde_json::json!(crate::dp_protocol::hex_encode(&r.pmk)));
+                m.insert("pmkid".into(), serde_json::json!(crate::dp_protocol::hex_encode(&r.pmkid)));
+                m.insert("akmp".into(), serde_json::json!(r.akmp));
+                m.insert("expires_s".into(), serde_json::json!(r.expires_s));
+                serde_json::Value::Object(m)
+            }
+            StateValue::M1(r) => {
+                let mut m = serde_json::Map::new();
+                m.insert("bssid".into(), serde_json::json!(r.bssid));
+                m.insert("anonce".into(), serde_json::json!(crate::dp_protocol::hex_encode(&r.anonce)));
+                m.insert("client".into(), serde_json::json!(r.client));
+                m.insert("rc".into(), serde_json::json!(r.rc));
+                m.insert("at_ms".into(), serde_json::json!(r.at_ms));
+                serde_json::Value::Object(m)
+            }
+            StateValue::Acct(r) => {
+                let mut m = serde_json::Map::new();
+                m.insert("session_id".into(), serde_json::json!(r.session_id));
+                m.insert("ap".into(), serde_json::json!(r.ap));
+                m.insert("bssid".into(), serde_json::json!(r.bssid));
+                m.insert("ssid".into(), serde_json::json!(r.ssid));
+                m.insert("started_ms".into(), serde_json::json!(r.started_ms));
+                m.insert("base_in".into(), serde_json::json!(r.base_in));
+                m.insert("base_out".into(), serde_json::json!(r.base_out));
+                m.insert("last_ms".into(), serde_json::json!(r.last_ms));
+                m.insert("in_octets".into(), serde_json::json!(r.in_octets));
+                m.insert("out_octets".into(), serde_json::json!(r.out_octets));
+                m.insert("open".into(), serde_json::json!(r.open));
+                if let Some(t) = &r.terminate_cause {
+                    m.insert("terminate_cause".into(), serde_json::json!(t));
+                }
+                if let Some(t) = r.session_time_s {
+                    m.insert("session_time_s".into(), serde_json::json!(t));
+                }
+                serde_json::Value::Object(m)
+            }
+            StateValue::RadiusSession(r) => {
+                let mut m = serde_json::Map::new();
+                m.insert("status".into(), serde_json::json!(r.status));
+                m.insert("acct_session_id".into(), serde_json::json!(r.acct_session_id));
+                m.insert("input_octets".into(), serde_json::json!(r.input_octets));
+                m.insert("output_octets".into(), serde_json::json!(r.output_octets));
+                m.insert("session_time_s".into(), serde_json::json!(r.session_time_s));
+                if let Some(t) = &r.terminate_cause {
+                    m.insert("terminate_cause".into(), serde_json::json!(t));
+                }
+                serde_json::Value::Object(m)
+            }
+        }
+    }
+
+    pub fn as_u64(&self) -> Option<u64> {
+        match self {
+            StateValue::U64(n) | StateValue::EapAuthAt(n) | StateValue::TxReplay(n) => Some(*n),
+            StateValue::Json(v) => v.as_u64(),
+            _ => None,
+        }
+    }
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            StateValue::Bool(b) => Some(*b),
+            StateValue::Json(v) => v.as_bool(),
+            _ => None,
+        }
+    }
+    pub fn get_str(&self, key: &str) -> Option<&str> {
+        match self {
+            StateValue::Json(v) => v.get(key).and_then(|x| x.as_str()),
+            StateValue::Identity(r) => match key {
+                "radius_user" => r.radius_user.as_deref(),
+                "outer_identity" => r.outer_identity.as_deref(),
+                _ => None,
+            },
+            StateValue::Pmksa(r) => match key {
+                "iface" => Some(r.iface.as_str()),
+                "mac" => Some(r.mac.as_str()),
+                _ => None,
+            },
+            StateValue::M1(r) => match key {
+                "bssid" => Some(r.bssid.as_str()),
+                "client" => Some(r.client.as_str()),
+                _ => None,
+            },
+            StateValue::Acct(r) => match key {
+                "session_id" => Some(r.session_id.as_str()),
+                "ap" => Some(r.ap.as_str()),
+                "bssid" => Some(r.bssid.as_str()),
+                "ssid" => Some(r.ssid.as_str()),
+                "terminate_cause" => r.terminate_cause.as_deref(),
+                _ => None,
+            },
+            StateValue::RadiusSession(r) => match key {
+                "status" => Some(r.status.as_str()),
+                "acct_session_id" => Some(r.acct_session_id.as_str()),
+                "terminate_cause" => r.terminate_cause.as_deref(),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    pub fn get_u64(&self, key: &str) -> Option<u64> {
+        match self {
+            StateValue::Json(v) => v.get(key).and_then(|x| x.as_u64()),
+            StateValue::M1(r) => match key { "rc" => Some(r.rc), "at_ms" => Some(r.at_ms), _ => None },
+            StateValue::Acct(r) => match key {
+                "started_ms" => Some(r.started_ms),
+                "base_in" => Some(r.base_in),
+                "base_out" => Some(r.base_out),
+                "last_ms" => Some(r.last_ms),
+                "in_octets" => Some(r.in_octets),
+                "out_octets" => Some(r.out_octets),
+                "session_time_s" => r.session_time_s,
+                _ => None,
+            },
+            StateValue::RadiusSession(r) => match key {
+                "input_octets" => Some(r.input_octets),
+                "output_octets" => Some(r.output_octets),
+                "session_time_s" => Some(r.session_time_s),
+                _ => None,
+            },
+            StateValue::Pmksa(r) => match key {
+                "akmp" => Some(r.akmp as u64),
+                "expires_s" => Some(r.expires_s as u64),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    pub fn get_bool(&self, key: &str) -> Option<bool> {
+        match self {
+            StateValue::Json(v) => v.get(key).and_then(|x| x.as_bool()),
+            StateValue::Acct(r) if key == "open" => Some(r.open),
+            _ => None,
+        }
+    }
+    pub fn as_object(&self) -> Option<&serde_json::Map<String, serde_json::Value>> {
+        match self {
+            StateValue::Json(serde_json::Value::Object(m)) => Some(m),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 struct StoredValue {
-    value: serde_json::Value,
-    version: Version,
+    value: Arc<StateValue>,
+    version: Arc<Version>,
+    expires_at_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug)]
+struct PendingUpdate {
+    key: Arc<StateKey>,
+    value: Arc<StateValue>,
+    version: Arc<Version>,
     expires_at_ms: Option<u64>,
 }
 
@@ -121,8 +591,20 @@ pub fn now_ms_coarse() -> u64 {
 pub const CLIENT_STALE_MS: u64 = 15 * 60 * 1000;
 
 pub(crate) fn is_client_mac(s: &str) -> bool {
-    s.split(':').count() == 6
-        && s.split(':').all(|p| p.len() == 2 && u8::from_str_radix(p, 16).is_ok())
+    let b = s.as_bytes();
+    if b.len() != 17 {
+        return false;
+    }
+    for (i, c) in b.iter().enumerate() {
+        if i % 3 == 2 {
+            if *c != b':' {
+                return false;
+            }
+        } else if !c.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
 }
 
 /// Per-client association activity. RADIUS accounting records (`acct` and
@@ -141,7 +623,7 @@ pub(crate) struct ClientActivity {
 }
 
 impl ClientActivity {
-    pub(crate) fn record(&mut self, field: &str, value: &serde_json::Value, version_ts: u64) {
+    pub(crate) fn record(&mut self, field: &str, value_u64: Option<u64>, version_ts: u64) {
         match field {
             "acct" => {
                 self.has_acct = true;
@@ -156,7 +638,7 @@ impl ClientActivity {
         }
         let mut act = version_ts;
         if field == "last_seen" {
-            if let Some(v) = value.as_u64() {
+            if let Some(v) = value_u64 {
                 act = act.max(v);
             }
         }
@@ -221,10 +703,10 @@ fn client_relevant_key(key: &StateKey) -> bool {
 /// In-memory live state. Updates are LWW per key (timestamp, controller id,
 /// sequence) and queued for the peer publisher. No consensus / no persistence.
 pub struct StateStore {
-    controller_id: String,
-    map: DashMap<StateKey, StoredValue>,
+    controller_id: Arc<str>,
+    map: FastMap<Arc<StateKey>, StoredValue>,
     seq: AtomicU64,
-    pending: Mutex<VecDeque<StateUpdate>>,
+    pending: Mutex<VecDeque<PendingUpdate>>,
     dirty: AtomicBool,
     mutation_seq: AtomicU64,
     config_mutation_seq: AtomicU64,
@@ -238,29 +720,85 @@ pub struct StateStore {
     crypto_mutation_seq: AtomicU64,
     /// Incremented when a client role assignment or role definition changes.
     acl_mutation_seq: AtomicU64,
-    client_entries: DashMap<StateKey, StoredValue>,
-    /// Index of AP-scoped fields (profiles/bss maps/PMKSA lists) so key
-    /// lookups on the roaming fast path do not scan all client state.
-    ap_entries: DashMap<StateKey, StoredValue>,
+    /// AP-scoped config fields (profiles, BSS maps, fleet, keyed_bss...),
+    /// keyed by AP name then field. Kept separate from per-client PMKSA
+    /// records so a profile lookup never walks millions of PMKSA entries.
+    ap_config_entries: FastMap<String, FastMap<String, StoredValue>>,
+    /// AP-scoped per-client PMKSA records: AP name -> field -> value.
+    ap_pmksa_entries: FastMap<String, FastMap<String, StoredValue>>,
+    /// Client MAC -> AP PMKSA state keys for direct per-client clear/prune.
+    pmksa_by_client: FastMap<String, Vec<Arc<StateKey>>>,
+    /// AP name -> ifname/ifaces alias -> profile field name. O(1) profile
+    /// lookup on assoc/EAP/crypto hot paths without walking all profiles.
+    ap_profile_by_iface: FastMap<String, FastMap<String, String>>,
     /// Index of managed DHCPv4 leases (client "dhcp4:<vlan>").
-    dhcp_entries: DashMap<StateKey, StoredValue>,
+    dhcp_entries: FastMap<StateKey, StoredValue>,
     /// Index of floorplan configuration entries (client "floorplan:<floor>").
-    floorplan_entries: DashMap<StateKey, StoredValue>,
+    floorplan_entries: FastMap<StateKey, StoredValue>,
     /// Index of PMK records for client-only fallback lookup at fleet scale.
-    pmk_entries: DashMap<StateKey, StoredValue>,
+    pmk_entries: FastMap<Arc<StateKey>, StoredValue>,
     /// Client MAC -> PMKID set, so per-client PMK lookups/clears do not scan
     /// every PMK record in the store.
-    pmk_ids_by_client: DashMap<String, std::collections::HashSet<String>>,
+    pmk_ids_by_client: FastMap<String, std::collections::HashSet<String>>,
+    /// Control/config entries that are neither client-MAC, AP, DHCP nor
+    /// floorplan scoped (vlans, controllers, roles, blacklist, RA cache...),
+    /// keyed by client id then field for direct dictionary lookup.
+    control_entries: FastMap<String, FastMap<String, StoredValue>>,
+    /// Field name -> set of client ids for the few fields that are enumerated
+    /// on the hot path (crypto, ACL, ...). Values stay in `map`; this index
+    /// only avoids scanning all client fields to find one field.
+    field_keys: FastMap<String, FastMap<String, ()>>,
+    /// Coalesced client-MAC change sets for incremental consumers. Each
+    /// consumer drains its own set; no full-state snapshot per request.
+    crypto_dirty: Mutex<HashSet<String>>,
+    acl_dirty: Mutex<HashSet<String>>,
+    acl_roles_dirty: AtomicBool,
+    proxy_dirty: Mutex<HashSet<String>>,
+    proxy_ra_dirty: Mutex<HashSet<StateKey>>,
+    proxy_full_dirty: AtomicBool,
     /// Cached floorplan neighbor topology (invalidated by config mutations,
     /// expiry, and time-based entry expiry).
     pub(crate) topology_cache: Mutex<Option<crate::ft::TopologyCache>>,
+    /// AP name -> (config_mutation_seq, last_refresh_ms) for FT peer state.
+    pub(crate) ft_peer_cache: Mutex<std::collections::HashMap<String, (u64, u64)>>,
+    /// (config_mutation_seq, ap -> iface -> profile) cache for FT/OKC/M1
+    /// hot paths that previously cloned the profile JSON on every auth.
+    pub(crate) ft_profile_cache: Mutex<
+        Option<(
+            u64,
+            std::collections::HashMap<
+                String,
+                std::collections::HashMap<String, Option<std::sync::Arc<crate::ft::ProfileInfo>>>,
+            >,
+        )>,
+    >,
+    /// Cached OKC/keyed FT target lists per (AP, iface), keyed by config seq.
+    pub(crate) okc_target_cache: Mutex<
+        Option<(u64, std::collections::HashMap<String, std::collections::HashMap<String, Option<std::sync::Arc<crate::ft::ProfileTargetResult>>>>)>,
+    >,
+    pub(crate) keyed_target_cache: Mutex<
+        Option<(u64, std::collections::HashMap<String, std::collections::HashMap<String, Option<std::sync::Arc<crate::ft::ProfileTargetResult>>>>)>,
+    >,
+}
+
+const INDEXED_CLIENT_FIELDS: &[&str] = &[
+    "tk", "open_bss", "vlan", "raw_chunk_size", "client_role", "ap", "ipv4", "ipv6",
+    "owner", "band",
+];
+
+fn indexed_client_field(field: &str) -> bool {
+    INDEXED_CLIENT_FIELDS.contains(&field)
+}
+
+fn proxy_client_field(field: &str) -> bool {
+    matches!(field, "ipv4" | "ipv6" | "ap" | "owner" | "vlan" | "band")
 }
 
 impl StateStore {
     pub fn new(controller_id: impl Into<String>) -> Self {
         Self {
-            controller_id: controller_id.into(),
-            map: DashMap::new(),
+            controller_id: Arc::from(controller_id.into()),
+            map: FastMap::with_hasher(FastBuild::default()),
             seq: AtomicU64::new(0),
             pending: Mutex::new(VecDeque::new()),
             dirty: AtomicBool::new(false),
@@ -270,13 +808,27 @@ impl StateStore {
             tk_mutation_seq: AtomicU64::new(0),
             crypto_mutation_seq: AtomicU64::new(0),
             acl_mutation_seq: AtomicU64::new(0),
-            client_entries: DashMap::new(),
-            ap_entries: DashMap::new(),
-            dhcp_entries: DashMap::new(),
-            floorplan_entries: DashMap::new(),
-            pmk_entries: DashMap::new(),
-            pmk_ids_by_client: DashMap::new(),
+            ap_config_entries: FastMap::with_hasher(FastBuild::default()),
+            ap_pmksa_entries: FastMap::with_hasher(FastBuild::default()),
+            pmksa_by_client: FastMap::with_hasher(FastBuild::default()),
+            ap_profile_by_iface: FastMap::with_hasher(FastBuild::default()),
+            dhcp_entries: FastMap::with_hasher(FastBuild::default()),
+            floorplan_entries: FastMap::with_hasher(FastBuild::default()),
+            pmk_entries: FastMap::with_hasher(FastBuild::default()),
+            pmk_ids_by_client: FastMap::with_hasher(FastBuild::default()),
+            control_entries: FastMap::with_hasher(FastBuild::default()),
+            field_keys: FastMap::with_hasher(FastBuild::default()),
+            crypto_dirty: Mutex::new(HashSet::new()),
+            acl_dirty: Mutex::new(HashSet::new()),
+            acl_roles_dirty: AtomicBool::new(false),
+            proxy_dirty: Mutex::new(HashSet::new()),
+            proxy_ra_dirty: Mutex::new(HashSet::new()),
+            proxy_full_dirty: AtomicBool::new(false),
             topology_cache: Mutex::new(None),
+            ft_peer_cache: Mutex::new(std::collections::HashMap::new()),
+            ft_profile_cache: Mutex::new(None),
+            okc_target_cache: Mutex::new(None),
+            keyed_target_cache: Mutex::new(None),
         }
     }
 
@@ -289,25 +841,421 @@ impl StateStore {
         self.config_mutation_seq.load(Ordering::SeqCst)
     }
 
-    /// Apply a local mutation, queue it for the peer, and return the update.
+    /// Apply a local mutation and queue it for the peer sync.
     pub fn set_local(
         &self,
         key: StateKey,
         value: serde_json::Value,
         expires_at_ms: Option<u64>,
+    ) {
+        let value = StateValue::from_value(&key, value);
+        self.apply_new_local(key, value, expires_at_ms, true, true);
+    }
+
+    fn apply_new_local(
+        &self,
+        key: StateKey,
+        value: StateValue,
+        expires_at_ms: Option<u64>,
+        queue: bool,
+        track: bool,
+    ) -> bool {
+        #[cfg(test)]
+        let t0 = crate::eap_relay::thread_cpu_ns();
+        let version = Version {
+            timestamp_ms: now_ms(),
+            controller_id: self.controller_id.clone(),
+            seq: self.seq.fetch_add(1, Ordering::SeqCst) + 1,
+        };
+        let applied = self.apply_local(key, value, version, expires_at_ms, queue, track);
+        #[cfg(test)]
+        if queue && track {
+            crate::eap_relay::STATE_WRITE_NS.fetch_add(
+                crate::eap_relay::thread_cpu_ns().saturating_sub(t0),
+                Ordering::Relaxed,
+            );
+            crate::eap_relay::STATE_WRITES.fetch_add(1, Ordering::Relaxed);
+        }
+        applied
+    }
+
+    /// Like `set_local`, but returns the produced update (used by state API
+    /// and tests that need the version).
+    pub fn set_local_update(
+        &self,
+        key: StateKey,
+        value: serde_json::Value,
+        expires_at_ms: Option<u64>,
     ) -> StateUpdate {
+        let version = Version {
+            timestamp_ms: now_ms(),
+            controller_id: self.controller_id.clone(),
+            seq: self.seq.fetch_add(1, Ordering::SeqCst) + 1,
+        };
         let update = StateUpdate {
-            key,
-            value,
-            version: Version {
-                timestamp_ms: now_ms(),
-                controller_id: self.controller_id.clone(),
-                seq: self.seq.fetch_add(1, Ordering::SeqCst) + 1,
-            },
+            key: key.clone(),
+            value: value.clone(),
+            version: version.clone(),
             expires_at_ms,
         };
-        self.apply_update(&update, true);
+        let state_value = StateValue::from_value(&key, value);
+        self.apply_local(key, state_value, version, expires_at_ms, true, true);
         update
+    }
+
+    /// Apply a local write only when the JSON value changes; expiry refresh
+    /// alone does not force a version bump/peer update.
+    pub fn set_local_if_value_changed(
+        &self,
+        key: StateKey,
+        value: serde_json::Value,
+        expires_at_ms: Option<u64>,
+    ) -> bool {
+        let new_value = StateValue::from_value(&key, value);
+        if let Some(existing) = self.map.get(&key) {
+            if existing.value.as_ref() == &new_value {
+                return false;
+            }
+        }
+        self.apply_new_local(key, new_value, expires_at_ms, true, true);
+        true
+    }
+
+    /// Apply an already-typed local value without JSON conversion.
+    pub fn set_state_local(
+        &self,
+        key: StateKey,
+        value: StateValue,
+        expires_at_ms: Option<u64>,
+    ) {
+        self.apply_new_local(key, value, expires_at_ms, true, true);
+    }
+
+    /// Apply an already-typed local value only when it differs.
+    pub fn set_state_if_changed(
+        &self,
+        key: StateKey,
+        value: StateValue,
+        expires_at_ms: Option<u64>,
+    ) -> bool {
+        if let Some(existing) = self.map.get(&key) {
+            if existing.value.as_ref() == &value {
+                return false;
+            }
+        }
+        self.apply_new_local(key, value, expires_at_ms, true, true);
+        true
+    }
+
+    pub fn set_identity_record(
+        &self,
+        client: &str,
+        record: IdentityRecord,
+        expires_at_ms: Option<u64>,
+    ) -> bool {
+        self.set_state_if_changed(
+            StateKey::UserField { client: client.to_string(), field: "identity".into() },
+            StateValue::Identity(record),
+            expires_at_ms,
+        )
+    }
+
+    pub fn set_pmk_record(
+        &self,
+        client: &str,
+        ssid: &str,
+        record: PmkRecord,
+        expires_at_ms: Option<u64>,
+    ) {
+        self.set_state_local(
+            StateKey::Pmk { client: client.to_string(), pmkid: ssid.to_string() },
+            StateValue::Pmk(record),
+            expires_at_ms,
+        );
+    }
+
+    pub fn set_eap_auth_at(&self, client: &str, at_ms: u64, expires_at_ms: Option<u64>) {
+        self.set_state_local(
+            StateKey::UserField { client: client.to_string(), field: "eap_auth_at".into() },
+            StateValue::EapAuthAt(at_ms),
+            expires_at_ms,
+        );
+    }
+
+    /// Direct M1 record read without materializing JSON/hex on the accept
+    /// hot path. Returns (anonce, rc, at_ms).
+    pub fn m1_lookup(&self, client: &str, at_ms: u64) -> Option<([u8; 32], u64, u64)> {
+        let key = StateKey::UserField {
+            client: format!("eapol:{client}"),
+            field: "m1".into(),
+        };
+        let entry = self.map.get(&key)?;
+        if entry.expires_at_ms.map(|e| e <= at_ms).unwrap_or(false) {
+            return None;
+        }
+        if let StateValue::M1(r) = entry.value.as_ref() {
+            return Some((r.anonce, r.rc, r.at_ms));
+        }
+        let v = entry.value.to_json();
+        let rc = v.get("rc").and_then(|r| r.as_u64()).unwrap_or(0);
+        let at_ms = v.get("at_ms").and_then(|r| r.as_u64()).unwrap_or(0);
+        let Some(anonce_s) = v.get("anonce").and_then(|a| a.as_str()) else {
+            // Invalidation tombstone: no ANonce, but preserve the replay
+            // counter so the next handshake bumps it.
+            return if at_ms == 0 { Some(([0u8; 32], rc, 0)) } else { None };
+        };
+        if anonce_s.len() != 64 {
+            return None;
+        }
+        let mut anonce = [0u8; 32];
+        for i in 0..32 {
+            anonce[i] = u8::from_str_radix(&anonce_s[i * 2..i * 2 + 2], 16).ok()?;
+        }
+        Some((anonce, rc, at_ms))
+    }
+
+    pub fn set_m1_record(&self, client: &str, record: M1Record, expires_at_ms: Option<u64>) {
+        self.set_state_local(
+            StateKey::UserField { client: format!("eapol:{client}"), field: "m1".into() },
+            StateValue::M1(record),
+            expires_at_ms,
+        );
+    }
+
+    pub fn set_tx_replay(&self, client: &str, rc: u64, expires_at_ms: Option<u64>) {
+        self.set_state_local(
+            StateKey::UserField { client: format!("eapol:{client}"), field: "tx_replay".into() },
+            StateValue::TxReplay(rc),
+            expires_at_ms,
+        );
+    }
+
+    pub fn set_u64_field(&self, client: &str, field: &str, value: u64, expires_at_ms: Option<u64>) {
+        self.set_state_local(
+            StateKey::UserField { client: client.to_string(), field: field.to_string() },
+            StateValue::U64(value),
+            expires_at_ms,
+        );
+    }
+
+    pub fn set_null_field(&self, client: &str, field: &str) {
+        self.set_state_local(
+            StateKey::UserField { client: client.to_string(), field: field.to_string() },
+            StateValue::Null,
+            None,
+        );
+    }
+
+    pub fn set_acct_record(&self, client: &str, record: AcctRecord, expires_at_ms: Option<u64>) {
+        self.set_state_local(
+            StateKey::UserField { client: client.to_string(), field: "acct".into() },
+            StateValue::Acct(record),
+            expires_at_ms,
+        );
+    }
+
+    pub fn set_radius_session_record(
+        &self,
+        client: &str,
+        record: RadiusSessionRecord,
+        expires_at_ms: Option<u64>,
+    ) {
+        self.set_state_local(
+            StateKey::UserField { client: client.to_string(), field: "radius_session".into() },
+            StateValue::RadiusSession(record),
+            expires_at_ms,
+        );
+    }
+
+    /// Specialized PMKSA record write: avoids generic key parsing/index
+    /// scanning and shares the Arc<StateKey> with the per-client index.
+    pub fn set_pmksa(
+        &self,
+        ap_cn: &str,
+        client_s: &str,
+        iface: &str,
+        value: serde_json::Value,
+        expires_at_ms: Option<u64>,
+    ) {
+        let key = StateKey::UserField {
+            client: format!("ap:{ap_cn}"),
+            field: format!("pmksa:{client_s}:{iface}"),
+        };
+        let state_value = StateValue::from_value(&key, value);
+        self.set_pmksa_state(ap_cn, client_s, iface, state_value, expires_at_ms);
+    }
+
+    pub fn set_pmksa_record(
+        &self,
+        ap_cn: &str,
+        client_s: &str,
+        iface: &str,
+        record: PmksaRecord,
+        expires_at_ms: Option<u64>,
+    ) {
+        self.set_pmksa_state(
+            ap_cn,
+            client_s,
+            iface,
+            StateValue::Pmksa(record),
+            expires_at_ms,
+        );
+    }
+
+    fn set_pmksa_state(
+        &self,
+        ap_cn: &str,
+        client_s: &str,
+        iface: &str,
+        state_value: StateValue,
+        expires_at_ms: Option<u64>,
+    ) {
+        #[cfg(test)]
+        let t0 = crate::eap_relay::thread_cpu_ns();
+        let field = format!("pmksa:{client_s}:{iface}");
+        let key = StateKey::UserField {
+            client: format!("ap:{ap_cn}"),
+            field: field.clone(),
+        };
+        let key_arc = Arc::new(key);
+        let version = Version {
+            timestamp_ms: now_ms(),
+            controller_id: self.controller_id.clone(),
+            seq: self.seq.fetch_add(1, Ordering::SeqCst) + 1,
+        };
+        let stored = StoredValue {
+            value: Arc::new(state_value),
+            version: Arc::new(version),
+            expires_at_ms,
+        };
+        let should_apply = {
+            use dashmap::mapref::entry::Entry;
+            match self.map.entry(key_arc.clone()) {
+                Entry::Occupied(mut e) => {
+                    if *stored.version > *e.get().version {
+                        e.insert(stored.clone());
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Entry::Vacant(e) => {
+                    e.insert(stored.clone());
+                    true
+                }
+            }
+        };
+        if !should_apply {
+            return;
+        }
+        self.pending.lock().unwrap().push_back(PendingUpdate {
+            key: key_arc.clone(),
+            value: stored.value.clone(),
+            version: stored.version.clone(),
+            expires_at_ms,
+        });
+        self.dirty.store(true, Ordering::SeqCst);
+        self.mutation_seq.fetch_add(1, Ordering::SeqCst);
+        self.client_mutation_seq.fetch_add(1, Ordering::SeqCst);
+        self.ap_pmksa_entries
+            .entry(ap_cn.to_string())
+            .or_default()
+            .insert(field, stored);
+        let mut entry = self
+            .pmksa_by_client
+            .entry(client_s.to_string())
+            .or_default();
+        if !entry.iter().any(|k| k.as_ref() == key_arc.as_ref()) {
+            entry.push(key_arc);
+        }
+        #[cfg(test)]
+        {
+            crate::eap_relay::STATE_WRITE_NS.fetch_add(
+                crate::eap_relay::thread_cpu_ns().saturating_sub(t0),
+                Ordering::Relaxed,
+            );
+            crate::eap_relay::STATE_WRITES.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Compare the stored RADIUS identity without building/cloning a JSON
+    /// value or version (lets repeated reauth skip the identity write).
+    pub fn identity_matches(
+        &self,
+        client: &str,
+        radius_user: &str,
+        outer_identity: &str,
+        at_ms: u64,
+    ) -> bool {
+        let key = StateKey::UserField {
+            client: client.to_string(),
+            field: "identity".into(),
+        };
+        let Some(entry) = self.map.get(&key) else { return false };
+        if entry.expires_at_ms.map(|e| e <= at_ms).unwrap_or(false) {
+            return false;
+        }
+        let a = entry.value.get_str("radius_user").unwrap_or("");
+        let b = entry.value.get_str("outer_identity").unwrap_or("");
+        a == radius_user && b == outer_identity
+    }
+
+    /// Read one boolean sub-field of a client field without cloning the
+    /// whole JSON object (hot EAP/assoc checks).
+    pub fn user_field_bool(
+        &self,
+        client: &str,
+        field: &str,
+        sub: &str,
+        at_ms: u64,
+    ) -> Option<bool> {
+        let key = StateKey::UserField { client: client.to_string(), field: field.to_string() };
+        let entry = self.map.get(&key)?;
+        if entry.expires_at_ms.map(|e| e <= at_ms).unwrap_or(false) {
+            return None;
+        }
+        if sub.is_empty() { entry.value.as_bool() } else { entry.value.get_bool(sub) }
+    }
+
+    pub fn user_field_u64(
+        &self,
+        client: &str,
+        field: &str,
+        sub: &str,
+        at_ms: u64,
+    ) -> Option<u64> {
+        let key = StateKey::UserField { client: client.to_string(), field: field.to_string() };
+        let entry = self.map.get(&key)?;
+        if entry.expires_at_ms.map(|e| e <= at_ms).unwrap_or(false) {
+            return None;
+        }
+        if sub.is_empty() { entry.value.as_u64() } else { entry.value.get_u64(sub) }
+    }
+
+    /// Apply a local write only when the value or expiry actually changes.
+    /// Avoids version churn, peer traffic, and index dirtying for idempotent
+    /// per-association field writes at 40k auth/s.
+    pub fn set_local_if_changed(
+        &self,
+        key: StateKey,
+        value: serde_json::Value,
+        expires_at_ms: Option<u64>,
+    ) -> bool {
+        let new_value = StateValue::from_value(&key, value);
+        match self.map.get(&key) {
+            Some(existing) => {
+                if existing.value.as_ref() == &new_value && existing.expires_at_ms == expires_at_ms {
+                    return false;
+                }
+            }
+            None if matches!(new_value, StateValue::Null) && expires_at_ms.is_none() => {
+                // No stale row to tombstone when the field was never set.
+                return false;
+            }
+            None => {}
+        }
+        self.apply_new_local(key, new_value, expires_at_ms, true, true);
+        true
     }
 
     /// Local replacement that does not queue the update for peer sync. Used
@@ -318,131 +1266,365 @@ impl StateStore {
         key: StateKey,
         value: serde_json::Value,
         expires_at_ms: Option<u64>,
-    ) -> StateUpdate {
-        let update = StateUpdate {
-            key,
-            value,
-            version: Version {
-                timestamp_ms: now_ms(),
-                controller_id: self.controller_id.clone(),
-                seq: self.seq.fetch_add(1, Ordering::SeqCst) + 1,
-            },
-            expires_at_ms,
+    ) {
+        let version = Version {
+            timestamp_ms: now_ms(),
+            controller_id: self.controller_id.clone(),
+            seq: self.seq.fetch_add(1, Ordering::SeqCst) + 1,
         };
-        self.apply_update(&update, false);
-        update
+        let state_value = StateValue::from_value(&key, value);
+        self.apply_local(key, state_value, version, expires_at_ms, false, false);
     }
 
     /// Apply an update received from the peer. Does not re-queue it.
     pub fn apply_remote(&self, update: StateUpdate) -> bool {
-        self.apply_update(&update, false)
+        let state_value = StateValue::from_value(&update.key, update.value);
+        self.apply_local(
+            update.key,
+            state_value,
+            update.version,
+            update.expires_at_ms,
+            false,
+            true,
+        )
     }
 
-    fn apply_update(&self, update: &StateUpdate, queue: bool) -> bool {
-        let should_apply = match self.map.get(&update.key) {
-            Some(existing) => update.version > existing.version,
-            None => true,
+    fn apply_local(
+        &self,
+        key: StateKey,
+        value: StateValue,
+        version: Version,
+        expires_at_ms: Option<u64>,
+        queue: bool,
+        track: bool,
+    ) -> bool {
+        let key_arc = Arc::new(key);
+        let stored = StoredValue {
+            value: Arc::new(value),
+            version: Arc::new(version),
+            expires_at_ms,
+        };
+        let should_apply = {
+            use dashmap::mapref::entry::Entry;
+            match self.map.entry(key_arc.clone()) {
+                Entry::Occupied(mut e) => {
+                    if *stored.version > *e.get().version {
+                        e.insert(stored.clone());
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Entry::Vacant(e) => {
+                    e.insert(stored.clone());
+                    true
+                }
+            }
         };
         if should_apply {
-            self.map.insert(
-                update.key.clone(),
-                StoredValue {
-                    value: update.value.clone(),
-                    version: update.version.clone(),
-                    expires_at_ms: update.expires_at_ms,
-                },
-            );
             if queue {
-                self.pending.lock().unwrap().push_back(update.clone());
+                self.pending.lock().unwrap().push_back(PendingUpdate {
+                    key: key_arc.clone(),
+                    value: stored.value.clone(),
+                    version: stored.version.clone(),
+                    expires_at_ms,
+                });
             }
             self.dirty.store(true, Ordering::SeqCst);
             self.mutation_seq.fetch_add(1, Ordering::SeqCst);
-            if matches!(&update.key, StateKey::UserField { field, .. } if field == "tk") {
+            if matches!(key_arc.as_ref(), StateKey::UserField { field, .. } if field == "tk") {
                 self.tk_mutation_seq.fetch_add(1, Ordering::SeqCst);
                 self.crypto_mutation_seq.fetch_add(1, Ordering::SeqCst);
-            } else if matches!(&update.key, StateKey::UserField { field, .. }
+            } else if matches!(key_arc.as_ref(), StateKey::UserField { field, .. }
                 if field == "open_bss" || field == "vlan" || field == "raw_chunk_size")
             {
                 self.crypto_mutation_seq.fetch_add(1, Ordering::SeqCst);
-            } else if matches!(&update.key, StateKey::UserField { client, field }
+            } else if matches!(key_arc.as_ref(), StateKey::UserField { client, field }
                 if client.starts_with("ap:")
                     && (field == "fleet" || field == "endpoint" || field.starts_with("profile:")))
             {
                 self.crypto_mutation_seq.fetch_add(1, Ordering::SeqCst);
             }
-            if matches!(&update.key, StateKey::UserField { client, field }
+            if matches!(key_arc.as_ref(), StateKey::UserField { client, field }
                 if field == "client_role" || (client.starts_with("client-role:") && field == "config"))
             {
                 self.acl_mutation_seq.fetch_add(1, Ordering::SeqCst);
             }
-            if client_relevant_key(&update.key) {
-                self.client_entries.insert(
-                    update.key.clone(),
-                    StoredValue {
-                        value: update.value.clone(),
-                        version: update.version.clone(),
-                        expires_at_ms: update.expires_at_ms,
-                    },
-                );
+            if client_relevant_key(key_arc.as_ref()) {
                 self.client_mutation_seq.fetch_add(1, Ordering::SeqCst);
             }
-            if let StateKey::UserField { client, .. } = &update.key {
-                if client.starts_with("ap:") {
-                    self.ap_entries.insert(
-                        update.key.clone(),
-                        StoredValue {
-                            value: update.value.clone(),
-                            version: update.version.clone(),
-                            expires_at_ms: update.expires_at_ms,
-                        },
-                    );
+            if let StateKey::UserField { client, field } = key_arc.as_ref() {
+                if let Some(ap) = client.strip_prefix("ap:") {
+                    let bucket = if field.starts_with("pmksa:") {
+                        &self.ap_pmksa_entries
+                    } else {
+                        &self.ap_config_entries
+                    };
+                    bucket
+                        .entry(ap.to_string())
+                        .or_default()
+                        .insert(field.clone(), stored.clone());
+                    if field.starts_with("profile:") {
+                        let aliases = self.ap_profile_by_iface.entry(ap.to_string()).or_default();
+                        if let Some(v) = stored.value.get_str("ifname") {
+                            aliases.insert(v.to_string(), field.clone());
+                        }
+                        if let Some(v) = stored.value.get_str("ifaces") {
+                            aliases.insert(v.to_string(), field.clone());
+                        }
+                    }
+                    if let Some(rest) = field.strip_prefix("pmksa:") {
+                        if rest.len() > 17 && rest.as_bytes()[17] == b':' {
+                            let mut entry = self
+                                .pmksa_by_client
+                                .entry(rest[..17].to_string())
+                                .or_default();
+                            if !entry.iter().any(|k| k.as_ref() == key_arc.as_ref()) {
+                                entry.push(key_arc.clone());
+                            }
+                        }
+                    }
+                } else if client.starts_with("dhcp4:") {
+                    self.dhcp_entries.insert(key_arc.as_ref().clone(), stored.clone());
+                } else if client.starts_with("floorplan:") {
+                    self.floorplan_entries.insert(key_arc.as_ref().clone(), stored.clone());
+                } else if !client.starts_with("eapol:") && !is_client_mac(client) {
+                    self.control_entries
+                        .entry(client.clone())
+                        .or_default()
+                        .insert(field.clone(), stored.clone());
                 }
-                if client.starts_with("dhcp4:") {
-                    self.dhcp_entries.insert(
-                        update.key.clone(),
-                        StoredValue {
-                            value: update.value.clone(),
-                            version: update.version.clone(),
-                            expires_at_ms: update.expires_at_ms,
-                        },
-                    );
+                if indexed_client_field(field) {
+                    self.field_keys
+                        .entry(field.clone())
+                        .or_default()
+                        .insert(client.clone(), ());
                 }
-                if client.starts_with("floorplan:") {
-                    self.floorplan_entries.insert(
-                        update.key.clone(),
-                        StoredValue {
-                            value: update.value.clone(),
-                            version: update.version.clone(),
-                            expires_at_ms: update.expires_at_ms,
-                        },
-                    );
+                if track {
+                    self.note_key_change(key_arc.as_ref());
                 }
             }
-            if let StateKey::Pmk { client, pmkid } = &update.key {
+            if let StateKey::Pmk { client, pmkid } = key_arc.as_ref() {
                 // Hold the per-client index shard across both inserts so
                 // pmk_keys_for_client sees a consistent key set.
                 let mut ids = self.pmk_ids_by_client.entry(client.clone()).or_default();
                 ids.insert(pmkid.clone());
-                self.pmk_entries.insert(
-                    update.key.clone(),
-                    StoredValue {
-                        value: update.value.clone(),
-                        version: update.version.clone(),
-                        expires_at_ms: update.expires_at_ms,
-                    },
-                );
+                self.pmk_entries.insert(key_arc.clone(), stored.clone());
             }
             // Publish topology changes only after all map/index updates are
             // visible, so a cache rebuild cannot capture old indexed state
             // under the new sequence.
-            if matches!(&update.key, StateKey::UserField { client, field }
+            if matches!(key_arc.as_ref(), StateKey::UserField { client, field }
                 if client.starts_with("floorplan:")
-                    || (client.starts_with("ap:") && field == "fleet"))
+                    || (client.starts_with("ap:")
+                        && (field == "fleet"
+                            || field == "bss_map"
+                            || field == "bss"
+                            || field == "keyed_bss"
+                            || field.starts_with("profile:"))))
             {
                 self.config_mutation_seq.fetch_add(1, Ordering::SeqCst);
             }
         }
         should_apply
+    }
+
+    fn note_key_change(&self, key: &StateKey) {
+        let StateKey::UserField { client, field } = key else { return };
+        if matches!(field.as_str(), "tk" | "open_bss" | "vlan" | "raw_chunk_size") {
+            if let Ok(mut set) = self.crypto_dirty.lock() {
+                set.insert(client.clone());
+            }
+        }
+        if field == "client_role" {
+            if let Ok(mut set) = self.acl_dirty.lock() {
+                set.insert(client.clone());
+            }
+        }
+        if client.starts_with("client-role:") && field == "config" {
+            self.acl_roles_dirty.store(true, Ordering::SeqCst);
+        }
+        if proxy_client_field(field) {
+            if let Ok(mut set) = self.proxy_dirty.lock() {
+                set.insert(client.clone());
+            }
+        }
+        if client == "ra" {
+            if let Ok(mut set) = self.proxy_ra_dirty.lock() {
+                set.insert(key.clone());
+            }
+        }
+        if (client.starts_with("ap:")
+            && (field == "pair" || field == "fleet" || field.starts_with("bfd:")))
+            || (client == "ha" && field == "controllers")
+            || (client.starts_with("controller:")
+                && (field == "uplink"
+                    || field == "local_ip"
+                    || field.starts_with("local_endpoint:")))
+        {
+            self.proxy_full_dirty.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn remove_key_indexes(&self, key: &StateKey) {
+        if let StateKey::UserField { client, field } = key {
+            if let Some(ap) = client.strip_prefix("ap:") {
+                if field.starts_with("profile:") {
+                    let old = self
+                        .ap_config_entries
+                        .get(ap)
+                        .and_then(|m| m.get(field).map(|v| v.value.to_json()));
+                    if let (Some(aliases), Some(old)) = (self.ap_profile_by_iface.get(ap), old) {
+                        for key in ["ifname", "ifaces"] {
+                            if let Some(alias) = old.get(key).and_then(|v| v.as_str()) {
+                                let matches = aliases
+                                    .get(alias)
+                                    .map(|f| f.value().as_str() == field.as_str())
+                                    .unwrap_or(false);
+                                if matches {
+                                    aliases.remove(alias);
+                                }
+                            }
+                        }
+                    }
+                }
+                let bucket = if field.starts_with("pmksa:") {
+                    &self.ap_pmksa_entries
+                } else {
+                    &self.ap_config_entries
+                };
+                if let Some(map) = bucket.get(ap) {
+                    map.remove(field);
+                }
+                if let Some(rest) = field.strip_prefix("pmksa:") {
+                    if rest.len() > 17 && rest.as_bytes()[17] == b':' {
+                        let client_key = rest[..17].to_string();
+                        let mut remove_entry = false;
+                        if let Some(mut keys) = self.pmksa_by_client.get_mut(&client_key) {
+                            keys.retain(|k| k.as_ref() != key);
+                            remove_entry = keys.is_empty();
+                        }
+                        if remove_entry {
+                            self.pmksa_by_client.remove(&client_key);
+                        }
+                    }
+                }
+            } else if !client.starts_with("dhcp4:")
+                && !client.starts_with("floorplan:")
+                && !is_client_mac(client)
+            {
+                if let Some(map) = self.control_entries.get(client) {
+                    map.remove(field);
+                }
+            }
+            if let Some(set) = self.field_keys.get(field) {
+                set.remove(client);
+            }
+        }
+        self.dhcp_entries.remove(key);
+        self.floorplan_entries.remove(key);
+        if matches!(key, StateKey::Pmk { .. }) {
+            self.remove_pmk(key);
+        } else {
+            self.pmk_entries.remove(key);
+        }
+    }
+
+    pub fn take_crypto_dirty(&self) -> Vec<String> {
+        self.crypto_dirty
+            .lock()
+            .map(|mut s| std::mem::take(&mut *s).into_iter().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn take_acl_dirty(&self) -> (Vec<String>, bool) {
+        let clients = self
+            .acl_dirty
+            .lock()
+            .map(|mut s| std::mem::take(&mut *s).into_iter().collect())
+            .unwrap_or_default();
+        let roles = self.acl_roles_dirty.swap(false, Ordering::SeqCst);
+        (clients, roles)
+    }
+
+    pub fn take_proxy_dirty(&self) -> (Vec<String>, Vec<StateKey>, bool) {
+        let clients = self
+            .proxy_dirty
+            .lock()
+            .map(|mut s| std::mem::take(&mut *s).into_iter().collect())
+            .unwrap_or_default();
+        let ra = self
+            .proxy_ra_dirty
+            .lock()
+            .map(|mut s| std::mem::take(&mut *s).into_iter().collect())
+            .unwrap_or_default();
+        let full = self.proxy_full_dirty.swap(false, Ordering::SeqCst);
+        (clients, ra, full)
+    }
+
+    /// Snapshot only one client field, using the field-key index instead of
+    /// scanning all 80k clients' fields.
+    pub fn client_field_snapshot(&self, field: &str, at_ms: u64) -> Vec<StateUpdate> {
+        let mut out = Vec::new();
+        let Some(clients) = self.field_keys.get(field) else { return out };
+        let clients: Vec<String> = clients.iter().map(|e| e.key().clone()).collect();
+        for client in clients {
+            let key = StateKey::UserField { client, field: field.to_string() };
+            if let Some(entry) = self.map.get(&key) {
+                if entry.expires_at_ms.map(|x| x <= at_ms).unwrap_or(false) {
+                    continue;
+                }
+                out.push(StateUpdate {
+                    key,
+                    value: entry.value.to_json(),
+                    version: entry.version.as_ref().clone(),
+                    expires_at_ms: entry.expires_at_ms,
+                });
+            }
+        }
+        out
+    }
+
+    /// Exact dictionary lookup of all control fields for one client id
+    /// (e.g. "blacklist", "client_action", "vlan:100", "controller:controller0").
+    pub fn user_field_entries(
+        &self,
+        client: &str,
+        at_ms: u64,
+    ) -> Vec<(String, serde_json::Value)> {
+        let Some(map) = self.control_entries.get(client) else { return Vec::new() };
+        let mut out = Vec::new();
+        for entry in map.iter() {
+            if entry.expires_at_ms.map(|exp| exp <= at_ms).unwrap_or(false) {
+                continue;
+            }
+            out.push((entry.key().clone(), entry.value.to_json()));
+        }
+        out
+    }
+
+    /// Control entries whose client id starts with `client_prefix`
+    /// (e.g. "vlan:", "material:"). Control clients are few; this never
+    /// touches client/AP state.
+    pub fn control_prefix_entries(
+        &self,
+        client_prefix: &str,
+        at_ms: u64,
+    ) -> Vec<(String, String, serde_json::Value)> {
+        let mut out = Vec::new();
+        for client in self.control_entries.iter() {
+            if !client.key().starts_with(client_prefix) {
+                continue;
+            }
+            let client_name = client.key().clone();
+            for entry in client.value().iter() {
+                if entry.expires_at_ms.map(|exp| exp <= at_ms).unwrap_or(false) {
+                    continue;
+                }
+                out.push((client_name.clone(), entry.key().clone(), entry.value.to_json()));
+            }
+        }
+        out
     }
 
     /// Monotonic counter incremented whenever a state entry changes.
@@ -478,7 +1660,7 @@ impl StateStore {
                 return None;
             }
         }
-        Some(entry.value.clone())
+        Some(entry.value.to_json())
     }
 
     /// Like `get`, but also returns the transport version that produced the
@@ -492,8 +1674,8 @@ impl StateStore {
         }
         Some(StateUpdate {
             key: key.clone(),
-            value: entry.value.clone(),
-            version: entry.version.clone(),
+            value: entry.value.to_json(),
+            version: entry.version.as_ref().clone(),
             expires_at_ms: entry.expires_at_ms,
         })
     }
@@ -505,13 +1687,15 @@ impl StateStore {
         field_prefix: &str,
         at_ms: u64,
     ) -> Vec<(String, serde_json::Value)> {
-        let want = format!("ap:{ap_cn}");
+        let bucket = if field_prefix.starts_with("pmksa:") {
+            &self.ap_pmksa_entries
+        } else {
+            &self.ap_config_entries
+        };
+        let Some(map) = bucket.get(ap_cn) else { return Vec::new() };
         let mut out = Vec::new();
-        for entry in self.ap_entries.iter() {
-            let StateKey::UserField { client, field } = entry.key() else {
-                continue;
-            };
-            if client != &want || !field.starts_with(field_prefix) {
+        for entry in map.iter() {
+            if !entry.key().starts_with(field_prefix) {
                 continue;
             }
             if let Some(exp) = entry.expires_at_ms {
@@ -519,40 +1703,161 @@ impl StateStore {
                     continue;
                 }
             }
-            out.push((field.clone(), entry.value.clone()));
+            out.push((entry.key().clone(), entry.value.to_json()));
         }
         out
     }
 
-    /// AP-scoped field keys whose field name starts with `field_prefix`.
-    /// Iterates only the AP index, never the full client state.
-    pub fn ap_user_field_keys(&self, field_prefix: &str, at_ms: u64) -> Vec<StateKey> {
+    /// Number of indexed PMKSA keys for one client (fast prune skip check).
+    pub fn pmksa_count_for_client(&self, client: &str) -> usize {
+        self.pmksa_by_client.get(client).map(|v| v.len()).unwrap_or(0)
+    }
+
+    /// All live AP-scoped PMKSA keys targeting one client MAC. Direct
+    /// dictionary lookup by client; never scans AP or client state.
+    pub fn pmksa_keys_for_client(&self, client: &str, at_ms: u64) -> Vec<StateKey> {
+        let Some(keys) = self.pmksa_by_client.get(client) else { return Vec::new() };
         let mut out = Vec::new();
-        for entry in self.ap_entries.iter() {
-            let StateKey::UserField { client, field } = entry.key() else {
-                continue;
-            };
-            if !client.starts_with("ap:") || !field.starts_with(field_prefix) {
-                continue;
-            }
-            if let Some(exp) = entry.expires_at_ms {
-                if exp <= at_ms {
+        for key in keys.iter() {
+            if let Some(entry) = self.map.get(key) {
+                if entry.expires_at_ms.map(|exp| exp <= at_ms).unwrap_or(false) {
                     continue;
                 }
+                out.push(key.as_ref().clone());
             }
-            out.push(entry.key().clone());
+        }
+        out
+    }
+
+    /// Direct dictionary lookup of one AP profile by netdev name or uci
+    /// iface alias. Returns the live resolved profile value.
+    pub fn ap_profile_by_iface(
+        &self,
+        ap_cn: &str,
+        iface: &str,
+        at_ms: u64,
+    ) -> Option<serde_json::Value> {
+        let aliases = self.ap_profile_by_iface.get(ap_cn)?;
+        let config = self.ap_config_entries.get(ap_cn)?;
+        let field = aliases.get(iface)?;
+        let entry = config.get(field.value().as_str())?;
+        if entry.expires_at_ms.map(|exp| exp <= at_ms).unwrap_or(false) {
+            return None;
+        }
+        Some(entry.value.to_json())
+    }
+
+    /// One string field of the live AP profile for an iface/alias, without
+    /// cloning the whole profile JSON on the per-EAP-round hot path.
+    pub fn ap_profile_str(
+        &self,
+        ap_cn: &str,
+        iface: &str,
+        key: &str,
+        at_ms: u64,
+    ) -> Option<String> {
+        let aliases = self.ap_profile_by_iface.get(ap_cn)?;
+        let config = self.ap_config_entries.get(ap_cn)?;
+        let field = aliases.get(iface)?;
+        let entry = config.get(field.value().as_str())?;
+        if entry.expires_at_ms.map(|exp| exp <= at_ms).unwrap_or(false) {
+            return None;
+        }
+        entry.value.get_str(key).map(String::from)
+    }
+
+    /// Direct lookup of a non-client control field (e.g. "blacklist"/mac)
+    /// without constructing a StateKey or allocating client/field strings.
+    pub fn control_field(
+        &self,
+        client: &str,
+        field: &str,
+        at_ms: u64,
+    ) -> Option<serde_json::Value> {
+        let map = self.control_entries.get(client)?;
+        let entry = map.get(field)?;
+        if entry.expires_at_ms.map(|exp| exp <= at_ms).unwrap_or(false) {
+            return None;
+        }
+        Some(entry.value.to_json())
+    }
+
+    /// Direct lookup of an AP-scoped field without StateKey/String
+    /// allocations on the agent/EAP hot path.
+    pub fn ap_field_get(
+        &self,
+        ap_cn: &str,
+        field: &str,
+        at_ms: u64,
+    ) -> Option<serde_json::Value> {
+        let bucket = if field.starts_with("pmksa:") {
+            &self.ap_pmksa_entries
+        } else {
+            &self.ap_config_entries
+        };
+        let map = bucket.get(ap_cn)?;
+        let entry = map.get(field)?;
+        if entry.expires_at_ms.map(|exp| exp <= at_ms).unwrap_or(false) {
+            return None;
+        }
+        Some(entry.value.to_json())
+    }
+
+    /// Look up `map_key` inside an AP field that holds a JSON object, e.g.
+    /// keyed_bss/bss_map ifname -> MAC, without cloning the whole map.
+    pub fn ap_field_str_in_map(
+        &self,
+        ap_cn: &str,
+        field: &str,
+        map_key: &str,
+        at_ms: u64,
+    ) -> Option<String> {
+        let map = self.ap_config_entries.get(ap_cn)?;
+        let entry = map.get(field)?;
+        if entry.expires_at_ms.map(|exp| exp <= at_ms).unwrap_or(false) {
+            return None;
+        }
+        entry.value.get_str(map_key).map(String::from)
+    }
+
+    /// AP-scoped field keys whose field name starts with `field_prefix`.
+    /// Direct dictionary lookup by AP; never scans client state.
+    pub fn ap_user_field_keys(&self, field_prefix: &str, at_ms: u64) -> Vec<StateKey> {
+        let bucket = if field_prefix.starts_with("pmksa:") {
+            &self.ap_pmksa_entries
+        } else {
+            &self.ap_config_entries
+        };
+        let mut out = Vec::new();
+        for ap in bucket.iter() {
+            for entry in ap.value().iter() {
+                if !entry.key().starts_with(field_prefix) {
+                    continue;
+                }
+                if let Some(exp) = entry.expires_at_ms {
+                    if exp <= at_ms {
+                        continue;
+                    }
+                }
+                out.push(StateKey::UserField {
+                    client: format!("ap:{}", ap.key()),
+                    field: entry.key().clone(),
+                });
+            }
         }
         out
     }
 
     /// Distinct AP names present in AP-scoped state.
     pub fn ap_names(&self) -> Vec<String> {
-        let mut out = Vec::new();
-        for entry in self.ap_entries.iter() {
-            if let StateKey::UserField { client, .. } = entry.key() {
-                if let Some(ap) = client.strip_prefix("ap:") {
-                    out.push(ap.to_string());
-                }
+        let mut out: Vec<String> = self
+            .ap_config_entries
+            .iter()
+            .map(|e| e.key().clone())
+            .collect();
+        for ap in self.ap_pmksa_entries.iter() {
+            if !out.contains(ap.key()) {
+                out.push(ap.key().clone());
             }
         }
         out.sort();
@@ -609,12 +1914,10 @@ impl StateStore {
                 note(exp);
             }
         }
-        for entry in self.ap_entries.iter() {
-            if let StateKey::UserField { client, field } = entry.key() {
-                if client.starts_with("ap:") && field == "fleet" {
-                    if let Some(exp) = entry.expires_at_ms {
-                        note(exp);
-                    }
+        for ap in self.ap_config_entries.iter() {
+            if let Some(entry) = ap.value().get("fleet") {
+                if let Some(exp) = entry.expires_at_ms {
+                    note(exp);
                 }
             }
         }
@@ -628,8 +1931,8 @@ impl StateStore {
             if let Some(entry) = self.pmk_entries.get(&key) {
                 out.push(StateUpdate {
                     key,
-                    value: entry.value.clone(),
-                    version: entry.version.clone(),
+                    value: entry.value.to_json(),
+                    version: entry.version.as_ref().clone(),
                     expires_at_ms: entry.expires_at_ms,
                 });
             }
@@ -641,16 +1944,19 @@ impl StateStore {
     /// slow path off the full telemetry/PMK state map at fleet scale.
     pub fn client_snapshot(&self, at_ms: u64) -> Vec<StateUpdate> {
         let mut out = Vec::new();
-        for entry in self.client_entries.iter() {
+        for entry in self.map.iter() {
+            if !client_relevant_key(entry.key()) {
+                continue;
+            }
             if let Some(exp) = entry.expires_at_ms {
                 if exp <= at_ms {
                     continue;
                 }
             }
             out.push(StateUpdate {
-                key: entry.key().clone(),
-                value: entry.value.clone(),
-                version: entry.version.clone(),
+                key: entry.key().as_ref().clone(),
+                value: entry.value.to_json(),
+                version: entry.version.as_ref().clone(),
                 expires_at_ms: entry.expires_at_ms,
             });
         }
@@ -666,8 +1972,8 @@ impl StateStore {
             }
             out.push(StateUpdate {
                 key: entry.key().clone(),
-                value: entry.value.clone(),
-                version: entry.version.clone(),
+                value: entry.value.to_json(),
+                version: entry.version.as_ref().clone(),
                 expires_at_ms: entry.expires_at_ms,
             });
         }
@@ -683,8 +1989,8 @@ impl StateStore {
             }
             out.push(StateUpdate {
                 key: entry.key().clone(),
-                value: entry.value.clone(),
-                version: entry.version.clone(),
+                value: entry.value.to_json(),
+                version: entry.version.as_ref().clone(),
                 expires_at_ms: entry.expires_at_ms,
             });
         }
@@ -697,38 +2003,36 @@ impl StateStore {
             .map
             .iter()
             .filter(|e| e.expires_at_ms.map(|x| x <= at_ms).unwrap_or(false))
-            .map(|e| (e.key().clone(), e.version.clone()))
+            .map(|e| (e.key().as_ref().clone(), e.version.as_ref().clone()))
             .collect();
         let mut removed = 0usize;
         for (k, version) in &keys {
-            let entry = match self.map.entry(k.clone()) {
+            let entry = match self.map.entry(Arc::new(k.clone())) {
                 dashmap::Entry::Occupied(e) => e,
                 dashmap::Entry::Vacant(_) => continue,
             };
             // Only remove the exact expired version; a concurrent refresh
             // must survive. Holding the map shard guard across index updates
             // serializes against apply_update's map.insert.
-            if entry.get().version != *version {
+            if entry.get().version.as_ref() != version {
                 continue;
             }
-            self.ap_entries.remove(k);
-            self.dhcp_entries.remove(k);
-            self.floorplan_entries.remove(k);
-            if matches!(k, StateKey::Pmk { .. }) {
-                self.remove_pmk(k);
-            } else {
-                self.pmk_entries.remove(k);
-            }
+            self.remove_key_indexes(k);
             if client_relevant_key(k) {
-                self.client_entries.remove(k);
                 self.client_mutation_seq.fetch_add(1, Ordering::SeqCst);
                 if matches!(k, StateKey::UserField { field, .. } if field == "client_role") {
                     self.acl_mutation_seq.fetch_add(1, Ordering::SeqCst);
                 }
             }
+            self.note_key_change(k);
             if matches!(k, StateKey::UserField { client, field }
                 if client.starts_with("floorplan:")
-                    || (client.starts_with("ap:") && field == "fleet"))
+                    || (client.starts_with("ap:")
+                        && (field == "fleet"
+                            || field == "bss_map"
+                            || field == "bss"
+                            || field == "keyed_bss"
+                            || field.starts_with("profile:"))))
             {
                 self.config_mutation_seq.fetch_add(1, Ordering::SeqCst);
             }
@@ -753,19 +2057,19 @@ impl StateStore {
         let mut assoc_at: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
         let mut last_disconnect: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
         for e in self.map.iter() {
-            match e.key() {
+            match e.key().as_ref() {
                 StateKey::UserField { client, field } if is_client_mac(client) => {
                     let lc = client.to_ascii_lowercase();
                     activities
                         .entry(lc.clone())
                         .or_default()
-                        .record(field, &e.value, e.version.timestamp_ms);
+                        .record(field, e.value.as_u64(), e.version.timestamp_ms);
                     if field == "assoc_at" {
                         if let Some(v) = e.value.as_u64() {
                             assoc_at.insert(lc.clone(), v);
                         }
                     } else if field == "last_disconnect" {
-                        if let Some(v) = e.value.get("at_ms").and_then(|v| v.as_u64()) {
+                        if let Some(v) = e.value.get_u64("at_ms") {
                             last_disconnect.insert(lc, v);
                         }
                     }
@@ -795,11 +2099,11 @@ impl StateStore {
         // sends its Stop; otherwise the RADIUS session would never close.
         let mut open_acct: std::collections::HashSet<String> = std::collections::HashSet::new();
         for e in self.map.iter() {
-            if let StateKey::UserField { client, field } = e.key() {
+            if let StateKey::UserField { client, field } = e.key().as_ref() {
                 if field == "acct"
                     && is_client_mac(client)
                     && stale.contains(&client.to_ascii_lowercase())
-                    && e.value.get("open").and_then(|b| b.as_bool()).unwrap_or(false)
+                    && e.value.get_bool("open").unwrap_or(false)
                 {
                     open_acct.insert(client.to_ascii_lowercase());
                 }
@@ -814,7 +2118,7 @@ impl StateStore {
                     continue;
                 }
             }
-            if let StateKey::UserField { client, field } = e.key() {
+            if let StateKey::UserField { client, field } = e.key().as_ref() {
                 if client.starts_with("ap:") && matches!(field.as_str(), "bss_map" | "keyed_bss") {
                     if let Some(obj) = e.value.as_object() {
                         for v in obj.values() {
@@ -832,14 +2136,14 @@ impl StateStore {
             .iter()
             .filter_map(|e| {
                 let k = e.key();
-                let selected = match k {
+                let selected = match k.as_ref() {
                     StateKey::UserField { client, field } => {
                         let lc = client.to_ascii_lowercase();
                         if is_client_mac(client) {
                             if stale.contains(&lc)
                                 && !(field == "acct" && open_acct.contains(&lc))
                             {
-                                Some(k.clone())
+                                Some(k.as_ref().clone())
                             } else {
                                 None
                             }
@@ -850,7 +2154,7 @@ impl StateStore {
                                     || (!known.contains(&lm)
                                         && at_ms.saturating_sub(e.version.timestamp_ms) > stale_ms)
                                 {
-                                    Some(k.clone())
+                                    Some(k.as_ref().clone())
                                 } else {
                                     None
                                 }
@@ -873,13 +2177,13 @@ impl StateStore {
                                     }
                                 }
                             }
-                            if hit { Some(k.clone()) } else { None }
+                            if hit { Some(k.as_ref().clone()) } else { None }
                         } else if let Some(bssid) = client.strip_prefix("gtk:") {
                             if is_client_mac(bssid)
                                 && !live_bssids.contains(&bssid.to_ascii_lowercase())
                                 && at_ms.saturating_sub(e.version.timestamp_ms) > stale_ms
                             {
-                                Some(k.clone())
+                                Some(k.as_ref().clone())
                             } else {
                                 None
                             }
@@ -889,42 +2193,41 @@ impl StateStore {
                     }
                     StateKey::Pmk { client, .. } if is_client_mac(client) => {
                         if stale.contains(&client.to_ascii_lowercase()) {
-                            Some(k.clone())
+                            Some(k.as_ref().clone())
                         } else {
                             None
                         }
                     }
                     StateKey::Pmk { .. } => None,
                 };
-                selected.map(|k| (k, e.version.clone()))
+                selected.map(|k| (k, e.version.as_ref().clone()))
             })
             .collect();
         let mut removed = 0usize;
         for (k, version) in &keys {
-            let entry = match self.map.entry(k.clone()) {
+            let entry = match self.map.entry(Arc::new(k.clone())) {
                 dashmap::Entry::Occupied(e) => e,
                 dashmap::Entry::Vacant(_) => continue,
             };
-            if entry.get().version != *version {
+            if entry.get().version.as_ref() != version {
                 continue;
             }
-            self.ap_entries.remove(k);
-            self.floorplan_entries.remove(k);
-            if matches!(k, StateKey::Pmk { .. }) {
-                self.remove_pmk(k);
-            } else {
-                self.pmk_entries.remove(k);
-            }
+            self.remove_key_indexes(k);
             if client_relevant_key(k) {
-                self.client_entries.remove(k);
                 self.client_mutation_seq.fetch_add(1, Ordering::SeqCst);
                 if matches!(k, StateKey::UserField { field, .. } if field == "client_role") {
                     self.acl_mutation_seq.fetch_add(1, Ordering::SeqCst);
                 }
             }
+            self.note_key_change(k);
             if matches!(k, StateKey::UserField { client, field }
                 if client.starts_with("floorplan:")
-                    || (client.starts_with("ap:") && field == "fleet"))
+                    || (client.starts_with("ap:")
+                        && (field == "fleet"
+                            || field == "bss_map"
+                            || field == "bss"
+                            || field == "keyed_bss"
+                            || field.starts_with("profile:"))))
             {
                 self.config_mutation_seq.fetch_add(1, Ordering::SeqCst);
             }
@@ -938,7 +2241,14 @@ impl StateStore {
     pub fn drain_pending(&self, limit: usize) -> Vec<StateUpdate> {
         let mut q = self.pending.lock().unwrap();
         let n = q.len().min(limit);
-        q.drain(..n).collect()
+        q.drain(..n)
+            .map(|p| StateUpdate {
+                key: (*p.key).clone(),
+                value: p.value.to_json(),
+                version: (*p.version).clone(),
+                expires_at_ms: p.expires_at_ms,
+            })
+            .collect()
     }
 
     pub fn pending_len(&self) -> usize {
@@ -953,7 +2263,13 @@ impl StateStore {
         let snap = self.snapshot(now_ms());
         let mut q = self.pending.lock().unwrap();
         for u in snap {
-            q.push_back(u);
+            let value = StateValue::from_value(&u.key, u.value);
+            q.push_back(PendingUpdate {
+                key: Arc::new(u.key),
+                value: Arc::new(value),
+                version: Arc::new(u.version),
+                expires_at_ms: u.expires_at_ms,
+            });
         }
         q.len()
     }
@@ -976,9 +2292,9 @@ impl StateStore {
             .iter()
             .filter(|e| e.expires_at_ms.map(|x| x > at_ms).unwrap_or(true))
             .map(|e| StateUpdate {
-                key: e.key().clone(),
-                value: e.value.clone(),
-                version: e.version.clone(),
+                key: e.key().as_ref().clone(),
+                value: e.value.to_json(),
+                version: e.version.as_ref().clone(),
                 expires_at_ms: e.expires_at_ms,
             })
             .collect()
@@ -987,6 +2303,8 @@ impl StateStore {
 
 #[cfg(test)]
 mod roaming_tests;
+#[cfg(test)]
+mod scale_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1058,6 +2376,83 @@ mod tests {
 mod state_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn typed_hot_state_records_roundtrip_and_indexes() {
+        let s = StateStore::new("typed");
+        let now = now_ms();
+        let mac = "02:00:00:00:00:42";
+        assert!(s.set_identity_record(
+            mac,
+            IdentityRecord {
+                radius_user: Some("alice@example.org".into()),
+                outer_identity: Some("anon@example.org".into()),
+            },
+            Some(now + 60_000),
+        ));
+        assert!(s.identity_matches(mac, "alice@example.org", "anon@example.org", now));
+        assert!(!s.identity_matches(mac, "bob@example.org", "anon@example.org", now));
+        s.set_eap_auth_at(mac, now, Some(now + 60_000));
+        assert_eq!(
+            s.get(&StateKey::UserField { client: mac.into(), field: "eap_auth_at".into() }, now),
+            Some(json!(now))
+        );
+        s.set_pmk_record(
+            mac,
+            "wifictl-eap",
+            PmkRecord { pmk: [0x11; 32], msk: vec![0x22; 32], pmkid: [0x33; 16] },
+            Some(now + 60_000),
+        );
+        let pmk = s.get(&StateKey::Pmk { client: mac.into(), pmkid: "wifictl-eap".into() }, now).unwrap();
+        assert_eq!(pmk["pmk"], json!("11".repeat(32)));
+        assert_eq!(pmk["msk"], json!("22".repeat(32)));
+        assert_eq!(pmk["pmkid"], json!("33".repeat(16)));
+        s.set_m1_record(
+            mac,
+            M1Record {
+                bssid: "02:00:00:00:00:02".into(),
+                anonce: [0x44; 32],
+                client: mac.into(),
+                rc: 7,
+                at_ms: now,
+            },
+            Some(now + 60_000),
+        );
+        assert_eq!(s.m1_lookup(mac, now), Some(([0x44; 32], 7, now)));
+        s.set_pmksa_record(
+            "ap1",
+            mac,
+            "w2v5",
+            PmksaRecord {
+                iface: "w2v5".into(),
+                mac: mac.into(),
+                pmk: vec![0x55; 32],
+                pmkid: [0x66; 16],
+                akmp: 1,
+                expires_s: 43200,
+            },
+            Some(now + 60_000),
+        );
+        assert_eq!(s.pmksa_count_for_client(mac), 1);
+        let key = StateKey::UserField {
+            client: "ap:ap1".into(),
+            field: format!("pmksa:{mac}:w2v5"),
+        };
+        let v = s.get(&key, now).unwrap();
+        assert_eq!(v["pmk"], json!("55".repeat(32)));
+        assert_eq!(v["pmkid"], json!("66".repeat(16)));
+        // Peer snapshot serializes the same JSON shape and re-imports typed.
+        let snap = s.snapshot(now);
+        let other = StateStore::new("other");
+        for u in snap {
+            assert!(other.apply_remote(u));
+        }
+        assert_eq!(
+            other.get(&key, now).unwrap()["iface"],
+            json!("w2v5")
+        );
+        assert_eq!(other.m1_lookup(mac, now), Some(([0x44; 32], 7, now)));
+    }
 
     #[test]
     fn snapshot_excludes_expired() {

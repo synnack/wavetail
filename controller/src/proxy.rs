@@ -69,13 +69,10 @@ pub struct MdnsPolicy {
     pub wired_to_wireless: [bool; 3],
     pub wireless_to_wireless: [bool; 3],
     pub whitelist_active: bool,
-    /// Per-device allowed service types (MAC -> canonical service names).
-    pub devices: HashMap<[u8; 6], HashSet<String>>,
-    /// Per-device VLANs the device may be looked up from (MAC -> set).
-    /// mDNS is a single-VLAN L2 protocol: an entry is created from an
-    /// observation on some VLAN, and the wired->wireless relay only ever
-    /// targets clients in that same VLAN, so entries are VLAN-bound.
-    pub devices_vlans: HashMap<[u8; 6], HashSet<u16>>,
+    /// Allowed service types per (MAC, VLAN) — the same MAC on two VLANs
+    /// is two separate mDNS identities with isolated entries. VLAN None is
+    /// a legacy unrestricted entry. One hash lookup on the hot path.
+    pub devices: HashMap<([u8; 6], Option<u16>), HashSet<String>>,
 }
 
 impl MdnsPolicy {
@@ -110,8 +107,10 @@ pub struct ProxyEngine {
     pub controllers: Vec<String>,
     by_ip: HashMap<IpAddr, ClientBinding>,
     by_mac: HashMap<[u8; 6], ClientBinding>,
+    ips_by_mac: HashMap<[u8; 6], Vec<IpAddr>>,
     owners: HashMap<[u8; 6], ClientOwnership>,
     known_macs: HashSet<[u8; 6]>,
+    pairs: HashMap<String, Vec<String>>,
     upstream_healthy: HashMap<String, bool>,
     tunnel_healthy: HashMap<(String, String), bool>,
     pub ra_cache: RaCache,
@@ -128,8 +127,10 @@ impl ProxyEngine {
             controllers,
             by_ip: HashMap::new(),
             by_mac: HashMap::new(),
+            ips_by_mac: HashMap::new(),
             owners: HashMap::new(),
             known_macs: HashSet::new(),
+            pairs: HashMap::new(),
             upstream_healthy: HashMap::new(),
             tunnel_healthy: HashMap::new(),
             ra_cache: RaCache::default(),
@@ -141,7 +142,7 @@ impl ProxyEngine {
     }
 
     /// Refresh bindings, controller topology, client ownership, and upstream
-    /// health from the client-scoped index of the shared StateStore.
+    /// Full resync from targeted field indexes (startup / rare topology change).
     pub fn sync_from_store(&mut self, store: &crate::StateStore) {
         let now = crate::now_ms();
         if let Some(v) = store.get(
@@ -154,93 +155,102 @@ impl ProxyEngine {
                 }
             }
         }
-        let snap = store.client_snapshot(now);
         let mut upstream = HashMap::new();
+        for cid in &self.controllers {
+            if let Some(h) = store
+                .get(
+                    &crate::StateKey::UserField {
+                        client: format!("controller:{cid}"),
+                        field: "uplink".into(),
+                    },
+                    now,
+                )
+                .and_then(|v| v.as_bool())
+            {
+                upstream.insert(cid.clone(), h);
+            }
+        }
         let mut tunnel = HashMap::new();
         let mut pairs: HashMap<String, Vec<String>> = HashMap::new();
-        let mut clients: HashMap<String, HashMap<String, serde_json::Value>> = HashMap::new();
         let mut mdns_policies: HashMap<String, MdnsPolicy> = HashMap::new();
         let mut mdns_known_devices: HashSet<[u8; 6]> = HashSet::new();
+        for ap in store.ap_names() {
+            if let Some(v) = store.get(
+                &crate::StateKey::UserField { client: format!("ap:{ap}"), field: "pair".into() },
+                now,
+            ) {
+                if let Ok(p) = serde_json::from_value::<Vec<String>>(v) {
+                    pairs.insert(ap.clone(), p);
+                }
+            }
+            for (field, value) in store.ap_user_fields(&ap, "bfd:", now) {
+                if let Some(ctl) = field.strip_prefix("bfd:") {
+                    if let Some(h) = value.as_bool() {
+                        tunnel.insert((ap.clone(), ctl.to_string()), h);
+                    }
+                }
+            }
+            if let Some(value) = store.get(
+                &crate::StateKey::UserField { client: format!("ap:{ap}"), field: "fleet".into() },
+                now,
+            ) {
+                let mut pol = MdnsPolicy::default();
+                pol.wireless_to_wired = value.get("mdns_wireless_to_wired")
+                    .and_then(|v| v.as_bool()).unwrap_or(false);
+                for (i, b) in ["2g", "5g", "6g"].iter().enumerate() {
+                    pol.wired_to_wireless[i] = value
+                        .get("mdns_wired_to_wireless")
+                        .and_then(|v| v.get(*b))
+                        .and_then(|v| v.as_bool()).unwrap_or(false);
+                    pol.wireless_to_wireless[i] = value
+                        .get("mdns_wireless_to_wireless")
+                        .and_then(|v| v.get(*b))
+                        .and_then(|v| v.as_bool()).unwrap_or(false);
+                }
+                pol.whitelist_active = value.get("mdns_whitelist_active")
+                    .and_then(|v| v.as_bool()).unwrap_or(false);
+                if let Some(devs) = value.get("mdns_devices").and_then(|v| v.as_array()) {
+                    for d in devs {
+                        let Some(mac_s) = d.get("mac").and_then(|v| v.as_str()) else { continue };
+                        let Ok(mac) = ha::parse_mac(mac_s) else { continue };
+                        let mut services = HashSet::new();
+                        if let Some(svcs) = d.get("services").and_then(|v| v.as_array()) {
+                            for s in svcs.iter().filter_map(|x| x.as_str()) {
+                                if let Ok(c) = crate::mdns::canonical_service(s) {
+                                    services.insert(c);
+                                }
+                            }
+                        }
+                        // The entry's single VLAN, or None for a legacy
+                        // unrestricted entry.
+                        let vlan = d.get("vlans").and_then(|v| v.as_array())
+                            .and_then(|vs| vs.first())
+                            .and_then(|v| v.as_u64())
+                            .and_then(|v| u16::try_from(v).ok());
+                        pol.devices.insert((mac, vlan), services);
+                    }
+                }
+                if let Some(macs) = value.get("mdns_device_macs").and_then(|v| v.as_array()) {
+                    for m in macs.iter().filter_map(|x| x.as_str()) {
+                        if let Ok(mac) = ha::parse_mac(m) { mdns_known_devices.insert(mac); }
+                    }
+                }
+                mdns_policies.insert(ap.clone(), pol);
+            }
+        }
         let mut synced_ra: Vec<RaCacheEntry> = Vec::new();
-        for u in &snap {
-            if let crate::StateKey::UserField { client, field } = &u.key {
-                if client == "ra" {
-                    if let Ok(entry) = serde_json::from_value::<RaCacheEntry>(u.value.clone()) {
-                        if !entry.is_expired(now) {
-                            synced_ra.push(entry);
-                        }
-                    }
-                    continue;
+        for (_field, value) in store.user_field_entries("ra", now) {
+            if let Ok(entry) = serde_json::from_value::<RaCacheEntry>(value) {
+                if !entry.is_expired(now) {
+                    synced_ra.push(entry);
                 }
-                if field == "uplink" {
-                    if let Some(id) = client.strip_prefix("controller:") {
-                        if let Some(h) = u.value.as_bool() {
-                            upstream.insert(id.to_string(), h);
-                        }
-                    }
-                } else if let Some(ap) = client.strip_prefix("ap:") {
-                    if field == "pair" {
-                        if let Ok(p) = serde_json::from_value::<Vec<String>>(u.value.clone()) {
-                            pairs.insert(ap.to_string(), p);
-                        }
-                    } else if let Some(ctl) = field.strip_prefix("bfd:") {
-                        if let Some(h) = u.value.as_bool() {
-                            tunnel.insert((ap.to_string(), ctl.to_string()), h);
-                        }
-                    } else if field == "fleet" {
-                        let mut pol = MdnsPolicy::default();
-                        pol.wireless_to_wired = u.value.get("mdns_wireless_to_wired")
-                            .and_then(|v| v.as_bool()).unwrap_or(false);
-                        for (i, b) in ["2g", "5g", "6g"].iter().enumerate() {
-                            pol.wired_to_wireless[i] = u.value
-                                .get("mdns_wired_to_wireless")
-                                .and_then(|v| v.get(*b))
-                                .and_then(|v| v.as_bool()).unwrap_or(false);
-                            pol.wireless_to_wireless[i] = u.value
-                                .get("mdns_wireless_to_wireless")
-                                .and_then(|v| v.get(*b))
-                                .and_then(|v| v.as_bool()).unwrap_or(false);
-                        }
-                        pol.whitelist_active = u.value.get("mdns_whitelist_active")
-                            .and_then(|v| v.as_bool()).unwrap_or(false);
-                        if let Some(devs) = u.value.get("mdns_devices").and_then(|v| v.as_array()) {
-                            for d in devs {
-                                let Some(mac_s) = d.get("mac").and_then(|v| v.as_str()) else { continue };
-                                let Ok(mac) = ha::parse_mac(mac_s) else { continue };
-                                let mut services = HashSet::new();
-                                if let Some(svcs) = d.get("services").and_then(|v| v.as_array()) {
-                                    for s in svcs.iter().filter_map(|x| x.as_str()) {
-                                        if let Ok(c) = crate::mdns::canonical_service(s) {
-                                            services.insert(c);
-                                        }
-                                    }
-                                }
-                                pol.devices.insert(mac, services);
-                                let mut vlans = HashSet::new();
-                                if let Some(vs) = d.get("vlans").and_then(|v| v.as_array()) {
-                                    for v in vs.iter().filter_map(|x| x.as_u64()) {
-                                        if let Ok(vv) = u16::try_from(v) { vlans.insert(vv); }
-                                    }
-                                }
-                                pol.devices_vlans.insert(mac, vlans);
-                            }
-                        }
-                        if let Some(macs) = u.value.get("mdns_device_macs").and_then(|v| v.as_array()) {
-                            for m in macs.iter().filter_map(|x| x.as_str()) {
-                                if let Ok(mac) = ha::parse_mac(m) { mdns_known_devices.insert(mac); }
-                            }
-                        }
-                        mdns_policies.insert(ap.to_string(), pol);
-                    }
-                } else if matches!(
-                    field.as_str(),
-                    "ipv4" | "ipv6" | "ap" | "owner" | "vlan" | "band"
-                ) {
-                    clients
-                        .entry(client.clone())
-                        .or_default()
-                        .insert(field.clone(), u.value.clone());
-                }
+            }
+        }
+        let mut clients: HashMap<String, HashMap<String, serde_json::Value>> = HashMap::new();
+        for field in ["ipv4", "ipv6", "ap", "owner", "vlan", "band"] {
+            for update in store.client_field_snapshot(field, now) {
+                let crate::StateKey::UserField { client, .. } = update.key else { continue };
+                clients.entry(client).or_default().insert(field.to_string(), update.value);
             }
         }
         let old_by_ip_snapshot = self.by_ip.clone();
@@ -250,57 +260,29 @@ impl ProxyEngine {
         }
         self.upstream_healthy = upstream;
         self.tunnel_healthy = tunnel;
+        self.pairs = pairs;
         self.mdns_policies = mdns_policies;
         self.mdns_known_devices = mdns_known_devices;
 
         let mut new_by_ip = HashMap::new();
         let mut new_by_mac = HashMap::new();
+        let mut new_ips_by_mac = HashMap::new();
         let mut new_owners = HashMap::new();
         let mut new_known = HashSet::new();
         let mut ra_regs = Vec::new();
         for (mac_s, fields) in clients {
-            let Ok(mac) = ha::parse_mac(&mac_s) else { continue };
-            let ap = fields.get("ap").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let owner = fields
-                .get("owner")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string())
-                .or_else(|| {
-                    pairs
-                        .get(&ap)
-                        .and_then(|p| ha::select_owner(p, &mac_s).ok().map(|s| s.to_string()))
-                });
-            let Some(owner) = owner else { continue };
-            let vlan = fields
-                .get("vlan")
-                .and_then(|v| v.as_u64())
-                .and_then(|v| u16::try_from(v).ok());
-            let band = fields.get("band").and_then(|v| v.as_str()).map(|s| s.to_string());
-            let own = ClientOwnership { mac, ap: ap.clone(), owner: owner.clone(), vlan, band: band.clone() };
+            let Some((own, bindings, ips)) = self.binding_from_fields(&mac_s, &fields) else {
+                continue;
+            };
+            let mac = own.mac;
+            let vlan = own.vlan;
             new_owners.insert(mac, own);
             new_known.insert(mac);
-            let mut ips = Vec::new();
-            for f in ["ipv4", "ipv6"] {
-                let Some(v) = fields.get(f) else { continue };
-                match v {
-                    serde_json::Value::String(s) => {
-                        if let Ok(ip) = s.parse::<IpAddr>() { ips.push(ip); }
-                    }
-                    serde_json::Value::Array(a) => {
-                        for item in a {
-                            if let Some(ip) = item.as_str().and_then(|s| s.parse::<IpAddr>().ok()) {
-                                ips.push(ip);
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            for ip in ips {
-                let b = ClientBinding { mac, ip, ap: ap.clone(), owner: owner.clone(), vlan, band: band.clone() };
-                new_by_ip.insert(ip, b.clone());
+            for b in bindings {
+                new_by_ip.insert(b.ip, b.clone());
                 new_by_mac.insert(mac, b);
             }
+            new_ips_by_mac.insert(mac, ips);
             if let Some(vlan) = vlan {
                 ra_regs.push((mac, vlan));
             }
@@ -339,6 +321,7 @@ impl ProxyEngine {
         }
         self.by_ip = new_by_ip;
         self.by_mac = new_by_mac;
+        self.ips_by_mac = new_ips_by_mac;
         self.owners = new_owners;
         self.known_macs = new_known;
         for entry in synced_ra {
@@ -346,6 +329,146 @@ impl ProxyEngine {
         }
         for (mac, vlan) in ra_regs {
             self.ra_scheduler.ensure_registered(mac, vlan, now);
+        }
+    }
+
+    fn binding_from_fields(
+        &self,
+        mac_s: &str,
+        fields: &HashMap<String, serde_json::Value>,
+    ) -> Option<(ClientOwnership, Vec<ClientBinding>, Vec<IpAddr>)> {
+        let mac = ha::parse_mac(mac_s).ok()?;
+        let ap = fields.get("ap").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let owner = fields
+            .get("owner")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .or_else(|| {
+                self.pairs
+                    .get(&ap)
+                    .and_then(|p| ha::select_owner(p, mac_s).ok().map(|s| s.to_string()))
+            })?;
+        let vlan = fields
+            .get("vlan")
+            .and_then(|v| v.as_u64())
+            .and_then(|v| u16::try_from(v).ok());
+        let band = fields.get("band").and_then(|v| v.as_str()).map(|s| s.to_string());
+        let own = ClientOwnership { mac, ap: ap.clone(), owner: owner.clone(), vlan, band: band.clone() };
+        let mut ips = Vec::new();
+        for f in ["ipv4", "ipv6"] {
+            let Some(v) = fields.get(f) else { continue };
+            match v {
+                serde_json::Value::String(s) => {
+                    if let Ok(ip) = s.parse::<IpAddr>() { ips.push(ip); }
+                }
+                serde_json::Value::Array(a) => {
+                    for item in a {
+                        if let Some(ip) = item.as_str().and_then(|s| s.parse::<IpAddr>().ok()) {
+                            ips.push(ip);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let bindings = ips
+            .iter()
+            .map(|ip| ClientBinding {
+                mac,
+                ip: *ip,
+                ap: ap.clone(),
+                owner: owner.clone(),
+                vlan,
+                band: band.clone(),
+            })
+            .collect();
+        Some((own, bindings, ips))
+    }
+
+    fn get_client_fields(
+        store: &crate::StateStore,
+        mac_s: &str,
+        now: u64,
+    ) -> HashMap<String, serde_json::Value> {
+        let mut fields = HashMap::with_capacity(6);
+        for field in ["ipv4", "ipv6", "ap", "owner", "vlan", "band"] {
+            if let Some(v) = store.get(
+                &crate::StateKey::UserField {
+                    client: mac_s.to_string(),
+                    field: field.to_string(),
+                },
+                now,
+            ) {
+                fields.insert(field.to_string(), v);
+            }
+        }
+        fields
+    }
+
+    /// Apply coalesced per-client state changes (no full-state snapshot).
+    pub fn apply_client_changes(
+        &mut self,
+        store: &crate::StateStore,
+        changed: &[String],
+        ra_keys: &[crate::StateKey],
+        now: u64,
+    ) {
+        for key in ra_keys {
+            if let Some(v) = store.get(key, now) {
+                if let Ok(entry) = serde_json::from_value::<RaCacheEntry>(v) {
+                    if !entry.is_expired(now) {
+                        self.ra_cache.update(entry);
+                    }
+                }
+            }
+        }
+        for mac_s in changed {
+            let Ok(mac) = ha::parse_mac(mac_s) else { continue };
+            let old_binding = self.by_mac.get(&mac).cloned();
+            let old_ips = self.ips_by_mac.remove(&mac).unwrap_or_default();
+            let old_effective: HashMap<IpAddr, bool> = old_binding
+                .as_ref()
+                .map(|b| {
+                    let eff = self.should_proxy_client(b);
+                    old_ips.iter().map(|ip| (*ip, eff)).collect()
+                })
+                .unwrap_or_default();
+            for ip in &old_ips {
+                self.by_ip.remove(ip);
+            }
+            self.by_mac.remove(&mac);
+            self.owners.remove(&mac);
+            self.known_macs.remove(&mac);
+            let fields = Self::get_client_fields(store, mac_s, now);
+            let Some((own, bindings, ips)) = self.binding_from_fields(mac_s, &fields) else {
+                self.ra_scheduler.remove(&mac);
+                continue;
+            };
+            let vlan = own.vlan;
+            self.owners.insert(mac, own);
+            self.known_macs.insert(mac);
+            for b in bindings {
+                if self.should_proxy_client(&b) {
+                    let old_eff = old_effective.get(&b.ip).copied().unwrap_or(false);
+                    let identity_changed = old_binding
+                        .as_ref()
+                        .map(|old| old.owner != b.owner || old.mac != b.mac)
+                        .unwrap_or(true);
+                    if !old_eff || identity_changed {
+                        self.pending_announcements.push(OwnershipAnnouncement {
+                            mac,
+                            ip: b.ip,
+                            vlan: b.vlan,
+                        });
+                    }
+                }
+                self.by_ip.insert(b.ip, b.clone());
+                self.by_mac.insert(mac, b);
+            }
+            self.ips_by_mac.insert(mac, ips);
+            if let Some(vlan) = vlan {
+                self.ra_scheduler.ensure_registered(mac, vlan, now);
+            }
         }
     }
 
@@ -368,13 +491,19 @@ impl ProxyEngine {
         self.known_macs.insert(binding.mac);
         self.owners.insert(binding.mac, own);
         self.by_mac.insert(binding.mac, binding.clone());
-        self.by_ip.insert(binding.ip, binding);
+        self.by_ip.insert(binding.ip, binding.clone());
+        self.ips_by_mac.entry(binding.mac).or_default().push(binding.ip);
     }
 
     pub fn remove_client(&mut self, mac: &[u8; 6]) {
-        if let Some(b) = self.by_mac.remove(mac) {
+        if let Some(ips) = self.ips_by_mac.remove(mac) {
+            for ip in ips {
+                self.by_ip.remove(&ip);
+            }
+        } else if let Some(b) = self.by_mac.get(mac) {
             self.by_ip.remove(&b.ip);
         }
+        self.by_mac.remove(mac);
         self.owners.remove(mac);
         self.known_macs.remove(mac);
         self.ra_scheduler.remove(mac);

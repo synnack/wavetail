@@ -2921,7 +2921,7 @@ impl ConfigManager {
     fn active_source(&self) -> String {
         self.store
             .get_update(&active_key(), now_ms())
-            .map(|u| u.version.controller_id)
+            .map(|u| u.version.controller_id.to_string())
             .unwrap_or_else(|| "unknown".to_string())
     }
 
@@ -4459,7 +4459,7 @@ ssid-profiles {
         let changed = BASE.replace("ssid \"lab-ssid\"", "ssid \"from-peer\"");
         a.configure().unwrap();
         a.load_override(&changed).unwrap();
-        let update = a.store.set_local(active_key(), serde_json::json!(changed), None);
+        let update = a.store.set_local_update(active_key(), serde_json::json!(changed), None);
 
         let store_b = Arc::new(StateStore::new("controller1"));
         store_b.apply_remote(update);

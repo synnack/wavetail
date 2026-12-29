@@ -2,7 +2,7 @@
  * Non-blocking framed mTLS agent bus client.
  *
  * Wire format matches controller/src/agent_bus.rs:
- *   4-byte big-endian length + JSON object.
+ *   4-byte big-endian length + protobuf AgentBusMessage.
  * First frame is Hello {ap, proto}; then multiplexed Request/Response
  * frames with u64 ids. The socket and OpenSSL are driven by uloop_fd;
  * nothing here blocks the agent's event loop.
@@ -26,9 +26,11 @@
 #include <openssl/err.h>
 #include <openssl/x509v3.h>
 #include <openssl/pem.h>
-#include <json-c/json.h>
 #include <libubox/uloop.h>
 #include "agent_bus.h"
+#include "agent_bus.pb.h"
+#include <pb_encode.h>
+#include <pb_decode.h>
 
 #define MAX_BUS_CONNS 2
 #define BUS_PROTO 1
@@ -102,16 +104,6 @@ static uint64_t bus_now_ms(void)
 	struct timespec ts;
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 	return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
-}
-
-static const char *bus_json_string(json_object *obj, const char *key)
-{
-	json_object *v = NULL;
-	if (!obj || !json_object_object_get_ex(obj, key, &v) || !v)
-		return NULL;
-	if (json_object_get_type(v) != json_type_string)
-		return NULL;
-	return json_object_get_string(v);
 }
 
 static void bus_fd_cb(struct uloop_fd *u, unsigned int events);
@@ -269,34 +261,28 @@ static bool bus_want_write(struct bus_conn *c, const void *buf, size_t len)
 
 static char *bus_make_hello(const char *ap_name, size_t *out_len)
 {
-	json_object *o = json_object_new_object();
-	if (!o)
+	wifictl_AgentBusMessage msg = wifictl_AgentBusMessage_init_zero;
+	if (!ap_name || strlen(ap_name) >= sizeof(msg.kind.hello.ap))
 		return NULL;
-	json_object_object_add(o, "t", json_object_new_string("Hello"));
-	json_object_object_add(o, "ap", json_object_new_string(ap_name));
-	json_object_object_add(o, "proto", json_object_new_int(BUS_PROTO));
-	const char *js = json_object_to_json_string_ext(o, JSON_C_TO_STRING_PLAIN);
-	if (!js) {
-		json_object_put(o);
+	msg.which_kind = wifictl_AgentBusMessage_hello_tag;
+	snprintf(msg.kind.hello.ap, sizeof(msg.kind.hello.ap), "%s", ap_name);
+	msg.kind.hello.proto = BUS_PROTO;
+	unsigned char payload[256];
+	pb_ostream_t stream = pb_ostream_from_buffer(payload, sizeof(payload));
+	if (!pb_encode(&stream, wifictl_AgentBusMessage_fields, &msg))
 		return NULL;
-	}
-	size_t jlen = strlen(js);
-	if (jlen > BUS_MAX_FRAME) {
-		json_object_put(o);
+	size_t flen = stream.bytes_written;
+	if (flen > BUS_MAX_FRAME)
 		return NULL;
-	}
-	unsigned char *frame = malloc(4 + jlen);
-	if (!frame) {
-		json_object_put(o);
+	unsigned char *frame = malloc(4 + flen);
+	if (!frame)
 		return NULL;
-	}
-	frame[0] = (unsigned char)((jlen >> 24) & 0xff);
-	frame[1] = (unsigned char)((jlen >> 16) & 0xff);
-	frame[2] = (unsigned char)((jlen >> 8) & 0xff);
-	frame[3] = (unsigned char)(jlen & 0xff);
-	memcpy(frame + 4, js, jlen);
-	json_object_put(o);
-	*out_len = 4 + jlen;
+	frame[0] = (unsigned char)((flen >> 24) & 0xff);
+	frame[1] = (unsigned char)((flen >> 16) & 0xff);
+	frame[2] = (unsigned char)((flen >> 8) & 0xff);
+	frame[3] = (unsigned char)(flen & 0xff);
+	memcpy(frame + 4, payload, flen);
+	*out_len = 4 + flen;
 	return (char *)frame;
 }
 
@@ -486,84 +472,72 @@ void agent_bus_set_push_handler(agent_bus_push_cb_t cb)
 
 static void bus_send_push_ack(struct bus_conn *c, uint64_t id, const char *status)
 {
-	char payload[128];
-	int n = snprintf(payload, sizeof(payload),
-			 "{\"t\":\"Response\",\"id\":%llu,\"status\":\"%s\",\"body\":[]}",
-			 (unsigned long long)id, status ? status : "200 OK");
-	if (n <= 0 || n >= (int)sizeof(payload))
+	wifictl_AgentBusMessage msg = wifictl_AgentBusMessage_init_zero;
+	msg.which_kind = wifictl_AgentBusMessage_response_tag;
+	msg.kind.response.id = id;
+	const char *st = status ? status : "200 OK";
+	if (strlen(st) >= sizeof(msg.kind.response.status))
 		return;
-	unsigned char frame[4 + 128];
-	if (n > 128)
+	snprintf(msg.kind.response.status, sizeof(msg.kind.response.status), "%s", st);
+	unsigned char payload[256];
+	pb_ostream_t stream = pb_ostream_from_buffer(payload, sizeof(payload));
+	if (!pb_encode(&stream, wifictl_AgentBusMessage_fields, &msg))
 		return;
+	size_t n = stream.bytes_written;
+	if (n > BUS_MAX_FRAME || n + 4 > sizeof(payload) + 4)
+		return;
+	unsigned char frame[4 + sizeof(payload)];
 	frame[0] = (unsigned char)((n >> 24) & 0xff);
 	frame[1] = (unsigned char)((n >> 16) & 0xff);
 	frame[2] = (unsigned char)((n >> 8) & 0xff);
 	frame[3] = (unsigned char)(n & 0xff);
-	memcpy(frame + 4, payload, (size_t)n);
-	if (bus_want_write(c, frame, (size_t)n + 4))
+	memcpy(frame + 4, payload, n);
+	if (bus_want_write(c, frame, n + 4))
 		bus_drive(c);
 }
 
-static void bus_handle_frame(struct bus_conn *c, const char *json, size_t len)
+static char *bus_body_copy(const pb_bytes_array_t *body, size_t *out_len)
 {
-	char *s = malloc(len + 1);
+	size_t n = body ? body->size : 0;
+	char *s = malloc(n + 1);
 	if (!s)
+		return NULL;
+	if (n)
+		memcpy(s, body->bytes, n);
+	s[n] = 0;
+	*out_len = n;
+	return s;
+}
+
+static void bus_handle_frame(struct bus_conn *c, const char *payload, size_t len)
+{
+	wifictl_AgentBusMessage msg = wifictl_AgentBusMessage_init_zero;
+	pb_istream_t stream = pb_istream_from_buffer((const pb_byte_t *)payload, len);
+	if (!pb_decode(&stream, wifictl_AgentBusMessage_fields, &msg)) {
+		pb_release(wifictl_AgentBusMessage_fields, &msg);
 		return;
-	memcpy(s, json, len);
-	s[len] = 0;
-	json_object *root = json_tokener_parse(s);
-	free(s);
-	if (!root)
-		return;
-	const char *t = bus_json_string(root, "t");
-	if (t && !strcmp(t, "Hello")) {
-		json_object *po = NULL;
-		int proto = 0;
-		if (json_object_object_get_ex(root, "proto", &po) && po)
-			proto = json_object_get_int(po);
+	}
+	if (msg.which_kind == wifictl_AgentBusMessage_hello_tag) {
+		uint32_t proto = msg.kind.hello.proto;
 		if (c->state == BUS_HELLO && proto == BUS_PROTO) {
 			c->state = BUS_READY;
 			c->state_at_ms = bus_now_ms();
 			c->last_ping_ms = c->state_at_ms;
 			bus_move_pending(c);
 		} else if (proto != BUS_PROTO) {
-			json_object_put(root);
+			pb_release(wifictl_AgentBusMessage_fields, &msg);
 			bus_close(c, "protocol mismatch");
 			return;
 		}
-		json_object_put(root);
+		pb_release(wifictl_AgentBusMessage_fields, &msg);
 		return;
 	}
-	if (t && !strcmp(t, "Response")) {
-		json_object *io = NULL, *bo = NULL;
-		uint64_t id = 0;
-		if (json_object_object_get_ex(root, "id", &io) && io)
-			id = (uint64_t)json_object_get_int64(io);
-		const char *status = bus_json_string(root, "status");
-		char *body = NULL;
+	if (msg.which_kind == wifictl_AgentBusMessage_response_tag) {
+		uint64_t id = msg.kind.response.id;
+		const char *status = msg.kind.response.status[0] ?
+				     msg.kind.response.status : NULL;
 		size_t blen = 0;
-		if (json_object_object_get_ex(root, "body", &bo) && bo &&
-		    json_object_get_type(bo) == json_type_array) {
-			blen = json_object_array_length(bo);
-			body = malloc(blen + 1);
-			if (body) {
-				for (size_t i = 0; i < blen; i++) {
-					json_object *e = json_object_array_get_idx(bo, i);
-					int v = e ? json_object_get_int(e) : -1;
-					if (v < 0 || v > 255) {
-						free(body);
-						body = NULL;
-						blen = 0;
-						break;
-					}
-					body[i] = (char)v;
-				}
-				if (body)
-					body[blen] = 0;
-			} else {
-				blen = 0;
-			}
-		}
+		char *body = bus_body_copy(msg.kind.response.body, &blen);
 		struct bus_req *r = bus_take_outstanding(c, id);
 		if (r) {
 			bool ok = status && !strncmp(status, "200", 3) &&
@@ -575,48 +549,23 @@ static void bus_handle_frame(struct bus_conn *c, const char *json, size_t len)
 			bus_free_req(r);
 		}
 		free(body);
-		json_object_put(root);
+		pb_release(wifictl_AgentBusMessage_fields, &msg);
 		return;
 	}
-	if (t && !strcmp(t, "Push")) {
-		json_object *io = NULL, *bo = NULL;
-		uint64_t id = 0;
-		if (json_object_object_get_ex(root, "id", &io) && io)
-			id = (uint64_t)json_object_get_int64(io);
-		const char *path = bus_json_string(root, "path");
-		char *body = NULL;
+	if (msg.which_kind == wifictl_AgentBusMessage_push_tag) {
+		uint64_t id = msg.kind.push.id;
+		const char *path = msg.kind.push.path[0] ? msg.kind.push.path : NULL;
 		size_t blen = 0;
-		if (json_object_object_get_ex(root, "body", &bo) && bo &&
-		    json_object_get_type(bo) == json_type_array) {
-			blen = json_object_array_length(bo);
-			body = malloc(blen + 1);
-			if (body) {
-				for (size_t i = 0; i < blen; i++) {
-					json_object *e = json_object_array_get_idx(bo, i);
-					int v = e ? json_object_get_int(e) : -1;
-					if (v < 0 || v > 255) {
-						free(body);
-						body = NULL;
-						blen = 0;
-						break;
-					}
-					body[i] = (char)v;
-				}
-				if (body)
-					body[blen] = 0;
-			} else {
-				blen = 0;
-			}
-		}
+		char *body = bus_body_copy(msg.kind.push.body, &blen);
 		bool handled = false;
 		if (g_push_cb && path && body)
 			handled = g_push_cb(path, body, blen);
 		free(body);
 		bus_send_push_ack(c, id, handled ? "200 OK" : "404 Not Found");
-		json_object_put(root);
+		pb_release(wifictl_AgentBusMessage_fields, &msg);
 		return;
 	}
-	json_object_put(root);
+	pb_release(wifictl_AgentBusMessage_fields, &msg);
 }
 
 static void bus_consume_frames(struct bus_conn *c)
@@ -861,19 +810,25 @@ static void bus_tick_cb(struct uloop_timeout *t)
 		} else if (c->state == BUS_READY) {
 			if (now - c->last_ping_ms >= BUS_PING_MS) {
 				c->last_ping_ms = now;
-				unsigned char ping[20];
-				int n = snprintf((char *)ping, sizeof(ping),
-						 "{\"t\":\"BusPing\"}");
-				unsigned char frame[4 + 20];
-				frame[0] = (unsigned char)((n >> 24) & 0xff);
-				frame[1] = (unsigned char)((n >> 16) & 0xff);
-				frame[2] = (unsigned char)((n >> 8) & 0xff);
-				frame[3] = (unsigned char)(n & 0xff);
-				memcpy(frame + 4, ping, (size_t)n);
-				if (!bus_want_write(c, frame, (size_t)n + 4))
-					bus_close(c, "ping queue failed");
-				else
-					bus_drive(c);
+				wifictl_AgentBusMessage msg = wifictl_AgentBusMessage_init_zero;
+				msg.which_kind = wifictl_AgentBusMessage_ping_tag;
+				unsigned char payload[16];
+				pb_ostream_t stream = pb_ostream_from_buffer(payload, sizeof(payload));
+				if (!pb_encode(&stream, wifictl_AgentBusMessage_fields, &msg)) {
+					bus_close(c, "ping encode failed");
+				} else {
+					size_t n = stream.bytes_written;
+					unsigned char frame[4 + sizeof(payload)];
+					frame[0] = (unsigned char)((n >> 24) & 0xff);
+					frame[1] = (unsigned char)((n >> 16) & 0xff);
+					frame[2] = (unsigned char)((n >> 8) & 0xff);
+					frame[3] = (unsigned char)(n & 0xff);
+					memcpy(frame + 4, payload, n);
+					if (!bus_want_write(c, frame, n + 4))
+						bus_close(c, "ping queue failed");
+					else
+						bus_drive(c);
+				}
 			}
 		}
 		/* Expire stale requests; detach first so callbacks cannot
@@ -1044,57 +999,54 @@ bool agent_bus_ready_to(int idx)
 
 static char *bus_build_request(uint64_t id, const char *method,
 			       const char *path, const char *body,
-			       size_t body_len, size_t *out_len)
+			       size_t body_len, uint32_t body_format,
+			       size_t *out_len)
 {
-	if (!method || !path || body_len > (SIZE_MAX - 256) / 4)
+	if (!method || !path || !out_len || body_len > SIZE_MAX - 512)
 		return NULL;
-	for (const char *p = method; *p; p++)
-		if ((unsigned char)*p < 0x20 || *p == '"' || *p == '\\')
+	wifictl_AgentBusMessage msg = wifictl_AgentBusMessage_init_zero;
+	msg.which_kind = wifictl_AgentBusMessage_request_tag;
+	msg.kind.request.id = id;
+	msg.kind.request.body_format = body_format;
+	if (strlen(method) >= sizeof(msg.kind.request.method) ||
+	    strlen(path) >= sizeof(msg.kind.request.path))
+		return NULL;
+	snprintf(msg.kind.request.method, sizeof(msg.kind.request.method), "%s", method);
+	snprintf(msg.kind.request.path, sizeof(msg.kind.request.path), "%s", path);
+	pb_bytes_array_t *ba = NULL;
+	if (body_len) {
+		if (body_len > BUS_MAX_FRAME - 256)
 			return NULL;
-	for (const char *p = path; *p; p++)
-		if ((unsigned char)*p < 0x20 || *p == '"' || *p == '\\')
+		ba = malloc(PB_BYTES_ARRAY_T_ALLOCSIZE(body_len));
+		if (!ba)
 			return NULL;
-	size_t cap = strlen(method) + strlen(path) + 128 + body_len * 4 + 4;
-	char *out = malloc(cap);
-	if (!out)
-		return NULL;
-	int n = snprintf(out, cap,
-			 "{\"t\":\"Request\",\"id\":%llu,\"method\":\"%s\",\"path\":\"%s\",\"body\":[",
-			 (unsigned long long)id, method, path);
-	if (n < 0 || (size_t)n >= cap) {
-		free(out);
-		return NULL;
+		ba->size = (pb_size_t)body_len;
+		if (body)
+			memcpy(ba->bytes, body, body_len);
+		else
+			memset(ba->bytes, 0, body_len);
+		msg.kind.request.body = ba;
 	}
-	size_t pos = (size_t)n;
-	for (size_t i = 0; i < body_len; i++) {
-		unsigned int v = (unsigned char)body[i];
-		if (i)
-			out[pos++] = ',';
-		if (v >= 100) {
-			out[pos++] = (char)('0' + v / 100);
-			out[pos++] = (char)('0' + (v / 10) % 10);
-			out[pos++] = (char)('0' + v % 10);
-		} else if (v >= 10) {
-			out[pos++] = (char)('0' + v / 10);
-			out[pos++] = (char)('0' + v % 10);
-		} else {
-			out[pos++] = (char)('0' + v);
-		}
-	}
-	if (pos + 3 >= cap) {
-		free(out);
+	size_t cap = body_len + strlen(method) + strlen(path) + 512;
+	unsigned char *buf = malloc(cap);
+	if (!buf) {
+		free(ba);
 		return NULL;
 	}
-	out[pos++] = ']';
-	out[pos++] = '}';
-	out[pos] = 0;
-	*out_len = pos;
-	return out;
+	pb_ostream_t stream = pb_ostream_from_buffer(buf, cap);
+	bool ok = pb_encode(&stream, wifictl_AgentBusMessage_fields, &msg);
+	free(ba);
+	if (!ok || stream.bytes_written > BUS_MAX_FRAME) {
+		free(buf);
+		return NULL;
+	}
+	*out_len = stream.bytes_written;
+	return (char *)buf;
 }
 
 static bool bus_enqueue(struct bus_conn *c, const char *method,
 			const char *path, const char *body, size_t body_len,
-			agent_bus_cb_t cb, void *ctx)
+			uint32_t body_format, agent_bus_cb_t cb, void *ctx)
 {
 	struct bus_req *r = calloc(1, sizeof(*r));
 	if (!r) {
@@ -1106,7 +1058,7 @@ static bool bus_enqueue(struct bus_conn *c, const char *method,
 	r->cb = cb;
 	r->ctx = ctx;
 	size_t flen = 0;
-	char *payload = bus_build_request(r->id, method, path, body, body_len, &flen);
+	char *payload = bus_build_request(r->id, method, path, body, body_len, body_format, &flen);
 	if (!payload) {
 		bus_free_req(r);
 		free(ctx);
@@ -1158,9 +1110,10 @@ static bool bus_enqueue(struct bus_conn *c, const char *method,
 	return true;
 }
 
-bool agent_bus_request_to(int idx, const char *method, const char *path,
-			  const char *body, size_t body_len,
-			  agent_bus_cb_t cb, void *ctx)
+static bool agent_bus_request_to_fmt(int idx, const char *method,
+				    const char *path, const char *body,
+				    size_t body_len, uint32_t body_format,
+				    agent_bus_cb_t cb, void *ctx)
 {
 	if (!method || !path || idx < 0 || idx >= g_bus_n ||
 	    !g_bus[idx].initialized) {
@@ -1170,12 +1123,20 @@ bool agent_bus_request_to(int idx, const char *method, const char *path,
 	struct bus_conn *c = &g_bus[idx];
 	if (c->state == BUS_CLOSED)
 		bus_start_connect(c);
-	return bus_enqueue(c, method, path, body, body_len, cb, ctx);
+	return bus_enqueue(c, method, path, body, body_len, body_format, cb, ctx);
 }
 
-bool agent_bus_request(const char *method, const char *path,
-		       const char *body, size_t body_len,
-		       agent_bus_cb_t cb, void *ctx)
+bool agent_bus_request_to(int idx, const char *method, const char *path,
+			  const char *body, size_t body_len,
+			  agent_bus_cb_t cb, void *ctx)
+{
+	return agent_bus_request_to_fmt(idx, method, path, body, body_len, 0, cb, ctx);
+}
+
+static bool agent_bus_request_fmt(const char *method, const char *path,
+				  const char *body, size_t body_len,
+				  uint32_t body_format,
+				  agent_bus_cb_t cb, void *ctx)
 {
 	if (!method || !path || !g_bus_n) {
 		free(ctx);
@@ -1209,5 +1170,63 @@ bool agent_bus_request(const char *method, const char *path,
 		free(ctx);
 		return false;
 	}
-	return bus_enqueue(c, method, path, body, body_len, cb, ctx);
+	return bus_enqueue(c, method, path, body, body_len, body_format, cb, ctx);
+}
+
+bool agent_bus_request(const char *method, const char *path,
+		       const char *body, size_t body_len,
+		       agent_bus_cb_t cb, void *ctx)
+{
+	return agent_bus_request_fmt(method, path, body, body_len, 0, cb, ctx);
+}
+
+static bool bus_encode_pb_body(const void *msg, const pb_msgdesc_t *fields,
+			       char **out, size_t *out_len)
+{
+	size_t size = 0;
+	if (!msg || !fields || !out || !out_len)
+		return false;
+	if (!pb_get_encoded_size(&size, fields, msg) || size > BUS_MAX_FRAME - 512)
+		return false;
+	char *buf = size ? malloc(size) : NULL;
+	if (size && !buf)
+		return false;
+	pb_ostream_t stream = pb_ostream_from_buffer((pb_byte_t *)buf, size);
+	if (!pb_encode(&stream, fields, msg)) {
+		free(buf);
+		return false;
+	}
+	*out = buf;
+	*out_len = stream.bytes_written;
+	return true;
+}
+
+bool agent_bus_request_pb_to(int idx, const char *method, const char *path,
+			     const void *msg, const pb_msgdesc_t *fields,
+			     agent_bus_cb_t cb, void *ctx)
+{
+	char *body = NULL;
+	size_t blen = 0;
+	if (!bus_encode_pb_body(msg, fields, &body, &blen)) {
+		free(ctx);
+		return false;
+	}
+	bool ok = agent_bus_request_to_fmt(idx, method, path, body, blen, 1, cb, ctx);
+	free(body);
+	return ok;
+}
+
+bool agent_bus_request_pb(const char *method, const char *path,
+			  const void *msg, const pb_msgdesc_t *fields,
+			  agent_bus_cb_t cb, void *ctx)
+{
+	char *body = NULL;
+	size_t blen = 0;
+	if (!bus_encode_pb_body(msg, fields, &body, &blen)) {
+		free(ctx);
+		return false;
+	}
+	bool ok = agent_bus_request_fmt(method, path, body, blen, 1, cb, ctx);
+	free(body);
+	return ok;
 }

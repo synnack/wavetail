@@ -317,8 +317,20 @@ pub(crate) fn bump_counter(store: &StateStore, mac: &str, field: &str) {
 /// Events observed during the AP reporting delay belong to the new join.
 pub(crate) fn reset_session_telemetry(store: &StateStore, mac: &str, assoc: u64) {
     let now = crate::now_ms();
-    let current = |field| store.get(&key(mac, field), now).and_then(|v| v.as_u64())
-        .is_some_and(|t| t >= assoc);
+    let mut values: HashMap<&str, Option<serde_json::Value>> =
+        HashMap::with_capacity(SESSION_TIMING_FIELDS.len());
+    for &field in SESSION_TIMING_FIELDS {
+        if field != "assoc_at" {
+            values.insert(field, store.get(&key(mac, field), now));
+        }
+    }
+    let current = |field: &str| {
+        values
+            .get(field)
+            .and_then(|v| v.as_ref())
+            .and_then(|v| v.as_u64())
+            .is_some_and(|t| t >= assoc)
+    };
     let provisional = store.get(&key(mac, "assoc_at"), now).is_none();
     for &field in SESSION_TIMING_FIELDS {
         let keep = match field {
@@ -337,10 +349,13 @@ pub(crate) fn reset_session_telemetry(store: &StateStore, mac: &str, assoc: u64)
             // Persist the tombstone as a normal LWW record. An expires_at in
             // the past would be filtered out of snapshot() and never reach
             // ClickHouse, letting an older non-null row resurrect on restart.
-            store.set_local(key(mac, field), serde_json::Value::Null, None);
+            // Skip absent fields: there is no stale row to suppress.
+            if values.get(field).and_then(|v| v.as_ref()).is_some_and(|v| !v.is_null()) {
+                store.set_local(key(mac, field), serde_json::Value::Null, None);
+            }
         } else if provisional && !matches!(field, "auth_method" | "eap_auth_at") {
-            if let Some(value) = store.get(&key(mac, field), now) {
-                store.set_local(key(mac, field), value, None);
+            if let Some(Some(value)) = values.get(field) {
+                store.set_local(key(mac, field), value.clone(), None);
             }
         }
     }
@@ -511,7 +526,7 @@ pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
             activities
                 .entry(client.clone())
                 .or_default()
-                .record(field, &u.value, u.version.timestamp_ms);
+                .record(field, u.value.as_u64(), u.version.timestamp_ms);
             fields
                 .entry(client.clone())
                 .or_default()
@@ -853,13 +868,13 @@ fn is_lower_canonical_mac(s: &str) -> bool {
 pub(crate) fn is_client_blacklisted(store: &StateStore, mac: &str, at_ms: u64) -> bool {
     if is_lower_canonical_mac(mac) {
         return store
-            .get(&blacklist_key(mac), at_ms)
+            .control_field("blacklist", mac, at_ms)
             .map(|v| !v.is_null())
             .unwrap_or(false);
     }
     let Ok(mac) = normalize_mac(mac) else { return false };
     store
-        .get(&blacklist_key(&mac), at_ms)
+        .control_field("blacklist", &mac, at_ms)
         .map(|v| !v.is_null())
         .unwrap_or(false)
 }
@@ -883,17 +898,16 @@ pub(crate) fn blacklist_entry_for(store: &StateStore, mac: &str, at_ms: u64) -> 
 /// does not delete a block for a client that is currently offline.
 pub(crate) fn blacklist_entries(store: &StateStore, at_ms: u64) -> Vec<BlacklistEntry> {
     let mut out = Vec::new();
-    for u in store.snapshot(at_ms) {
-        let StateKey::UserField { client, field } = &u.key else { continue };
-        if client != "blacklist" || u.value.is_null() {
+    for (field, value) in store.user_field_entries("blacklist", at_ms) {
+        if value.is_null() {
             continue;
         }
-        let Ok(mac) = normalize_mac(field) else { continue };
+        let Ok(mac) = normalize_mac(&field) else { continue };
         out.push(BlacklistEntry {
             mac,
-            reason: u.value.get("reason").and_then(|x| x.as_str()).map(String::from),
-            added_by: u.value.get("added_by").and_then(|x| x.as_str()).map(String::from),
-            added_at_ms: u.value.get("added_at_ms").and_then(|x| x.as_u64()),
+            reason: value.get("reason").and_then(|x| x.as_str()).map(String::from),
+            added_by: value.get("added_by").and_then(|x| x.as_str()).map(String::from),
+            added_at_ms: value.get("added_at_ms").and_then(|x| x.as_u64()),
         });
     }
     out.sort_by(|a, b| a.mac.cmp(&b.mac));
@@ -920,7 +934,7 @@ pub(crate) fn apply_client_role(store: &StateStore, mac: &str, role: Option<&str
         Some(r) if !r.is_empty() => serde_json::json!(r),
         _ => serde_json::Value::Null,
     };
-    store.set_local(
+    store.set_local_if_changed(
         StateKey::UserField { client: mac.to_string(), field: "client_role".into() },
         value,
         None,
@@ -937,7 +951,7 @@ pub(crate) fn client_role_for(store: &StateStore, mac: &str, at_ms: u64) -> Opti
 }
 
 pub(crate) fn clear_client_role(store: &StateStore, mac: &str) {
-    store.set_local(
+    store.set_local_if_changed(
         StateKey::UserField { client: mac.to_string(), field: "client_role".into() },
         serde_json::Value::Null,
         None,
@@ -969,7 +983,7 @@ pub(crate) fn apply_private_psk(
 }
 
 pub(crate) fn clear_private_psk(store: &StateStore, mac: &str) {
-    store.set_local(
+    store.set_local_if_changed(
         StateKey::UserField { client: mac.to_string(), field: "psk_name".into() },
         serde_json::Value::Null,
         None,
@@ -993,33 +1007,33 @@ pub(crate) fn apply_radius_vlan(
     let assigned = role_vlan.or(assigned);
     match assigned {
         Some(vid) => {
-            store.set_local(
+            store.set_local_if_changed(
                 StateKey::UserField { client: mac.to_string(), field: "radius_vlan".into() },
                 serde_json::json!(vid),
                 ttl,
             );
-            store.set_local(
+            store.set_local_if_changed(
                 StateKey::UserField { client: mac.to_string(), field: "vlan".into() },
                 serde_json::json!(vid),
                 ttl,
             );
         }
         None => {
-            store.set_local(
+            store.set_local_if_changed(
                 StateKey::UserField { client: mac.to_string(), field: "radius_vlan".into() },
                 serde_json::Value::Null,
                 None,
             );
             match policy.and_then(|p| p.static_vlan) {
                 Some(static_vid) => {
-                    store.set_local(
+                    store.set_local_if_changed(
                         StateKey::UserField { client: mac.to_string(), field: "vlan".into() },
                         serde_json::json!(static_vid),
                         ttl,
                     );
                 }
                 None => {
-                    store.set_local(
+                    store.set_local_if_changed(
                         StateKey::UserField { client: mac.to_string(), field: "vlan".into() },
                         serde_json::Value::Null,
                         None,
@@ -1083,20 +1097,7 @@ pub(crate) fn invalidate_client_sessions(store: &StateStore, mac: &str, at_ms: u
         serde_json::Value::Null,
         None,
     );
-    let prefix = format!("pmksa:{mac}:");
-    let keys: Vec<StateKey> = store
-        .snapshot(at_ms)
-        .into_iter()
-        .filter_map(|u| match &u.key {
-            StateKey::UserField { client, field }
-                if client.starts_with("ap:") && field.starts_with(&prefix) =>
-            {
-                Some(u.key)
-            }
-            _ => None,
-        })
-        .collect();
-    for key in keys {
+    for key in store.pmksa_keys_for_client(mac, at_ms) {
         store.set_local(key, serde_json::Value::Null, None);
     }
 }
@@ -1273,17 +1274,13 @@ pub(crate) fn sync_config_blacklist(
 
 pub(crate) fn pending_client_actions(store: &StateStore, at_ms: u64) -> Vec<serde_json::Value> {
     let mut out = Vec::new();
-    for u in store.snapshot(at_ms) {
-        let StateKey::UserField { client, field } = &u.key else { continue };
-        if client != "client_action" {
-            continue;
-        }
-        let Some(action) = u.value.get("action").and_then(|v| v.as_str()) else { continue };
+    for (field, value) in store.user_field_entries("client_action", at_ms) {
+        let Some(action) = value.get("action").and_then(|v| v.as_str()) else { continue };
         if !matches!(action, "kick" | "reauth") {
             continue;
         }
-        let Ok(mac) = normalize_mac(field) else { continue };
-        let Some(seq) = u.value.get("seq").and_then(|v| v.as_u64()) else { continue };
+        let Ok(mac) = normalize_mac(&field) else { continue };
+        let Some(seq) = value.get("seq").and_then(|v| v.as_u64()) else { continue };
         out.push(serde_json::json!({
             "mac": mac,
             "action": action,

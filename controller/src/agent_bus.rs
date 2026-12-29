@@ -16,14 +16,17 @@
 //! other agent endpoint. A registry maps CN → connection so push flows can
 //! find the agent without it polling.
 //!
-//! Concurrency model: one reader task parses frames and executes each
-//! request via `route()` on the blocking pool (routes call FreeRADIUS —
-//! blocking is their nature); a writer task owns the write half and serves
-//! responses plus push from an mpsc queue. In-flight requests are capped
-//! per connection (MAX_IN_FLIGHT): overflow is answered busy instead of
-//! queued, because hostapd/supplicant retransmit is the correct recovery
-//! path (EAP is idempotent at every step).
+//! Concurrency model: one reader task parses frames and spawns each request
+//! as an async task on the Tokio worker runtime; a writer task owns the
+//! write half and serves responses plus push from an mpsc queue. No OS
+//! thread, per-thread runtime or fork is created per request: the EAP relay
+//! exchange is async Tokio UDP I/O, so a slow upstream yields the task. In-
+//! flight requests are capped per connection (MAX_IN_FLIGHT): overflow is
+//! answered busy instead of queued, because hostapd/supplicant retransmit is
+//! the correct recovery path (EAP is idempotent at every step).
 
+use crate::agent_bus_pb as pb;
+use prost::Message as _;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -34,10 +37,44 @@ use tokio::sync::mpsc;
 /// Frame cap, shared with the peer wire.
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
 
-/// Encode one length-prefixed frame.
+/// Encode one length-prefixed protobuf frame.
 pub(crate) fn encode_msg(msg: &AgentBusMessage) -> std::io::Result<Vec<u8>> {
-    let body = serde_json::to_vec(msg)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    use pb::agent_bus_message::Kind;
+    let proto = pb::AgentBusMessage {
+        kind: Some(match msg {
+            AgentBusMessage::Hello { ap, proto } => Kind::Hello(pb::Hello {
+                ap: ap.clone(),
+                proto: *proto,
+            }),
+            AgentBusMessage::Request { id, method, path, body } => Kind::Request(pb::Request {
+                id: *id,
+                method: method.clone(),
+                path: path.clone(),
+                body: body.clone(),
+                body_format: 0,
+            }),
+            AgentBusMessage::RequestPb { id, method, path, body } => Kind::Request(pb::Request {
+                id: *id,
+                method: method.clone(),
+                path: path.clone(),
+                body: body.clone(),
+                body_format: 1,
+            }),
+            AgentBusMessage::Response { id, status, body } => Kind::Response(pb::Response {
+                id: *id,
+                status: status.clone(),
+                body: body.clone(),
+            }),
+            AgentBusMessage::Push { id, path, body } => Kind::Push(pb::Push {
+                id: *id,
+                path: path.clone(),
+                body: body.clone(),
+            }),
+            AgentBusMessage::BusPing => Kind::Ping(pb::BusPing {}),
+            AgentBusMessage::BusPong => Kind::Pong(pb::BusPong {}),
+        }),
+    };
+    let body = proto.encode_to_vec();
     if body.len() > MAX_FRAME {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "frame too large"));
     }
@@ -47,7 +84,7 @@ pub(crate) fn encode_msg(msg: &AgentBusMessage) -> std::io::Result<Vec<u8>> {
     Ok(out)
 }
 
-/// 4-byte BE length + JSON, identical framing to the peer wire.
+/// 4-byte BE length + protobuf AgentBusMessage.
 pub(crate) async fn write_msg<W: AsyncWrite + Unpin>(w: &mut W, msg: &AgentBusMessage) -> std::io::Result<()> {
     let frame = encode_msg(msg)?;
     w.write_all(&frame).await?;
@@ -67,9 +104,48 @@ pub(crate) async fn read_msg<R: AsyncRead + Unpin>(r: &mut R) -> std::io::Result
     }
     let mut body = vec![0u8; len];
     r.read_exact(&mut body).await?;
-    serde_json::from_slice(&body)
-        .map(Some)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    use pb::agent_bus_message::Kind;
+    let proto = pb::AgentBusMessage::decode(&body[..])
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let msg = match proto.kind {
+        Some(Kind::Hello(h)) => AgentBusMessage::Hello { ap: h.ap, proto: h.proto },
+        Some(Kind::Request(r)) => {
+            if r.body_format == 1 {
+                AgentBusMessage::RequestPb {
+                    id: r.id,
+                    method: r.method,
+                    path: r.path,
+                    body: r.body,
+                }
+            } else {
+                AgentBusMessage::Request {
+                    id: r.id,
+                    method: r.method,
+                    path: r.path,
+                    body: r.body,
+                }
+            }
+        }
+        Some(Kind::Response(r)) => AgentBusMessage::Response {
+            id: r.id,
+            status: r.status,
+            body: r.body,
+        },
+        Some(Kind::Push(p)) => AgentBusMessage::Push {
+            id: p.id,
+            path: p.path,
+            body: p.body,
+        },
+        Some(Kind::Ping(_)) => AgentBusMessage::BusPing,
+        Some(Kind::Pong(_)) => AgentBusMessage::BusPong,
+        None => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "missing message kind",
+            ))
+        }
+    };
+    Ok(Some(msg))
 }
 
 /// Per-connection cap on simultaneously outstanding requests. Sized for
@@ -98,6 +174,10 @@ pub enum AgentBusMessage {
     /// Application request: `path` mirrors the existing /v1/agent/* routes
     /// so `route()` serves both channels. `id` correlates the response.
     Request { id: u64, method: String, path: String, body: Vec<u8> },
+    /// Hot-path request with a typed protobuf payload in `body` instead of
+    /// JSON (body_format = 1 on the wire). Kept as a separate variant so the
+    /// legacy JSON path and existing tests remain source-compatible.
+    RequestPb { id: u64, method: String, path: String, body: Vec<u8> },
     /// Response to a Request (or ack of a Push) with the same id. `status`
     /// is an HTTP status line ("200 OK") so route() output passes through.
     Response { id: u64, status: String, body: Vec<u8> },
@@ -383,29 +463,42 @@ where
                 let tx = tx.clone();
                 let cn = ap.clone();
                 let inflight = inflight.clone();
-                tokio::task::spawn_blocking(move || {
-                    // route() is async; reuse one current-thread runtime per
-                    // blocking-pool thread instead of building a runtime per
-                    // request (storm path).
-                    thread_local! {
-                        static ROUTE_RT: tokio::runtime::Runtime =
-                            tokio::runtime::Builder::new_current_thread()
-                                .enable_all()
-                                .build()
-                                .expect("agent bus route runtime");
-                    }
-                    let out = ROUTE_RT.with(|rt| {
-                        rt.block_on(crate::api::route(
-                            &store, &method, &path, &body, is_admin, Some(&cn), None,
-                        ))
-                    });
+                tokio::spawn(async move {
+                    let out = crate::api::route(
+                        &store, &method, &path, &body, is_admin, Some(&cn), None,
+                    ).await;
                     let (status, body) = split_status(&out);
                     // Release the slot before queueing the response: the
                     // agent may pipeline the next request before draining
                     // this one, and the reader's budget is in-flight work,
                     // not undelivered responses.
                     inflight.fetch_sub(1, Ordering::AcqRel);
-                    let _ = tx.blocking_send(AgentBusMessage::Response { id, status, body });
+                    let _ = tx.send(AgentBusMessage::Response { id, status, body }).await;
+                });
+            }
+            AgentBusMessage::RequestPb { id, method, path, body } => {
+                if inflight
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                        (n < MAX_IN_FLIGHT as u64).then_some(n + 1)
+                    })
+                    .is_err()
+                {
+                    let _ = tx
+                        .send(AgentBusMessage::Response { id, status: "503 Busy".into(), body: Vec::new() })
+                        .await;
+                    continue;
+                }
+                let store = store.clone();
+                let tx = tx.clone();
+                let cn = ap.clone();
+                let inflight = inflight.clone();
+                tokio::spawn(async move {
+                    let out = crate::api::route_proto(
+                        &store, &method, &path, &body, is_admin, Some(&cn), None,
+                    ).await;
+                    let (status, body) = split_status(&out);
+                    inflight.fetch_sub(1, Ordering::AcqRel);
+                    let _ = tx.send(AgentBusMessage::Response { id, status, body }).await;
                 });
             }
             // Frames only the agent sends from its side or that we never
