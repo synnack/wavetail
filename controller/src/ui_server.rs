@@ -6,7 +6,7 @@
 
 use crate::auth::{AuthState, AuthUser, Role, CSRF_COOKIE, SESSION_COOKIE};
 use crate::remote::RemoteController;
-use crate::{now_ms, StateStore};
+use crate::now_ms;
 use std::collections::HashMap;
 use std::io::Write;
 use std::net::SocketAddr;
@@ -22,7 +22,6 @@ const OIDC_STATE_COOKIE: &str = "wavetail_oidc_state";
 const MAX_OIDC_PENDING: usize = 4096;
 
 pub struct UiServer {
-    pub store: Arc<StateStore>,
     pub remote: Arc<RemoteController>,
     pub auth: Arc<AuthState>,
     pub audit_log: Option<PathBuf>,
@@ -252,6 +251,52 @@ fn role_allows_ui_mutation(role: Role, method: &str, path_only: &str) -> bool {
     role.can_write() || (role.can_basic_ops() && is_basic_ops_ui_path(method, path_only))
 }
 
+fn with_redact_query(path: &str) -> String {
+    if path.contains('?') {
+        format!("{path}&redact=1")
+    } else {
+        format!("{path}?redact=1")
+    }
+}
+
+fn status_line_for(code: u16) -> &'static str {
+    match code {
+        200 => "200 OK",
+        201 => "201 Created",
+        202 => "202 Accepted",
+        204 => "204 No Content",
+        400 => "400 Bad Request",
+        401 => "401 Unauthorized",
+        403 => "403 Forbidden",
+        404 => "404 Not Found",
+        405 => "405 Method Not Allowed",
+        409 => "409 Conflict",
+        413 => "413 Payload Too Large",
+        422 => "422 Unprocessable Entity",
+        429 => "429 Too Many Requests",
+        500 => "500 Internal Server Error",
+        502 => "502 Bad Gateway",
+        503 => "503 Service Unavailable",
+        _ => "500 Internal Server Error",
+    }
+}
+
+async fn verify_remote_api_key(
+    remote: &RemoteController,
+    secret: &str,
+) -> Option<(String, Role)> {
+    let v = remote.json("GET", "/v1/config/active", None).await.ok()?;
+    let text = v.get("config").and_then(|c| c.as_str())?;
+    let fleet = crate::fleet::parse_kdl(text).ok()?;
+    for (name, k) in &fleet.api_keys {
+        if crate::auth::verify_api_key_secret(secret, k) {
+            let role = Role::parse(&k.role).ok()?;
+            return Some((name.clone(), role));
+        }
+    }
+    None
+}
+
 impl UiServer {
     fn audit(&self, req: &HttpRequest, actor: &str, status: &str, detail: &str) {
         let line = format!(
@@ -278,11 +323,20 @@ impl UiServer {
     async fn handle_mcp(&self, req: HttpRequest, session: Option<crate::auth::Session>) -> Vec<u8> {
         let headers: Vec<(String, String)> =
             req.headers.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        let api_key_role = if session.is_none() {
+            if let Some(secret) = crate::mcp::bearer_from_headers(&headers) {
+                verify_remote_api_key(&self.remote, &secret)
+                    .await
+                    .map(|(_, role)| role)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let (authorized, role) = if let Some(sess) = &session {
             (true, sess.role)
-        } else if let Some((_, role)) = crate::mcp::bearer_from_headers(&headers)
-            .and_then(|secret| crate::mcp::verify_api_key(&self.store, &secret))
-        {
+        } else if let Some(role) = api_key_role {
             (true, role)
         } else {
             (false, Role::RedactedViewer)
@@ -500,19 +554,31 @@ impl UiServer {
                 return error_json("403 Forbidden", "admin role required to commit");
             }
         }
-        let backend = crate::ui::UiBackend::Remote { store: &self.store, client: &self.remote };
-        let resp = crate::ui::route_ui_for_role(
-            &backend,
-            &req.method,
-            &req.path,
-            &req.body,
-            sess.role.needs_redacted_config(),
-        ).await;
-        let resp = add_security_headers(resp);
-        let status = String::from_utf8_lossy(&resp).lines().next().unwrap_or("HTTP/1.1 500").to_string();
-        let status = status.strip_prefix("HTTP/1.1 ").unwrap_or(&status).to_string();
+        let proxy_path = if sess.role.needs_redacted_config() {
+            with_redact_query(&req.path)
+        } else {
+            req.path.clone()
+        };
+        let (status, content_type, body) = match self
+            .remote
+            .raw_request(&req.method, &proxy_path, &req.body, "application/json")
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                self.audit(&req, &sess.username, "502 Bad Gateway", "controller proxy failed");
+                return error_json("502 Bad Gateway", e);
+            }
+        };
+        let status_line = status_line_for(status);
+        let content_type = if content_type.is_empty() {
+            "application/json"
+        } else {
+            content_type.as_str()
+        };
+        let resp = http_response(status_line, content_type, &body, &[]);
         let detail = if mutating { "mutation" } else { "" };
-        self.audit(&req, &sess.username, &status, detail);
+        self.audit(&req, &sess.username, status_line, detail);
         resp
     }
 }
@@ -542,26 +608,6 @@ pub async fn run_ui_server(
             let _ = tls.flush().await;
             let _ = tls.shutdown().await;
         });
-    }
-}
-
-/// Sync the UI process's read cache from the controller state snapshot.
-pub async fn sync_loop(store: Arc<StateStore>, remote: Arc<RemoteController>) {
-    let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
-    loop {
-        tick.tick().await;
-        match remote.json("GET", "/v1/state/snapshot", None).await {
-            Ok(v) => {
-                if let Some(arr) = v.get("updates").and_then(|u| u.as_array()) {
-                    for u in arr {
-                        if let Ok(update) = serde_json::from_value::<crate::StateUpdate>(u.clone()) {
-                            store.apply_remote(update);
-                        }
-                    }
-                }
-            }
-            Err(e) => eprintln!("ui state sync error: {e}"),
-        }
     }
 }
 
@@ -790,6 +836,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ui_proxy_forwards_to_controller_with_redaction_query() {
+        let (ca, cert, key) = test_pki();
+        let server_cfg = crate::transport::ui_server_config(&cert, &key).unwrap();
+        let acceptor = TlsAcceptor::from(server_cfg);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mock = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(tcp).await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let n = tls.read(&mut buf).await.unwrap();
+            let text = String::from_utf8_lossy(&buf[..n]).to_string();
+            let first = text.lines().next().unwrap_or("").to_string();
+            let body = serde_json::json!({"forwarded": first}).to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            tls.write_all(resp.as_bytes()).await.unwrap();
+            let _ = tls.shutdown().await;
+            first
+        });
+        let remote = Arc::new(RemoteController::new(
+            &format!("https://localhost:{}", addr.port()),
+            &cert,
+            &key,
+            &ca,
+        ).unwrap());
+        let auth_state = auth();
+        let user = auth_state.authenticate("viewer", "pw").unwrap();
+        let sess = auth_state.create_session(&user).unwrap();
+        let token = auth_state.encode_session(&sess);
+        let server = UiServer {
+            remote,
+            auth: auth_state,
+            audit_log: None,
+            oidc: None,
+            oidc_pending: std::sync::Mutex::new(HashMap::new()),
+            oidc_attempts: std::sync::Mutex::new(HashMap::new()),
+        };
+        let req = HttpRequest {
+            method: "GET".into(),
+            path: "/v1/ui/overview?q=abc".into(),
+            headers: HashMap::from([(
+                "cookie".to_string(),
+                format!("{}={token}", SESSION_COOKIE),
+            )]),
+            body: Vec::new(),
+            peer: "127.0.0.1".into(),
+        };
+        let resp = server.handle(req).await;
+        let text = String::from_utf8_lossy(&resp);
+        assert!(text.starts_with("HTTP/1.1 200 OK"), "{text}");
+        assert!(text.contains("Content-Security-Policy:"), "{text}");
+        assert!(text.contains("/v1/ui/overview?q=abc&redact=1"), "{text}");
+        assert_eq!(
+            mock.await.unwrap(),
+            "GET /v1/ui/overview?q=abc&redact=1 HTTP/1.1"
+        );
+    }
+
+    #[tokio::test]
     async fn oidc_login_sets_state_cookie_and_callback_consumes_nonce_once() {
         let (base, idp) = spawn_mock_idp();
         let (ca, cert, key) = test_pki();
@@ -804,7 +913,6 @@ mod tests {
             role_claim: None,
         }).unwrap());
         let server = UiServer {
-            store: Arc::new(StateStore::new("ui-oidc-test")),
             remote,
             auth: auth_state,
             audit_log: None,

@@ -5,7 +5,6 @@
 //! certificate.
 
 use crate::config::ConfigManager;
-use crate::remote::RemoteController;
 use crate::rf::{self, ApPlacement, ApRfInput, Floorplan, Material, PlannedAp, PlannedRadio, Wall, WallProfile};
 use crate::floorplan_import::{self, ImportModel};
 use crate::{now_ms, StateKey, StateStore};
@@ -14,205 +13,93 @@ use std::collections::HashMap;
 
 pub enum UiBackend<'a> {
     Local { store: &'a StateStore, config: &'a ConfigManager },
-    Remote { store: &'a StateStore, client: &'a RemoteController },
 }
 
 impl<'a> UiBackend<'a> {
     pub fn store(&self) -> &StateStore {
-        match self { UiBackend::Local { store, .. } | UiBackend::Remote { store, .. } => store }
-    }
-    async fn sync_remote(&self) -> Result<(), String> {
-        if let UiBackend::Remote { store, client } = self {
-            let v = client.json("GET", "/v1/state/snapshot", None).await?;
-            if let Some(arr) = v.get("updates").and_then(|u| u.as_array()) {
-                for u in arr {
-                    if let Ok(update) = serde_json::from_value::<crate::StateUpdate>(u.clone()) {
-                        store.apply_remote(update);
-                    }
-                }
-            }
-        }
-        Ok(())
+        match self { UiBackend::Local { store, .. } => store }
     }
     async fn client_action(&self, action: &str, mac: &str, reason: Option<&str>) -> Result<serde_json::Value, String> {
-        match self {
-            UiBackend::Local { store, .. } => {
-                let at = now_ms();
-                match action {
-                    "kick" => crate::users::kick_client(store, mac, "ui", at)
-                        .map(|_| serde_json::json!({"ok": true})),
-                    "reauth" => crate::users::force_reauth_client(store, mac, "ui", at)
-                        .map(|_| serde_json::json!({"ok": true})),
-                    "blacklist" => {
-                        if let UiBackend::Local { config, .. } = self {
-                            if config.active_text().is_some() {
-                                config.update_active_blacklist(mac, reason, false, "ui")?;
-                            }
-                        }
-                        crate::users::blacklist_client(store, mac, reason, "ui", at)
-                            .map(|entry| serde_json::json!({"ok": true, "entry": entry}))
-                    }
-                    "unblacklist" => {
-                        let existed = crate::users::is_client_blacklisted(store, mac, at);
-                        if let UiBackend::Local { config, .. } = self {
-                            if config.active_text().is_some() {
-                                config.update_active_blacklist(mac, None, true, "ui")?;
-                            }
-                        }
-                        crate::users::unblacklist_client(store, mac, at)
-                            .map(|removed| serde_json::json!({"ok": true, "removed": removed || existed}))
-                    }
-                    _ => Err("unknown client action".into()),
+        let UiBackend::Local { store, config } = self;
+        let at = now_ms();
+        match action {
+            "kick" => crate::users::kick_client(store, mac, "ui", at)
+                .map(|_| serde_json::json!({"ok": true})),
+            "reauth" => crate::users::force_reauth_client(store, mac, "ui", at)
+                .map(|_| serde_json::json!({"ok": true})),
+            "blacklist" => {
+                if config.active_text().is_some() {
+                    config.update_active_blacklist(mac, reason, false, "ui")?;
                 }
+                crate::users::blacklist_client(store, mac, reason, "ui", at)
+                    .map(|entry| serde_json::json!({"ok": true, "entry": entry}))
             }
-            UiBackend::Remote { client, .. } => {
-                let path = match action {
-                    "kick" => "/v1/admin/client/kick",
-                    "reauth" => "/v1/admin/client/reauth",
-                    "blacklist" => "/v1/admin/blacklist/add",
-                    "unblacklist" => "/v1/admin/blacklist/remove",
-                    _ => return Err("unknown client action".into()),
-                };
-                let mut body = serde_json::json!({"mac": mac});
-                if let Some(reason) = reason {
-                    body["reason"] = serde_json::json!(reason);
+            "unblacklist" => {
+                let existed = crate::users::is_client_blacklisted(store, mac, at);
+                if config.active_text().is_some() {
+                    config.update_active_blacklist(mac, None, true, "ui")?;
                 }
-                let v = client.json("POST", path, Some(&body)).await?;
-                let _ = self.sync_remote().await;
-                Ok(v)
+                crate::users::unblacklist_client(store, mac, at)
+                    .map(|removed| serde_json::json!({"ok": true, "removed": removed || existed}))
             }
+            _ => Err("unknown client action".into()),
         }
     }
     async fn set_state(&self, client: String, field: &str, value: serde_json::Value, ttl_ms: Option<u64>) -> Result<(), String> {
-        match self {
-            UiBackend::Local { store, .. } => {
-                let expires = ttl_ms.map(|t| now_ms().saturating_add(t));
-                store.set_local(StateKey::UserField { client, field: field.into() }, value, expires);
-                Ok(())
-            }
-            UiBackend::Remote { client: rc, .. } => {
-                let body = serde_json::json!({
-                    "key": {"kind": "user_field", "client": client, "field": field},
-                    "value": value,
-                    "ttl_ms": ttl_ms,
-                });
-                rc.json("POST", "/v1/state/set", Some(&body)).await?;
-                self.sync_remote().await
-            }
-        }
+        let UiBackend::Local { store, .. } = self;
+        let expires = ttl_ms.map(|t| now_ms().saturating_add(t));
+        store.set_local(StateKey::UserField { client, field: field.into() }, value, expires);
+        Ok(())
     }
     async fn clear_state(&self, client: String, field: &str) -> Result<(), String> {
-        // Store an explicit null without expiry so a Remote sync snapshot
-        // includes the tombstone and overwrites the UI-local cache.
-        match self {
-            UiBackend::Local { store, .. } => {
-                store.set_local(
-                    StateKey::UserField { client, field: field.into() },
-                    serde_json::Value::Null,
-                    None,
-                );
-                Ok(())
-            }
-            UiBackend::Remote { .. } => self.set_state(client, field, serde_json::Value::Null, None).await,
-        }
+        let UiBackend::Local { store, .. } = self;
+        store.set_local(
+            StateKey::UserField { client, field: field.into() },
+            serde_json::Value::Null,
+            None,
+        );
+        Ok(())
     }
     async fn active_text(&self) -> Result<Option<String>, String> {
-        match self {
-            UiBackend::Local { config, .. } => Ok(config.active_text()),
-            UiBackend::Remote { client, .. } => {
-                let v = client.json("GET", "/v1/config/active", None).await?;
-                Ok(v.get("config").and_then(|c| c.as_str()).map(String::from))
-            }
-        }
+        let UiBackend::Local { config, .. } = self;
+        Ok(config.active_text())
     }
     async fn candidate_text(&self) -> Result<Option<String>, String> {
-        match self {
-            UiBackend::Local { config, .. } => Ok(config.candidate_text()),
-            UiBackend::Remote { client, .. } => {
-                let v = client.json("GET", "/v1/config/candidate", None).await?;
-                Ok(v.get("config").and_then(|c| c.as_str()).map(String::from))
-            }
-        }
+        let UiBackend::Local { config, .. } = self;
+        Ok(config.candidate_text())
     }
     async fn set_path(&self, path: &str, value: &str) -> Result<(), String> {
-        match self {
-            UiBackend::Local { config, .. } => config.set_path(path, value).map(|_| ()),
-            UiBackend::Remote { client, .. } => {
-                let body = serde_json::json!({"path": path, "value": value});
-                client.json("POST", "/v1/config/set", Some(&body)).await.map(|_| ())
-            }
-        }
+        let UiBackend::Local { config, .. } = self;
+        config.set_path(path, value).map(|_| ())
     }
     async fn delete_path(&self, path: &str) -> Result<(), String> {
-        match self {
-            UiBackend::Local { config, .. } => config.delete_path(path).map(|_| ()),
-            UiBackend::Remote { client, .. } => {
-                let body = serde_json::json!({"path": path});
-                client.json("POST", "/v1/config/delete", Some(&body)).await.map(|_| ())
-            }
-        }
+        let UiBackend::Local { config, .. } = self;
+        config.delete_path(path).map(|_| ())
     }
     async fn check_candidate(&self) -> Result<(), String> {
-        match self {
-            UiBackend::Local { config, .. } => config.check_candidate().map(|_| ()),
-            UiBackend::Remote { client, .. } => {
-                let body = serde_json::json!({"check_only": true});
-                client.json("POST", "/v1/config/commit", Some(&body)).await.map(|_| ())
-            }
-        }
+        let UiBackend::Local { config, .. } = self;
+        config.check_candidate().map(|_| ())
     }
     async fn commit(&self, actor: &str, comment: Option<&str>) -> Result<(), String> {
-        match self {
-            UiBackend::Local { config, .. } => config.commit(actor, comment, None).map(|_| ()),
-            UiBackend::Remote { client, .. } => {
-                let body = serde_json::json!({"comment": comment});
-                client.json("POST", "/v1/config/commit", Some(&body)).await.map(|_| ())
-            }
-        }
+        let UiBackend::Local { config, .. } = self;
+        config.commit(actor, comment, None).map(|_| ())
     }
     async fn compare_with(&self, redact: bool) -> Result<String, String> {
-        match self {
-            UiBackend::Local { config, .. } => {
-                if redact { config.compare_redacted() } else { config.compare() }
-            }
-            UiBackend::Remote { client, .. } => {
-                let path = if redact { "/v1/config/compare?redact=1" } else { "/v1/config/compare" };
-                let v = client.json("GET", path, None).await?;
-                Ok(v.get("diff").and_then(|d| d.as_str()).unwrap_or("").to_string())
-            }
-        }
+        let UiBackend::Local { config, .. } = self;
+        if redact { config.compare_redacted() } else { config.compare() }
     }
     async fn load_override(&self, text: &str) -> Result<(), String> {
-        match self {
-            UiBackend::Local { config, .. } => config.load_override(text),
-            UiBackend::Remote { client, .. } => {
-                let body = serde_json::json!({"mode": "override", "text": text});
-                client.json("POST", "/v1/config/load", Some(&body)).await.map(|_| ())
-            }
-        }
+        let UiBackend::Local { config, .. } = self;
+        config.load_override(text)
     }
     async fn discard(&self) -> Result<(), String> {
-        match self {
-            UiBackend::Local { config, .. } => {
-                config.discard();
-                Ok(())
-            }
-            UiBackend::Remote { client, .. } => {
-                client.json("POST", "/v1/config/discard", Some(&serde_json::json!({}))).await.map(|_| ())
-            }
-        }
+        let UiBackend::Local { config, .. } = self;
+        config.discard();
+        Ok(())
     }
     async fn import_floorplan(&self, body: &[u8]) -> Result<serde_json::Value, String> {
-        match self {
-            UiBackend::Local { .. } => {
-                let res = floorplan_import::import_request(body).await?;
-                serde_json::to_value(res).map_err(|e| e.to_string())
-            }
-            UiBackend::Remote { client, .. } => {
-                let v: serde_json::Value = serde_json::from_slice(body).map_err(|e| e.to_string())?;
-                client.json("POST", "/v1/floorplan/import", Some(&v)).await
-            }
-        }
+        let res = floorplan_import::import_request(body).await?;
+        serde_json::to_value(res).map_err(|e| e.to_string())
     }
     async fn save_import_model(&self, model: &ImportModel) -> Result<Vec<Floorplan>, String> {
         let site = default_site_name(self).await;
@@ -224,9 +111,7 @@ impl<'a> UiBackend<'a> {
             }
             if fp.site.is_empty() { fp.site = site.clone(); }
         }
-        let store = match self {
-            UiBackend::Local { store, .. } | UiBackend::Remote { store, .. } => *store,
-        };
+        let store = self.store();
         for fp in &floors {
             save_floor(self, fp).await?;
             store.set_local(
@@ -349,9 +234,7 @@ fn profile_map(store: &StateStore) -> HashMap<String, WallProfile> {
 }
 
 async fn floor_map_backend(backend: &UiBackend<'_>) -> Vec<Floorplan> {
-    let store = match backend {
-        UiBackend::Local { store, .. } | UiBackend::Remote { store, .. } => *store,
-    };
+    let store = backend.store();
     let mut map: HashMap<String, Floorplan> = rf::load_floorplans(store, now_ms())
         .into_iter()
         .map(|f| (f.floor.clone(), f))
@@ -944,7 +827,6 @@ async fn route_ui_mode(
                 Ok(m) => crate::splitmac::mac_str(&m),
                 Err(_) => return err_resp("400 Bad Request", "invalid mac"),
             };
-            let _ = backend.sync_remote().await;
             let serving_ap = store
                 .get(
                     &StateKey::UserField { client: canonical.clone(), field: "ap".into() },
@@ -978,7 +860,6 @@ async fn route_ui_mode(
                 return err_resp("400 Bad Request", "invalid mac");
             };
             let canonical = crate::splitmac::mac_str(&m);
-            let _ = backend.sync_remote().await;
             let now = now_ms();
             let obs = crate::locate::client_observations(store, &canonical, now);
             let anchors = crate::locate::anchor_table(store, now);
@@ -1059,7 +940,6 @@ async fn route_ui_mode(
             )
         }
         ("GET", ["blacklist"]) => {
-            let _ = backend.sync_remote().await;
             let entries = crate::users::blacklist_entries(store, now_ms());
             json_resp("200 OK", &serde_json::json!({"entries": entries}))
         }

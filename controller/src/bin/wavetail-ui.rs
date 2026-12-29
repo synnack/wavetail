@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio_rustls::TlsAcceptor;
-use wavetail_core::{auth, remote::RemoteController, transport, ui_server, StateStore};
+use wavetail_core::{auth, remote::RemoteController, transport, ui_server};
 
 #[derive(Deserialize)]
 struct UiConfig {
@@ -104,10 +104,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
     } else {
         None
     };
-    let store = Arc::new(StateStore::new("ui"));
     let auth_state_sync = auth_state.clone();
     let server = Arc::new(ui_server::UiServer {
-        store: store.clone(),
         remote: remote.clone(),
         auth: auth_state,
         audit_log: cfg.audit_log.clone(),
@@ -148,7 +146,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
             }
         }
     });
-    tokio::spawn(ui_server::sync_loop(store, remote));
     let acceptor = TlsAcceptor::from(transport::ui_server_config(&cfg.cert, &cfg.key)?);
     eprintln!("wavetail-ui listening on {listen} (controller {})", cfg.controller_url);
     ui_server::run_ui_server(listen, acceptor, server).await?;

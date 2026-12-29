@@ -2722,6 +2722,23 @@ async fn route_inner(
     peer_ip: Option<IpAddr>,
     config: Option<&ConfigManager>,
 ) -> Vec<u8> {
+    if path.starts_with("/v1/ui/") {
+        if !is_admin {
+            return error_response("403 Forbidden", "controller certificate required");
+        }
+        let Some(cfg) = config else {
+            return error_response("503 Service Unavailable", "configuration unavailable");
+        };
+        let redact = query_requests_redaction(path);
+        return crate::ui::route_ui_for_role(
+            &crate::ui::UiBackend::Local { store, config: cfg },
+            method,
+            path,
+            body,
+            redact,
+        )
+        .await;
+    }
     if path.starts_with("/v1/state/") && !is_admin {
         return error_response("403 Forbidden", "controller certificate required");
     }
@@ -3655,7 +3672,10 @@ async fn route_one(
             || path_only == "/v1/config/confirm");
         (resp, changed)
     } else {
-        (route_inner(store, &method, &path, &body, is_admin, cn, peer_ip, Some(config)).await, false)
+        let resp = route_inner(store, &method, &path, &body, is_admin, cn, peer_ip, Some(config)).await;
+        let ok = String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200");
+        let changed = ok && path_only == "/v1/ui/config/commit";
+        (resp, changed)
     };
     Ok((response, config_changed, persistence))
 }
@@ -5256,6 +5276,39 @@ ap "ap1" {
     fn json_body(resp: &[u8]) -> serde_json::Value {
         let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
         serde_json::from_slice(&resp[split + 4..]).unwrap()
+    }
+
+    #[tokio::test]
+    async fn ui_proxy_route_serves_local_ui_and_requires_controller_cert() {
+        let (mgr, dir) = manager("ui-proxy");
+        let resp = route_inner(
+            &mgr.store,
+            "GET",
+            "/v1/ui/overview",
+            b"",
+            true,
+            Some("controller0"),
+            None,
+            Some(&mgr),
+        )
+        .await;
+        let text = String::from_utf8_lossy(&resp);
+        assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+        let body = json_body(&resp);
+        assert!(body.get("vlan_names").is_some(), "{body}");
+        let denied = route_inner(
+            &mgr.store,
+            "GET",
+            "/v1/ui/overview",
+            b"",
+            false,
+            Some("ap1"),
+            None,
+            Some(&mgr),
+        )
+        .await;
+        assert!(String::from_utf8_lossy(&denied).starts_with("HTTP/1.1 403"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

@@ -82,17 +82,40 @@ impl RemoteController {
         path: &str,
         body: Option<&Value>,
     ) -> Result<(u16, String), String> {
-        tokio::time::timeout(CONTROLLER_TIMEOUT, self.request_inner(method, path, body))
-            .await
-            .map_err(|_| "controller request timed out".to_string())?
+        let body_bytes = body.map(|b| b.to_string()).unwrap_or_default();
+        let (status, _content_type, bytes) = tokio::time::timeout(
+            CONTROLLER_TIMEOUT,
+            self.send_request(method, path, body_bytes.as_bytes(), "application/json"),
+        )
+        .await
+        .map_err(|_| "controller request timed out".to_string())??;
+        Ok((status, String::from_utf8_lossy(&bytes).to_string()))
     }
 
-    async fn request_inner(
+    /// Raw request/response used by the UI proxy. Preserves status,
+    /// Content-Type and body bytes (including SVG responses).
+    pub async fn raw_request(
         &self,
         method: &str,
         path: &str,
-        body: Option<&Value>,
-    ) -> Result<(u16, String), String> {
+        body: &[u8],
+        content_type: &str,
+    ) -> Result<(u16, String, Vec<u8>), String> {
+        tokio::time::timeout(
+            CONTROLLER_TIMEOUT,
+            self.send_request(method, path, body, content_type),
+        )
+        .await
+        .map_err(|_| "controller request timed out".to_string())?
+    }
+
+    async fn send_request(
+        &self,
+        method: &str,
+        path: &str,
+        body_bytes: &[u8],
+        content_type: &str,
+    ) -> Result<(u16, String, Vec<u8>), String> {
         let tcp = TcpStream::connect((self.host.as_str(), self.port))
             .await
             .map_err(|e| format!("controller connect: {e}"))?;
@@ -103,20 +126,16 @@ impl RemoteController {
             .connect(server_name, tcp)
             .await
             .map_err(|e| format!("controller TLS: {e}"))?;
-        let body_bytes = body.map(|b| b.to_string()).unwrap_or_default();
-        // Framed by Content-Length (no hang risk against a keep-alive
-        // server); Connection: close keeps the server's one-shot path, this
-        // client makes too few calls to profit from pooling.
         let auth = self.auth.as_ref().map(|a| format!("Authorization: {a}\r\n")).unwrap_or_default();
         let req = format!(
-            "{method} {path} HTTP/1.1\r\nHost: {}\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_bytes}",
+            "{method} {path} HTTP/1.1\r\nHost: {}\r\n{auth}Content-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             self.host_header,
             body_bytes.len()
         );
         tls.write_all(req.as_bytes()).await.map_err(|e| format!("controller write: {e}"))?;
+        tls.write_all(body_bytes).await.map_err(|e| format!("controller write: {e}"))?;
         tls.flush().await.map_err(|e| format!("controller flush: {e}"))?;
         let mut resp = Vec::new();
-        // Read headers first, then the framed body.
         let header_end = loop {
             if let Some(pos) = resp.windows(4).position(|w| w == b"\r\n\r\n") {
                 break pos;
@@ -142,6 +161,7 @@ impl RemoteController {
             .and_then(|s| s.parse::<u16>().ok())
             .unwrap_or(0);
         let mut content_length: Option<usize> = None;
+        let mut content_type_resp = String::new();
         let mut chunked = false;
         for line in header_text.lines() {
             let Some((k, v)) = line.split_once(':') else { continue; };
@@ -155,6 +175,8 @@ impl RemoteController {
                     }
                 }
                 content_length = Some(n);
+            } else if k.eq_ignore_ascii_case("content-type") {
+                content_type_resp = v.to_string();
             } else if k.eq_ignore_ascii_case("transfer-encoding") {
                 if v.to_ascii_lowercase().split(',').any(|c| c.trim() == "chunked") {
                     chunked = true;
@@ -178,7 +200,7 @@ impl RemoteController {
                 let mut chunk = [0u8; 4096];
                 let n = tls.read(&mut chunk).await.map_err(|e| format!("controller read: {e}"))?;
                 if n == 0 {
-                    break; // server closed early; use what we have
+                    break;
                 }
                 if body_buf.len().saturating_add(n) > MAX_CONTROLLER_BODY {
                     return Err("controller response body too large".into());
@@ -199,8 +221,7 @@ impl RemoteController {
                 body_buf.extend_from_slice(&chunk[..n]);
             }
         }
-        let body = String::from_utf8_lossy(&body_buf).to_string();
-        Ok((status, body))
+        Ok((status, content_type_resp, body_buf))
     }
 
     pub async fn json(

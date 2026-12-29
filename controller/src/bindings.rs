@@ -1019,7 +1019,8 @@ fn radio_profiles_floorplan_and_admin_ui_are_wired() {
         assert!(agent.contains(marker), "AP agent radio profile apply missing: {marker}");
     }
     let api = include_str!("../src/api.rs");
-    assert!(!api.contains("/v1/ui"), "UI must be served by the separate wavetail-ui process");
+    assert!(api.contains("path.starts_with(\"/v1/ui/\")"),
+            "controller must expose the authenticated UI proxy route");
     let main = include_str!("bin/wavetail-controller.rs");
     assert!(main.contains("transport::server_config(&cfg.cert, &cfg.key, &cfg.ca)?);"),
             "controller API listener must stay strict mTLS");
@@ -1027,8 +1028,13 @@ fn radio_profiles_floorplan_and_admin_ui_are_wired() {
     for marker in ["/v1/ui/login", "wavetail_session", "x-csrf-token", "audit", "Content-Security-Policy"] {
         assert!(ui_server.contains(marker), "standalone UI server missing: {marker}");
     }
+    assert!(ui_server.contains("raw_request") && !ui_server.contains("/v1/state/snapshot"),
+            "wavetail-ui must query the controller directly instead of mirroring a full state snapshot");
+    assert!(!ui_server.contains("sync_loop"), "UI state snapshot sync loop must be gone");
     assert!(include_str!("bin/wavetail-ui.rs").contains("RemoteController::new"),
             "wavetail-ui must talk to controller over mTLS");
+    assert!(!include_str!("bin/wavetail-ui.rs").contains("StateStore"),
+            "wavetail-ui must not keep a local StateStore mirror");
     let auth = include_str!("../src/auth.rs");
     for marker in ["argon2", "pbkdf2", "HMAC_SHA256", "wavetail_session", "Role::Admin"] {
         assert!(auth.contains(marker), "UI auth/RBAC primitive missing: {marker}");
