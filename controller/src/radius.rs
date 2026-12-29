@@ -798,12 +798,14 @@ pub fn decrypt_mppe_key(
     if ciphertext.len() % MD5_DIGEST_LEN != 0 {
         return Err("mppe ciphertext not block aligned".into());
     }
-    let plain = mppe_decrypt(secret, request_auth, salt, ciphertext);
+    let mut plain = mppe_decrypt(secret, request_auth, salt, ciphertext);
     let key_len = plain[0] as usize;
     if key_len == 0 || 1 + key_len > plain.len() {
         return Err("bad mppe key length".into());
     }
-    Ok(plain[1..=key_len].to_vec())
+    plain.copy_within(1..=key_len, 0);
+    plain.truncate(key_len);
+    Ok(plain)
 }
 
 #[must_use] pub fn encrypt_mppe_key(
@@ -1017,8 +1019,7 @@ pub(crate) fn bssid_from_called_station(s: &str) -> Option<[u8; 6]> {
     parse_mac(&s[..end])
 }
 
-/// Extract SSID from Called-Station-Id (format: "AA-BB-CC-DD-EE-FF:SSID")
-pub(crate) fn ssid_from_called_station(s: &str) -> Option<String> {
+fn ssid_from_called_station_str(s: &str) -> Option<&str> {
     // Called-Station-Id: six MAC fields followed by ':' + SSID. The SSID may
     // itself contain colons, so take everything after the 6th colon.
     let mut colons = 0usize;
@@ -1026,11 +1027,16 @@ pub(crate) fn ssid_from_called_station(s: &str) -> Option<String> {
         if b == b':' {
             colons += 1;
             if colons == 6 {
-                return Some(s[i + 1..].to_string());
+                return Some(&s[i + 1..]);
             }
         }
     }
     None
+}
+
+/// Extract SSID from Called-Station-Id (format: "AA-BB-CC-DD-EE-FF:SSID")
+pub(crate) fn ssid_from_called_station(s: &str) -> Option<String> {
+    ssid_from_called_station_str(s).map(str::to_string)
 }
 
 /// Collect the three identity attributes used by accept capture in one pass.
@@ -1193,6 +1199,17 @@ pub(crate) fn capture_pmk_from_accept_wire_staged(
     )
 }
 
+fn is_lower_colon_mac(s: &str) -> bool {
+    s.len() == 17
+        && s.bytes().enumerate().all(|(i, b)| {
+            if i % 3 == 2 {
+                b == b':'
+            } else {
+                b.is_ascii_digit() || (b'a'..=b'f').contains(&b)
+            }
+        })
+}
+
 fn capture_pmk_from_accept_wire_inner(
     packet_raw: &[u8],
     request_raw: &[u8],
@@ -1209,13 +1226,14 @@ fn capture_pmk_from_accept_wire_inner(
         crate::eap_relay::thread_cpu_ns().saturating_sub(extract_t0),
         std::sync::atomic::Ordering::Relaxed,
     );
-    let Some((recv, send)) = extracted else {
+    let Some((mut recv, send)) = extracted else {
         return Ok(None);
     };
+    recv.extend_from_slice(&send);
     let (req_user, req_calling, req_called) = wire_attr_values(request_raw);
     let (pkt_user, pkt_calling, pkt_called) = wire_attr_values(packet_raw);
-    capture_pmk_from_msk(
-        &recv, &send,
+    capture_pmk_from_msk_owned(
+        recv,
         req_user, req_calling, req_called,
         pkt_user, pkt_calling, pkt_called,
         store, batch,
@@ -1231,8 +1249,11 @@ pub(crate) fn capture_pmk_from_accept_with_msk(
     send: &[u8],
     store: &StateStore,
 ) -> Result<Option<CapturedPmk>, String> {
-    capture_pmk_from_msk(
-        recv, send,
+    let mut msk = Vec::with_capacity(recv.len() + send.len());
+    msk.extend_from_slice(recv);
+    msk.extend_from_slice(send);
+    capture_pmk_from_msk_owned(
+        msk,
         request.get_str(ATTR_USER_NAME),
         request.get_str(ATTR_CALLING_STATION_ID),
         request.get_str(ATTR_CALLED_STATION_ID),
@@ -1244,9 +1265,8 @@ pub(crate) fn capture_pmk_from_accept_with_msk(
     )
 }
 
-fn capture_pmk_from_msk(
-    recv: &[u8],
-    send: &[u8],
+fn capture_pmk_from_msk_owned(
+    msk: Vec<u8>,
     req_user: Option<&str>,
     req_calling: Option<&str>,
     req_called: Option<&str>,
@@ -1256,9 +1276,6 @@ fn capture_pmk_from_msk(
     store: &StateStore,
     mut batch: Option<&mut crate::StateBatch<'_>>,
 ) -> Result<Option<CapturedPmk>, String> {
-    let mut msk = Vec::with_capacity(recv.len() + send.len());
-    msk.extend_from_slice(recv);
-    msk.extend_from_slice(send);
     if msk.len() < 32 {
         return Err("MSK shorter than 32 bytes".into());
     }
@@ -1280,7 +1297,7 @@ fn capture_pmk_from_msk(
     let called_station = req_called.or(pkt_called).unwrap_or("");
     let aa = bssid_from_called_station(called_station)
         .unwrap_or([0u8; 6]);
-    let ssid = ssid_from_called_station(called_station).unwrap_or_default();
+    let ssid = ssid_from_called_station_str(called_station).unwrap_or("");
     #[cfg(test)]
     let derive_t0 = crate::eap_relay::thread_cpu_ns();
     let pmkid = derive_pmkid(&pmk, &aa, &client_mac);
@@ -1289,47 +1306,52 @@ fn capture_pmk_from_msk(
         crate::eap_relay::thread_cpu_ns().saturating_sub(derive_t0),
         std::sync::atomic::Ordering::Relaxed,
     );
-    let client_key = format!(
-        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
-        client_mac[0], client_mac[1], client_mac[2], client_mac[3], client_mac[4], client_mac[5]
-    );
+    let client_key_owned;
+    let client_key: &str = if is_lower_colon_mac(client_s) {
+        client_s
+    } else {
+        client_key_owned = format!(
+            "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+            client_mac[0], client_mac[1], client_mac[2], client_mac[3], client_mac[4], client_mac[5]
+        );
+        &client_key_owned
+    };
     // Identities, in the two flavors that matter: the User-Name the RADIUS
     // server actually accepted, and the EAP outer identity from the original
     // Access-Request (often the anonymous identity, RFC 3748 §5.1).
     let radius_user = pkt_user.or(req_user).unwrap_or("");
     let outer_identity = req_user.or(pkt_user).unwrap_or("");
+    let accept_now = now_ms();
     #[cfg(test)]
     let json_t0 = crate::eap_relay::thread_cpu_ns();
-    if !radius_user.is_empty() || !outer_identity.is_empty() {
-        let check_now = now_ms();
-        if !store.identity_matches(&client_key, radius_user, outer_identity, check_now) {
-            let identity = crate::IdentityRecord {
-                radius_user: (!radius_user.is_empty()).then(|| radius_user.to_string()),
-                outer_identity: (!outer_identity.is_empty()).then(|| outer_identity.to_string()),
-            };
-            let expires = Some(check_now + 7 * crate::DAY_MS);
-            if let Some(b) = batch.as_deref_mut() {
-                b.set_identity_record(&client_key, identity, expires);
-            } else {
-                store.set_identity_record(&client_key, identity, expires);
-            }
+    if (!radius_user.is_empty() || !outer_identity.is_empty())
+        && !store.identity_matches(client_key, radius_user, outer_identity, accept_now)
+    {
+        let identity = crate::IdentityRecord {
+            radius_user: (!radius_user.is_empty()).then(|| radius_user.to_string()),
+            outer_identity: (!outer_identity.is_empty()).then(|| outer_identity.to_string()),
+        };
+        let expires = Some(accept_now + 7 * crate::DAY_MS);
+        if let Some(b) = batch.as_deref_mut() {
+            b.set_identity_record(client_key, identity, expires);
+        } else {
+            store.set_identity_record(client_key, identity, expires);
         }
     }
     // Mark that a full RADIUS/EAP authentication just completed for this
     // client. The 4-way-handshake verifier compares this timestamp with the
     // current M1 to distinguish full EAP from cached-PMKSA OKC.
-    let accept_now = now_ms();
     let eap_expires = Some(accept_now + crate::DAY_MS);
     // Key by (client, ssid): the PMK is scoped to the SSID it authenticated against.
     // Same SSID on different APs → same PMK, different PMKID (derived per-AP).
-    let pmk_expires = Some(now_ms() + crate::DAY_MS);
+    let pmk_expires = Some(accept_now + crate::DAY_MS);
     let record = crate::PmkRecord { pmk, msk, pmkid };
     if let Some(b) = batch {
-        b.set_eap_auth_at(&client_key, accept_now, eap_expires);
-        b.set_pmk_record(&client_key, &ssid, record, pmk_expires);
+        b.set_eap_auth_at(client_key, accept_now, eap_expires);
+        b.set_pmk_record(client_key, ssid, record, pmk_expires);
     } else {
-        store.set_eap_auth_at(&client_key, accept_now, eap_expires);
-        store.set_pmk_record(&client_key, &ssid, record, pmk_expires);
+        store.set_eap_auth_at(client_key, accept_now, eap_expires);
+        store.set_pmk_record(client_key, ssid, record, pmk_expires);
     }
     #[cfg(test)]
     crate::eap_relay::CAP_JSON_NS.fetch_add(

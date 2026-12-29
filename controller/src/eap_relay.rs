@@ -1932,12 +1932,13 @@ pub async fn handle_eap_response(
 struct EapPrepared {
     client: [u8; 6],
     bssid: [u8; 6],
-    eap: Vec<u8>,
+    eap_len: usize,
+    eap_id: u8,
     eap_hash: u64,
     gen_before: u64,
     session: Option<Arc<EapSession>>,
-    ssid: String,
-    user_name: String,
+    ssid: Arc<str>,
+    user_name: Arc<str>,
     encoded: Vec<u8>,
     req_auth: [u8; 16],
     now: u64,
@@ -1974,23 +1975,30 @@ fn prepare_eap_response(
 
     let session = sessions().get(&client).map(|s| s.clone());
     let state = session.as_ref().and_then(|s| s.state.as_deref());
+    let eap_len = eap.len();
+    let eap_id = eap.get(1).copied().unwrap_or(1);
 
-    let ssid_owned: String;
-    let ssid: &str = match session.as_ref().map(|s| s.ssid.as_ref()) {
-        Some(s) if !s.is_empty() => s,
-        _ => {
-            ssid_owned = crate::ft::profile_for(store, ap_cn, iface, now)
+    let ssid_arc: Arc<str> = match session.as_ref().map(|s| s.ssid.as_ref()) {
+        Some(s) if !s.is_empty() => session.as_ref().expect("session").ssid.clone(),
+        _ => Arc::from(
+            crate::ft::profile_for(store, ap_cn, iface, now)
                 .map(|p| p.ssid.clone())
-                .unwrap_or_default();
-            &ssid_owned
-        }
+                .unwrap_or_default(),
+        ),
     };
-    let session_user = session
+    let user_name_arc: Arc<str> = match session
         .as_ref()
-        .map(|s| s.user_name.as_ref())
-        .filter(|u| !u.is_empty());
-    let eap_user = if session_user.is_none() { eap_identity(eap) } else { None };
-    let user_name: &str = session_user.or(eap_user.as_deref()).unwrap_or(client_s);
+        .map(|s| &s.user_name)
+        .filter(|u| !u.is_empty())
+    {
+        Some(u) => u.clone(),
+        None => match eap_identity(eap) {
+            Some(u) => Arc::from(u),
+            None => Arc::from(client_s),
+        },
+    };
+    let ssid: &str = &ssid_arc;
+    let user_name: &str = &user_name_arc;
 
     #[cfg(test)]
     {
@@ -2001,7 +2009,7 @@ fn prepare_eap_response(
     let is_replay = session
         .as_ref()
         .is_some_and(|s| {
-            s.last_eap_len == eap.len()
+            s.last_eap_len == eap_len
                 && s.last_eap_hash == eap_hash
                 && s.last_request.len() >= crate::radius::RADIUS_HEADER_LEN
         });
@@ -2048,19 +2056,18 @@ fn prepare_eap_response(
         ENCODE_REQ_NS.fetch_add(end.saturating_sub(handle_t0), std::sync::atomic::Ordering::Relaxed);
         HANDLE_BUILD_NS.fetch_add(end.saturating_sub(handle_t0), std::sync::atomic::Ordering::Relaxed);
     }
-    let ssid_owned = ssid.to_string();
-    let user_name_owned = user_name.to_string();
     Some((
         cfg,
         EapPrepared {
             client,
             bssid,
-            eap: eap.to_vec(),
+            eap_len,
+            eap_id,
             eap_hash,
             gen_before,
             session,
-            ssid: ssid_owned,
-            user_name: user_name_owned,
+            ssid: ssid_arc,
+            user_name: user_name_arc,
             encoded,
             req_auth,
             now,
@@ -2084,7 +2091,8 @@ fn complete_eap_response(
     let EapPrepared {
         client,
         bssid,
-        eap,
+        eap_len,
+        eap_id,
         eap_hash,
         gen_before,
         session,
@@ -2176,20 +2184,31 @@ fn complete_eap_response(
             }
             {
                 let user_name_arc = session
-                    .as_ref().map_or_else(|| Arc::from(user_name), |s| s.user_name.clone());
+                    .as_ref().map_or_else(|| user_name.clone(), |s| s.user_name.clone());
                 let ssid_arc = session
-                    .as_ref().map_or_else(|| Arc::from(ssid), |s| s.ssid.clone());
-                sessions().insert(
-                    client,
-                    Arc::new(EapSession {
-                        state: new_state,
-                        last_request: encoded,
-                        user_name: user_name_arc,
-                        ssid: ssid_arc,
-                        last_eap_hash: eap_hash,
-                        last_eap_len: eap.len(),
-                    }),
-                );
+                    .as_ref().map_or_else(|| ssid.clone(), |s| s.ssid.clone());
+                drop(session);
+                if let Some(mut entry) = sessions().get_mut(&client) {
+                    let sess = Arc::make_mut(&mut *entry);
+                    sess.state = new_state;
+                    sess.last_request = encoded;
+                    sess.user_name = user_name_arc;
+                    sess.ssid = ssid_arc;
+                    sess.last_eap_hash = eap_hash;
+                    sess.last_eap_len = eap_len;
+                } else {
+                    sessions().insert(
+                        client,
+                        Arc::new(EapSession {
+                            state: new_state,
+                            last_request: encoded,
+                            user_name: user_name_arc,
+                            ssid: ssid_arc,
+                            last_eap_hash: eap_hash,
+                            last_eap_len: eap_len,
+                        }),
+                    );
+                }
             }
             vec![eapol_frame(client, bssid, &eap_out)]
         }
@@ -2256,8 +2275,8 @@ fn complete_eap_response(
                 crate::users::bump_counter(store, client_s, "auth_failures");
                 let id = if eap_out.len() >= 2 {
                     eap_out[1]
-                } else if eap.len() >= 2 {
-                    eap[1]
+                } else if eap_len >= 2 {
+                    eap_id
                 } else {
                     1
                 };
@@ -2405,9 +2424,9 @@ fn complete_eap_response(
                             client,
                             bssid,
                             now,
-                            ssid.to_string(),
+                            ssid.as_ref().to_string(),
                         ),
-                        None => open_acct_session_nowait(store, ap_cn, client, bssid, now, &ssid),
+                        None => open_acct_session_nowait(store, ap_cn, client, bssid, now, ssid.as_ref()),
                     }
                 }
                 #[cfg(test)]
@@ -2453,7 +2472,7 @@ fn complete_eap_response(
                 eap_out.extend_from_slice(a);
             }
             if eap_out.is_empty() {
-                let id = if eap.len() >= 2 { eap[1] } else { 1 };
+                let id = if eap_len >= 2 { eap_id } else { 1 };
                 eap_out = vec![4, id, 0, 4]; // EAP-Failure
             }
             vec![eapol_frame(client, bssid, &eap_out)]
