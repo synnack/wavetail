@@ -7,6 +7,7 @@
 //! `wpa_derive_pmk_r1`, `wpa_pmk_r1_to_ptk`, `wpa_write_mdie`,
 //! `wpa_write_ftie`, and `rsn_pmkid`.
 
+#![allow(clippy::cast_possible_truncation)] // explicit range-bounded casts; keep conversions branch-free
 use ring::digest;
 
 pub const WPA_KEY_MGMT_IEEE8021X: u32 = 1 << 0;

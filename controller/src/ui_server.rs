@@ -358,8 +358,7 @@ impl UiServer {
         }
     }
 
-    #[allow(clippy::too_many_lines)]
-    #[allow(clippy::items_after_statements)]
+    #[allow(clippy::items_after_statements, clippy::too_many_lines)]
     async fn handle(&self, req: HttpRequest) -> Vec<u8> {
         let (path_only, _) = match req.path.split_once('?') {
             Some((p, q)) => (p, Some(q)),

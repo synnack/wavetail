@@ -6,6 +6,7 @@
 //! pushes rare state snapshots/interface maps over a Unix socket; packet
 //! processing has no per-packet IPC or shared locks.
 
+#![allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // explicit range-bounded casts; keep conversions branch-free
 use crate::dataplane::{self, ClientTx, FastMap, Shared};
 use crate::dp_protocol::{
     attach_accept_filter, attach_packet_fanout_cbpf, hex_encode, CtrlMsg, CryptoEntry,
@@ -261,7 +262,6 @@ fn handle_downlink_frame(w: &mut Worker, frame: &[u8], vid: u16, now: u64) {
     );
 }
 
-#[allow(clippy::too_many_lines)]
 fn pin_to_cpu(cpu: usize) {
     unsafe {
         let mut set: libc::cpu_set_t = std::mem::zeroed();
@@ -276,8 +276,7 @@ fn pin_to_cpu(cpu: usize) {
 /// # Panics
 ///
 /// Panics if an internal invariant is violated.
-#[allow(clippy::similar_names)]
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::similar_names, clippy::too_many_lines)]
 pub fn run_from_args() -> Result<(), Box<dyn std::error::Error>> {
     let mut shard = 0usize;
     let mut shards = 1usize;

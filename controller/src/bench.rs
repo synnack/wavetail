@@ -4,6 +4,7 @@
 //! The benchmark target calls [`run`]; it measures pure functions locally,
 //! without needing APs, radios, or network traffic.
 
+#![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)] // explicit range-bounded casts; keep conversions branch-free
 use crate::{config, dataplane, fleet, ptk, radius, splitmac, StateKey, StateStore};
 use std::collections::HashMap;
 use std::hint::black_box;
@@ -99,7 +100,6 @@ fn fixture_tk(suite: &str) -> splitmac::TkEntry {
     }
 }
 
-#[allow(clippy::too_many_lines)]
 fn fixture_store() -> Arc<StateStore> {
     let store = Arc::new(StateStore::new("bench"));
     let aa = "6e:63:f8:51:d9:52";
@@ -123,8 +123,7 @@ fn fixture_store() -> Arc<StateStore> {
 /// # Panics
 ///
 /// Panics if an internal invariant is violated.
-#[allow(clippy::similar_names)]
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::similar_names, clippy::too_many_lines)]
 pub fn run() {
     // Ramp the CPU out of idle before the first measurement.
     let spin_until = Instant::now() + Duration::from_millis(300);

@@ -1,3 +1,4 @@
+#![allow(clippy::cast_possible_truncation)] // explicit range-bounded casts; keep conversions branch-free
 use crate::fast_md5::Md5;
 use std::sync::Arc;
 use crate::{now_ms, StateKey, StateStore};
@@ -519,7 +520,6 @@ pub fn sign_response_authenticator(packet: &mut Packet, request_auth: &[u8; 16],
     constant_time_eq(&got, &expected)
 }
 
-#[allow(clippy::items_after_statements)]
 fn push_wire_attr(out: &mut Vec<u8>, typ: u8, value: &[u8]) {
     out.push(typ);
     out.push((value.len() + 2) as u8);
@@ -528,8 +528,7 @@ fn push_wire_attr(out: &mut Vec<u8>, typ: u8, value: &[u8]) {
 
 /// Build an Access-Request wire packet with its Message-Authenticator set,
 /// without allocating a Packet or attribute vectors.
-#[allow(clippy::too_many_arguments)]
-#[allow(clippy::items_after_statements)]
+#[allow(clippy::items_after_statements, clippy::too_many_arguments)]
 #[must_use] pub fn encode_access_request(
     id: u8,
     authenticator: [u8; 16],

@@ -2,6 +2,7 @@
 //! DHCP/RS/RA hot paths. These drive the controller routes directly (not an
 //! AP process) so they measure controller state/relay cost only.
 
+#![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss, clippy::cast_sign_loss)] // explicit range-bounded casts; keep conversions branch-free
 use crate::StateStore;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -259,7 +260,6 @@ async fn full_auth_client(store: &Arc<StateStore>, index: usize) -> (Duration, D
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 #[allow(clippy::too_many_lines)]
-#[allow(clippy::items_after_statements)]
 async fn controller_full_auth_storm_with_80k_active_clients() {
     let _g = crate::eap_relay::test_lock().await;
     crate::eap_relay::test_reset();
@@ -284,6 +284,7 @@ async fn controller_full_auth_storm_with_80k_active_clients() {
         timeout: Duration::from_secs(10),
     });
 
+    #[allow(clippy::items_after_statements)]
     fn process_cpu_ns() -> u64 {
         let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
         let rc = unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut ts) };

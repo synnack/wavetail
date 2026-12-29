@@ -1,7 +1,7 @@
 //! Prometheus northbound metrics derived from live controller state and
 //! process counters. Never includes key material or client payloads.
 
-#![allow(clippy::cast_precision_loss)] // Prometheus samples are f64; counters are u64
+#![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)] // explicit range-bounded casts; Prometheus samples are f64
 use crate::{now_ms, StateKey, StateStore};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};

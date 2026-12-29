@@ -5,6 +5,7 @@
 //! (the APs push OTLP to Vector which writes `wavetail.otlp_metrics` and
 //! `wavetail.otlp_logs`). No raw key material is returned to the dashboard.
 
+#![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss, clippy::cast_sign_loss)] // explicit range-bounded casts; keep conversions branch-free
 use crate::{now_ms, StateKey, StateStore};
 use serde::Serialize;
 use std::sync::RwLock;
@@ -2094,7 +2095,6 @@ pub fn estimate_goodput(
 
 /// Latest serving-AP RSSI for a client from the telemetry backend, if any.
 /// Prefers the averaged metric; used only for coarse locate range estimates.
-#[allow(clippy::too_many_lines)]
 pub async fn latest_station_signal(mac: &str) -> Option<f64> {
     let url = clickhouse_url()?;
     let m = ch_escape(mac);
@@ -2124,8 +2124,7 @@ pub async fn latest_station_signal(mac: &str) -> Option<f64> {
     avg.or(raw)
 }
 
-#[allow(clippy::similar_names)]
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::similar_names, clippy::too_many_lines)]
 pub async fn sta_detail(store: &StateStore, mac: &str, range_s: u64, limit: u64) -> StaDetail {
     let at = now_ms();
     let detail_state = state_fields(store, mac, at);

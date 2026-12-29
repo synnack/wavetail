@@ -15,8 +15,9 @@ const NEIGH_BINDING_TTL_MS: u64 = 3_600_000;
 
 /// Store a client address under `field` ("ipv4"/"ipv6") as a JSON array:
 /// append + dedupe, evicting the oldest entry beyond the per-family cap.
-/// Used by the agent binding endpoint, the kernel-neigh sync and the CLI
-/// binding-add so every writer shares one shape.
+/// Accepts the legacy single-string form on read. Used by the agent binding
+/// endpoint, the kernel-neigh sync and the CLI binding-add so every writer
+/// shares one shape.
 pub fn record_client_addr(
     store: &crate::StateStore,
     mac: &str,
@@ -46,7 +47,8 @@ pub fn record_client_addr(
     }
 }
 
-/// First address of a client field — what the user table and UI display.
+/// First address of a (possibly legacy single-string) client field — what
+/// the user table and UI display.
 pub fn first_client_addr(v: Option<&serde_json::Value>) -> Option<String> {
     match v? {
         serde_json::Value::String(s) => Some(s.clone()),
@@ -518,6 +520,7 @@ fn agent_init_does_not_hardcode_vxlan_tunnel_mode() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn agent_applies_multi_profile_bss_and_raw_bssids() {
     // Multi-SSID mode creates one wifi-iface per profile with stable ifnames,
     // disables stale sections, publishes generated runtime files, and tells
@@ -637,6 +640,7 @@ fn agent_applies_multi_profile_bss_and_raw_bssids() {
 }
 
 #[test]
+#[allow(clippy::similar_names)]
 fn controller_keyed_uci_layer_is_wired() {
     // The uci layer: desired-state `controller_keyed` -> UCI option -> mt76
     // keyed param list -> authorize channel. All pieces must stay connected.

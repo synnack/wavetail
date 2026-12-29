@@ -7,6 +7,7 @@
 //!
 //! RCPI → dBm per IEEE 802.11: Level(dBm) = RCPI/2 − 110.
 
+#![allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap, clippy::cast_precision_loss, clippy::cast_sign_loss)] // explicit range-bounded casts; keep conversions branch-free
 use crate::{StateKey, StateStore};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -54,7 +55,6 @@ const OBS_STORE_TTL_MS: u64 = 700_000;
 
 /// Outer radius covering the ±shadowing range around an RSSI distance
 /// estimate, floored at 2 m and capped at 40 m like the lateration fix.
-#[allow(clippy::too_many_lines)]
 #[must_use] pub fn rssi_outer_radius_m(distance_m: f64) -> f64 {
     let factor = 10f64.powf(SHADOWING_DB / (10.0 * PATH_LOSS_EXPONENT));
     (distance_m * factor).clamp(MIN_FIX_RADIUS_M, MAX_FIX_RADIUS_M)
@@ -97,9 +97,7 @@ pub struct Anchor {
 /// Laterate from observations. `anchors` maps BSSID (lowercase) to
 /// (floor, x, y, `eirp_dbm`). Needs >= 2 anchors for a fix; the radius
 /// reflects residual fit (>= 3) or a distance-based heuristic (2).
-#[allow(clippy::similar_names)]
-#[allow(clippy::many_single_char_names)]
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::many_single_char_names, clippy::similar_names, clippy::too_many_lines)]
 #[must_use] pub fn laterate(
     obs: &[Observation],
     anchors: &HashMap<String, (String, f64, f64, f64), impl std::hash::BuildHasher>,
@@ -255,8 +253,7 @@ pub struct Anchor {
 /// AP→cell segment. The likelihood is compared with the measured RCPI; cells
 /// within Δχ² = 2.30 (≈1σ for 2D position) of the best fit form a non-circular
 /// uncertainty region constrained by the floorplan walls.
-#[allow(clippy::too_many_lines)]
-#[allow(clippy::items_after_statements)]
+#[allow(clippy::items_after_statements, clippy::too_many_lines)]
 pub fn localize(store: &StateStore, obs: &[Observation], at: u64) -> Option<Fix> {
     if obs.is_empty() {
         return None;

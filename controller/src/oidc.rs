@@ -1,14 +1,14 @@
 //! OIDC authorization-code login for the standalone UI process.
 //!
-//! Follows OpenID Connect Core 1.0 for the authorization-code flow:
+//! Follows `OpenID` Connect Core 1.0 for the authorization-code flow:
 //! discovery, state/nonce, token exchange, JWKS signature verification of the
-//! ID token, issuer/audience/expiry/iat/nonce/at_hash validation, and
+//! ID token, `issuer/audience/expiry/iat/nonce/at_hash` validation, and
 //! userinfo `sub` binding. No JWT library is used; ring verifies RSA/ECDSA
 //! signatures directly.
 
+#![allow(clippy::cast_possible_truncation)] // explicit range-bounded casts; keep conversions branch-free
 use crate::auth::Role;
 use crate::remote::HttpClient;
-use ring::constant_time::verify_slices_are_equal;
 use ring::digest;
 use ring::signature::{self, UnparsedPublicKey};
 use serde::Deserialize;
@@ -161,7 +161,7 @@ fn url_encode(s: &str) -> String {
         if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
             out.push(b as char);
         } else {
-            out.push_str(&format!("%{:02X}", b));
+            out.push_str(&format!("%{b:02X}"));
         }
     }
     out
@@ -175,7 +175,7 @@ fn form_encode(s: &str) -> String {
         } else if b == b' ' {
             out.push('+');
         } else {
-            out.push_str(&format!("%{:02X}", b));
+            out.push_str(&format!("%{b:02X}"));
         }
     }
     out
@@ -196,7 +196,7 @@ fn valid_bearer_token(s: &str) -> bool {
 }
 
 /// RFC 7636 S256 code challenge for a PKCE code verifier.
-pub fn pkce_s256_challenge(verifier: &str) -> String {
+#[must_use] pub fn pkce_s256_challenge(verifier: &str) -> String {
     let digest = digest::digest(&digest::SHA256, verifier.as_bytes());
     b64url_encode(digest.as_ref())
 }
@@ -208,6 +208,7 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+#[allow(clippy::many_single_char_names)]
 fn encode_base64(bytes: &[u8], standard: bool) -> String {
     const URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     const STD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -215,9 +216,9 @@ fn encode_base64(bytes: &[u8], standard: bool) -> String {
     let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
     let mut i = 0;
     while i < bytes.len() {
-        let a = bytes[i] as u32;
-        let b = if i + 1 < bytes.len() { bytes[i + 1] as u32 } else { 0 };
-        let c = if i + 2 < bytes.len() { bytes[i + 2] as u32 } else { 0 };
+        let a = u32::from(bytes[i]);
+        let b = if i + 1 < bytes.len() { u32::from(bytes[i + 1]) } else { 0 };
+        let c = if i + 2 < bytes.len() { u32::from(bytes[i + 2]) } else { 0 };
         let n = (a << 16) | (b << 8) | c;
         out.push(alphabet[((n >> 18) & 63) as usize] as char);
         out.push(alphabet[((n >> 12) & 63) as usize] as char);
@@ -264,7 +265,7 @@ fn b64url_decode(s: &str) -> Result<Vec<u8>, String> {
             b'=' => return Err("base64url padding is not allowed".into()),
             _ => return Err("invalid base64url character".into()),
         };
-        acc = (acc << 6) | v as u32;
+        acc = (acc << 6) | u32::from(v);
         bits += 6;
         if bits >= 8 {
             bits -= 8;
@@ -442,7 +443,7 @@ fn validate_claims(
     if claims.iss.as_deref() != Some(cfg.issuer.as_str()) {
         return Err("OIDC id_token issuer mismatch".into());
     }
-    if claims.sub.as_deref().map(|s| s.trim().is_empty()).unwrap_or(true) {
+    if claims.sub.as_deref().is_none_or(|s| s.trim().is_empty()) {
         return Err("OIDC id_token missing sub".into());
     }
     let aud = claims.aud.as_ref().ok_or("OIDC id_token missing aud")?;
@@ -482,14 +483,13 @@ fn validate_claims(
     let nonce_ok = claims
         .nonce
         .as_deref()
-        .map(|n| verify_slices_are_equal(n.as_bytes(), expected_nonce.as_bytes()).is_ok())
-        .unwrap_or(false);
+        .is_some_and(|n| crate::wire::constant_time_eq(n.as_bytes(), expected_nonce.as_bytes()));
     if !nonce_ok {
         return Err("OIDC id_token nonce mismatch".into());
     }
     if let Some(at_hash) = &claims.at_hash {
         let want = at_hash_for(alg, access_token)?;
-        if verify_slices_are_equal(want.as_bytes(), at_hash.as_bytes()).is_err() {
+        if !crate::wire::constant_time_eq(want.as_bytes(), at_hash.as_bytes()) {
             return Err("OIDC id_token at_hash mismatch".into());
         }
     }
@@ -610,7 +610,7 @@ fn parse_role(claims: &Claims, role_claim: Option<&str>) -> Role {
 }
 
 fn authority_host(authority: &str) -> &str {
-    let authority = authority.rsplit_once('@').map(|(_, h)| h).unwrap_or(authority);
+    let authority = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
     if authority.starts_with('[') {
         match authority.find(']') {
             Some(i) => &authority[..=i],
@@ -636,7 +636,7 @@ fn url_is_secure(url: &str) -> bool {
         return false;
     };
     let authority = rest
-        .split(|c| c == '/' || c == '?' || c == '#')
+        .split(['/', '?', '#'])
         .next()
         .unwrap_or("");
     let host = authority_host(authority);
@@ -693,13 +693,16 @@ fn sanitize_username(s: &str) -> Result<String, String> {
     if s.len() > MAX_USERNAME_LEN {
         return Err("OIDC username too long".into());
     }
-    if s.chars().any(|c| c.is_control()) {
+    if s.chars().any(char::is_control) {
         return Err("OIDC username contains control characters".into());
     }
     Ok(s.to_string())
 }
 
 impl OidcClient {
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails or input is invalid.
     pub fn new(cfg: OidcConfig) -> Result<Self, String> {
         if cfg.issuer.trim().is_empty() || cfg.client_id.is_empty() || cfg.client_secret.is_empty() || cfg.redirect_uri.is_empty() {
             return Err("OIDC issuer, client_id, client_secret and redirect_uri are required".into());
@@ -721,11 +724,11 @@ impl OidcClient {
     }
 
     async fn discovery(&self) -> Result<std::sync::Arc<Discovery>, String> {
-        if let Some(d) = self.discovery.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        if let Some(d) = self.discovery.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone() {
             return Ok(d);
         }
         let _guard = self.discovery_fetch.lock().await;
-        if let Some(d) = self.discovery.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        if let Some(d) = self.discovery.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone() {
             return Ok(d);
         }
         let url = format!("{}/.well-known/openid-configuration", self.cfg.issuer.trim_end_matches('/'));
@@ -734,10 +737,13 @@ impl OidcClient {
         let d: Discovery = serde_json::from_str(&body).map_err(|e| format!("OIDC discovery JSON: {e}"))?;
         validate_discovery(&d, &self.cfg.issuer)?;
         let d = std::sync::Arc::new(d);
-        *self.discovery.lock().unwrap_or_else(|e| e.into_inner()) = Some(d.clone());
+        *self.discovery.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(d.clone());
         Ok(d)
     }
 
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails or input is invalid.
     pub async fn authorization_url(&self, state: &str, nonce: &str, code_challenge: &str) -> Result<String, String> {
         let d = self.discovery().await?;
         let sep = if d.authorization_endpoint.contains('?') { '&' } else { '?' };
@@ -763,6 +769,9 @@ impl OidcClient {
         Ok(jwks)
     }
 
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails or input is invalid.
     pub async fn exchange(&self, code: &str, expected_nonce: &str, code_verifier: &str) -> Result<OidcIdentity, String> {
         let d = self.discovery().await?;
         let auth_method = token_auth_method(&d)?;

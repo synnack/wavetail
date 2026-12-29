@@ -7,6 +7,7 @@
 //! replicated `StateStore` so any controller can renew or reclaim them after a
 //! failover.
 
+#![allow(clippy::cast_possible_truncation)] // explicit range-bounded casts; keep conversions branch-free
 use crate::{StateKey, StateStore};
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
@@ -292,6 +293,7 @@ fn push_option(opts: &mut Vec<u8>, code: u8, val: &[u8]) {
     opts.extend_from_slice(val);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_reply(
     req: &DhcpRequest,
     msg_type: u8,

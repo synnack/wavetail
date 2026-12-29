@@ -1,6 +1,7 @@
 //! AP tunnel protection. Each controller owns its credentials. Only the AP's
 //! `WireGuard` public key is replicated. Route GRE and VXLAN by protocol, so
 //! IKE, BFD, management and the `WireGuard` socket keep the original underlay.
+#![allow(clippy::cast_possible_truncation)] // explicit range-bounded casts; keep conversions branch-free
 use crate::{now_ms, StateKey, StateStore};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;

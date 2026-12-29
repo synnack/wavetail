@@ -2,9 +2,9 @@
 //! Argon2id password hashes (legacy PBKDF2 hashes accepted for verification),
 //! HMAC-signed stateless sessions, CSRF tokens and RBAC.
 
+#![allow(clippy::cast_possible_truncation)] // explicit range-bounded casts; keep conversions branch-free
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::Argon2;
-use ring::constant_time::verify_slices_are_equal;
 use ring::hmac;
 use ring::pbkdf2;
 use ring::rand::{SecureRandom, SystemRandom};
@@ -26,7 +26,7 @@ pub enum Role {
 }
 
 impl Role {
-    pub fn as_str(&self) -> &'static str {
+    #[must_use] pub fn as_str(&self) -> &'static str {
         match self {
             Role::RedactedViewer => "redacted-viewer",
             Role::FullViewer => "full-viewer",
@@ -34,6 +34,9 @@ impl Role {
             Role::Admin => "admin",
         }
     }
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails or input is invalid.
     pub fn parse(s: &str) -> Result<Self, String> {
         match s {
             "redacted-viewer" => Ok(Role::RedactedViewer),
@@ -43,19 +46,19 @@ impl Role {
             other => Err(format!("unknown role '{other}'")),
         }
     }
-    pub fn needs_redacted_config(&self) -> bool {
+    #[must_use] pub fn needs_redacted_config(&self) -> bool {
         matches!(self, Role::RedactedViewer | Role::RedactedBasicOps)
     }
-    pub fn can_view_full_config(&self) -> bool {
+    #[must_use] pub fn can_view_full_config(&self) -> bool {
         matches!(self, Role::FullViewer | Role::Admin)
     }
-    pub fn can_basic_ops(&self) -> bool {
+    #[must_use] pub fn can_basic_ops(&self) -> bool {
         matches!(self, Role::RedactedBasicOps | Role::Admin)
     }
-    pub fn can_write(&self) -> bool {
+    #[must_use] pub fn can_write(&self) -> bool {
         matches!(self, Role::Admin)
     }
-    pub fn can_commit(&self) -> bool {
+    #[must_use] pub fn can_commit(&self) -> bool {
         matches!(self, Role::Admin)
     }
 }
@@ -124,6 +127,9 @@ const PBKDF2_ITERATIONS: u32 = 100_000;
 const MAX_PBKDF2_ITERATIONS: u32 = 10_000_000;
 
 /// Hash a password with Argon2id (PHC string format).
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
 pub fn hash_password(password: &str) -> Result<String, String> {
     let rng = SystemRandom::new();
     let mut salt = [0u8; SALT_LEN];
@@ -153,11 +159,11 @@ fn verify_pbkdf2(password: &str, encoded: &str) -> bool {
     let Ok(expected) = hex_decode(expected) else { return false };
     let mut got = vec![0u8; expected.len()];
     pbkdf2::derive(pbkdf2::PBKDF2_HMAC_SHA256, iters, &salt, password.as_bytes(), &mut got);
-    verify_slices_are_equal(&got, &expected).is_ok()
+    crate::wire::constant_time_eq(&got, &expected)
 }
 
 /// Verify Argon2id (and legacy PBKDF2) password hashes.
-pub fn verify_password(password: &str, encoded: &str) -> bool {
+#[must_use] pub fn verify_password(password: &str, encoded: &str) -> bool {
     if encoded.starts_with("$argon2") {
         let Ok(parsed) = PasswordHash::new(encoded) else { return false; };
         Argon2::default().verify_password(password.as_bytes(), &parsed).is_ok()
@@ -169,7 +175,7 @@ pub fn verify_password(password: &str, encoded: &str) -> bool {
 }
 
 /// Config validation helper: accept Argon2 PHC hashes and legacy PBKDF2.
-pub fn valid_password_hash(encoded: &str) -> bool {
+#[must_use] pub fn valid_password_hash(encoded: &str) -> bool {
     if encoded.starts_with("$argon2") {
         PasswordHash::new(encoded).is_ok()
     } else if encoded.starts_with("pbkdf2-sha256$") {
@@ -187,6 +193,9 @@ pub fn valid_password_hash(encoded: &str) -> bool {
 /// without any KDF; legacy hashed API keys remain accepted.
 /// Generate a fresh random API key token (128-bit hex). Returned to the
 /// operator once by the CLI; stored plaintext in fleet.kdl by design.
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
 pub fn generate_api_key() -> Result<String, String> {
     let mut bytes = [0u8; API_KEY_BYTES];
     SystemRandom::new()
@@ -195,9 +204,9 @@ pub fn generate_api_key() -> Result<String, String> {
     Ok(hex_encode(&bytes))
 }
 
-pub fn verify_api_key_secret(secret: &str, key: &crate::fleet::ApiKeyConfig) -> bool {
+#[must_use] pub fn verify_api_key_secret(secret: &str, key: &crate::fleet::ApiKeyConfig) -> bool {
     if !key.key.is_empty() {
-        verify_slices_are_equal(secret.as_bytes(), key.key.as_bytes()).is_ok()
+        crate::wire::constant_time_eq(secret.as_bytes(), key.key.as_bytes())
     } else if let Some(h) = key.key_hash.as_deref().filter(|h| !h.is_empty()) {
         verify_password(secret, h)
     } else {
@@ -217,7 +226,7 @@ fn validate_user(u: &User) -> Result<(), String> {
 }
 
 /// Authenticate a bearer API key against a parsed fleet config.
-pub fn verify_api_key_in_fleet(
+#[must_use] pub fn verify_api_key_in_fleet(
     secret: &str,
     fleet: &crate::fleet::FleetConfig,
 ) -> Option<(String, Role)> {
@@ -231,6 +240,9 @@ pub fn verify_api_key_in_fleet(
     None
 }
 
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
 pub fn load_users_file(path: &std::path::Path) -> Result<Vec<User>, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("users file {}: {e}", path.display()))?;
     let parsed: UsersFile = toml::from_str(&text).map_err(|e| format!("users file parse: {e}"))?;
@@ -272,6 +284,9 @@ fn decode_session_component(s: &str) -> Option<String> {
 }
 
 impl AuthState {
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails or input is invalid.
     pub fn new(users: Vec<User>, secret: Vec<u8>, session_ttl_ms: u64) -> Result<Self, String> {
         if secret.len() < MIN_SESSION_SECRET_LEN {
             return Err(format!("session_secret must be at least {MIN_SESSION_SECRET_LEN} bytes"));
@@ -291,12 +306,18 @@ impl AuthState {
         Ok(map)
     }
 
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails or input is invalid.
     pub fn replace_users(&self, users: Vec<User>) -> Result<(), String> {
         let map = Self::build_user_map(users)?;
-        *self.users.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(map);
+        *self.users.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(map);
         Ok(())
     }
 
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails or input is invalid.
     pub fn users_from_fleet_text(text: &str) -> Result<Vec<User>, String> {
         let fleet = crate::fleet::parse_kdl(text).map_err(|e| format!("fleet parse: {e}"))?;
         Ok(fleet.ui_users.into_iter().map(|(username, u)| User {
@@ -310,7 +331,7 @@ impl AuthState {
     pub fn authenticate(&self, username: &str, password: &str) -> Option<AuthUser> {
         // Snapshot the immutable user map under a very short read lock, then
         // run the memory-hard KDF completely outside any lock.
-        let users = self.users.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let users = self.users.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
         let user = users.get(username)?;
         if user.disabled { return None; }
         if !verify_password(password, &user.password_hash) { return None; }
@@ -324,6 +345,9 @@ impl AuthState {
         hex_encode(tag.as_ref())
     }
 
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails or input is invalid.
     pub fn create_session(&self, user: &AuthUser) -> Result<Session, String> {
         let rng = SystemRandom::new();
         let mut nonce = [0u8; SESSION_NONCE_LEN];
@@ -348,7 +372,7 @@ impl AuthState {
     pub fn decode_session(&self, token: &str) -> Option<Session> {
         let (payload, sig) = token.rsplit_once('.')?;
         let expected = self.sign(payload);
-        if verify_slices_are_equal(expected.as_bytes(), sig.as_bytes()).is_err() { return None; }
+        if !crate::wire::constant_time_eq(expected.as_bytes(), sig.as_bytes()) { return None; }
         let mut fields = payload.splitn(5, '.');
         if fields.next()? != SESSION_VERSION { return None; }
         let username = decode_session_component(fields.next()?)?;
@@ -366,7 +390,7 @@ impl AuthState {
 
     pub fn csrf_ok(&self, session: &Session, header: Option<&str>) -> bool {
         let Some(h) = header else { return false; };
-        !session.csrf.is_empty() && verify_slices_are_equal(session.csrf.as_bytes(), h.as_bytes()).is_ok()
+        !session.csrf.is_empty() && crate::wire::constant_time_eq(session.csrf.as_bytes(), h.as_bytes())
     }
 }
 

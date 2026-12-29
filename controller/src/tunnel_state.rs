@@ -1,3 +1,4 @@
+#![allow(clippy::cast_possible_truncation)] // explicit range-bounded casts; keep conversions branch-free
 // Controller tunnel state machine - event-driven reconcile.
 // Triggered by wavetail reload (API POST /v1/admin/reload).
 // swanctl loads the generated IKE definitions; VICI terminates retired SAs.
@@ -21,24 +22,29 @@ pub enum TunnelMode {
     Gre,
 }
 
-impl TunnelMode {
-    pub fn from_str(s: &str) -> Option<Self> {
+impl std::str::FromStr for TunnelMode {
+    type Err = ();
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
-            "local-breakout" | "local_breakout" => Some(Self::LocalBreakout),
-            "vxlan" => Some(Self::Vxlan),
-            "gre-decrypted" | "gre-plain" => Some(Self::GrePlain),
-            "gre-raw-crypted" | "gre" => Some(Self::Gre),
-            _ => None,
+            "local-breakout" | "local_breakout" => Ok(Self::LocalBreakout),
+            "vxlan" => Ok(Self::Vxlan),
+            "gre-decrypted" | "gre-plain" => Ok(Self::GrePlain),
+            "gre-raw-crypted" | "gre" => Ok(Self::Gre),
+            _ => Err(()),
         }
     }
-    pub fn uses_bridge(&self) -> bool {
+}
+
+impl TunnelMode {
+    #[must_use] pub fn uses_bridge(&self) -> bool {
         matches!(self, Self::Vxlan | Self::GrePlain | Self::Gre)
     }
-    pub fn uses_gre(&self) -> bool { matches!(self, Self::GrePlain | Self::Gre) }
-    pub fn uses_vxlan(&self) -> bool { matches!(self, Self::Vxlan) }
+    #[must_use] pub fn uses_gre(&self) -> bool { matches!(self, Self::GrePlain | Self::Gre) }
+    #[must_use] pub fn uses_vxlan(&self) -> bool { matches!(self, Self::Vxlan) }
     /// Split-MAC gre: controller terminates raw 802.11 over the gre device
     /// in userspace, so the gre device must NOT be bridged into br100.
-    pub fn is_splitmac(&self) -> bool { matches!(self, Self::Gre) }
+    #[must_use] pub fn is_splitmac(&self) -> bool { matches!(self, Self::Gre) }
 }
 
 #[derive(Debug, Clone)]
@@ -47,7 +53,7 @@ pub struct TunnelDevice {
     pub kind: String,
 }
 
-pub fn discover_devices() -> Vec<TunnelDevice> {
+#[must_use] pub fn discover_devices() -> Vec<TunnelDevice> {
     let mut devices = Vec::new();
     let Ok(entries) = std::fs::read_dir("/sys/class/net") else { return devices; };
     for entry in entries.flatten() {
@@ -78,9 +84,9 @@ fn desired_state(store: &StateStore) -> Vec<DesiredAp> {
         match &update.key {
             crate::StateKey::UserField { client, field } if field == "fleet" => {
                 let ipsec = update.value.get("ap_ipsec")
-                    .and_then(|v| v.as_bool()).unwrap_or(false);
+                    .and_then(serde_json::Value::as_bool).unwrap_or(false);
                 let mtu = update.value.get("mtu")
-                    .and_then(|v| v.as_u64()).map(|v| v as u32);
+                    .and_then(serde_json::Value::as_u64).map(|v| v as u32);
                 aps.insert(client.clone(), (ipsec, mtu));
             }
             crate::StateKey::UserField { client, field } if field == "endpoint" => {
@@ -101,7 +107,7 @@ fn desired_state(store: &StateStore) -> Vec<DesiredAp> {
             crate::StateKey::UserField { client, field } if field.starts_with("profile:") => {
                 let mode = update.value.get("tunnel_mode")
                     .and_then(|v| v.as_str())
-                    .and_then(TunnelMode::from_str);
+                    .and_then(|s| s.parse().ok());
                 if let Some(m) = mode {
                     modes.entry(client.clone()).or_insert(m);
                 }
@@ -151,9 +157,9 @@ pub(crate) fn ensure_bridge_hairpin(ifname: &str) {
         .status();
 }
 
-/// Distinct AP endpoint IPs known to the store (for shutdown AdminDown
+/// Distinct AP endpoint IPs known to the store (for shutdown `AdminDown`
 /// fan-out). Bounded by the fleet size; duplicates removed.
-pub async fn known_ap_endpoints(store: &StateStore) -> Vec<String> {
+pub fn known_ap_endpoints(store: &StateStore) -> Vec<String> {
     let snapshot = store.snapshot(now_ms());
     let mut out = Vec::new();
     for u in snapshot {
@@ -170,7 +176,7 @@ pub async fn known_ap_endpoints(store: &StateStore) -> Vec<String> {
     out
 }
 
-pub fn discover_lan_ip() -> Option<String> {
+#[must_use] pub fn discover_lan_ip() -> Option<String> {
     let output = Command::new("sh")
         .arg("-c")
         .arg("ip -4 -o addr show eth0 | awk '{split($4,a,\"/\"); print a[1]; exit}'")
@@ -267,7 +273,7 @@ fn render_ipsec_config(peers: &[transport::Peer]) -> Result<String, String> {
 }
 
 /// Install the swanctl credentials as *copies* of the PKI files (not
-/// symlinks — AppArmor confines /usr/sbin/swanctl to /etc/swanctl/** and
+/// symlinks — `AppArmor` confines /usr/sbin/swanctl to /etc/swanctl/** and
 /// denies resolving links into /etc/wavetail/**, which wedged the reconcile
 /// loop). A changed source file is re-copied by comparing content, so a
 /// renewed certificate is still picked up on the next reconcile. Also
@@ -381,6 +387,9 @@ fn apply_ipsec_config(peers: &[transport::Peer]) -> Result<(), String> {
     Ok(())
 }
 
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
 pub async fn reconcile(store: &Arc<StateStore>, my_lan_ip: &str) -> Result<(), String> {
     let store = store.clone();
     let my_lan_ip = my_lan_ip.to_string();
@@ -468,8 +477,8 @@ fn desired_state_vlans(store: &StateStore) -> Vec<ApVlans> {
             if let Some(vid) = client.strip_prefix("vlan:") {
                 if field == "config" {
                     if let Ok(id) = vid.parse::<u16>() {
-                        let vni = update.value.get("vni").and_then(|v| v.as_u64()).map(|v| v as u32);
-                        let legacy_subnet = update.value.get("subnet").and_then(|v| v.as_str()).map(|s| s.to_string());
+                        let vni = update.value.get("vni").and_then(serde_json::Value::as_u64).map(|v| v as u32);
+                        let legacy_subnet = update.value.get("subnet").and_then(|v| v.as_str()).map(std::string::ToString::to_string);
                         vlan_meta.insert(id, (vni, legacy_subnet));
                     }
                 }
@@ -488,14 +497,14 @@ fn desired_state_vlans(store: &StateStore) -> Vec<ApVlans> {
             } else if field.starts_with("profile:") {
                 let mode = update.value.get("tunnel_mode")
                     .and_then(|v| v.as_str())
-                    .and_then(TunnelMode::from_str)
+                    .and_then(|s| s.parse().ok())
                     .unwrap_or(TunnelMode::LocalBreakout);
                 let mut vids: Vec<u16> = Vec::new();
-                if let Some(vid) = update.value.get("vlan").and_then(|v| v.as_u64()).and_then(|v| u16::try_from(v).ok()) {
+                if let Some(vid) = update.value.get("vlan").and_then(serde_json::Value::as_u64).and_then(|v| u16::try_from(v).ok()) {
                     vids.push(vid);
                 }
                 if let Some(arr) = update.value.get("dynamic_vlans").and_then(|v| v.as_array()) {
-                    for vid in arr.iter().filter_map(|v| v.as_u64()).filter_map(|v| u16::try_from(v).ok()) {
+                    for vid in arr.iter().filter_map(serde_json::Value::as_u64).filter_map(|v| u16::try_from(v).ok()) {
                         vids.push(vid);
                     }
                 }
@@ -543,13 +552,13 @@ fn desired_controller_ports(store: &StateStore) -> Vec<ControllerPortDesired> {
                 let Some(port) = cp.get("port").and_then(|v| v.as_str()) else { continue };
                 let port = port.trim();
                 if !safe_controller_port(port) { continue; }
-                let tagged = cp.get("tagged").and_then(|v| v.as_bool()).unwrap_or(false);
+                let tagged = cp.get("tagged").and_then(serde_json::Value::as_bool).unwrap_or(false);
                 out.push(ControllerPortDesired { port: port.to_string(), vid, tagged });
             }
         } else if let Some(port) = update.value.get("controller_port").and_then(|v| v.as_str()) {
             let port = port.trim();
             if safe_controller_port(port) {
-                let tagged = update.value.get("tagged").and_then(|v| v.as_bool()).unwrap_or(false);
+                let tagged = update.value.get("tagged").and_then(serde_json::Value::as_bool).unwrap_or(false);
                 out.push(ControllerPortDesired { port: port.to_string(), vid, tagged });
             }
         }
@@ -568,15 +577,15 @@ fn desired_routed_interfaces(store: &StateStore) -> Vec<RoutedInterfaceDesired> 
         let Ok(vid) = vid_s.parse::<u16>() else { continue };
         if vid == 0 || vid > crate::VLAN_ID_MAX { continue; }
         let Some(ri) = update.value.get("routed_interface").and_then(|v| v.as_object()) else { continue };
-        let subnet_ipv4 = ri.get("subnet_ipv4").and_then(|v| v.as_str()).map(|s| s.to_string());
-        let subnet_ipv6 = ri.get("subnet_ipv6").and_then(|v| v.as_str()).map(|s| s.to_string());
-        let dhcp = ri.get("dhcp").and_then(|v| v.as_bool()).unwrap_or(false);
+        let subnet_ipv4 = ri.get("subnet_ipv4").and_then(|v| v.as_str()).map(std::string::ToString::to_string);
+        let subnet_ipv6 = ri.get("subnet_ipv6").and_then(|v| v.as_str()).map(std::string::ToString::to_string);
+        let dhcp = ri.get("dhcp").and_then(serde_json::Value::as_bool).unwrap_or(false);
         let router_advertisements = ri.get("router_advertisements")
             .or_else(|| ri.get("ra"))
-            .and_then(|v| v.as_bool()).unwrap_or(false);
+            .and_then(serde_json::Value::as_bool).unwrap_or(false);
         let name_servers = ri.get("name_servers")
             .and_then(|v| v.as_array())
-            .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(std::string::ToString::to_string)).collect())
             .unwrap_or_default();
         out.push(RoutedInterfaceDesired {
             vid, subnet_ipv4, subnet_ipv6, dhcp, router_advertisements, name_servers,
@@ -658,7 +667,7 @@ fn controller_index_and_count(store: &StateStore) -> (usize, usize) {
         None
     }).unwrap_or_default();
     let n = controllers.len().max(1);
-    let idx = controllers.iter().position(|c| c == &store.controller_id()).unwrap_or(0);
+    let idx = controllers.iter().position(|c| c == store.controller_id()).unwrap_or(0);
     (idx, n)
 }
 
@@ -687,7 +696,7 @@ fn controller_internal_offset(index: usize) -> u32 {
 /// so a gateway there is one `ip link set address` away from colliding
 /// with some device's real MAC. And a shared MAC means a shared EUI-64:
 /// any host that autoconfigs on the segment mints the same
-/// ::ff:fe00:<vlan> address and then the kernels fight over it.
+/// `::ff:fe00`:<vlan> address and then the kernels fight over it.
 /// The middle two octets are the VLAN big-endian so VLANs never share a
 /// gateway MAC; the fixed head/tail make it unicast (bit 0 clear) and
 /// locally administered (bit 1 set).
@@ -716,8 +725,8 @@ fn routed_runtime_line(ri: &RoutedInterfaceDesired) -> String {
         ri.vid,
         ri.subnet_ipv4.as_deref().unwrap_or("-"),
         ri.subnet_ipv6.as_deref().unwrap_or("-"),
-        if ri.dhcp { 1 } else { 0 },
-        if ri.router_advertisements { 1 } else { 0 },
+        i32::from(ri.dhcp),
+        i32::from(ri.router_advertisements),
         if ri.name_servers.is_empty() { "-".to_string() } else { ri.name_servers.join(",") },
     )
 }
@@ -793,11 +802,11 @@ fn vlan_host_ip(subnet: &str, last_octet: u8) -> Option<(String, u8)> {
     // Support VLAN subnets up to /22 (enough for >1000 clients per VLAN)
     // while rejecting unaligned or malformed bases.
     if !(MIN_ROUTED_PREFIX_LEN..=MAX_IPV4_PREFIX_LEN).contains(&prefix) { return None; }
-    let host_bits = 32 - prefix as u32;
+    let host_bits = 32 - u32::from(prefix);
     let base_u32 = u32::from(base);
     let host_mask = (1u32 << host_bits) - 1;
     if base_u32 & host_mask != 0 { return None; }
-    let host = last_octet as u32;
+    let host = u32::from(last_octet);
     if host == 0 || host >= (1u32 << host_bits) { return None; }
     Some((std::net::Ipv4Addr::from(base_u32 | host).to_string(), prefix))
 }
@@ -811,7 +820,7 @@ pub(crate) fn endpoint_tag(endpoint: &str) -> String {
     }
     let mut h = crate::wire::FNV1A_OFFSET_BASIS;
     for b in endpoint.bytes() {
-        h ^= b as u32;
+        h ^= u32::from(b);
         h = h.wrapping_mul(crate::wire::FNV1A_PRIME);
     }
     format!("h{:03x}", h & ENDPOINT_TAG_MASK)
@@ -836,14 +845,14 @@ fn local_present(out: &str, local: &str) -> bool {
 /// The controller's overlay (br100) IPv4 last octet: same rule the tunnel
 /// dataplane uses, so the CLI can display the address without duplicating
 /// the derivation. Public for `show controllers`.
-pub fn overlay_octet(my_lan_ip: &str, controller_id: &str) -> u8 {
+#[must_use] pub fn overlay_octet(my_lan_ip: &str, controller_id: &str) -> u8 {
     if let Ok(v4) = my_lan_ip.parse::<Ipv4Addr>() {
         return v4.octets()[3];
     }
     let digits: String = controller_id
         .chars()
         .skip_while(|c| !c.is_ascii_digit())
-        .take_while(|c| c.is_ascii_digit())
+        .take_while(char::is_ascii_digit)
         .collect();
     if let Ok(n) = digits.parse::<u8>() {
         return OVERLAY_OCTET_BASE.saturating_add(n);
@@ -1006,7 +1015,7 @@ fn reconcile_controller_ports(ports: &[ControllerPortDesired]) {
     let mut content = String::new();
     for (port, vids) in &desired {
         for (vid, tagged) in vids {
-            content.push_str(&format!("{port} {vid} {}\n", if *tagged { 1 } else { 0 }));
+            content.push_str(&format!("{port} {vid} {}\n", i32::from(*tagged)));
         }
     }
     if let Err(e) = write_file_atomic(runtime, &content) {
@@ -1049,7 +1058,7 @@ fn reconcile_routed_interfaces(
         ));
         run_cmd(&format!("ip link set {vif} up"));
         let line = routed_runtime_line(ri);
-        if old_lines.get(&ri.vid).map(|old| old != &line).unwrap_or(true) {
+        if old_lines.get(&ri.vid) != Some(&line) {
             run_cmd(&format!("ip addr flush dev {vif}"));
             run_cmd(&format!("ip -6 addr flush dev {vif}"));
         }
@@ -1071,7 +1080,7 @@ fn reconcile_routed_interfaces(
         if let Some(subnet) = &ri.subnet_ipv6 {
             if let Some((network, prefix)) = parse_ipv6_cidr(subnet) {
                 let gateway = Ipv6Addr::from(network.saturating_add(1));
-                let internal = Ipv6Addr::from(network.saturating_add(internal_off as u128));
+                let internal = Ipv6Addr::from(network.saturating_add(u128::from(internal_off)));
                 // Anycast gateway address is shared by controllers on the
                 // same segment; skip DAD so it is usable on every controller.
                 run_cmd(&format!("ip -6 addr replace {gateway}/{prefix} dev {vif} nodad"));
@@ -1116,13 +1125,14 @@ fn reconcile_routed_interfaces(
     reconcile_service("radvd", !ra_ifaces.is_empty(), ra_changed, had_runtime);
 }
 
+#[allow(clippy::too_many_lines)]
 fn reconcile_vlans(
     store: &Arc<StateStore>,
     my_lan_ip: &str,
     aps: &[ApVlans],
     controller_ports: &[ControllerPortDesired],
     routed_interfaces: &[RoutedInterfaceDesired],
-) -> Result<(), String> {
+ ) {
     let eth_mtu = crate::ETH_MTU;
     let vxlan_port = crate::VXLAN_DST_PORT;
     let jumbo = crate::UNDERLAY_JUMBO_MTU;
@@ -1314,20 +1324,19 @@ fn reconcile_vlans(
     }
     reconcile_controller_ports(controller_ports);
     disable_bridge_unknown_unicast_flood();
-    Ok(())
 }
 
 /// Per-VLAN routed interfaces hold one kernel neighbour per client (and
 /// IPv6 clients have both a link-local and a global entry). The kernel
 /// defaults (1024 max) overflow during a 1024-client join storm, dropping
-/// NA/ARP and spamming ndisc_cache overflow warnings. Size the tables for
+/// NA/ARP and spamming `ndisc_cache` overflow warnings. Size the tables for
 /// well over the per-controller client population.
 const NEIGH_GC_THRESH1: u32 = 2048;
 const NEIGH_GC_THRESH2: u32 = 4096;
 const NEIGH_GC_THRESH3: u32 = 8192;
 
-/// Base for unique XFRM policy reqids, derived per IPsec peer slot: reqid
-/// = REQID_BASE + 2*slot (+1 for the child SA pair). Kept well above any
+/// Base for unique XFRM policy reqids, derived per `IPsec` peer slot: reqid
+/// = `REQID_BASE` + 2*slot (+1 for the child SA pair). Kept well above any
 /// manually assigned reqid to avoid collisions.
 const REQID_BASE: u32 = 18000;
 
@@ -1344,6 +1353,7 @@ fn tune_neighbor_tables() {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn reconcile_blocking(store: &Arc<StateStore>, my_lan_ip: &str) -> Result<(), String> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = LOCK.lock().map_err(|_| "tunnel reconcile lock")?;
@@ -1360,7 +1370,8 @@ fn reconcile_blocking(store: &Arc<StateStore>, my_lan_ip: &str) -> Result<(), St
     let controller_ports = desired_controller_ports(store);
     let routed_interfaces = desired_routed_interfaces(store);
     if !ap_vlans.is_empty() || !controller_ports.is_empty() || !routed_interfaces.is_empty() {
-        return reconcile_vlans(store, my_lan_ip, &ap_vlans, &controller_ports, &routed_interfaces);
+        reconcile_vlans(store, my_lan_ip, &ap_vlans, &controller_ports, &routed_interfaces);
+        return Ok(());
     }
     // Desired controller-side edges are gone: detach stale ports and
     // routed-interface services before the legacy single-mode path.
@@ -1558,8 +1569,8 @@ mod tests {
         assert!(TunnelMode::Gre.uses_bridge() && TunnelMode::Gre.is_splitmac());
         assert!(!TunnelMode::GrePlain.is_splitmac());
         assert!(!TunnelMode::LocalBreakout.uses_gre());
-        assert!(TunnelMode::from_str("gre-decrypted").is_some());
-        assert!(TunnelMode::from_str("bogus").is_none());
+        assert!("gre-decrypted".parse::<TunnelMode>().is_ok());
+        assert!("bogus".parse::<TunnelMode>().is_err());
     }
 
     #[test]

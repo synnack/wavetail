@@ -1,3 +1,4 @@
+#![allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // explicit range-bounded casts; keep conversions branch-free
 use crate::{config::ConfigManager, now_ms, StateKey, StateStore};
 use std::net::IpAddr;
 use std::str::FromStr;
@@ -15,7 +16,7 @@ const MAX_BODY: usize = 64 * 1024 * 1024;
 
 /// Default TTL for client-session state written via the API, and the
 /// default validity of API-issued keys (12 h in seconds).
-const DEFAULT_TTL_MS: u64 = 3600_000;
+const DEFAULT_TTL_MS: u64 = 3_600_000;
 const DEFAULT_KEY_EXPIRES_S: u64 = 43200;
 /// Dashboard time-series window: default 1 h, clamped to 24 h.
 const DEFAULT_DASHBOARD_MINUTES: u64 = 60;
@@ -36,7 +37,7 @@ pub(crate) fn cert_cn(der: &[u8]) -> Option<String> {
 struct EapolReport {
     src: String,
     dst: String,
-    /// EAPoL frame body hex (starts at the 802.1X version byte)
+    /// `EAPoL` frame body hex (starts at the 802.1X version byte)
     frame: String,
     #[serde(default)]
     iface: Option<String>,
@@ -79,8 +80,8 @@ struct ClientAssocRequest {
     /// BSS netdev the client associated on (keyed-M1 trigger + attribution).
     #[serde(default)]
     iface: Option<String>,
-    /// Port-authorized flag as reported by the AP (hostapd get_clients /
-    /// sta_authorized event). Already-authorized keyed clients must not get
+    /// Port-authorized flag as reported by the AP (hostapd `get_clients` /
+    /// `sta_authorized` event). Already-authorized keyed clients must not get
     /// a fresh M1 on every poll (that would rekey the live session).
     #[serde(default)]
     authorized: bool,
@@ -97,7 +98,7 @@ struct ClientAssocRequest {
     /// Client selected an 802.11r FT AKM in its association RSN IE.
     #[serde(default)]
     ft: Option<bool>,
-    /// Hostapd WPA_KEY_MGMT_* bitmask for the client's selected AKM.
+    /// Hostapd `WPA_KEY_MGMT`_* bitmask for the client's selected AKM.
     #[serde(default)]
     akm: Option<u32>,
     /// Matched private-PSK name reported by hostapd (WPA2-PSK/SAE).
@@ -328,10 +329,9 @@ fn normalize_endpoint_ip(ip: IpAddr) -> String {
     match ip {
         IpAddr::V6(v6) => v6
             .to_ipv4_mapped()
-            .map(|v4| IpAddr::V4(v4))
-            .unwrap_or(ip)
+            .map_or(ip, IpAddr::V4)
             .to_string(),
-        _ => ip.to_string(),
+        IpAddr::V4(_) => ip.to_string(),
     }
 }
 
@@ -352,7 +352,7 @@ fn record_ap_endpoint(
     };
     let prev_remote = store
         .get(&remote_key, now_ms())
-        .and_then(|v| v.as_str().map(|s| s.to_string()));
+        .and_then(|v| v.as_str().map(std::string::ToString::to_string));
     if prev_remote.as_deref() != Some(remote_s.as_str()) {
         store.set_local(remote_key, serde_json::json!(remote_s), None);
         changed = true;
@@ -365,7 +365,7 @@ fn record_ap_endpoint(
         };
         let prev_local = store
             .get(&local_key, now_ms())
-            .and_then(|v| v.as_str().map(|s| s.to_string()));
+            .and_then(|v| v.as_str().map(std::string::ToString::to_string));
         if prev_local.as_deref() != Some(local_s.as_str()) {
             store.set_local(local_key, serde_json::json!(local_s), None);
             changed = true;
@@ -474,18 +474,22 @@ fn hex_decode(s: &str, max_bytes: usize) -> Option<Vec<u8>> {
     Some(out)
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_admin: bool, client_cn: Option<&str>, peer_ip: Option<IpAddr>) -> Vec<u8> {
     route_inner(store, method, path, body, is_admin, client_cn, peer_ip, None).await
 }
 
+#[allow(clippy::similar_names)]
+#[allow(clippy::too_many_lines)]
 fn handle_agent_binding(
     store: &StateStore,
-    req: BindingRequest,
+    req: impl std::borrow::Borrow<BindingRequest>,
     is_admin: bool,
     client_cn: Option<&str>,
     peer_ip: Option<IpAddr>,
     proto: bool,
 ) -> Vec<u8> {
+        let req = req.borrow();
     if client_cn.is_none() {
         return error_response("403 Forbidden", "client certificate CN required");
     }
@@ -580,7 +584,7 @@ fn handle_agent_binding(
             .and_then(|v| serde_json::from_value(v).ok());
         let owner = pair
             .as_ref()
-            .and_then(|p| crate::ha::select_owner(p, &req.mac).ok().map(|s| s.to_string()));
+            .and_then(|p| crate::ha::select_owner(p, &req.mac).ok().map(std::string::ToString::to_string));
         let mut owner_epoch = 0u64;
         if let Some(owner) = &owner {
             owner_epoch = record_owner(store, &req.mac, owner, expires);
@@ -661,6 +665,7 @@ fn handle_agent_binding(
         )
 }
 
+#[allow(clippy::too_many_lines)]
 fn handle_agent_client(
     store: &StateStore,
     req: ClientAssocRequest,
@@ -804,7 +809,7 @@ fn handle_agent_client(
             .and_then(|v| serde_json::from_value(v).ok());
         let owner = pair
             .as_ref()
-            .and_then(|p| crate::ha::select_owner(p, &req.mac).ok().map(|s| s.to_string()));
+            .and_then(|p| crate::ha::select_owner(p, &req.mac).ok().map(std::string::ToString::to_string));
         let owner_epoch = if let Some(owner) = &owner {
             record_owner(store, &req.mac, owner, expires)
         } else {
@@ -815,7 +820,7 @@ fn handle_agent_client(
                 &StateKey::UserField { client: req.mac.clone(), field: "last_disconnect".into() },
                 assoc_now,
             ) {
-                if let Some(at) = d.get("at_ms").and_then(|v| v.as_u64()) {
+                if let Some(at) = d.get("at_ms").and_then(serde_json::Value::as_u64) {
                     if assoc_now.saturating_sub(at) <= 30_000 {
                         crate::users::bump_counter(store, &req.mac, "fast_reconnects");
                     }
@@ -846,7 +851,7 @@ fn handle_agent_client(
         let mut is_open_bss = false;
         if let Some(iface) = req.iface.as_deref() {
             if let Some((_, _, enc)) =
-                crate::ptk::find_ap_profile(&store, cn, Some(iface), assoc_now)
+                crate::ptk::find_ap_profile(store, cn, Some(iface), assoc_now)
             {
                 is_open_bss = crate::encryption::is_open(&enc);
                 let open_key = StateKey::UserField {
@@ -856,7 +861,7 @@ fn handle_agent_client(
                 if is_open_bss {
                     if !blacklisted {
                         if let Some(bssid) =
-                            crate::ptk::keyed_bssid_for(&store, cn, iface, assoc_now)
+                            crate::ptk::keyed_bssid_for(store, cn, iface, assoc_now)
                         {
                             store.set_local(
                                 open_key,
@@ -894,19 +899,13 @@ fn handle_agent_client(
             // Only the owner generates M1 so the ANonce state lives on
             // the same controller that verifies M2.
             let i_am_owner = owner
-                .as_deref()
-                .map(|o| o == store.controller_id())
-                .unwrap_or(true);
-            if !i_am_owner {
-                // Still record any M1/assoc-independent state above; the
-                // owner controller injects M1 and authorizes the port.
-            } else {
+                .as_deref().is_none_or(|o| o == store.controller_id());
+            if i_am_owner {
             let now = now_ms();
-            let bssid = crate::ptk::keyed_bssid_for(&store, cn, iface, now);
+            let bssid = crate::ptk::keyed_bssid_for(store, cn, iface, now);
             let is_keyed = bssid.is_some();
-            let is_psk = crate::ptk::find_ap_profile(&store, cn, Some(iface), now)
-                .map(|(_, _, enc)| crate::encryption::is_psk(&enc))
-                .unwrap_or(false);
+            let is_psk = crate::ptk::find_ap_profile(store, cn, Some(iface), now)
+                .is_some_and(|(_, _, enc)| crate::encryption::is_psk(&enc));
             // If the current handshake already produced a verified TK
             // for this BSS, don't rotate M1 on every 30s poll while the
             // AP-side authorize is still pending.
@@ -921,15 +920,14 @@ fn handle_agent_client(
             ) {
                 let kck = tk
                     .get("kck_verified")
-                    .and_then(|v| v.as_bool())
+                    .and_then(serde_json::Value::as_bool)
                     .unwrap_or(false);
                 let aa_ok = tk
                     .get("aa")
                     .and_then(|v| v.as_str())
-                    .map(|a| a.eq_ignore_ascii_case(&crate::splitmac::mac_str(&bssid)))
-                    .unwrap_or(false);
-                let tk_at = tk.get("at_ms").and_then(|v| v.as_u64()).unwrap_or(0);
-                let m1_at = crate::ptk::m1_at_ms(&store, &req.mac, now);
+                    .is_some_and(|a| a.eq_ignore_ascii_case(&crate::splitmac::mac_str(&bssid)));
+                let tk_at = tk.get("at_ms").and_then(serde_json::Value::as_u64).unwrap_or(0);
+                let m1_at = crate::ptk::m1_at_ms(store, &req.mac, now);
                 if kck && aa_ok && (m1_at == 0 || tk_at >= m1_at) {
                     fresh_tk = true;
                     tk_age_ms = now.saturating_sub(tk_at);
@@ -942,7 +940,7 @@ fn handle_agent_client(
                 if is_keyed && is_psk {
                     // Keyed PSK: the client waits for M1; discard the old
                     // session and start a fresh 4-way handshake.
-                    crate::ptk::invalidate_client_handshake(&store, &req.mac);
+                    crate::ptk::invalidate_client_handshake(store, &req.mac);
                     crate::eap_relay::reset_session(&client_mac);
                     crate::users::clear_client_role(store, &req.mac);
                     crate::users::apply_radius_vlan(store, &req.mac, profile_policy.as_ref(), None, assoc_now);
@@ -958,17 +956,17 @@ fn handle_agent_client(
                     if eap_active || (fresh_tk && tk_age_ms < 1000) {
                         skip_m1 = true;
                     } else if assoc_ft {
-                        crate::ptk::invalidate_client_handshake(&store, &req.mac);
+                        crate::ptk::invalidate_client_handshake(store, &req.mac);
                         crate::eap_relay::reset_session(&client_mac);
                         crate::users::clear_client_role(store, &req.mac);
                         crate::users::apply_radius_vlan(store, &req.mac, profile_policy.as_ref(), None, assoc_now);
                     } else {
                         let ssid = crate::ptk::find_ap_profile(
-                            &store, cn, Some(iface), now,
+                            store, cn, Some(iface), now,
                         )
                         .map(|(s, _, _)| s);
                         crate::ptk::invalidate_client_handshake_keep_pmk(
-                            &store, &req.mac, ssid.as_deref(),
+                            store, &req.mac, ssid.as_deref(),
                         );
                         crate::eap_relay::reset_session(&client_mac);
                         crate::users::clear_client_role(store, &req.mac);
@@ -980,14 +978,14 @@ fn handle_agent_client(
                 skip_m1 = true;
             }
             if !skip_m1 {
-                match crate::ptk::handle_assoc_keyed(&store, cn, &client_mac, iface, now) {
-                    Some(f) => {
-                        crate::dataplane::send_raw_client_frame(f);
-                        m1_sent = true;
-                    }
-                    None => {}
+                if let Some(f) = crate::ptk::handle_assoc_keyed(store, cn, &client_mac, iface, now) {
+                    crate::dataplane::send_raw_client_frame(f);
+                    m1_sent = true;
                 }
             }
+            } else {
+                // Still record any M1/assoc-independent state above; the
+                // owner controller injects M1 and authorizes the port.
             }
         }
         // Private PSK policy: hostapd names the matched PPSK for
@@ -1002,13 +1000,11 @@ fn handle_agent_client(
         let keyed_sae = req
             .iface
             .as_deref()
-            .map(|iface| {
-                crate::ptk::find_ap_profile(&store, cn, Some(iface), assoc_now)
-                    .map(|(_, _, enc)| crate::encryption::is_sae(&enc))
-                    .unwrap_or(false)
-                    && crate::ptk::keyed_bssid_for(&store, cn, iface, assoc_now).is_some()
-            })
-            .unwrap_or(false);
+            .is_some_and(|iface| {
+                crate::ptk::find_ap_profile(store, cn, Some(iface), assoc_now)
+                    .is_some_and(|(_, _, enc)| crate::encryption::is_sae(&enc))
+                    && crate::ptk::keyed_bssid_for(store, cn, iface, assoc_now).is_some()
+            });
         let preserved_psk_name = if req.new_assoc && keyed_sae {
             store
                 .get(
@@ -1035,9 +1031,7 @@ fn handle_agent_client(
             if let Some(psk) = crate::fleet::private_psk_by_name(&profile_psks, name) {
                 let mac_ok = psk
                     .mac
-                    .as_ref()
-                    .map(|m| m.eq_ignore_ascii_case(&req.mac))
-                    .unwrap_or(true);
+                    .as_ref().is_none_or(|m| m.eq_ignore_ascii_case(&req.mac));
                 if mac_ok {
                     crate::users::apply_private_psk(
                         store,
@@ -1106,15 +1100,16 @@ fn parse_agent_mac(s: &str) -> Option<[u8; 6]> {
     Some(out)
 }
 
-async fn handle_agent_eapol(
+fn handle_agent_eapol(
     store: &StateStore,
     cn: &str,
     src: [u8; 6],
     dst: [u8; 6],
-    frame: Vec<u8>,
+    frame: impl AsRef<[u8]>,
     iface: Option<&str>,
     proto: bool,
 ) -> Vec<u8> {
+        let frame = frame.as_ref();
         if crate::users::is_client_blacklisted(store, &crate::splitmac::mac_str(&src), now_ms()) {
             if proto {
                 let msg = crate::agent_bus_pb::EapolResponse {
@@ -1126,10 +1121,10 @@ async fn handle_agent_eapol(
             }
             return response("200 OK", &serde_json::json!({"ok": true}));
         }
-        match crate::ptk::handle_eapol(store, cn, &src, &dst, &frame, iface) {
+        match crate::ptk::handle_eapol(store, cn, &src, &dst, frame, iface) {
             Ok(result) => {
                 if proto {
-                    let ok = result.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let ok = result.get("ok").and_then(serde_json::Value::as_bool).unwrap_or(false);
                     let detail = result
                         .get("detail")
                         .and_then(|v| v.as_str())
@@ -1168,7 +1163,7 @@ async fn handle_agent_eap_raw(
     iface: Option<&str>,
     proto: bool,
 ) -> Vec<u8> {
-        let Some((ta, ra, eap)) = crate::eap_relay::parse_eapol_from_80211(&raw) else {
+        let Some((ta, ra, eap)) = crate::eap_relay::parse_eapol_from_80211(raw) else {
             return error_response("400 Bad Request", "not an EAPoL frame");
         };
         if crate::users::is_client_blacklisted(store, &crate::splitmac::mac_str(&ta), now_ms()) {
@@ -1209,9 +1204,10 @@ fn handle_agent_auth_raw(
     cn: &str,
     iface: &str,
     mac: [u8; 6],
-    raw: Vec<u8>,
+    raw: impl AsRef<[u8]>,
     proto: bool,
 ) -> Vec<u8> {
+        let raw = raw.as_ref();
         let now = now_ms();
         let Some(bssid) = crate::ptk::keyed_bssid_for(store, cn, iface, now) else {
             return error_response("400 Bad Request", "not a controller-keyed BSS");
@@ -1231,7 +1227,7 @@ fn handle_agent_auth_raw(
         if frame_addr3 != bssid {
             return error_response("400 Bad Request", "frame BSSID addr3 mismatch");
         }
-        let reply = match crate::sae::handle_auth_frame(store, cn, iface, &raw) {
+        let reply = match crate::sae::handle_auth_frame(store, cn, iface, raw) {
             Ok(r) => r,
             Err(e) => return error_response("400 Bad Request", e),
         };
@@ -1240,7 +1236,7 @@ fn handle_agent_auth_raw(
             let profile = crate::ft::profile_for(store, cn, iface, now);
             if let Some(profile) = &profile {
                 let xxkey_hex: String =
-                    matched.pmk.iter().map(|b| format!("{b:02x}")).collect();
+                    crate::dp_protocol::hex_encode(&matched.pmk);
                 store.set_local(
                     StateKey::UserField { client: mac_s.clone(), field: "ft_xxkey".into() },
                     serde_json::json!({
@@ -1293,18 +1289,14 @@ fn handle_agent_auth_raw(
             };
             return response_bytes("200 OK", &prost::Message::encode_to_vec(&msg));
         }
-        let frame_hex: String = reply
-            .response_frame
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
+        let frame_hex = crate::dp_protocol::hex_encode(&reply.response_frame);
         response("200 OK", &serde_json::json!({"ok": true, "frame": frame_hex}))
 }
 
 fn desired_profile_to_pb(v: &serde_json::Value) -> crate::agent_bus_pb::DesiredProfile {
     let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
-    let ob = |k: &str| v.get(k).and_then(|x| x.as_bool());
-    let oi = |k: &str| v.get(k).and_then(|x| x.as_i64()).map(|n| n as i32);
+    let ob = |k: &str| v.get(k).and_then(serde_json::Value::as_bool);
+    let oi = |k: &str| v.get(k).and_then(serde_json::Value::as_i64).map(|n| n as i32);
     let arr = |k: &str| v.get(k).and_then(|x| x.as_array());
     crate::agent_bus_pb::DesiredProfile {
         enabled: ob("enabled"),
@@ -1355,7 +1347,7 @@ fn desired_profile_to_pb(v: &serde_json::Value) -> crate::agent_bus_pb::DesiredP
                 name: gs("name"),
                 mac: gs("mac"),
                 key: gs("key"),
-                vlan: obj.get("vlan").and_then(|x| x.as_u64()).map(|n| n as u32),
+                vlan: obj.get("vlan").and_then(serde_json::Value::as_u64).map(|n| n as u32),
                 client_role: gs("client_role"),
             })
         }).collect()).unwrap_or_default(),
@@ -1363,9 +1355,10 @@ fn desired_profile_to_pb(v: &serde_json::Value) -> crate::agent_bus_pb::DesiredP
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn desired_value_to_pb(v: &serde_json::Value) -> crate::agent_bus_pb::DesiredState {
-    let ob = |k: &str| v.get(k).and_then(|x| x.as_bool());
-    let oi = |k: &str| v.get(k).and_then(|x| x.as_i64()).map(|n| n as i32);
+    let ob = |k: &str| v.get(k).and_then(serde_json::Value::as_bool);
+    let oi = |k: &str| v.get(k).and_then(serde_json::Value::as_i64).map(|n| n as i32);
     let arr = |k: &str| v.get(k).and_then(|x| x.as_array());
     let obj = |k: &str| v.get(k).and_then(|x| x.as_object());
     let mut out = crate::agent_bus_pb::DesiredState {
@@ -1385,8 +1378,8 @@ fn desired_value_to_pb(v: &serde_json::Value) -> crate::agent_bus_pb::DesiredSta
                 key: k.clone(),
                 value: Some(crate::agent_bus_pb::DesiredVlan {
                     tunnel_mode: o.get("tunnel_mode").and_then(|y| y.as_str()).unwrap_or("").to_string(),
-                    vni: o.get("vni").and_then(|y| y.as_i64()).map(|n| n as i32),
-                    tagged: o.get("tagged").and_then(|y| y.as_bool()),
+                    vni: o.get("vni").and_then(serde_json::Value::as_i64).map(|n| n as i32),
+                    tagged: o.get("tagged").and_then(serde_json::Value::as_bool),
                 }),
             })
         }).collect()).unwrap_or_default(),
@@ -1423,7 +1416,7 @@ fn desired_value_to_pb(v: &serde_json::Value) -> crate::agent_bus_pb::DesiredSta
             let o = x.as_object()?;
             Some(crate::agent_bus_pb::DesiredLocReq {
                 mac: o.get("mac").and_then(|y| y.as_str()).unwrap_or("").to_string(),
-                seq: o.get("seq").and_then(|y| y.as_u64()).unwrap_or(0),
+                seq: o.get("seq").and_then(serde_json::Value::as_u64).unwrap_or(0),
                 iface: o.get("iface").and_then(|y| y.as_str()).unwrap_or("").to_string(),
             })
         }),
@@ -1438,7 +1431,7 @@ fn desired_value_to_pb(v: &serde_json::Value) -> crate::agent_bus_pb::DesiredSta
             Some(crate::agent_bus_pb::DesiredClientAction {
                 mac: o.get("mac").and_then(|y| y.as_str()).unwrap_or("").to_string(),
                 action: o.get("action").and_then(|y| y.as_str()).unwrap_or("").to_string(),
-                seq: o.get("seq").and_then(|y| y.as_u64()).unwrap_or(0),
+                seq: o.get("seq").and_then(serde_json::Value::as_u64).unwrap_or(0),
             })
         }).collect()).unwrap_or_default(),
         authorize: arr("authorize").map(|a| a.iter().filter_map(|e| {
@@ -1457,8 +1450,8 @@ fn desired_value_to_pb(v: &serde_json::Value) -> crate::agent_bus_pb::DesiredSta
                 mac: o.get("mac").and_then(|y| y.as_str()).unwrap_or("").to_string(),
                 pmk,
                 pmkid,
-                akmp: o.get("akmp").and_then(|y| y.as_u64()).unwrap_or(1) as u32,
-                expires_s: o.get("expires_s").and_then(|y| y.as_u64()).unwrap_or(DEFAULT_KEY_EXPIRES_S) as u32,
+                akmp: o.get("akmp").and_then(serde_json::Value::as_u64).unwrap_or(1) as u32,
+                expires_s: o.get("expires_s").and_then(serde_json::Value::as_u64).unwrap_or(DEFAULT_KEY_EXPIRES_S) as u32,
             })
         }).collect()).unwrap_or_default(),
     };
@@ -1466,9 +1459,11 @@ fn desired_value_to_pb(v: &serde_json::Value) -> crate::agent_bus_pb::DesiredSta
     out
 }
 
-/// Typed protobuf hot-path route used by agents on the bus (body_format=1).
+/// Typed protobuf hot-path route used by agents on the bus (`body_format=1`).
 /// Unknown paths fall back to the legacy JSON route only when explicitly
 /// requested by an old agent; the typed handlers never parse JSON bodies.
+#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn route_proto(
     store: &StateStore,
     method: &str,
@@ -1496,7 +1491,7 @@ pub(crate) async fn route_proto(
                 return error_response("400 Bad Request", "bad dst mac");
             };
             let iface = if req.iface.is_empty() { None } else { Some(req.iface.as_str()) };
-            handle_agent_eapol(store, cn, src, dst, req.frame, iface, true).await
+            handle_agent_eapol(store, cn, src, dst, req.frame, iface, true)
         }
         ("POST", "/v1/agent/eap") => {
             let Some(cn) = client_cn else {
@@ -1798,7 +1793,8 @@ struct PmksaGetReq {
     iface: String,
 }
 
-fn handle_agent_disconnect(store: &StateStore, req: DisconnectReport, client_cn: Option<&str>, proto: bool) -> Vec<u8> {
+fn handle_agent_disconnect(store: &StateStore, req: impl std::borrow::Borrow<DisconnectReport>, client_cn: Option<&str>, proto: bool) -> Vec<u8> {
+        let req = req.borrow();
     let Some(cn) = client_cn else {
         return error_response("403 Forbidden", "client certificate CN required");
     };
@@ -1811,12 +1807,12 @@ fn handle_agent_disconnect(store: &StateStore, req: DisconnectReport, client_cn:
             &StateKey::UserField { client: req.mac.clone(), field: "last_disconnect".into() },
             now,
         );
-        let prev_at = prev.as_ref().and_then(|v| v.get("at_ms")).and_then(|v| v.as_u64());
-        let recent = prev_at.map(|at| now.saturating_sub(at) <= 3_000).unwrap_or(false);
+        let prev_at = prev.as_ref().and_then(|v| v.get("at_ms")).and_then(serde_json::Value::as_u64);
+        let recent = prev_at.is_some_and(|at| now.saturating_sub(at) <= 3_000);
         let prev_reason = prev
             .as_ref()
             .and_then(|v| v.get("reason"))
-            .and_then(|v| v.as_u64())
+            .and_then(serde_json::Value::as_u64)
             .unwrap_or(0) as u32;
         let reason = if recent && req.reason == 0 { prev_reason } else { req.reason };
         store.set_local(
@@ -1846,6 +1842,7 @@ fn handle_agent_disconnect(store: &StateStore, req: DisconnectReport, client_cn:
         response("200 OK", &serde_json::json!({"ok": true}))
 }
 
+#[allow(clippy::similar_names)]
 fn handle_agent_bss(store: &StateStore, req: Vec<BssReport>, client_cn: Option<&str>, proto: bool) -> Vec<u8> {
     let Some(cn) = client_cn else {
         return error_response("403 Forbidden", "client certificate CN required");
@@ -1892,7 +1889,7 @@ fn handle_agent_bss_inventory(store: &StateStore, req: Vec<BssInventoryReport>, 
             let Ok(mac) = crate::ha::parse_mac(&b.bssid) else {
                 continue;
             };
-            if b.ssid.len() > 32 || b.ssid.chars().any(|c| c.is_control()) {
+            if b.ssid.len() > 32 || b.ssid.chars().any(char::is_control) {
                 continue;
             }
             entries.push(crate::neighbor::BssEntry {
@@ -1912,7 +1909,8 @@ fn handle_agent_bss_inventory(store: &StateStore, req: Vec<BssInventoryReport>, 
         response("200 OK", &serde_json::json!({"ok": true, "bss": count}))
 }
 
-fn handle_agent_beacon(store: &StateStore, req: BeaconReportRequest, client_cn: Option<&str>, proto: bool) -> Vec<u8> {
+fn handle_agent_beacon(store: &StateStore, req: impl std::borrow::Borrow<BeaconReportRequest>, client_cn: Option<&str>, proto: bool) -> Vec<u8> {
+        let req = req.borrow();
     let Some(_cn) = client_cn else {
         return error_response("403 Forbidden", "client certificate CN required");
     };
@@ -1941,7 +1939,8 @@ fn handle_agent_beacon(store: &StateStore, req: BeaconReportRequest, client_cn: 
         response("200 OK", &serde_json::json!({"ok": true, "obs": n}))
 }
 
-fn handle_agent_tk(store: &StateStore, req: KeyedTkReport, client_cn: Option<&str>, proto: bool) -> Vec<u8> {
+fn handle_agent_tk(store: &StateStore, req: impl std::borrow::Borrow<KeyedTkReport>, client_cn: Option<&str>, proto: bool) -> Vec<u8> {
+        let req = req.borrow();
     let Some(cn) = client_cn else {
         return error_response("403 Forbidden", "client certificate CN required");
     };
@@ -2004,7 +2003,8 @@ fn handle_agent_tk(store: &StateStore, req: KeyedTkReport, client_cn: Option<&st
         response("200 OK", &serde_json::json!({"ok": true}))
 }
 
-fn handle_agent_xxkey(store: &StateStore, req: XxKeyReport, client_cn: Option<&str>, proto: bool) -> Vec<u8> {
+fn handle_agent_xxkey(store: &StateStore, req: impl std::borrow::Borrow<XxKeyReport>, client_cn: Option<&str>, proto: bool) -> Vec<u8> {
+        let req = req.borrow();
     let Some(cn) = client_cn else {
         return error_response("403 Forbidden", "client certificate CN required");
     };
@@ -2025,7 +2025,7 @@ fn handle_agent_xxkey(store: &StateStore, req: XxKeyReport, client_cn: Option<&s
         };
         let is_sae = crate::encryption::is_sae(&profile.encryption);
         let is_owe = crate::encryption::is_owe(&profile.encryption);
-        if !(profile.controller_keyed && profile.ft) && !is_sae && !is_owe {
+        if !(is_sae || is_owe || (profile.controller_keyed && profile.ft)) {
             return error_response("400 Bad Request", "not an SAE/OWE/FT BSS");
         }
         let Some(xxkey) = crate::okc::hex_decode(&req.xxkey) else {
@@ -2034,7 +2034,7 @@ fn handle_agent_xxkey(store: &StateStore, req: XxKeyReport, client_cn: Option<&s
         if xxkey.len() != 32 {
             return error_response("400 Bad Request", "invalid xxkey length");
         }
-        let xxkey_hex: String = xxkey.iter().map(|b| format!("{b:02x}")).collect();
+        let xxkey_hex: String = crate::dp_protocol::hex_encode(&xxkey);
         store.set_local(
             StateKey::UserField { client: mac_s.clone(), field: "ft_xxkey".into() },
             serde_json::json!({
@@ -2103,7 +2103,8 @@ fn handle_agent_keyed(store: &StateStore, req: Vec<KeyedBssReport>, client_cn: O
         response("200 OK", &serde_json::json!({"ok": true, "keyed": keyed_len}))
 }
 
-fn handle_agent_bfd(store: &StateStore, req: BfdReportRequest, client_cn: Option<&str>, proto: bool) -> Vec<u8> {
+fn handle_agent_bfd(store: &StateStore, req: impl std::borrow::Borrow<BfdReportRequest>, client_cn: Option<&str>, proto: bool) -> Vec<u8> {
+        let req = req.borrow();
     let Some(cn) = client_cn else {
         return error_response("403 Forbidden", "client certificate CN required");
     };
@@ -2117,7 +2118,7 @@ fn handle_agent_bfd(store: &StateStore, req: BfdReportRequest, client_cn: Option
         };
         let local = store
             .get(&local_key, now_ms())
-            .and_then(|v| v.as_str().map(|s| s.to_string()))
+            .and_then(|v| v.as_str().map(std::string::ToString::to_string))
             .or_else(|| {
                 store
                     .get(
@@ -2127,7 +2128,7 @@ fn handle_agent_bfd(store: &StateStore, req: BfdReportRequest, client_cn: Option
                         },
                         now_ms(),
                     )
-                    .and_then(|v| v.as_str().map(|s| s.to_string()))
+                    .and_then(|v| v.as_str().map(std::string::ToString::to_string))
             });
         if let Some(local) = local {
             if local != peer {
@@ -2153,6 +2154,7 @@ fn handle_agent_bfd(store: &StateStore, req: BfdReportRequest, client_cn: Option
         response("200 OK", &serde_json::json!({"ok": true}))
 }
 
+#[allow(clippy::too_many_lines)]
 fn handle_agent_pmksa_get(store: &StateStore, mac: String, iface: String, client_cn: Option<&str>, proto: bool) -> Vec<u8> {
     let Some(cn) = client_cn else {
         return error_response("403 Forbidden", "client certificate CN required");
@@ -2175,8 +2177,8 @@ fn handle_agent_pmksa_get(store: &StateStore, mac: String, iface: String, client
                         mac: v.get("mac").and_then(|x| x.as_str()).unwrap_or("").to_string(),
                         pmk,
                         pmkid,
-                        akmp: v.get("akmp").and_then(|x| x.as_u64()).unwrap_or(1) as u32,
-                        expires_s: v.get("expires_s").and_then(|x| x.as_u64()).unwrap_or(DEFAULT_KEY_EXPIRES_S) as u32,
+                        akmp: v.get("akmp").and_then(serde_json::Value::as_u64).unwrap_or(1) as u32,
+                        expires_s: v.get("expires_s").and_then(serde_json::Value::as_u64).unwrap_or(DEFAULT_KEY_EXPIRES_S) as u32,
                     });
                 }
             }
@@ -2188,6 +2190,7 @@ fn handle_agent_pmksa_get(store: &StateStore, mac: String, iface: String, client
         )
 }
 
+#[allow(clippy::too_many_lines)]
 fn handle_agent_fingerprint(store: &StateStore, events: Vec<serde_json::Value>, client_cn: Option<&str>, proto: bool) -> Vec<u8> {
     let Some(cn) = client_cn else {
         return error_response("403 Forbidden", "client certificate CN required");
@@ -2199,7 +2202,7 @@ fn handle_agent_fingerprint(store: &StateStore, events: Vec<serde_json::Value>, 
         let mut accepted = 0usize;
         for ev in events.into_iter().take(64) {
             let ty = ev.get("type").and_then(|v| v.as_str()).unwrap_or("");
-            let vlan = ev.get("vlan").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
+            let vlan = ev.get("vlan").and_then(serde_json::Value::as_u64).unwrap_or(0) as u16;
             let Some(frame) = ev.get("frame").and_then(|v| v.as_str()).and_then(|h| hex_decode(h, 4096)) else {
                 continue;
             };
@@ -2235,7 +2238,7 @@ fn handle_agent_fingerprint(store: &StateStore, events: Vec<serde_json::Value>, 
                     } else if msg.op == 2 && msg.msg_type == Some(5) && msg.yiaddr != [0; 4] {
                         let ip = std::net::Ipv4Addr::from(msg.yiaddr);
                         crate::bindings::record_client_addr(
-                            store, &mac, "ipv4", &ip.to_string(), Some(at.saturating_add(3600_000)),
+                            store, &mac, "ipv4", &ip.to_string(), Some(at.saturating_add(3_600_000)),
                         );
                     }
                     accepted += 1;
@@ -2246,7 +2249,7 @@ fn handle_agent_fingerprint(store: &StateStore, events: Vec<serde_json::Value>, 
                     let Some(macb) = crate::ha::dhcpv6_client_mac(cid) else { continue };
                     let mac = crate::splitmac::mac_str(&macb);
                     crate::fingerprint::record_mac(store, macb);
-                    let valid = crate::proxy_io::valid_dhcpv6_timing_frame(&frame, &msg, &macb);
+                    let valid = crate::proxy_io::valid_dhcpv6_timing_frame(&frame, &msg, macb);
                     if let Some(t) = observed(&mac).filter(|_| valid) {
                         crate::users::record_dhcpv6_timing(store, &mac, vlan, &msg, t);
                     }
@@ -2262,7 +2265,7 @@ fn handle_agent_fingerprint(store: &StateStore, events: Vec<serde_json::Value>, 
                     }
                     let addr = if reply { &frame[..6] } else { &frame[6..12] };
                     let Ok(addr) = addr.try_into() else { continue };
-                    if !crate::proxy_io::valid_nd_timing_frame(&frame, reply, &addr) {
+                    if !crate::proxy_io::valid_nd_timing_frame(&frame, reply, addr) {
                         continue;
                     }
                     let mac = crate::splitmac::mac_str(&addr);
@@ -2312,7 +2315,7 @@ fn handle_agent_ap_info(store: &StateStore, value: serde_json::Value, client_cn:
     let Some(cn) = client_cn else {
         return error_response("403 Forbidden", "client certificate CN required");
     };
-        if !value.is_object() || !value.get("radios").map(|r| r.is_array()).unwrap_or(false) {
+        if !value.is_object() || !value.get("radios").is_some_and(serde_json::Value::is_array) {
             return error_response("400 Bad Request", "ap_info must contain radios[]");
         }
         let key = StateKey::UserField { client: format!("ap:{cn}"), field: "ap_info".into() };
@@ -2337,11 +2340,12 @@ fn handle_agent_ap_info(store: &StateStore, value: serde_json::Value, client_cn:
         response("200 OK", &serde_json::json!({"ok": true}))
 }
 
+#[allow(clippy::too_many_lines)]
 fn strip_controller_keyed_secrets(v: &mut serde_json::Value) {
     let Some(obj) = v.as_object_mut() else { return };
     if !obj
         .get("controller_keyed")
-        .and_then(|x| x.as_bool())
+        .and_then(serde_json::Value::as_bool)
         .unwrap_or(false)
     {
         return;
@@ -2371,8 +2375,10 @@ fn strip_controller_keyed_secrets(v: &mut serde_json::Value) {
     }
 }
 
+#[allow(clippy::too_many_lines)]
+#[allow(clippy::items_after_statements)]
 fn build_desired_state(store: &StateStore, cn: &str) -> Vec<u8> {
-        let client = format!("ap:{}", cn);
+        let client = format!("ap:{cn}");
         let at = now_ms();
         let blacklist_entries = crate::users::blacklist_entries(store, at);
         let blacklisted: std::collections::HashSet<String> = blacklist_entries
@@ -2396,12 +2402,11 @@ fn build_desired_state(store: &StateStore, cn: &str) -> Vec<u8> {
             .filter(|a| {
                 a.get("mac")
                     .and_then(|m| m.as_str())
-                    .map(|mac| {
+                    .is_some_and(|mac| {
                         client_ap
                             .get(&mac.to_ascii_lowercase())
                             .is_some_and(|ap| ap == cn)
                     })
-                    .unwrap_or(false)
             })
             .collect();
         let blacklist: Vec<serde_json::Value> = blacklist_entries
@@ -2492,12 +2497,12 @@ fn build_desired_state(store: &StateStore, cn: &str) -> Vec<u8> {
                 if blacklisted.contains(&client.to_ascii_lowercase()) {
                     return None;
                 }
-                if !u.value.get("kck_verified").and_then(|v| v.as_bool()).unwrap_or(false) {
+                if !u.value.get("kck_verified").and_then(serde_json::Value::as_bool).unwrap_or(false) {
                     return None;
                 }
                 // A TK older than the latest M1 belongs to a previous
                 // handshake: don't authorize the AP port for it.
-                let tk_at = u.value.get("at_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+                let tk_at = u.value.get("at_ms").and_then(serde_json::Value::as_u64).unwrap_or(0);
                 let m1_at = crate::ptk::m1_at_ms(store, client, at);
                 if m1_at > 0 && tk_at < m1_at {
                     return None;
@@ -2520,11 +2525,11 @@ fn build_desired_state(store: &StateStore, cn: &str) -> Vec<u8> {
         let mut used_vlans = serde_json::Map::new();
         for p in &profiles {
             let mut vids: Vec<u64> = Vec::new();
-            if let Some(vid) = p.get("vlan").and_then(|v| v.as_u64()) {
+            if let Some(vid) = p.get("vlan").and_then(serde_json::Value::as_u64) {
                 vids.push(vid);
             }
             if let Some(arr) = p.get("dynamic_vlans").and_then(|v| v.as_array()) {
-                for vid in arr.iter().filter_map(|v| v.as_u64()) {
+                for vid in arr.iter().filter_map(serde_json::Value::as_u64) {
                     vids.push(vid);
                 }
             }
@@ -2559,7 +2564,7 @@ fn build_desired_state(store: &StateStore, cn: &str) -> Vec<u8> {
         // agent pushes these into hostapd's neighbor DB (rrm_nr_set).
         let mut neighbor_positions = std::collections::HashMap::new();
         for (name, (floor, p)) in
-            crate::ui::ap_placements_snapshot(store, at).into_iter()
+            crate::ui::ap_placements_snapshot(store, at)
         {
             neighbor_positions.insert(name, (floor, p.x, p.y));
         }
@@ -2573,7 +2578,7 @@ fn build_desired_state(store: &StateStore, cn: &str) -> Vec<u8> {
         // weak (RCPI units; dBm = rcpi/2 - 110). Decisions use beacon
         // table reports only — the AP never leaves its channel. Fleet
         // steer_btm gates it (default on).
-        let steer = ap_fleet.get("steer_btm").and_then(|v| v.as_bool()).unwrap_or(true);
+        let steer = ap_fleet.get("steer_btm").and_then(serde_json::Value::as_bool).unwrap_or(true);
         let mut btm: Vec<serde_json::Value> = Vec::new();
         let mut own_bssids: std::collections::HashSet<String> = std::collections::HashSet::new();
         for e in crate::neighbor::ap_bss(store, cn, at) {
@@ -2597,7 +2602,7 @@ fn build_desired_state(store: &StateStore, cn: &str) -> Vec<u8> {
             }
         }
         let band_rank = crate::neighbor::band_rank;
-        for (client, _) in store.client_field_snapshot("ap", at).iter().filter_map(|u| {
+        for (client, ()) in store.client_field_snapshot("ap", at).iter().filter_map(|u| {
             let StateKey::UserField { client, .. } = &u.key else { return None };
             u.value.as_str().filter(|a| a == &cn).map(|_| (client.clone(), ()))
         }) {
@@ -2688,24 +2693,24 @@ fn build_desired_state(store: &StateStore, cn: &str) -> Vec<u8> {
             &StateKey::UserField { client: client.clone(), field: "fleet".into() },
             at,
         ) {
-            ap_ipsec = fleet_v.get("ap_ipsec").and_then(|v| v.as_bool()).unwrap_or(false);
+            ap_ipsec = fleet_v.get("ap_ipsec").and_then(serde_json::Value::as_bool).unwrap_or(false);
             if let Some(v) = fleet_v.get("uci").and_then(|v| v.as_object()) {
-                extra_uci = v.clone();
+                extra_uci.clone_from(v);
             }
-            min_rate_2g = fleet_v.get("min_rate_2g").and_then(|v| v.as_u64()).map(|v| v as u32);
-            min_rate_5g = fleet_v.get("min_rate_5g").and_then(|v| v.as_u64()).map(|v| v as u32);
-            basic_rate_2g = fleet_v.get("basic_rate_2g").and_then(|v| v.as_u64()).map(|v| v as u32);
-            basic_rate_5g = fleet_v.get("basic_rate_5g").and_then(|v| v.as_u64()).map(|v| v as u32);
-            beacon_snr_dbm = fleet_v.get("beacon_snr_dbm").and_then(|v| v.as_i64());
-            beacon_interval_s = fleet_v.get("beacon_report_interval_s").and_then(|v| v.as_u64());
-            beacon_all_clients = fleet_v.get("beacon_all_clients").and_then(|v| v.as_bool());
-            mtu = fleet_v.get("mtu").and_then(|v| v.as_u64()).map(|v| v as u32);
+            min_rate_2g = fleet_v.get("min_rate_2g").and_then(serde_json::Value::as_u64).map(|v| v as u32);
+            min_rate_5g = fleet_v.get("min_rate_5g").and_then(serde_json::Value::as_u64).map(|v| v as u32);
+            basic_rate_2g = fleet_v.get("basic_rate_2g").and_then(serde_json::Value::as_u64).map(|v| v as u32);
+            basic_rate_5g = fleet_v.get("basic_rate_5g").and_then(serde_json::Value::as_u64).map(|v| v as u32);
+            beacon_snr_dbm = fleet_v.get("beacon_snr_dbm").and_then(serde_json::Value::as_i64);
+            beacon_interval_s = fleet_v.get("beacon_report_interval_s").and_then(serde_json::Value::as_u64);
+            beacon_all_clients = fleet_v.get("beacon_all_clients").and_then(serde_json::Value::as_bool);
+            mtu = fleet_v.get("mtu").and_then(serde_json::Value::as_u64).map(|v| v as u32);
         }
         let mut probe_vlans: Vec<u32> = profiles
             .iter()
             .filter_map(|p| {
                 if p.get("tunnel_mode").and_then(|v| v.as_str()) == Some("local-breakout") {
-                    p.get("vlan").and_then(|v| v.as_u64()).map(|v| v as u32)
+                    p.get("vlan").and_then(serde_json::Value::as_u64).map(|v| v as u32)
                 } else {
                     None
                 }
@@ -2715,10 +2720,11 @@ fn build_desired_state(store: &StateStore, cn: &str) -> Vec<u8> {
         probe_vlans.dedup();
         let probe_domain = crate::ops::probe_domain(store, at);
         let mdns_whitelist_active = ap_fleet.get("mdns_whitelist_active")
-            .and_then(|v| v.as_bool()).unwrap_or(false);
+            .and_then(serde_json::Value::as_bool).unwrap_or(false);
         let mdns_devices = ap_fleet.get("mdns_devices").cloned()
             .unwrap_or_else(|| serde_json::json!([]));
-        let body = serde_json::to_vec(&serde_json::json!({
+        
+        serde_json::to_vec(&serde_json::json!({
                 "ap": cn,
                 "ap_info": ap_info,
                 "profile": profile,
@@ -2727,7 +2733,7 @@ fn build_desired_state(store: &StateStore, cn: &str) -> Vec<u8> {
                 "profile_state": if assigned { "assigned" } else { "unassigned" },
                 "controller_pair": controller_pair,
                 "ap_ipsec": ap_ipsec,
-                "ap_wireguard": ap_fleet.get("ap_wireguard").and_then(|v| v.as_bool()).unwrap_or(false),
+                "ap_wireguard": ap_fleet.get("ap_wireguard").and_then(serde_json::Value::as_bool).unwrap_or(false),
                 "min_rate_2g": min_rate_2g,
                 "min_rate_5g": min_rate_5g,
                 "basic_rate_2g": basic_rate_2g,
@@ -2761,10 +2767,11 @@ fn build_desired_state(store: &StateStore, cn: &str) -> Vec<u8> {
                 "loc_req": loc_req,
                 "controller_uplinks": controller_uplinks,
             }))
-            .unwrap_or_default();
-        body
+            .unwrap_or_default()
 }
 
+#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 async fn route_inner(
     store: &StateStore,
     method: &str,
@@ -3188,7 +3195,7 @@ async fn route_inner(
             let Some(frame) = hex(&req.frame) else {
                 return error_response("400 Bad Request", "bad frame hex");
             };
-            handle_agent_eapol(store, cn, src, dst, frame, req.iface.as_deref(), false).await
+            handle_agent_eapol(store, cn, src, dst, frame, req.iface.as_deref(), false)
         }
         ("POST", "/v1/agent/pmksa/get") => {
             // On-demand key service: target AP asks for the cached
@@ -3229,7 +3236,8 @@ async fn route_inner(
 }
 
 #[cfg(test)]
-async fn route_config(
+#[allow(clippy::too_many_lines)]
+fn route_config(
     cfg: &ConfigManager,
     method: &str,
     path: &str,
@@ -3237,10 +3245,11 @@ async fn route_config(
     is_admin: bool,
     actor: Option<&str>,
 ) -> Vec<u8> {
-    route_config_inner(cfg, method, path, body, is_admin, actor, false).await
+    route_config_inner(cfg, method, path, body, is_admin, actor, false)
 }
 
-async fn route_config_inner(
+#[allow(clippy::too_many_lines)]
+fn route_config_inner(
     cfg: &ConfigManager,
     method: &str,
     path: &str,
@@ -3423,16 +3432,16 @@ fn api_key_auth(cfg: &ConfigManager, headers: &[(String, String)]) -> Option<(St
 }
 
 fn path_without_query(path: &str) -> &str {
-    path.split_once('?').map(|(p, _)| p).unwrap_or(path)
+    path.split_once('?').map_or(path, |(p, _)| p)
 }
 
 fn query_requests_redaction(path: &str) -> bool {
     path.split_once('?')
-        .map(|(_, q)| q.split('&').any(|kv| kv == "redact=1" || kv == "redact=true"))
-        .unwrap_or(false)
+        .is_some_and(|(_, q)| q.split('&').any(|kv| kv == "redact=1" || kv == "redact=true"))
 }
 
 /// Which routes a bearer API key may touch.
+#[allow(clippy::too_many_lines)]
 fn api_role_allows(role: crate::auth::Role, method: &str, path: &str) -> bool {
     let path = path_without_query(path);
     if path.starts_with("/v1/read/") {
@@ -3475,6 +3484,7 @@ fn api_role_allows(role: crate::auth::Role, method: &str, path: &str) -> bool {
 
 /// Read-only JSON state for API-key/MCP clients. Read-only by construction:
 /// no key material beyond what the UI already shows, bounded result sizes.
+#[allow(clippy::too_many_lines)]
 async fn route_read(
     store: &std::sync::Arc<StateStore>,
     cfg: &ConfigManager,
@@ -3500,7 +3510,7 @@ async fn route_read(
                 .take(500)
                 .filter_map(|u| serde_json::to_value(&u).ok())
                 .collect();
-            for u in users.iter_mut() {
+            for u in &mut users {
                 if let Some(o) = u.as_object_mut() { o.remove("tk"); }
             }
             response("200 OK", &serde_json::json!({ "aps": aps, "clients": users }))
@@ -3615,6 +3625,7 @@ async fn route_read(
 /// Read-only routes are for operators (API keys / controller cert), not
 /// AP agents. APs push their observations through `/v1/agent/*` and pull
 /// only their own desired-state template.
+#[allow(clippy::too_many_arguments)]
 async fn handle_read_route(
     store: &Arc<StateStore>,
     config: &ConfigManager,
@@ -3643,8 +3654,7 @@ async fn handle_read_route(
         redact_query
     } else {
         api_auth
-            .map(|(_, role)| role.needs_redacted_config())
-            .unwrap_or(false)
+            .is_some_and(|(_, role)| role.needs_redacted_config())
             || redact_query
     };
     route_read(store, config, path, redact).await
@@ -3676,10 +3686,7 @@ async fn route_one(
     is_admin: bool,
     peer_ip: Option<IpAddr>,
 ) -> Result<(Vec<u8>, bool, ClientPersistence), ()> {
-    let (method, path, body, persistence, headers) = match read_request(tls).await {
-        Ok(r) => r,
-        Err(_) => return Err(()),
-    };
+    let Ok((method, path, body, persistence, headers)) = read_request(tls).await else { return Err(()) };
     // Bearer API-key auth (automation/MCP): role gates read/config access
     // and basic client operations; admin keys run the full workflow.
     // Certificate identity (cn) takes precedence when present.
@@ -3720,9 +3727,7 @@ async fn route_one(
             (error_response("403 Forbidden", "AP certificate required"), false)
         }
     } else if path == "/v1/admin/reload" && method == "POST" {
-        if !is_admin {
-            (error_response("403 Forbidden", "controller certificate required"), false)
-        } else {
+        if is_admin {
             match config.reload_from_file(cn.unwrap_or("unknown")) {
                 Ok(outcome) => (
                     response(
@@ -3733,6 +3738,8 @@ async fn route_one(
                 ),
                 Err(e) => (error_response("400 Bad Request", e), false),
             }
+        } else {
+            (error_response("403 Forbidden", "controller certificate required"), false)
         }
     } else if let (true, Some(actor), Some(role)) = (cn.is_none(), api_actor.as_ref(), api_auth.as_ref()) {
         // Bearer-authenticated request: role gates the config workflow and
@@ -3741,7 +3748,7 @@ async fn route_one(
             (error_response("403 Forbidden", "api key role does not permit this route"), false)
         } else if path_only.starts_with("/v1/config") {
             let redact = role.1.needs_redacted_config() || redact_query;
-            let resp = route_config_inner(config, &method, path_only, &body, true, Some(actor), redact).await;
+            let resp = route_config_inner(config, &method, path_only, &body, true, Some(actor), redact);
             let changed = config_route_changed(path_only, resp_is_ok(&resp));
             (resp, changed)
         } else if path_only.starts_with("/v1/admin/") {
@@ -3751,7 +3758,7 @@ async fn route_one(
             (error_response("404 Not Found", "unknown route"), false)
         }
     } else if path_only.starts_with("/v1/config") {
-        let resp = route_config_inner(config, &method, path_only, &body, is_admin, cn, redact_query).await;
+        let resp = route_config_inner(config, &method, path_only, &body, is_admin, cn, redact_query);
         let changed = config_route_changed(path_only, resp_is_ok(&resp));
         (resp, changed)
     } else {
@@ -3778,7 +3785,7 @@ async fn handle_conn(
         .peer_certificates()
         .and_then(|certs| certs.first())
         .and_then(|cert| cert_cn(cert.as_ref()));
-    let is_admin = cn.as_deref().map(|s| s.starts_with("controller")).unwrap_or(false);
+    let is_admin = cn.as_deref().is_some_and(|s| s.starts_with("controller"));
     let peer_ip = tls.get_ref().0.peer_addr().ok().map(|a| a.ip());
     let local_ip = tls.get_ref().0.local_addr().ok().map(|a| a.ip());
     // The endpoint identity rides the TLS peer cert and cannot change
@@ -3825,6 +3832,9 @@ async fn handle_conn(
 
 /// Run the admin/API server. Client certificates are verified when presented,
 /// but the listener also accepts unauthenticated TLS for the browser UI.
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
 pub async fn run_api_server(
     addr: SocketAddr,
     acceptor: TlsAcceptor,
@@ -4442,7 +4452,7 @@ ap "a1" {
         assert_eq!(btm.len(), 1, "{btm:?}");
         assert_eq!(btm[0]["target"], "02:00:00:00:10:02");
         // NR candidate present and client marked steered.
-        assert!(btm[0]["neighbor_report"].as_str().map(|s| s.len() >= 26).unwrap_or(false));
+        assert!(btm[0]["neighbor_report"].as_str().is_some_and(|s| s.len() >= 26));
         let last = store.get(&StateKey::UserField { client: "02:00:00:00:00:01".into(), field: "btm_last".into() }, now_ms()).unwrap();
         assert_eq!(last["from"], "ap1");
         assert_eq!(last["to"], "ap2");
@@ -4666,13 +4676,13 @@ ap "a1" {
             None,
         );
         let resp = route(&store, "GET", "/v1/agent/desired", b"", false, Some("dev1"), None).await;
-        let v: serde_json::Value = serde_json::from_slice(&split_body(&resp)).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(split_body(&resp)).unwrap();
         assert_eq!(v["beacon_interval_s"], 300);
         assert_eq!(v["beacon_all_clients"], true);
         // Absent fleet entry -> nulls, agent keeps its local defaults.
         let store2 = StateStore::new("ctl2");
         let resp2 = route(&store2, "GET", "/v1/agent/desired", b"", false, Some("dev1"), None).await;
-        let v2: serde_json::Value = serde_json::from_slice(&split_body(&resp2)).unwrap();
+        let v2: serde_json::Value = serde_json::from_slice(split_body(&resp2)).unwrap();
         assert!(v2["beacon_snr_dbm"].is_null());
         assert!(v2["beacon_interval_s"].is_null());
         assert!(v2["beacon_all_clients"].is_null());
@@ -4757,7 +4767,7 @@ ap "a1" {
             frame[54 + 2..54 + 4].fill(0);
             let csum = crate::ha::icmpv6_checksum(&src, &dst, &frame[54..54 + plen]);
             frame[54 + 2..54 + 4].copy_from_slice(&csum.to_be_bytes());
-            let hex: String = frame.iter().map(|b| format!("{b:02x}")).collect();
+            let hex: String = crate::dp_protocol::hex_encode(&frame);
             serde_json::json!({
                 "type":if reply { "ra" } else { "rs" }, "vlan":100, "observed_mono_ms":t, "frame":hex,
             })
@@ -4777,7 +4787,7 @@ ap "a1" {
             .collect();
         bytes[54 + 2] ^= 1;
         bad_ra["frame"] = serde_json::Value::String(
-            bytes.iter().map(|b| format!("{b:02x}")).collect(),
+            crate::dp_protocol::hex_encode(&bytes),
         );
         route(&store, "POST", "/v1/agent/fingerprint",
             serde_json::json!([bad_ra]).to_string().as_bytes(), false, Some("ap1"), None).await;
@@ -4809,13 +4819,13 @@ ap "a1" {
         arp[22..28].copy_from_slice(&macb);
         arp[28..32].copy_from_slice(&[10, 0, 100, 50]);
         arp[38..42].copy_from_slice(&[10, 0, 100, 1]);
-        let arp_hex: String = arp.iter().map(|b| format!("{b:02x}")).collect();
+        let arp_hex: String = crate::dp_protocol::hex_encode(&arp);
         let mut bad_arp = arp;
         bad_arp[11] ^= 1;
-        let bad_arp_hex: String = bad_arp.iter().map(|b| format!("{b:02x}")).collect();
+        let bad_arp_hex: String = crate::dp_protocol::hex_encode(&bad_arp);
         let target = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
         let src = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
-        let mut ns = vec![0u8; 14 + 40 + 32];
+        let mut ns = [0u8; 14 + 40 + 32];
         ns[0..6].copy_from_slice(&[0x33, 0x33, 0xff, target[13], target[14], target[15]]);
         ns[6..12].copy_from_slice(&macb);
         ns[12..14].copy_from_slice(&0x86ddu16.to_be_bytes());
@@ -4831,7 +4841,7 @@ ap "a1" {
         ns[80..86].copy_from_slice(&macb);
         let csum = crate::ha::icmpv6_checksum(&src, &dst, &ns[54..86]);
         ns[56..58].copy_from_slice(&csum.to_be_bytes());
-        let ns_hex: String = ns.iter().map(|b| format!("{b:02x}")).collect();
+        let ns_hex: String = crate::dp_protocol::hex_encode(&ns);
         let batch = serde_json::json!([
             {"type":"arp","vlan":100,"observed_mono_ms":5050,"frame":bad_arp_hex},
             {"type":"arp","vlan":100,"observed_mono_ms":5100,"frame":arp_hex},
@@ -4862,7 +4872,7 @@ ap "a1" {
             ip[10] = 0; ip[11] = 0;
             let mut sum = 0u32;
             for w in ip[..20].chunks_exact(2) {
-                sum += u16::from_be_bytes([w[0], w[1]]) as u32;
+                sum += u32::from(u16::from_be_bytes([w[0], w[1]]));
             }
             while sum >> 16 != 0 {
                 sum = (sum & 0xffff) + (sum >> 16);
@@ -4893,7 +4903,7 @@ ap "a1" {
         let udp_len = (flen - 14 - 20) as u16;
         f[14 + 20 + 4..14 + 20 + 6].copy_from_slice(&udp_len.to_be_bytes());
         finish_ipv4(&mut f);
-        let hex: String = f.iter().map(|b| format!("{b:02x}")).collect();
+        let hex: String = crate::dp_protocol::hex_encode(&f);
         let legacy = serde_json::json!({"mac":mac, "new_assoc":true, "vlan":5}).to_string();
         route(&store, "POST", "/v1/agent/client", legacy.as_bytes(), false, Some("ap1"), None).await;
         let body = serde_json::json!([{"type":"dhcpv4","vlan":5,"frame":hex}]).to_string();
@@ -4905,7 +4915,7 @@ ap "a1" {
         ).expect("dhcp fingerprint stored");
         assert_eq!(fp["vendor_class"], "android-dhcp");
         assert_eq!(fp["option55"], serde_json::json!([1, 3]));
-        assert_eq!(store.get(&StateKey::UserField { client: mac.into(), field: "dhcpv4_start".into() }, now_ms()).is_some(), true);
+        assert!(store.get(&StateKey::UserField { client: mac.into(), field: "dhcpv4_start".into() }, now_ms()).is_some());
 
         // Even when delivered in one batch, use each frame's observation
         // time, ignoring observations from before the association.
@@ -4917,14 +4927,14 @@ ap "a1" {
         let other_ap = serde_json::json!({"type":"dhcpv4","vlan":5,"observed_mono_ms":5020,"frame":hex}).to_string();
         route(&store, "POST", "/v1/agent/fingerprint", other_ap.as_bytes(), false, Some("ap2"), None).await;
         f[11] ^= 1;
-        let other_client: String = f.iter().map(|b| format!("{b:02x}")).collect();
+        let other_client: String = crate::dp_protocol::hex_encode(&f);
         f[14 + 20 + 8] = 2;
         f[14 + 20 + 8 + 242] = 5;
         f[14 + 20 + 8 + 16..14 + 20 + 8 + 20].copy_from_slice(&[10, 0, 0, 7]);
         f[14 + 12..14 + 16].copy_from_slice(&[10, 0, 0, 1]);
         f[14 + 20..14 + 24].copy_from_slice(&[0, 67, 0, 68]);
         finish_ipv4(&mut f);
-        let ack: String = f.iter().map(|b| format!("{b:02x}")).collect();
+        let ack: String = crate::dp_protocol::hex_encode(&f);
         let batch = serde_json::json!([
             {"type":"dhcpv4","vlan":5,"observed_mono_ms":4999,"frame":hex},
             {"type":"dhcpv4","vlan":6,"observed_mono_ms":5020,"frame":hex},
@@ -5518,6 +5528,7 @@ ap "a1" {
     }
 
     #[tokio::test]
+    #[allow(clippy::items_after_statements)]
     async fn desired_state_scopes_clients_actions_and_pmksa_to_this_ap() {
         let store = StateStore::new("ctl");
         for (ap, field, ssid, enc, ifname) in [
@@ -5766,38 +5777,38 @@ ap "ap1" {
     #[tokio::test]
     async fn config_routes_require_admin_and_workflow() {
         let (mgr, dir) = manager("flow");
-        let denied = route_config(&mgr, "GET", "/v1/config/active", b"", false, Some("ap1")).await;
+        let denied = route_config(&mgr, "GET", "/v1/config/active", b"", false, Some("ap1"));
         assert!(String::from_utf8_lossy(&denied).contains("403"));
 
-        let active = route_config(&mgr, "GET", "/v1/config/active", b"", true, Some("controller0")).await;
+        let active = route_config(&mgr, "GET", "/v1/config/active", b"", true, Some("controller0"));
         assert!(json_body(&active)["config"].as_str().unwrap().contains("psk-public"));
 
-        let conf = route_config(&mgr, "POST", "/v1/config/configure", b"{}", true, Some("controller0")).await;
+        let conf = route_config(&mgr, "POST", "/v1/config/configure", b"{}", true, Some("controller0"));
         assert!(String::from_utf8_lossy(&conf).contains("200"));
 
         let changed = CFG.replace("ssid \"ssid\"", "ssid \"changed\"");
         let load = serde_json::json!({"mode": "override", "text": changed}).to_string();
-        let r = route_config(&mgr, "POST", "/v1/config/load", load.as_bytes(), true, Some("controller0")).await;
+        let r = route_config(&mgr, "POST", "/v1/config/load", load.as_bytes(), true, Some("controller0"));
         assert!(String::from_utf8_lossy(&r).contains("200"));
 
-        let cmp = route_config(&mgr, "GET", "/v1/config/compare", b"", true, Some("controller0")).await;
+        let cmp = route_config(&mgr, "GET", "/v1/config/compare", b"", true, Some("controller0"));
         assert!(json_body(&cmp)["diff"].as_str().unwrap().contains("changed"));
 
-        let check = route_config(&mgr, "POST", "/v1/config/commit", br#"{"check_only":true}"#, true, Some("controller0")).await;
+        let check = route_config(&mgr, "POST", "/v1/config/commit", br#"{"check_only":true}"#, true, Some("controller0"));
         assert!(String::from_utf8_lossy(&check).contains("passed"));
-        let active_before = route_config(&mgr, "GET", "/v1/config/active", b"", true, Some("controller0")).await;
+        let active_before = route_config(&mgr, "GET", "/v1/config/active", b"", true, Some("controller0"));
         assert!(json_body(&active_before)["config"].as_str().unwrap().contains("ssid \"ssid\""));
 
-        let commit = route_config(&mgr, "POST", "/v1/config/commit", br#"{"comment":"api commit"}"#, true, Some("controller0")).await;
+        let commit = route_config(&mgr, "POST", "/v1/config/commit", br#"{"comment":"api commit"}"#, true, Some("controller0"));
         assert!(String::from_utf8_lossy(&commit).contains("committed"));
-        let active_after = route_config(&mgr, "GET", "/v1/config/active", b"", true, Some("controller0")).await;
+        let active_after = route_config(&mgr, "GET", "/v1/config/active", b"", true, Some("controller0"));
         assert!(json_body(&active_after)["config"].as_str().unwrap().contains("ssid \"changed\""));
-        let history = route_config(&mgr, "GET", "/v1/config/git/history", b"", true, Some("controller0")).await;
+        let history = route_config(&mgr, "GET", "/v1/config/git/history", b"", true, Some("controller0"));
         let history_text = json_body(&history)["history"].as_str().unwrap_or("").to_string();
         assert!(history_text.contains("api commit"));
         assert!(history_text.contains("diff --git a/fleet.kdl b/fleet.kdl"));
 
-        let rb = route_config(&mgr, "POST", "/v1/config/rollback", br#"{"n":1}"#, true, Some("controller0")).await;
+        let rb = route_config(&mgr, "POST", "/v1/config/rollback", br#"{"n":1}"#, true, Some("controller0"));
         assert!(json_body(&rb)["config"].as_str().unwrap().contains("ssid \"ssid\""));
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -5805,16 +5816,16 @@ ap "ap1" {
     #[tokio::test]
     async fn config_set_and_delete_routes_edit_candidate() {
         let (mgr, dir) = manager("set");
-        let _ = route_config(&mgr, "POST", "/v1/config/configure", b"{}", true, Some("controller0")).await;
+        let _ = route_config(&mgr, "POST", "/v1/config/configure", b"{}", true, Some("controller0"));
         let set = serde_json::json!({"path": "ssid-profile.p.ssid", "value": "set-ssid"}).to_string();
-        let r = route_config(&mgr, "POST", "/v1/config/set", set.as_bytes(), true, Some("controller0")).await;
+        let r = route_config(&mgr, "POST", "/v1/config/set", set.as_bytes(), true, Some("controller0"));
         assert!(String::from_utf8_lossy(&r).contains("200"));
-        let cand = route_config(&mgr, "GET", "/v1/config/candidate", b"", true, Some("controller0")).await;
+        let cand = route_config(&mgr, "GET", "/v1/config/candidate", b"", true, Some("controller0"));
         assert!(json_body(&cand)["config"].as_str().unwrap().contains("set-ssid"));
         let del = br#"{"path":"ssid-profile.p.key"}"#;
-        let r = route_config(&mgr, "POST", "/v1/config/delete", del, true, Some("controller0")).await;
+        let r = route_config(&mgr, "POST", "/v1/config/delete", del, true, Some("controller0"));
         assert!(String::from_utf8_lossy(&r).contains("200"));
-        let cand = route_config(&mgr, "GET", "/v1/config/candidate", b"", true, Some("controller0")).await;
+        let cand = route_config(&mgr, "GET", "/v1/config/candidate", b"", true, Some("controller0"));
         assert!(!json_body(&cand)["config"].as_str().unwrap().contains("psk-public"));
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -6091,6 +6102,7 @@ ap "ap1" {
     }
 
     #[tokio::test]
+    #[allow(clippy::items_after_statements)]
     async fn keyed_ft_tk_and_xxkey_routes_wire_target_bss_keys() {
         let store = StateStore::new("keyed-ft-api");
         let bss = r#"[{"ifname":"w2v5","mac":"02:00:00:00:20:01"}]"#;
@@ -6170,6 +6182,7 @@ ap "ap1" {
     }
 
     #[test]
+    #[allow(clippy::items_after_statements)]
     fn api_key_bearer_parsing_roles_and_read_routes() {
         let hdrs = vec![
             ("authorization".to_string(), "Bearer wfk_abc".to_string()),
@@ -6223,7 +6236,7 @@ ap "ap1" {
         let (cfg, _dir) = manager("read-api");
         let resp = route_read(&store, &cfg, "/v1/read/status", false).await;
         let body = json_body(&resp);
-        assert!(body["aps"].as_array().map(|a| !a.is_empty()).unwrap_or(false), "{body}");
+        assert!(body["aps"].as_array().is_some_and(|a| !a.is_empty()), "{body}");
         assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200"));
         let raw_cfg = route_read(&store, &cfg, "/v1/read/config", false).await;
         let raw_text = json_body(&raw_cfg)["config"].as_str().unwrap_or("").to_string();
@@ -6235,11 +6248,11 @@ ap "ap1" {
         let query_redacted = route_read(&store, &cfg, "/v1/read/config?redact=1", false).await;
         let query_text = json_body(&query_redacted)["config"].as_str().unwrap_or("").to_string();
         assert!(!query_text.contains("psk-public"), "{query_text}");
-        let active_red = route_config_inner(&cfg, "GET", "/v1/config/active", b"", true, Some("controller0"), true).await;
+        let active_red = route_config_inner(&cfg, "GET", "/v1/config/active", b"", true, Some("controller0"), true);
         let active_text = json_body(&active_red)["config"].as_str().unwrap_or("").to_string();
         assert!(!active_text.contains("psk-public"), "{active_text}");
         assert!(active_text.contains("key \"***\""), "{active_text}");
-        let active_full = route_config_inner(&cfg, "GET", "/v1/config/active", b"", true, Some("controller0"), false).await;
+        let active_full = route_config_inner(&cfg, "GET", "/v1/config/active", b"", true, Some("controller0"), false);
         assert!(json_body(&active_full)["config"].as_str().unwrap_or("").contains("psk-public"));
         let resp = route_read(&store, &cfg, "/v1/read/client?mac=02:00:00:00:00:42", false).await;
         let body = json_body(&resp);
@@ -6253,7 +6266,7 @@ ap "ap1" {
             .replace("ssid \"ssid\"", "ssid \"changed\"")
             .replace("key \"psk-public\"", "key \"new-secret\"");
         cfg.load_override(&changed).unwrap();
-        let cmp_red = route_config_inner(&cfg, "GET", "/v1/config/compare", b"", true, Some("controller0"), true).await;
+        let cmp_red = route_config_inner(&cfg, "GET", "/v1/config/compare", b"", true, Some("controller0"), true);
         let diff = json_body(&cmp_red)["diff"].as_str().unwrap_or("").to_string();
         assert!(!diff.contains("new-secret"), "{diff}");
         assert!(!diff.contains("psk-public"), "{diff}");
@@ -6316,7 +6329,7 @@ ap "ap1" {
         let store = mgr.store.clone();
         let config = route_config_inner(
             &mgr, "GET", "/v1/config/active", b"", false, Some("ap1"), false,
-        ).await;
+        );
         assert!(String::from_utf8_lossy(&config).starts_with("HTTP/1.1 403"));
         for (method, path, body) in [
             ("GET", "/v1/ui/overview", &b""[..]),
@@ -6325,7 +6338,7 @@ ap "ap1" {
             ("POST", "/v1/admin/blacklist/add", br#"{"mac":"02:00:00:00:00:99"}"#),
             ("POST", "/v1/admin/client/kick", br#"{"mac":"02:00:00:00:00:99"}"#),
             ("POST", "/v1/ha/uplink", br#"{"healthy":true}"#),
-            ("POST", "/v1/floorplan/import", br#"{}"#),
+            ("POST", "/v1/floorplan/import", br"{}"),
         ] {
             let resp = route_inner(
                 &store, method, path, body, false, Some("ap1"), None, Some(&mgr),
@@ -6507,7 +6520,7 @@ mod private_psk_api_tests {
         let body = serde_json::json!({
             "mac": "02:00:00:00:00:11",
             "iface": "phy0-ap0",
-            "frame": frame.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            "frame": crate::dp_protocol::hex_encode(&frame),
         }).to_string();
         let resp = route(store, "POST", "/v1/agent/auth", body.as_bytes(), false, Some("ap1"), None).await;
         let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
@@ -6569,7 +6582,7 @@ mod private_psk_api_tests {
         let pmk = store
             .get(&StateKey::Pmk { client: "02:00:00:00:00:11".into(), pmkid: "ppsk-sae".into() }, at)
             .expect("SAE PMK stored");
-        let want_pmk: String = c.pmk.unwrap().iter().map(|b| format!("{b:02x}")).collect();
+        let want_pmk = crate::dp_protocol::hex_encode(&c.pmk.unwrap());
         assert_eq!(pmk["pmk"], want_pmk);
         assert_eq!(
             store

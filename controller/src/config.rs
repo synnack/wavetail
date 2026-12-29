@@ -1,6 +1,6 @@
 //! Configuration workflow for fleet.kdl.
 //!
-//! The active configuration is one document in the synced StateStore. There
+//! The active configuration is one document in the synced `StateStore`. There
 //! are no revision/hash fields inside the config; git (optional) is the
 //! commit journal/audit trail. Candidate config is local to the controller
 //! where it was loaded.
@@ -30,6 +30,9 @@ pub enum GitMode {
 }
 
 impl GitMode {
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails or input is invalid.
     pub fn parse(s: &str) -> Result<Self, String> {
         match s.to_ascii_lowercase().as_str() {
             "local" | "" => Ok(Self::Local),
@@ -102,6 +105,10 @@ fn parse_fleet_text(text: &str) -> Result<FleetConfig, String> {
     Ok(fleet)
 }
 
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
+#[allow(clippy::too_many_lines)]
 pub fn validate_fleet(fleet: &FleetConfig) -> Result<(), String> {
     if fleet.sites.is_empty() {
         return Err("site node required".into());
@@ -187,7 +194,7 @@ pub fn validate_fleet(fleet: &FleetConfig) -> Result<(), String> {
                 }
             }
             if (rule.source_port.is_some() || rule.destination_port.is_some())
-                && !matches!(rule.protocol.as_deref().map(|s| s.to_ascii_lowercase()).as_deref(), Some("tcp") | Some("udp"))
+                && !matches!(rule.protocol.as_deref().map(str::to_ascii_lowercase).as_deref(), Some("tcp" | "udp"))
             {
                 return Err(format!("client-role '{name}': rule '{}': port match requires protocol tcp or udp", rule.name));
             }
@@ -272,10 +279,10 @@ pub fn validate_fleet(fleet: &FleetConfig) -> Result<(), String> {
             }
         }
         if let Some(subnet) = &vc.legacy_subnet {
-            let ok = subnet.split_once('/').map(|(a, p)| {
+            let ok = subnet.split_once('/').is_some_and(|(a, p)| {
                 a.parse::<std::net::Ipv4Addr>().is_ok()
                     && p.parse::<u8>().map(|n| n <= 32).unwrap_or(false)
-            }).unwrap_or(false);
+            });
             if !ok {
                 return Err(format!("vlan '{vlan_name}': invalid subnet '{subnet}'"));
             }
@@ -337,19 +344,19 @@ pub fn validate_fleet(fleet: &FleetConfig) -> Result<(), String> {
                 return Err(format!("vlan '{vlan_name}': routed-interface requires subnet-ipv4 and/or subnet-ipv6"));
             }
             if let Some(subnet) = &ri.subnet_ipv4 {
-                let ok = subnet.split_once('/').map(|(a, p)| {
+                let ok = subnet.split_once('/').is_some_and(|(a, p)| {
                     a.parse::<std::net::Ipv4Addr>().is_ok()
                         && p.parse::<u8>().map(|n| (1..=32).contains(&n)).unwrap_or(false)
-                }).unwrap_or(false);
+                });
                 if !ok {
                     return Err(format!("vlan '{vlan_name}': invalid subnet-ipv4 '{subnet}'"));
                 }
             }
             if let Some(subnet) = &ri.subnet_ipv6 {
-                let ok = subnet.split_once('/').map(|(a, p)| {
+                let ok = subnet.split_once('/').is_some_and(|(a, p)| {
                     a.parse::<std::net::Ipv6Addr>().is_ok()
                         && p.parse::<u8>().map(|n| n <= 128).unwrap_or(false)
-                }).unwrap_or(false);
+                });
                 if !ok {
                     return Err(format!("vlan '{vlan_name}': invalid subnet-ipv6 '{subnet}'"));
                 }
@@ -528,7 +535,7 @@ pub fn validate_fleet(fleet: &FleetConfig) -> Result<(), String> {
             ));
         }
         if crate::encryption::is_transition(&profile.encryption)
-            && profile.ssid.as_bytes().len() > 29
+            && profile.ssid.len() > 29
         {
             return Err(format!(
                 "ssid-profile '{name}': open+enhanced-open adds 'OWE' to the hidden SSID; base SSID must be at most 29 bytes"
@@ -877,6 +884,9 @@ fn merge_kdl_node(base: &mut KdlNode, overlay: &KdlNode) {
     }
 }
 
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
 pub fn merge_config_text(base: &str, overlay: &str) -> Result<String, String> {
     let mut base_doc: KdlDocument = base.parse().map_err(|e| format!("candidate parse: {e}"))?;
     let overlay_doc: KdlDocument = overlay.parse().map_err(|e| format!("load parse: {e}"))?;
@@ -963,7 +973,7 @@ fn parse_kdl_value(raw: &str) -> KdlValue {
             return KdlValue::Float(f);
         }
     }
-    if s.starts_with('"') || s.starts_with("'") {
+    if s.starts_with('"') || s.starts_with('\'') {
         if let Ok(doc) = format!("v {s}").parse::<KdlDocument>() {
             if let Some(v) = doc.get("v").and_then(|n| n.get(0)) {
                 return v.clone();
@@ -994,7 +1004,6 @@ fn coerce_kdl_value(prop: &str, raw: &str) -> Result<KdlValue, String> {
     ];
     if string_props.contains(&prop) {
         match value {
-            KdlValue::String(_) => Ok(value),
             KdlValue::Integer(i) => Ok(KdlValue::String(i.to_string())),
             KdlValue::Bool(b) => Ok(KdlValue::String(b.to_string())),
             _ => Ok(value),
@@ -1088,7 +1097,7 @@ fn push_kdl_child(children: &mut KdlDocument, mut node: KdlNode) {
     } else {
         if let Some(fmt) = children.format_mut() { fmt.leading.clear(); }
         let parent_indent = children.format().map(|f| f.trailing.clone()).unwrap_or_default();
-        format!("\n{}    ", parent_indent)
+        format!("\n{parent_indent}    ")
     };
     if let Some(fmt) = node.format_mut() {
         fmt.leading = leading;
@@ -1145,8 +1154,7 @@ fn ensure_container_node<'a>(
     container: &str,
     child_name: &str,
     ident: &str,
-    is_vlan: bool,
-) -> Result<&'a mut KdlNode, String> {
+) -> &'a mut KdlNode {
     if doc.get(container).is_none() {
         let mut c = new_kdl_node(container);
         if let Some(fmt) = c.format_mut() {
@@ -1162,18 +1170,14 @@ fn ensure_container_node<'a>(
             n.name().value() == child_name && kdl_node_ident(n).as_deref() == Some(ident)
         }) {
             let mut n = new_kdl_node(child_name);
-            if is_vlan {
-                n.push(KdlEntry::new(KdlValue::from(ident)));
-            } else {
-                n.push(KdlEntry::new(KdlValue::from(ident)));
-            }
+            n.push(KdlEntry::new(KdlValue::from(ident)));
             push_kdl_child(children, n);
         }
     }
-    Ok(find_container_node_mut(doc, container, child_name, ident).unwrap())
+    find_container_node_mut(doc, container, child_name, ident).unwrap()
 }
 
-fn ensure_root_ap<'a>(doc: &'a mut KdlDocument, name: &str) -> Result<&'a mut KdlNode, String> {
+fn ensure_root_ap<'a>(doc: &'a mut KdlDocument, name: &str) -> &'a mut KdlNode {
     if !doc.nodes().iter().any(|n| {
         n.name().value() == "ap" && kdl_node_ident(n).as_deref() == Some(name)
     }) {
@@ -1184,13 +1188,14 @@ fn ensure_root_ap<'a>(doc: &'a mut KdlDocument, name: &str) -> Result<&'a mut Kd
         n.push(KdlEntry::new(KdlValue::from(name)));
         doc.nodes_mut().push(n);
     }
-    Ok(doc.nodes_mut().iter_mut().find(|n| {
+    doc.nodes_mut().iter_mut().find(|n| {
         n.name().value() == "ap" && kdl_node_ident(n).as_deref() == Some(name)
-    }).unwrap())
+    }).unwrap()
 }
 
+#[allow(clippy::too_many_lines)]
 fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Result<(), String> {
-    let Some(first) = segs.first().map(|s| s.as_str()) else {
+    let Some(first) = segs.first().map(std::string::String::as_str) else {
         return Err("empty path".into());
     };
     match first {
@@ -1288,7 +1293,7 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
                 parsed[0], parsed[1], parsed[2], parsed[3], parsed[4], parsed[5]);
             let node = if let Some(existing) = doc.nodes_mut().iter_mut().find(|n| {
                 n.name().value() == "blacklist"
-                    && kdl_node_ident(n).map(|id| id.eq_ignore_ascii_case(&mac)).unwrap_or(false)
+                    && kdl_node_ident(n).is_some_and(|id| id.eq_ignore_ascii_case(&mac))
             }) {
                 existing
             } else {
@@ -1352,7 +1357,7 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
             if segs.len() < 3 {
                 return Err("usage: set ssid-profile <name> <property> <value>".into());
             }
-            let node = ensure_container_node(doc, "ssid-profiles", "ssid-profile", &segs[1], false)?;
+            let node = ensure_container_node(doc, "ssid-profiles", "ssid-profile", &segs[1]);
             if segs[2] == "private-psk" {
                 if segs.len() != 5 {
                     return Err("usage: set ssid-profile <name> private-psk <ppsk> <mac|key|vlan|client-role> <value>".into());
@@ -1385,7 +1390,7 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
             if segs.len() < 3 {
                 return Err("usage: set radio-profile <name> <property> <value>".into());
             }
-            let node = ensure_container_node(doc, "radio-profiles", "radio-profile", &segs[1], false)?;
+            let node = ensure_container_node(doc, "radio-profiles", "radio-profile", &segs[1]);
             set_kdl_property(node, &segs[2], raw)
         }
         "syslog" => {
@@ -1404,7 +1409,7 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
             if segs.len() < 3 {
                 return Err("usage: set ui-user <name> <property> <value>".into());
             }
-            let node = ensure_container_node(doc, "ui-users", "ui-user", &segs[1], false)?;
+            let node = ensure_container_node(doc, "ui-users", "ui-user", &segs[1]);
             set_kdl_property(node, &segs[2], raw)
         }
         "api-key" => {
@@ -1414,7 +1419,7 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
             if !["key", "key-hash", "role"].contains(&segs[2].as_str()) {
                 return Err(format!("api-key: unknown property '{}'", segs[2]));
             }
-            let node = ensure_container_node(doc, "api-keys", "api-key", &segs[1], false)?;
+            let node = ensure_container_node(doc, "api-keys", "api-key", &segs[1]);
             set_kdl_property(node, &segs[2], raw)
         }
         "floorplan" => {
@@ -1423,21 +1428,21 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
             }
             let mut fp: crate::rf::Floorplan = serde_json::from_str(raw)
                 .map_err(|e| format!("floorplan '{}': invalid JSON: {e}", segs[1]))?;
-            fp.floor = segs[1].clone();
+            fp.floor.clone_from(&segs[1]);
             fp.validate()?;
-            let node = ensure_container_node(doc, "floorplans", "floorplan", &segs[1], false)?;
+            let node = ensure_container_node(doc, "floorplans", "floorplan", &segs[1]);
             set_kdl_property(node, "json", raw)
         }
         "area" => {
             if segs.len() == 2 {
                 // Create (or touch) a bare area node.
-                ensure_container_node(doc, "areas", "area", &segs[1], false)?;
+                ensure_container_node(doc, "areas", "area", &segs[1]);
                 return Ok(());
             }
             if segs.len() != 3 || segs[2] != "description" {
                 return Err("usage: set area <name> [description <text>]".into());
             }
-            let node = ensure_container_node(doc, "areas", "area", &segs[1], false)?;
+            let node = ensure_container_node(doc, "areas", "area", &segs[1]);
             set_kdl_property(node, "description", raw)
         }
         "mdns-device" => {
@@ -1448,7 +1453,7 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
             if segs.len() != 3 {
                 return Err("usage: set mdns-device <name> mac|lookup-area|service|vlan <value>".into());
             }
-            let node = ensure_container_node(doc, "mdns-devices", "mdns-device", &segs[1], false)?;
+            let node = ensure_container_node(doc, "mdns-devices", "mdns-device", &segs[1]);
             match (segs[2].as_str(), raw) {
                 ("mac", mac) => {
                     crate::ha::parse_mac(mac).map_err(|e| format!("mac '{mac}': {e}"))?;
@@ -1499,7 +1504,7 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
                 return Err("usage: set vlan <name|id> <property> <value>".into());
             }
             let vlan_ident = resolve_vlan_ident(doc, &segs[1], true)?;
-            let node = ensure_container_node(doc, "vlans", "vlan", &vlan_ident, true)?;
+            let node = ensure_container_node(doc, "vlans", "vlan", &vlan_ident);
             if segs[2] == "routed-interface" {
                 if segs.len() != 4 {
                     return Err("usage: set vlan <name|id> routed-interface <subnet-ipv4|subnet-ipv6|dhcp|ipv6-only-preferred|dhcp-relay|router-advertisements|name-server> <value>".into());
@@ -1585,7 +1590,7 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
                 if segs.len() < 4 {
                     return Err("usage: set ap-group <name> uci <key> <value>".into());
                 }
-                let node = ensure_container_node(doc, "ap-groups", "ap-group", &segs[1], false)?;
+                let node = ensure_container_node(doc, "ap-groups", "ap-group", &segs[1]);
                 let key = segs[3..].join(".");
                 let value = parse_kdl_value(raw);
                 let value_str = match &value {
@@ -1605,7 +1610,7 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
                 }
                 return Ok(());
             }
-            let node = ensure_container_node(doc, "ap-groups", "ap-group", &segs[1], false)?;
+            let node = ensure_container_node(doc, "ap-groups", "ap-group", &segs[1]);
             let prop = &segs[2];
             if prop == "radio" {
                 if segs.len() < 4 {
@@ -1675,7 +1680,7 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
                         return Ok(());
                     }
                     let mut an = new_kdl_node("allowed-channels");
-                    for ch in vals { an.push(KdlEntry::new(KdlValue::from(ch as i128))); }
+                    for ch in vals { an.push(KdlEntry::new(KdlValue::from(i128::from(ch)))); }
                     if let Some(existing) = rchildren.nodes_mut().iter_mut().find(|n| n.name().value() == "allowed-channels") {
                         *existing = an;
                     } else {
@@ -1707,7 +1712,7 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
                 if segs.len() < 4 {
                     return Err("usage: set ap <name> uci <key> <value>".into());
                 }
-                let ap = ensure_root_ap(doc, &segs[1])?;
+                let ap = ensure_root_ap(doc, &segs[1]);
                 let key = segs[3..].join(".");
                 let value = parse_kdl_value(raw);
                 let value_str = match &value {
@@ -1728,7 +1733,7 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
                 let _ = &key;
                 return Ok(());
             }
-            let ap = ensure_root_ap(doc, &segs[1])?;
+            let ap = ensure_root_ap(doc, &segs[1]);
             if segs[2] == "radio" {
                 if segs.len() < 4 {
                     return Err("usage: set ap <name> radio <2g|5g|6g> <comma-separated ssids>".into());
@@ -1737,7 +1742,7 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
                 if !matches!(band.as_str(), "2g" | "5g" | "6g") {
                     return Err(format!("unknown band '{band}'"));
                 }
-                let ap = ensure_root_ap(doc, &segs[1])?;
+                let ap = ensure_root_ap(doc, &segs[1]);
                 let children = ensure_children(ap);
                 let existing = children.nodes_mut().iter_mut().find(|n| {
                     n.name().value() == "radio"
@@ -1831,6 +1836,9 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
     }
 }
 
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
 pub fn set_config_path(text: &str, path: &str, raw_value: &str) -> Result<String, String> {
     let mut doc: KdlDocument = text.parse().map_err(|e| format!("candidate parse: {e}"))?;
     let segs = parse_kdl_path(path)?;
@@ -1855,8 +1863,9 @@ fn normalize_node_children(doc: &mut KdlDocument) {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn delete_kdl_path_inner(doc: &mut KdlDocument, segs: &[String]) -> Result<(), String> {
-    let Some(first) = segs.first().map(|s| s.as_str()) else {
+    let Some(first) = segs.first().map(std::string::String::as_str) else {
         return Err("empty path".into());
     };
     match first {
@@ -1920,14 +1929,14 @@ fn delete_kdl_path_inner(doc: &mut KdlDocument, segs: &[String]) -> Result<(), S
                 }
                 let node = doc.nodes_mut().iter_mut().find(|n| {
                     n.name().value() == "blacklist"
-                        && kdl_node_ident(n).map(|id| id.eq_ignore_ascii_case(&mac)).unwrap_or(false)
+                        && kdl_node_ident(n).is_some_and(|id| id.eq_ignore_ascii_case(&mac))
                 }).ok_or_else(|| format!("blacklist '{mac}' not found"))?;
                 return remove_kdl_property(node, "reason");
             }
             let before = doc.nodes().len();
             doc.nodes_mut().retain(|n| {
                 !(n.name().value() == "blacklist"
-                    && kdl_node_ident(n).map(|id| id.eq_ignore_ascii_case(&mac)).unwrap_or(false))
+                    && kdl_node_ident(n).is_some_and(|id| id.eq_ignore_ascii_case(&mac)))
             });
             if doc.nodes().len() == before {
                 return Err(format!("blacklist '{mac}' not found"));
@@ -2000,7 +2009,7 @@ fn delete_kdl_path_inner(doc: &mut KdlDocument, segs: &[String]) -> Result<(), S
                     .ok_or_else(|| format!("area '{}' not found", segs[1]))?;
                 return remove_kdl_property(target, "description");
             }
-            let cont = doc.get_mut("areas").ok_or_else(|| format!("missing areas node"))?;
+            let cont = doc.get_mut("areas").ok_or_else(|| "missing areas node".to_string())?;
             let children = cont.children_mut().as_mut().ok_or("missing areas children")?;
             let before = children.nodes().len();
             children.nodes_mut().retain(|n| {
@@ -2075,7 +2084,7 @@ fn delete_kdl_path_inner(doc: &mut KdlDocument, segs: &[String]) -> Result<(), S
                     !(n.name().value() == child && kdl_node_ident(n).as_deref() == Some(ident.as_str()))
                 });
                 if children.nodes().len() == before {
-                    return Err(format!("{first} '{}' not found", ident));
+                    return Err(format!("{first} '{ident}' not found"));
                 }
                 return Ok(());
             }
@@ -2098,7 +2107,7 @@ fn delete_kdl_path_inner(doc: &mut KdlDocument, segs: &[String]) -> Result<(), S
                 return Ok(());
             }
             let node = find_container_node_mut(doc, container, child, &ident)
-                .ok_or_else(|| format!("{first} '{}' not found", ident))?;
+                .ok_or_else(|| format!("{first} '{ident}' not found"))?;
             if first == "ssid-profile" && segs.len() >= 4 && segs[2] == "private-psk" {
                 let ppsk_name = &segs[3];
                 let children = node.children_mut().as_mut().ok_or("no ssid-profile children")?;
@@ -2358,6 +2367,9 @@ fn delete_kdl_path_inner(doc: &mut KdlDocument, segs: &[String]) -> Result<(), S
     }
 }
 
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
 pub fn delete_config_path(text: &str, path: &str) -> Result<String, String> {
     let mut doc: KdlDocument = text.parse().map_err(|e| format!("candidate parse: {e}"))?;
     let segs = parse_kdl_path(path)?;
@@ -2391,7 +2403,7 @@ fn kdl_value_set_repr(v: &KdlValue) -> String {
         KdlValue::Bool(b) => if *b { "enable".into() } else { "disable".into() },
         KdlValue::Integer(i) => i.to_string(),
         KdlValue::Null => "null".to_string(),
-        other => other.to_string(),
+        other @ KdlValue::Float(_) => other.to_string(),
     }
 }
 
@@ -2484,6 +2496,9 @@ fn filter_node_tokens(node: &KdlNode, tokens: &[String]) -> Option<KdlNode> {
 /// singular root name such as `vlan`, `ssid-profile` or `ap`), optionally
 /// narrowed by an item name and/or a nested node path. Returns an error when
 /// nothing matches so the CLI can report an unknown section/item.
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
 pub fn render_config_section(text: &str, root: &str, tokens: &[String]) -> Result<String, String> {
     let doc: KdlDocument = text.parse().map_err(|e| format!("config parse: {e}"))?;
     let container = section_container(root);
@@ -2552,6 +2567,12 @@ pub fn render_config_section(text: &str, root: &str, tokens: &[String]) -> Resul
 }
 
 /// Render a KDL configuration document as CLI `set` statements.
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
+#[allow(clippy::too_many_lines)]
+#[allow(clippy::many_single_char_names)]
+#[allow(clippy::items_after_statements)]
 pub fn render_set_commands(text: &str) -> Result<String, String> {
     let doc: KdlDocument = text.parse().map_err(|e| format!("config parse: {e}"))?;
     let mut out = String::new();
@@ -2789,7 +2810,10 @@ pub fn render_set_commands(text: &str) -> Result<String, String> {
     Ok(out)
 }
 
-pub fn unified_diff(old: &str, new: &str) -> String {
+#[allow(clippy::too_many_lines)]
+#[allow(clippy::many_single_char_names)]
+#[allow(clippy::items_after_statements)]
+#[must_use] pub fn unified_diff(old: &str, new: &str) -> String {
     let old_lines: Vec<&str> = old.lines().collect();
     let new_lines: Vec<&str> = new.lines().collect();
     let n = old_lines.len();
@@ -2904,6 +2928,9 @@ pub struct ConfigManager {
 }
 
 impl ConfigManager {
+    /// # Panics
+    ///
+    /// Panics if an internal invariant is violated.
     pub fn new(store: Arc<StateStore>, fleet_path: PathBuf, git: GitConfig) -> Self {
         Self {
             store,
@@ -2911,20 +2938,29 @@ impl ConfigManager {
             git,
             candidate: Mutex::new(None),
             last_applied: Mutex::new(None),
-            last_poll: Mutex::new(Instant::now() - Duration::from_secs(3600)),
+            last_poll: Mutex::new(Instant::now().checked_sub(Duration::from_secs(3600)).unwrap()),
         }
     }
 
     pub fn active_text(&self) -> Option<String> {
         self.store
             .get_update(&active_key(), now_ms())
-            .and_then(|u| u.value.as_str().map(|s| s.to_string()))
+            .and_then(|u| u.value.as_str().map(std::string::ToString::to_string))
     }
 
+    /// # Panics
+    ///
+    /// Panics if an internal invariant is violated.
     pub fn candidate_text(&self) -> Option<String> {
         self.candidate.lock().unwrap().clone()
     }
 
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails or input is invalid.
+    /// # Panics
+    ///
+    /// Panics if an internal invariant is violated.
     pub fn configure(&self) -> Result<String, String> {
         let active = self.active_text().ok_or("no active configuration")?;
         let mut c = self.candidate.lock().unwrap();
@@ -2934,16 +2970,31 @@ impl ConfigManager {
         Ok(c.clone().unwrap_or(active))
     }
 
+    /// # Panics
+    ///
+    /// Panics if an internal invariant is violated.
     pub fn discard(&self) {
         *self.candidate.lock().unwrap() = None;
     }
 
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails or input is invalid.
+    /// # Panics
+    ///
+    /// Panics if an internal invariant is violated.
     pub fn load_override(&self, text: &str) -> Result<(), String> {
         let _: KdlDocument = text.parse().map_err(|e| format!("load parse: {e}"))?;
         *self.candidate.lock().unwrap() = Some(text.to_string());
         Ok(())
     }
 
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails or input is invalid.
+    /// # Panics
+    ///
+    /// Panics if an internal invariant is violated.
     pub fn load_merge(&self, overlay: &str) -> Result<(), String> {
         let base = {
             let mut c = self.candidate.lock().unwrap();
@@ -2966,6 +3017,12 @@ impl ConfigManager {
         c.clone().ok_or_else(|| "no active configuration and no candidate".to_string())
     }
 
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails or input is invalid.
+    /// # Panics
+    ///
+    /// Panics if an internal invariant is violated.
     pub fn set_path(&self, path: &str, raw_value: &str) -> Result<String, String> {
         let base = self.current_or_active_candidate()?;
         let updated = set_config_path(&base, path, raw_value)?;
@@ -2973,6 +3030,12 @@ impl ConfigManager {
         Ok(updated)
     }
 
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails or input is invalid.
+    /// # Panics
+    ///
+    /// Panics if an internal invariant is violated.
     pub fn delete_path(&self, path: &str) -> Result<String, String> {
         let base = self.current_or_active_candidate()?;
         let updated = delete_config_path(&base, path)?;
@@ -2983,6 +3046,9 @@ impl ConfigManager {
     /// Pending diff: candidate vs active. No candidate simply means no
     /// pending changes — an empty diff, not an error (`show diff`, the UI
     /// commit review and the RF plan flow all read this state routinely).
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails or input is invalid.
     pub fn compare(&self) -> Result<String, String> {
         let active = self.active_text().unwrap_or_default();
         let candidate = self
@@ -2993,6 +3059,9 @@ impl ConfigManager {
     }
 
     /// Pending diff with secret-bearing values redacted in-place for viewers.
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails or input is invalid.
     pub fn compare_redacted(&self) -> Result<String, String> {
         let active = self.active_text();
         let candidate = self.candidate_text();
@@ -3003,6 +3072,12 @@ impl ConfigManager {
     /// and commit it, preserving any pending candidate edits. Used by the
     /// admin API and UI blacklist actions so the permanent blacklist lives
     /// in fleet.kdl rather than only in runtime state.
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails or input is invalid.
+    /// # Panics
+    ///
+    /// Panics if an internal invariant is violated.
     pub fn update_active_blacklist(
         &self,
         mac: &str,
@@ -3036,6 +3111,9 @@ impl ConfigManager {
         Ok(())
     }
 
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails or input is invalid.
     pub fn check_candidate(&self) -> Result<FleetConfig, String> {
         let candidate = self.candidate_text().ok_or_else(|| {
             "nothing to commit: no candidate configuration (start one with 'wavetail configure', then make changes)".to_string()
@@ -3056,7 +3134,8 @@ impl ConfigManager {
         warnings
     }
 
-    fn write_file_atomic(&self, path: &Path, text: &str) -> Result<(), String> {
+    #[allow(clippy::items_after_statements)]
+    fn write_file_atomic(path: &Path, text: &str) -> Result<(), String> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
@@ -3074,7 +3153,7 @@ impl ConfigManager {
                 .open(&candidate)
             {
                 Ok(mut f) => {
-                    if let Err(e) = f.write_all(text.as_bytes()).and_then(|_| f.sync_all()) {
+                    if let Err(e) = f.write_all(text.as_bytes()).and_then(|()| f.sync_all()) {
                         let _ = fs::remove_file(&candidate);
                         return Err(format!("write {}: {e}", candidate.display()));
                     }
@@ -3093,13 +3172,13 @@ impl ConfigManager {
 
     fn render_files(&self, text: &str) -> Result<(), String> {
         if !self.fleet_path.as_os_str().is_empty() {
-            self.write_file_atomic(&self.fleet_path, text)?;
+            Self::write_file_atomic(&self.fleet_path, text)?;
         }
         if let Some(dir) = &self.git.dir {
             self.ensure_git_repo()?;
             let repo_file = dir.join("fleet.kdl");
             if repo_file != self.fleet_path {
-                self.write_file_atomic(&repo_file, text)?;
+                Self::write_file_atomic(&repo_file, text)?;
             }
         }
         Ok(())
@@ -3171,6 +3250,12 @@ impl ConfigManager {
         Ok(n)
     }
 
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails or input is invalid.
+    /// # Panics
+    ///
+    /// Panics if an internal invariant is violated.
     pub fn commit_with_deadline(
         &self,
         text: &str,
@@ -3219,6 +3304,9 @@ impl ConfigManager {
         Ok(outcome)
     }
 
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails or input is invalid.
     pub fn commit(
         &self,
         actor: &str,
@@ -3232,6 +3320,9 @@ impl ConfigManager {
         self.commit_with_deadline(&candidate, actor, comment, deadline)
     }
 
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails or input is invalid.
     pub fn confirm(&self) -> Result<(), String> {
         self.store.set_local(confirmed_key(), serde_json::Value::Null, None);
         Ok(())
@@ -3251,6 +3342,12 @@ impl ConfigManager {
         }
     }
 
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails or input is invalid.
+    /// # Panics
+    ///
+    /// Panics if an internal invariant is violated.
     pub fn rollback(&self, n: usize) -> Result<String, String> {
         if n == 0 {
             let active = self.active_text().ok_or("no active configuration")?;
@@ -3279,6 +3376,9 @@ impl ConfigManager {
         Ok(text)
     }
 
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails or input is invalid.
     pub fn git_log(&self) -> Result<String, String> {
         let Some(dir) = &self.git.dir else {
             return Err("no git_dir configured".into());
@@ -3295,6 +3395,9 @@ impl ConfigManager {
         Ok(String::from_utf8_lossy(&out.stdout).to_string())
     }
 
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails or input is invalid.
     pub fn git_status(&self) -> Result<String, String> {
         let Some(dir) = &self.git.dir else {
             return Err("no git_dir configured".into());
@@ -3311,6 +3414,9 @@ impl ConfigManager {
         Ok(String::from_utf8_lossy(&out.stdout).to_string())
     }
 
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails or input is invalid.
     pub fn git_history(&self) -> Result<String, String> {
         let Some(dir) = &self.git.dir else {
             return Err("no git_dir configured".into());
@@ -3327,10 +3433,16 @@ impl ConfigManager {
         Ok(String::from_utf8_lossy(&out.stdout).to_string())
     }
 
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails or input is invalid.
     pub fn git_push_explicit(&self) -> Result<(), String> {
         self.git_push()
     }
 
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails or input is invalid.
     pub fn poll_upstream(&self) -> Result<Option<String>, String> {
         if self.git.mode != GitMode::Upstream {
             return Err("not in upstream git mode".into());
@@ -3366,6 +3478,9 @@ impl ConfigManager {
         Ok(Some(text))
     }
 
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails or input is invalid.
     pub fn startup(&self) -> Result<Option<String>, String> {
         if let Some(text) = self.active_text() {
             self.apply_active_text(&text)?;
@@ -3381,6 +3496,9 @@ impl ConfigManager {
         Ok(None)
     }
 
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails or input is invalid.
     pub fn reload_from_file(&self, actor: &str) -> Result<CommitOutcome, String> {
         let text = fs::read_to_string(&self.fleet_path)
             .map_err(|e| format!("read {}: {e}", self.fleet_path.display()))?;
@@ -3392,6 +3510,12 @@ impl ConfigManager {
         self.commit_with_deadline(&text, actor, Some("reload from fleet.kdl"), None)
     }
 
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails or input is invalid.
+    /// # Panics
+    ///
+    /// Panics if an internal invariant is violated.
     pub fn tick(&self) -> Result<TickResult, String> {
         let mut res = TickResult::default();
         if let Some(update) = self.store.get_update(&active_key(), now_ms()) {
@@ -3431,7 +3555,7 @@ impl ConfigManager {
         }
         if self.git.mode == GitMode::Upstream && self.git.remote.is_some() {
             let due = {
-                let mut last = self.last_poll.lock().unwrap_or_else(|e| e.into_inner());
+                let mut last = self.last_poll.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 if last.elapsed() >= Duration::from_secs(self.git.poll_s.max(1)) {
                     *last = Instant::now();
                     true
@@ -3676,7 +3800,7 @@ fn lex_redaction_region(bytes: &[u8], start: usize, end: usize, tokens: &mut Vec
             if c.is_ascii_whitespace() || b"{}[]();=\"#".contains(&c) {
                 break;
             }
-            if comments && i + 1 < end && ((c == b'/' && (bytes[i + 1] == b'/' || bytes[i + 1] == b'*' || bytes[i + 1] == b'-'))) {
+            if comments && i + 1 < end && (c == b'/' && (bytes[i + 1] == b'/' || bytes[i + 1] == b'*' || bytes[i + 1] == b'-')) {
                 break;
             }
             i += 1;
@@ -3696,12 +3820,11 @@ fn collect_redaction_spans(doc: &KdlDocument, spans: &mut Vec<(usize, usize)>) {
         for entry in node.entries() {
             let property_sensitive = entry
                 .name()
-                .map(|n| REDACTED_CONFIG_FIELDS.contains(&n.value()))
-                .unwrap_or(false);
+                .is_some_and(|n| REDACTED_CONFIG_FIELDS.contains(&n.value()));
             if node_sensitive || property_sensitive {
                 let span = entry.span();
                 let end = span.offset().saturating_add(span.len());
-                let value_len = entry.format().map(|f| f.value_repr.len()).unwrap_or(0);
+                let value_len = entry.format().map_or(0, |f| f.value_repr.len());
                 if value_len > 0 && end >= value_len {
                     spans.push((end - value_len, end));
                 }
@@ -3715,7 +3838,7 @@ fn collect_redaction_spans(doc: &KdlDocument, spans: &mut Vec<(usize, usize)>) {
 
 /// Replace secret values in place, preserving the rest of the KDL text
 /// (formatting, comments and node structure) byte-for-byte.
-pub fn redact_config_text(text: &str) -> String {
+#[must_use] pub fn redact_config_text(text: &str) -> String {
     let Ok(doc) = text.parse::<KdlDocument>() else {
         return "// configuration unavailable\n".to_string();
     };
@@ -3744,9 +3867,7 @@ pub fn redact_config_text(text: &str) -> String {
 /// Diff two configuration texts after text-preserving redaction of both sides.
 pub fn compare_texts_redacted(active: Option<&str>, candidate: Option<&str>) -> String {
     let active_redacted = active.map(redact_config_text).unwrap_or_default();
-    let candidate_redacted = candidate
-        .map(redact_config_text)
-        .unwrap_or_else(|| active_redacted.clone());
+    let candidate_redacted = candidate.map_or_else(|| active_redacted.clone(), redact_config_text);
     unified_diff(&active_redacted, &candidate_redacted)
 }
 
@@ -3834,11 +3955,12 @@ ap "ap1" {
     }
 
     #[test]
+    #[allow(clippy::items_after_statements)]
     fn write_file_atomic_replaces_content_with_private_permissions() {
-        let (mgr, dir) = manager("atomic", false);
+        let (_mgr, dir) = manager("atomic", false);
         let path = dir.join("fleet.kdl");
-        mgr.write_file_atomic(&path, "one").unwrap();
-        mgr.write_file_atomic(&path, "two").unwrap();
+        ConfigManager::write_file_atomic(&path, "one").unwrap();
+        ConfigManager::write_file_atomic(&path, "two").unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "two");
         use std::os::unix::fs::PermissionsExt;
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
@@ -4406,8 +4528,8 @@ ssid-profiles {
     fn diff_only_shows_changed_hunks() {
         let changed = BASE.replace("ssid \"lab-ssid\"", "ssid \"new-ssid\"");
         let d = unified_diff(BASE, &changed);
-        assert!(d.contains("-") && d.contains("ssid \"lab-ssid\""));
-        assert!(d.contains("+") && d.contains("ssid \"new-ssid\""));
+        assert!(d.contains('-') && d.contains("ssid \"lab-ssid\""));
+        assert!(d.contains('+') && d.contains("ssid \"new-ssid\""));
         assert!(d.lines().count() < BASE.lines().count(), "diff should not dump full config: {d}");
         assert!(!d.contains("ap-group \"default\""));
     }
@@ -4425,8 +4547,8 @@ ssid-profiles {
         mgr.configure().unwrap();
         mgr.load_override(&changed).unwrap();
         let diff = mgr.compare().unwrap();
-        assert!(diff.contains("-") && diff.contains("ssid \"lab-ssid\""));
-        assert!(diff.contains("+") && diff.contains("ssid \"new-ssid\""));
+        assert!(diff.contains('-') && diff.contains("ssid \"lab-ssid\""));
+        assert!(diff.contains('+') && diff.contains("ssid \"new-ssid\""));
         // commit check does not activate
         let _ = mgr.check_candidate().unwrap();
         assert_eq!(mgr.active_text().unwrap(), BASE);
@@ -4661,7 +4783,7 @@ ap "ap2" {
 "#;
 
     fn toks(v: &[&str]) -> Vec<String> {
-        v.iter().map(|s| s.to_string()).collect()
+        v.iter().map(|s| (*s).to_string()).collect()
     }
 
     #[test]
@@ -4735,7 +4857,7 @@ mod redact_tests {
         let multi = "ssid-profile \"p\" {\n    key \"\"\"\nline one\nsecret line\n\"\"\"\n    ssid \"lab\"\n}\n";
         let redacted_multi = redact_config_text(multi);
         assert!(!redacted_multi.contains("secret line"), "{redacted_multi}");
-        assert!(redacted_multi.contains("line one") == false, "{redacted_multi}");
+        assert!(!redacted_multi.contains("line one"), "{redacted_multi}");
         assert!(redacted_multi.contains("ssid \"lab\""), "{redacted_multi}");
 
         // Non-ASCII text before a secret must not corrupt byte offsets.
@@ -4807,10 +4929,10 @@ mod blacklist_config_tests {
         let gone = delete_config_path(&trimmed, "mdns-device.printer-1").unwrap();
         assert!(!gone.contains("printer-1"), "{gone}");
         // Service must be canonical; junk is rejected.
-        let junk = set_config_path(&base, "mdns-device.x.service", "not a service!").unwrap_err();
+        let junk = set_config_path(base, "mdns-device.x.service", "not a service!").unwrap_err();
         assert!(junk.contains("service"), "{junk}");
         // MAC must parse.
-        let badmac = set_config_path(&base, "mdns-device.x.mac", "nope").unwrap_err();
+        let badmac = set_config_path(base, "mdns-device.x.mac", "nope").unwrap_err();
         assert!(badmac.contains("mac"), "{badmac}");
         // VLAN binding: one entry per (device, VLAN) — the same MAC on
         // another VLAN is a separate identity with its own entry. Set is
@@ -4826,9 +4948,9 @@ mod blacklist_config_tests {
         let novlan = delete_config_path(&vtext, "mdns-device.printer-1.vlan.105").unwrap();
         assert!(!novlan.contains("vlan 105"), "{novlan}");
         assert!(novlan.contains("mdns-device printer-1"), "{novlan}");
-        let junkvlan = set_config_path(&base, "mdns-device.x.vlan", "http").unwrap_err();
+        let junkvlan = set_config_path(base, "mdns-device.x.vlan", "http").unwrap_err();
         assert!(junkvlan.contains("invalid vlan"), "{junkvlan}");
-        let bigvlan = set_config_path(&base, "mdns-device.x.vlan", "4095").unwrap_err();
+        let bigvlan = set_config_path(base, "mdns-device.x.vlan", "4095").unwrap_err();
         assert!(bigvlan.contains("out of range"), "{bigvlan}");
         // The rendered set-commands reproduce the vlan line.
         let cmds = render_set_commands(&vtext).unwrap();
@@ -4836,6 +4958,7 @@ mod blacklist_config_tests {
     }
 
     #[test]
+    #[allow(clippy::similar_names)]
     fn blacklist_paths_set_delete_render_and_validate() {
         let base = "site \"lab\" {\n}\n";
         let text = set_config_path(base, "blacklist.AA:BB:CC:DD:EE:FF.reason", "lost phone").unwrap();

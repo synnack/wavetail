@@ -8,7 +8,7 @@
 //! BTM, steering), which the 30 s poll cannot express.
 //!
 //! Wire format (identical to the controller↔controller peer wire in
-//! transport.rs): 4-byte big-endian length + JSON payload, MAX_FRAME cap.
+//! transport.rs): 4-byte big-endian length + JSON payload, `MAX_FRAME` cap.
 //! The first frame on a connection MUST be `Hello` carrying the agent's
 //! cert CN; the server confirms with its own Hello.
 //!
@@ -21,7 +21,7 @@
 //! write half and serves responses plus push from an mpsc queue. No OS
 //! thread, per-thread runtime or fork is created per request: the EAP relay
 //! exchange is async Tokio UDP I/O, so a slow upstream yields the task. In-
-//! flight requests are capped per connection (MAX_IN_FLIGHT): overflow is
+//! flight requests are capped per connection (`MAX_IN_FLIGHT)`: overflow is
 //! answered busy instead of queued, because hostapd/supplicant retransmit is
 //! the correct recovery path (EAP is idempotent at every step).
 
@@ -88,13 +88,14 @@ pub(crate) fn encode_msg(msg: &AgentBusMessage) -> std::io::Result<Vec<u8>> {
     Ok(out)
 }
 
-/// 4-byte BE length + protobuf AgentBusMessage.
+/// 4-byte BE length + protobuf `AgentBusMessage`.
 pub(crate) async fn write_msg<W: AsyncWrite + Unpin>(w: &mut W, msg: &AgentBusMessage) -> std::io::Result<()> {
     let frame = encode_msg(msg)?;
     w.write_all(&frame).await?;
     w.flush().await
 }
 
+#[allow(clippy::items_after_statements)]
 pub(crate) async fn read_msg<R: AsyncRead + Unpin>(r: &mut R) -> std::io::Result<Option<AgentBusMessage>> {
     let mut len = 0usize;
     let mut shift = 0u32;
@@ -183,7 +184,7 @@ pub const MAX_IN_FLIGHT: usize = 4096;
 pub const PROTO: u32 = 1;
 
 /// How long a connection may stay silent (no frames at all) before it is
-/// reaped. Agents send BusPing well inside this window.
+/// reaped. Agents send `BusPing` well inside this window.
 const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// How long the handshake Hello may take.
@@ -199,19 +200,19 @@ pub enum AgentBusMessage {
     /// so `route()` serves both channels. `id` correlates the response.
     Request { id: u64, method: String, path: String, body: Vec<u8> },
     /// Hot-path request with a typed protobuf payload in `body` instead of
-    /// JSON (body_format = 1 on the wire). Kept as a separate variant so the
+    /// JSON (`body_format` = 1 on the wire). Kept as a separate variant so the
     /// legacy JSON path and existing tests remain source-compatible.
     RequestPb { id: u64, method: String, path: String, body: Vec<u8> },
     /// Response to a Request (or ack of a Push) with the same id. `status`
-    /// is an HTTP status line ("200 OK") so route() output passes through.
+    /// is an HTTP status line ("200 OK") so `route()` output passes through.
     Response { id: u64, status: String, body: Vec<u8> },
     /// Server-initiated push (desired-state change, authorize, BTM,
     /// steering). The agent replies with a Response carrying the push's id
     /// so delivery is acknowledged and push survives reconnects.
     Push { id: u64, path: String, body: Vec<u8> },
-    /// Hot-path push with a typed protobuf body (body_format = 1).
+    /// Hot-path push with a typed protobuf body (`body_format` = 1).
     PushPb { id: u64, path: String, body: Vec<u8> },
-    /// Keepalive; answered with BusPong.
+    /// Keepalive; answered with `BusPong`.
     BusPing,
     BusPong,
 }
@@ -227,33 +228,35 @@ pub struct AgentHandle {
 impl AgentHandle {
     /// Queue a push for this agent. Returns false when the connection is
     /// gone or its queue is full; the push remains queued for reconnect.
-    pub fn push(&self, id: u64, path: String, body: Vec<u8>) -> bool {
+    #[must_use] pub fn push(&self, id: u64, path: String, body: Vec<u8>) -> bool {
         let msg = AgentBusMessage::Push { id, path, body };
         remember_push(&self.controller_id, &self.ap, &msg);
         self.tx.try_send(msg).is_ok()
     }
 
-    pub fn push_pb(&self, id: u64, path: String, body: Vec<u8>) -> bool {
+    #[must_use] pub fn push_pb(&self, id: u64, path: String, body: Vec<u8>) -> bool {
         let msg = AgentBusMessage::PushPb { id, path, body };
         remember_push(&self.controller_id, &self.ap, &msg);
         self.tx.try_send(msg).is_ok()
     }
 }
 
-static REGISTRY: std::sync::OnceLock<Mutex<HashMap<(String, String), Vec<AgentHandle>>>> =
+type AgentKey = (String, String);
+type AgentRegistry = Mutex<HashMap<AgentKey, Vec<AgentHandle>>>;
+type PendingPushMap = Mutex<HashMap<AgentKey, VecDeque<AgentBusMessage>>>;
+
+static REGISTRY: std::sync::OnceLock<AgentRegistry> =
     std::sync::OnceLock::new();
 
 fn registry() -> &'static Mutex<HashMap<(String, String), Vec<AgentHandle>>> {
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Unacknowledged pushes per (controller_id, AP). Kept until the agent
+/// Unacknowledged pushes per (`controller_id`, AP). Kept until the agent
 /// acknowledges with a Response carrying the push id, so reconnects resend
 /// pushes that were sent but not confirmed.
 const MAX_PENDING_PUSHES_PER_AP: usize = 512;
-static PENDING_PUSHES: std::sync::OnceLock<
-    Mutex<HashMap<(String, String), VecDeque<AgentBusMessage>>>,
-> = std::sync::OnceLock::new();
+static PENDING_PUSHES: std::sync::OnceLock<PendingPushMap> = std::sync::OnceLock::new();
 
 fn pending_pushes() -> &'static Mutex<HashMap<(String, String), VecDeque<AgentBusMessage>>> {
     PENDING_PUSHES.get_or_init(|| Mutex::new(HashMap::new()))
@@ -306,7 +309,7 @@ fn ack_push(controller_id: &str, ap: &str, id: u64) {
 
 /// Queue a push even when the agent is offline. Delivery is retried on the
 /// next connection until the agent acknowledges it.
-pub fn queue_push(controller_id: &str, ap: &str, path: &str, body: &[u8]) -> bool {
+pub fn queue_push(controller_id: &str, ap: &str, path: &str, body: &[u8]) {
     let msg = AgentBusMessage::Push {
         id: next_id(),
         path: path.to_string(),
@@ -316,10 +319,9 @@ pub fn queue_push(controller_id: &str, ap: &str, path: &str, body: &[u8]) -> boo
     if let Some(handle) = agent_by_cn_for(controller_id, ap) {
         let _ = handle.tx.try_send(msg);
     }
-    true
 }
 
-pub fn queue_push_pb(controller_id: &str, ap: &str, path: &str, body: Vec<u8>) -> bool {
+pub fn queue_push_pb(controller_id: &str, ap: &str, path: &str, body: Vec<u8>) {
     let msg = AgentBusMessage::PushPb {
         id: next_id(),
         path: path.to_string(),
@@ -329,11 +331,10 @@ pub fn queue_push_pb(controller_id: &str, ap: &str, path: &str, body: Vec<u8>) -
     if let Some(handle) = agent_by_cn_for(controller_id, ap) {
         let _ = handle.tx.try_send(msg);
     }
-    true
 }
 
 /// Look up an agent's push channel by CN (any controller; test helper).
-pub fn agent_by_cn(cn: &str) -> Option<AgentHandle> {
+#[must_use] pub fn agent_by_cn(cn: &str) -> Option<AgentHandle> {
     registry()
         .lock()
         .ok()?
@@ -346,12 +347,12 @@ pub(crate) fn agent_conn_count(controller_id: &str, cn: &str) -> usize {
     registry()
         .lock()
         .ok()
-        .and_then(|m| m.get(&(controller_id.to_string(), cn.to_string())).map(|v| v.len()))
+        .and_then(|m| m.get(&(controller_id.to_string(), cn.to_string())).map(std::vec::Vec::len))
         .unwrap_or(0)
 }
 
 /// Look up an agent's push channel for a specific controller instance.
-pub fn agent_by_cn_for(controller_id: &str, cn: &str) -> Option<AgentHandle> {
+#[must_use] pub fn agent_by_cn_for(controller_id: &str, cn: &str) -> Option<AgentHandle> {
     registry()
         .lock()
         .ok()?
@@ -367,9 +368,10 @@ pub fn push_to_agents(store: &crate::StateStore, path: &str, body: &[u8]) {
     }
 }
 
-pub fn push_pb_to_agents(store: &crate::StateStore, path: &str, body: Vec<u8>) {
+pub fn push_pb_to_agents(store: &crate::StateStore, path: &str, body: impl AsRef<[u8]>) {
+    let body = body.as_ref();
     for ap in store.ap_names() {
-        queue_push_pb(store.controller_id(), &ap, path, body.clone());
+        queue_push_pb(store.controller_id(), &ap, path, body.to_vec());
     }
 }
 
@@ -388,9 +390,11 @@ pub async fn serve_session<S>(stream: S, store: Arc<crate::StateStore>, cn: Stri
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    serve_session_ctx(stream, store, cn, is_admin, None).await
+    serve_session_ctx(stream, store, cn, is_admin, None).await;
 }
 
+#[allow(clippy::too_many_lines)]
+#[allow(clippy::items_after_statements)]
 pub(crate) async fn serve_session_ctx<S>(
     mut stream: S,
     store: Arc<crate::StateStore>,
@@ -414,16 +418,12 @@ pub(crate) async fn serve_session_ctx<S>(
     let controller_id = store.controller_id().to_string();
     let (tx, mut rx) = mpsc::channel::<AgentBusMessage>(MAX_IN_FLIGHT * 2);
     let key = (controller_id.clone(), ap.clone());
-    registry()
-        .lock()
-        .ok()
-        .map(|mut m| {
-            m.entry(key.clone()).or_default().push(AgentHandle {
+    if let Ok(mut m) = registry()
+        .lock() { m.entry(key.clone()).or_default().push(AgentHandle {
                 ap: ap.clone(),
                 controller_id: controller_id.clone(),
                 tx: tx.clone(),
-            });
-        });
+            }); }
     drain_pending_pushes(&controller_id, &ap, &tx);
     struct RegistryGuard {
         key: (String, String),
@@ -443,7 +443,7 @@ pub(crate) async fn serve_session_ctx<S>(
             }
         }
     }
-    let _registry_guard = RegistryGuard { key, tx: tx.clone() };
+    let registry_guard = RegistryGuard { key, tx: tx.clone() };
 
     // In-flight request count, shared with the spawned handlers so each can
     // release its slot exactly once before its response is queued.
@@ -459,16 +459,13 @@ pub(crate) async fn serve_session_ctx<S>(
         const MAX_BATCH_BYTES: usize = 256 * 1024;
         let mut carry: Option<Vec<u8>> = None;
         loop {
-            let first = match carry.take() {
-                Some(frame) => frame,
-                None => {
-                    let Some(msg) = rx.recv().await else { break };
-                    match encode_msg(&msg) {
-                        Ok(frame) => frame,
-                        Err(e) => {
-                            eprintln!("agent-bus: encode response failed: {e}");
-                            break;
-                        }
+            let first = if let Some(frame) = carry.take() { frame } else {
+                let Some(msg) = rx.recv().await else { break };
+                match encode_msg(&msg) {
+                    Ok(frame) => frame,
+                    Err(e) => {
+                        eprintln!("agent-bus: encode response failed: {e}");
+                        break;
                     }
                 }
             };
@@ -476,10 +473,7 @@ pub(crate) async fn serve_session_ctx<S>(
             let mut overflow: Option<Vec<u8>> = None;
             let mut fatal = false;
             while buf.len() < MAX_BATCH_BYTES {
-                let next = match rx.try_recv() {
-                    Ok(next) => next,
-                    Err(_) => break,
-                };
+                let Ok(next) = rx.try_recv() else { break };
                 let frame = match encode_msg(&next) {
                     Ok(frame) => frame,
                     Err(e) => {
@@ -511,10 +505,7 @@ pub(crate) async fn serve_session_ctx<S>(
     // Reader: dispatch each request onto the blocking pool.
     loop {
         let frame = tokio::time::timeout(IDLE_TIMEOUT, read_msg(&mut rh)).await;
-        let msg = match frame {
-            Ok(Ok(Some(m))) => m,
-            _ => break, // EOF, idle timeout, or malformed frame
-        };
+        let Ok(Ok(Some(msg))) = frame else { break };
         match msg {
             AgentBusMessage::BusPing => {
                 let _ = tx.send(AgentBusMessage::BusPong).await;
@@ -580,12 +571,14 @@ pub(crate) async fn serve_session_ctx<S>(
             AgentBusMessage::Response { id, .. } => {
                 ack_push(&controller_id, &ap, id);
             }
-            AgentBusMessage::Hello { .. } | AgentBusMessage::BusPong => {}
-            AgentBusMessage::Push { .. } | AgentBusMessage::PushPb { .. } => {}
+            AgentBusMessage::Hello { .. }
+            | AgentBusMessage::BusPong
+            | AgentBusMessage::Push { .. }
+            | AgentBusMessage::PushPb { .. } => {}
         }
     }
     drop(tx);
-    drop(_registry_guard);
+    drop(registry_guard);
     let _ = writer.await;
 }
 
@@ -611,6 +604,9 @@ fn split_status(resp: &[u8]) -> (String, Vec<u8>) {
 /// Accept mTLS TCP connections speaking the bus on a dedicated port. Runs
 /// alongside the legacy HTTP agent listener until every fleet agent speaks
 /// the bus, after which the HTTP listener retires.
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
 pub async fn run_bus_server(
     addr: std::net::SocketAddr,
     acceptor: tokio_rustls::TlsAcceptor,

@@ -40,14 +40,13 @@ static DROPPED: AtomicU64 = AtomicU64::new(0);
 
 fn enqueue(tx: &tokio::sync::mpsc::Sender<Msg>, msg: Msg) {
     match tx.try_send(msg) {
-        Ok(()) => {}
+        Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {}
         Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
             let n = DROPPED.fetch_add(1, Ordering::Relaxed) + 1;
             if n == 1 || n % 1000 == 0 {
                 eprintln!("wavetail-syslog: queue full, dropped {n} records");
             }
         }
-        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {}
     }
 }
 
@@ -113,7 +112,7 @@ async fn writer_task(mut rx: tokio::sync::mpsc::Receiver<Msg>) {
 fn spawn_reader(units: Vec<String>, stdin: bool, tx: tokio::sync::mpsc::Sender<Msg>) {
     std::thread::spawn(move || {
         if stdin {
-            for line in BufReader::new(std::io::stdin()).lines().filter_map(std::result::Result::ok) {
+            for line in BufReader::new(std::io::stdin()).lines().map_while(std::result::Result::ok) {
                 enqueue(&tx, Msg::Journal(line));
             }
             return;
@@ -128,7 +127,7 @@ fn spawn_reader(units: Vec<String>, stdin: bool, tx: tokio::sync::mpsc::Sender<M
             match cmd.spawn() {
                 Ok(mut child) => {
                     if let Some(stdout) = child.stdout.take() {
-                        for line in BufReader::new(stdout).lines().filter_map(std::result::Result::ok) {
+                        for line in BufReader::new(stdout).lines().map_while(std::result::Result::ok) {
                             enqueue(&tx, Msg::Journal(line));
                         }
                     }

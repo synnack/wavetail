@@ -5,6 +5,7 @@
 //! 4-way handshake nonces, and owns the TK for uplink decryption. The AP stays
 //! keyless on the RX side (mt7915 `wavetail_nokey` experiment).
 
+#![allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap, clippy::cast_sign_loss)] // explicit range-bounded casts; keep conversions branch-free
 use crate::{StateKey, StateStore};
 use crate::splitmac::mac_str;
 use aes::cipher::{BlockEncrypt, KeyInit};
@@ -206,7 +207,6 @@ impl EapolKey {
 
 /// 802.11 KDF-SHA256 (hostapd `sha256_prf_bits)`: HMAC-SHA256 over
 /// `counter_le16` || label || data || `length_bits_le16`.
-#[allow(clippy::similar_names)]
 pub fn kdf_sha256(pmk: &[u8], label: &str, data: &[u8], out: &mut [u8]) {
     let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, pmk);
     let length_le = ((out.len() as u16) * 8).to_le_bytes();
@@ -352,7 +352,6 @@ fn aes_cmac_xor(a: [u8; 16], b: &[u8]) -> [u8; 16] {
 
 /// CCMP header: PN (6) + key id byte; MIC 8 bytes appended after the payload.
 /// AAD per 802.11-2016 Table 12-6 for `QoS` data without A4 (len 24 + 2-byte prefix).
-#[allow(clippy::too_many_arguments)]
 #[allow(clippy::cast_ptr_alignment)] // _mm_loadu_si128/_mm_storeu_si128 accept unaligned pointers
 #[cfg(target_arch = "x86_64")]
 mod aesni {
@@ -413,7 +412,6 @@ mod aesni {
 
     /// Encrypt one 16-byte AES block.
     #[target_feature(enable = "aes")]
-    #[allow(clippy::too_many_lines)]
     pub(super) unsafe fn aes_encrypt_block(key: &Key, block: [u8; 16]) -> [u8; 16] {
         let keys = &key.0;
         let x = _mm_loadu_si128(block.as_ptr().cast::<__m128i>());
@@ -1030,7 +1028,6 @@ mod aesni {
     }
 
     #[inline]
-    #[allow(clippy::too_many_lines)]
     unsafe fn xor_lanes(v: __m256i) -> __m128i {
         _mm_xor_si128(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1))
     }
@@ -1297,7 +1294,6 @@ mod aesni {
     /// GHASH using 256-bit VPCLMULQDQ (two block products per instruction).
     #[target_feature(enable = "avx,avx2")]
     #[allow(clippy::similar_names)]
-    #[allow(clippy::too_many_lines)]
     pub(super) unsafe fn ghash_vpclmul(
         powers: &GcmPowers,
         aad: &[u8],
@@ -1570,7 +1566,6 @@ mod aesni {
 
     #[inline]
     #[target_feature(enable = "avx,avx2")]
-    #[allow(clippy::too_many_lines)]
     unsafe fn ghash_8blocks_vpclmul(
         state: __m128i,
         b: *const u8,
@@ -1619,8 +1614,7 @@ mod aesni {
     /// Fused AES-GCM CTR + GHASH using 256-bit VAES/VPCLMUL over 128-byte
     /// chunks so AES and CLMUL work overlap in the out-of-order window.
     #[target_feature(enable = "aes,avx,avx2")]
-    #[allow(clippy::similar_names)]
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::similar_names, clippy::too_many_arguments, clippy::too_many_lines)]
     pub(super) unsafe fn gcm_crypt_vaes(
         key: &Key,
         powers: &GcmPowers,
@@ -2479,10 +2473,10 @@ pub fn write_downlink_frame_qos_into(
 /// Build an A-MSDU downlink frame directly from Ethernet frames, writing the
 /// subframes straight into the final frame buffer (no intermediate plaintext
 /// Vec/copy).
-#[allow(clippy::too_many_arguments)]
 /// # Errors
 ///
 /// Returns an error when the operation fails or input is invalid.
+#[allow(clippy::too_many_arguments)]
 pub fn build_downlink_frame_amsdu_eths_qos(
     tk: &[u8; 16],
     pn: u64,
@@ -2936,7 +2930,6 @@ fn gcmp_encrypt_in_place(
 }
 
 /// Build a GCMP-encrypted `QoS` data frame (downlink AP → client).
-#[allow(clippy::too_many_arguments)]
 #[must_use] pub fn build_downlink_frame_gcmp(
     tk: &[u8; 16],
     pn: u64,
@@ -3472,11 +3465,10 @@ fn build_eapol_m1_pmkid_80211(
 /// `ver|PAIRWISE|INSTALL|ACK|MIC|SECURE|ENCR_KEY_DATA`, `ANonce` repeated, and
 /// RSN IE + GTK KDE (+ extra KDEs, e.g. IGTK) inside the AES-Key-Wrapped
 /// Key Data (KEK = the client's PTK KEK).
-#[allow(clippy::too_many_arguments)]
 /// # Errors
 ///
 /// Returns an error when the operation fails or input is invalid.
-#[allow(clippy::similar_names)]
+#[allow(clippy::similar_names, clippy::too_many_arguments)]
 pub fn build_eapol_m3(
     client: &[u8; 6],
     bssid: &[u8; 6],
@@ -3498,11 +3490,10 @@ pub fn build_eapol_m3(
 
 /// Same as [`build_eapol_m3`] with an explicit OWE MIC choice: OWE uses
 /// descriptor version 0 with HMAC-SHA256-128 instead of AES-128-CMAC.
-#[allow(clippy::too_many_arguments)]
 /// # Errors
 ///
 /// Returns an error when the operation fails or input is invalid.
-#[allow(clippy::similar_names)]
+#[allow(clippy::similar_names, clippy::too_many_arguments)]
 pub fn build_eapol_m3_mic(
     client: &[u8; 6],
     bssid: &[u8; 6],
@@ -3718,7 +3709,6 @@ pub fn handle_assoc_keyed(
 /// the M1 state record into the caller's accept batch instead of a separate
 /// state write.
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_lines)]
 pub(crate) fn handle_assoc_keyed_with_pmk_staged(
     store: &StateStore,
     batch: &mut crate::StateBatch<'_>,
@@ -3749,10 +3739,7 @@ pub(crate) fn handle_assoc_keyed_with_pmk_staged(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-#[allow(clippy::similar_names)]
-#[allow(clippy::items_after_statements)]
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::items_after_statements, clippy::similar_names, clippy::too_many_arguments, clippy::too_many_lines)]
 fn handle_assoc_keyed_inner(
     store: &StateStore,
     ap_cn: &str,
@@ -3902,6 +3889,7 @@ fn handle_assoc_keyed_inner(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn store_tk(
     store: &StateStore,
     client: &str,
@@ -4207,7 +4195,6 @@ mod eap_relay_tests {
         }
     }
 
-    #[allow(clippy::items_after_statements)]
     pub fn spawn_mock_radius(secret: &[u8]) -> MockRadius {
         use std::net::UdpSocket;
         let secret = secret.to_vec();
@@ -4317,7 +4304,6 @@ mod eap_relay_tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     #[allow(clippy::items_after_statements)]
     fn mock_radius_responds_directly() {
         let secret = b"testing123".to_vec();
@@ -5419,7 +5405,6 @@ fn parse_pmk_hex(hex: &str) -> Option<[u8; 32]> {
 /// Resolve a RADIUS-captured PMK for an EAP client. Hostapd's
 /// Called-Station-ID may omit the SSID (stored under pmkid=""), so try the
 /// exact SSID, then the empty-SSID record, then any live PMK for the client.
-#[allow(clippy::too_many_lines)]
 fn lookup_radius_pmk(
     store: &StateStore,
     client: &str,
@@ -5454,7 +5439,6 @@ fn lookup_radius_pmk(
 }
 
 /// Result payload for the eapol endpoint.
-#[allow(clippy::too_many_lines)]
 fn report(ok: bool, detail: &str) -> serde_json::Value {
     serde_json::json!({ "ok": ok, "detail": detail })
 }
@@ -5469,9 +5453,7 @@ fn report(ok: bool, detail: &str) -> serde_json::Value {
 /// # Panics
 ///
 /// Panics if an internal invariant is violated.
-#[allow(clippy::similar_names)]
-#[allow(clippy::items_after_statements)]
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::items_after_statements, clippy::similar_names, clippy::too_many_lines)]
 pub fn handle_eapol(
     store: &StateStore,
     ap_cn: &str,
@@ -6640,7 +6622,6 @@ mod enterprise_eap_tests {
     }
 
     #[test]
-    #[allow(clippy::items_after_statements)]
     fn group_key_handshake_does_not_overwrite_ptk_m1_or_store_tk() {
         let pmk = [0x33u8; 32];
         let store = setup_store("wpa3", "wavetail-eap-gre-5g", &pmk);

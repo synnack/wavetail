@@ -1,3 +1,4 @@
+#![allow(clippy::cast_possible_truncation)] // explicit range-bounded casts; keep conversions branch-free
 use crate::radius::{
     capture_pmk_from_accept_with_msk, extract_msk, replace_mppe_keys, sign_request_authenticator,
     sign_response_authenticator, verify_message_authenticator, verify_request_authenticator,

@@ -6,6 +6,7 @@
 //! drops to nobody when running as root), then validates the worker's
 //! canonical model and sanitized SVG before returning it.
 
+#![allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)] // explicit range-bounded casts; keep conversions branch-free
 use crate::rf::{Floorplan, Point2, Wall};
 use crate::{StateKey, StateStore};
 use serde::{Deserialize, Serialize};

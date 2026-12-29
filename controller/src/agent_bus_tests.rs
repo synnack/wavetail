@@ -1,3 +1,4 @@
+#![allow(clippy::cast_possible_truncation)] // explicit range-bounded casts; keep conversions branch-free
 #[cfg(test)]
 mod tests {
     use crate::agent_bus::{agent_by_cn, push_to_agents, read_msg, serve_session, write_msg, AgentBusMessage, PROTO};
@@ -9,7 +10,7 @@ mod tests {
     /// becomes readable at the other, preserving frame boundaries via the
     /// length prefix (the codec reads exact lengths, so tokio's duplex
     /// stream suffices directly).
-    async fn connect_pair() -> (tokio::io::DuplexStream, tokio::io::DuplexStream) {
+    fn connect_pair() -> (tokio::io::DuplexStream, tokio::io::DuplexStream) {
         tokio::io::duplex(64 * 1024)
     }
 
@@ -23,7 +24,7 @@ mod tests {
 
     #[tokio::test]
     async fn handshake_requires_matching_cn_and_proto() {
-        let (client, server) = connect_pair().await;
+        let (client, server) = connect_pair();
         let store = Arc::new(StateStore::new("controller0"));
         tokio::spawn(serve_session(server, store, "ap-1".into(), false));
         let mut c = client;
@@ -34,7 +35,7 @@ mod tests {
         assert!(matches!(gone, Err(_) | Ok(Err(_) | Ok(None))), "mismatched CN must be dropped");
 
         // Right CN + proto: Hello comes back.
-        let (client, server) = connect_pair().await;
+        let (client, server) = connect_pair();
         let store = Arc::new(StateStore::new("controller0"));
         tokio::spawn(serve_session(server, store, "ap-1".into(), false));
         let mut c = client;
@@ -50,7 +51,7 @@ mod tests {
     #[tokio::test]
     async fn request_is_answered_with_correlated_response() {
         const CN: &str = "ap-1-resp";
-        let (client, server) = connect_pair().await;
+        let (client, server) = connect_pair();
         let store = Arc::new(StateStore::new("controller0"));
         store.set_local(
             crate::StateKey::UserField { client: format!("ap:{CN}"), field: "profile".into() },
@@ -89,7 +90,7 @@ mod tests {
         use crate::agent_bus_pb as pb;
         use prost::Message as _;
         const CN: &str = "ap-1-pb";
-        let (client, server) = connect_pair().await;
+        let (client, server) = connect_pair();
         let store = Arc::new(StateStore::new("controller0"));
         tokio::spawn(serve_session(server, store, CN.into(), false));
         let mut c = client;
@@ -164,11 +165,13 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::items_after_statements)]
     async fn protobuf_cold_agent_routes_and_push_payloads() {
         use crate::agent_bus_pb as pb;
         use prost::Message as _;
         const CN: &str = "ap-1-cold-pb";
-        let (client, server) = connect_pair().await;
+        let (client, server) = connect_pair();
         let store = Arc::new(StateStore::new("controller0"));
         let store_check = store.clone();
         tokio::spawn(serve_session(server, store, CN.into(), false));
@@ -309,8 +312,8 @@ mod tests {
     #[tokio::test]
     async fn multiple_bus_connections_share_ap_registry_without_hol() {
         const CN: &str = "ap-multi-conn";
-        let (c1, s1) = connect_pair().await;
-        let (c2, s2) = connect_pair().await;
+        let (c1, s1) = connect_pair();
+        let (c2, s2) = connect_pair();
         let store = Arc::new(StateStore::new("controller0"));
         tokio::spawn(serve_session(s1, store.clone(), CN.into(), false));
         tokio::spawn(serve_session(s2, store, CN.into(), false));
@@ -346,8 +349,9 @@ mod tests {
     /// route, and the writer keeps the pipe drained. Slow-poll route
     /// (desired) interleaved with fast ones all complete.
     #[tokio::test]
+    #[allow(clippy::items_after_statements)]
     async fn pipelined_requests_all_answered() {
-        let (client, server) = connect_pair().await;
+        let (client, server) = connect_pair();
         let store = Arc::new(StateStore::new("controller0"));
         tokio::spawn(serve_session(server, store, "ap-1".into(), false));
         let mut c = client;
@@ -386,7 +390,7 @@ mod tests {
         // Unique CN: the registry is process-global and tests run in
         // parallel, so a shared CN would race across tests.
         const CN: &str = "ap-1-pingpong";
-        let (client, server) = connect_pair().await;
+        let (client, server) = connect_pair();
         let store = Arc::new(StateStore::new("controller0"));
         tokio::spawn(serve_session(server, store, CN.into(), false));
         let mut c = client;
@@ -413,7 +417,7 @@ mod tests {
     #[tokio::test]
     async fn push_to_agents_delivers_client_policy_events() {
         const CN: &str = "ap-1-policy-push";
-        let (client, server) = connect_pair().await;
+        let (client, server) = connect_pair();
         let store = Arc::new(StateStore::new("controller0"));
         store.set_local(
             crate::StateKey::UserField { client: format!("ap:{CN}"), field: "fleet".into() },
@@ -456,6 +460,7 @@ mod tests {
 /// controller's core count) overlap all 300 slow upstream exchanges without
 /// growing the thread count.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::items_after_statements)]
 async fn concurrent_eap_requests_all_answered_not_busy() {
     const CN: &str = "ap-1-storm";
     let _g = crate::eap_relay::test_lock().await;
@@ -465,7 +470,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
     let addr = silent.local_addr().unwrap();
     crate::eap_relay::test_init_timeout(addr, std::time::Duration::from_millis(500));
 
-    let (client, server) = connect_pair().await;
+    let (client, server) = connect_pair();
     let store = Arc::new(StateStore::new("controller0"));
     // Keyed BSS registry so /v1/agent/eap reaches the relay for this AP.
     store.set_local(
@@ -544,12 +549,13 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
     /// plumbing end to end; the relay is unconfigured here, so the exchange
     /// is a clean empty-frame reply).
     #[tokio::test]
+    #[allow(clippy::items_after_statements)]
     async fn eap_route_survives_current_thread_runtime() {
         // Touches the global relay (configured()) — serialize vs the
         // eap_relay tests that install their own config.
         let _g = crate::eap_relay::test_lock().await;
         const CN: &str = "ap-1-eap";
-        let (client, server) = connect_pair().await;
+        let (client, server) = connect_pair();
         let store = Arc::new(StateStore::new("controller0"));
         tokio::spawn(serve_session(server, store, CN.into(), false));
         let mut c = client;
@@ -993,6 +999,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::items_after_statements)]
     async fn c_agent_bus_e2e_eap_storm_768_full_reauths() {
         let _g = crate::eap_relay::test_lock().await;
         crate::eap_relay::test_reset();
@@ -1048,6 +1055,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
 
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::items_after_statements)]
     async fn c_agent_bus_e2e_1024_assoc_eap_dhcp_ra_ns_dhcpv6() {
         use crate::proxy_integration_tests::{
             Sim, client_ll, dhcpv4_frame, dhcpv6_frame, ns_frame, ra_frame,
@@ -1314,6 +1322,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
         let _ = sock.send_to(&ch.encode(), peer);
     }
 
+    #[allow(clippy::similar_names)]
     fn send_method_reject(sock: &UdpSocket, peer: SocketAddr, req: &crate::radius::Packet) {
         let mut rej = crate::radius::Packet {
             code: crate::radius::ACCESS_REJECT,
@@ -1331,6 +1340,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
         tls: Option<ServerConnection>,
     }
 
+    #[allow(clippy::too_many_lines)]
     fn spawn_method_radius(
         certs: &TestCerts,
         method: EapMethod,
@@ -1339,6 +1349,8 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
         spawn_method_radius_multi(certs, method, 1, stop)
     }
 
+    #[allow(clippy::items_after_statements)]
+    #[allow(clippy::too_many_lines)]
     fn spawn_method_radius_multi(
         certs: &TestCerts,
         method: EapMethod,
@@ -2042,6 +2054,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
 
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::similar_names)]
     async fn c_agent_bus_e2e_m2_authorize_push() {
         let _g = crate::eap_relay::test_lock().await;
         crate::eap_relay::test_reset();
@@ -2104,7 +2117,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
             0x01, 0x00, 0x00, 0x0f, 0xac, 0x02, 0x0c, 0x00,
         ];
         let eth = crate::ptk::build_eapol_key(
-            0x0008 | 0x0100 | 2, 16, 1, &snonce, &rsn_ie, Some(&kck), &bssid, &client,
+            0x0008 | 0x0100 | 2, 16, 1, &snonce, &rsn_ie, Some(&kck), bssid, client,
         );
         let eapol = &eth[14..];
         let mut raw = vec![0x08, 0x01, 0x00, 0x00];
@@ -2342,6 +2355,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
 
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn push_offline_queue_ack_and_reconnect_redelivery() {
         const CN: &str = "ap-push-reliability";
         let store = Arc::new(StateStore::new("controller0"));
@@ -2353,7 +2367,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
         // Push while the agent is offline: queued until a connection arrives.
         crate::agent_bus::push_to_agents(&store, "/v1/agent/authorize", b"{\"n\":1}");
 
-        let (client, server) = connect_pair().await;
+        let (client, server) = connect_pair();
         let srv = tokio::spawn(serve_session(server, store.clone(), CN.into(), false));
         let mut c = client;
         write_to(&mut c, &AgentBusMessage::Hello { ap: CN.into(), proto: PROTO }).await;
@@ -2372,7 +2386,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
         let _ = srv.await;
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
 
-        let (client, server) = connect_pair().await;
+        let (client, server) = connect_pair();
         let _srv2 = tokio::spawn(serve_session(server, store.clone(), CN.into(), false));
         let mut c = client;
         write_to(&mut c, &AgentBusMessage::Hello { ap: CN.into(), proto: PROTO }).await;
@@ -2411,7 +2425,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
         drop(c);
 
         // Reconnect again: both acknowledged pushes must be gone.
-        let (client, server) = connect_pair().await;
+        let (client, server) = connect_pair();
         let _srv3 = tokio::spawn(serve_session(server, store, CN.into(), false));
         let mut c = client;
         write_to(&mut c, &AgentBusMessage::Hello { ap: CN.into(), proto: PROTO }).await;
@@ -2422,6 +2436,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
 
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::too_many_lines)]
     async fn c_agent_bus_e2e_remaining_agent_routes_over_bus() {
         let _g = crate::eap_relay::test_lock().await;
         let Some(harness) = agent_bus_harness() else {
@@ -2622,6 +2637,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
 
 
     #[test]
+    #[allow(clippy::items_after_statements)]
     fn c_agent_bus_e2e_dual_controller_storm() {
       let rt = tokio::runtime::Builder::new_multi_thread()
           .worker_threads(8)
@@ -2686,6 +2702,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
 
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    #[allow(clippy::items_after_statements)]
     async fn sae_ppsk_concurrent_auth_storm() {
         let _g = crate::eap_relay::test_lock().await;
         const CLIENTS: usize = 32;
@@ -2829,6 +2846,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
 
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::similar_names)]
     async fn c_agent_bus_e2e_eapol_route_m2_authorize() {
         let _g = crate::eap_relay::test_lock().await;
         let Some(harness) = agent_bus_harness() else {
@@ -2876,7 +2894,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
             0x01, 0x00, 0x00, 0x0f, 0xac, 0x02, 0x0c, 0x00,
         ];
         let eth = crate::ptk::build_eapol_key(
-            0x0008 | 0x0100 | 2, 16, 1, &snonce, &rsn_ie, Some(&kck), &bssid, &client,
+            0x0008 | 0x0100 | 2, 16, 1, &snonce, &rsn_ie, Some(&kck), bssid, client,
         );
         let eapol = &eth[14..];
         let frame_hex: String = crate::dp_protocol::hex_encode(eapol);

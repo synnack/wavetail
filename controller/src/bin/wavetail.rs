@@ -1,4 +1,5 @@
 #![recursion_limit = "256"]
+#![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)] // explicit range-bounded casts
 use serde::Deserialize;
 use std::error::Error;
 use std::io::{Read, Write};
@@ -223,8 +224,10 @@ impl CompletionContext {
         let Ok(fleet) = wavetail_core::fleet::parse_kdl(text) else {
             return Self::default();
         };
-        let mut ctx = Self::default();
-        ctx.sites = fleet.sites.keys().cloned().collect();
+        let mut ctx = Self {
+            sites: fleet.sites.keys().cloned().collect(),
+            ..Self::default()
+        };
         ctx.sites.sort();
         ctx.areas = fleet.areas.keys().cloned().collect();
         ctx.areas.sort();
@@ -645,6 +648,7 @@ fn value_options_with_context(root: &str, prop: &str, ctx: &CompletionContext) -
     value_options_for(root, prop).iter().map(|s| (*s).to_string()).collect()
 }
 
+#[allow(clippy::too_many_lines)]
 fn path_completion(rest: &[&str], ctx: &CompletionContext, with_values: bool) -> Vec<String> {
     if rest.is_empty() {
         return ROOTS.iter().map(|s| (*s).to_string()).collect();
@@ -782,7 +786,7 @@ fn placeholder_options(tokens: &[&str]) -> Vec<(&'static str, &'static str)> {
         ["show", "pmk"] => vec![("[<client-prefix>]", "Optional client MAC prefix")],
         ["show", "mdns"] => vec![("[<filter>]", "Optional service/device filter")],
         ["show", "configuration", _] => vec![("<name>", "Configuration item name")],
-        ["kick" | "reauth"] => vec![("<mac>", "Client MAC address")],
+        ["kick" | "reauth"] | ["set" | "delete", "blacklist"] => vec![("<mac>", "Client MAC address")],
         ["get-pmk"] => vec![("<client>", "Client MAC address")],
         ["get-field"] => vec![("<client>", "Client MAC address"), ("<field>", "State field name")],
         ["get-field", _] => vec![("<field>", "State field name")],
@@ -796,7 +800,6 @@ fn placeholder_options(tokens: &[&str]) -> Vec<(&'static str, &'static str)> {
         ["set" | "delete", "ui-user"] => vec![("<username>", "UI username")],
         ["set" | "delete", "api-key"] => vec![("<name>", "API key name")],
         ["set" | "delete", "vlan"] => vec![("<vlan-name|id>", "VLAN name or numeric id")],
-        ["set" | "delete", "blacklist"] => vec![("<mac>", "Client MAC address")],
         ["set" | "delete", "client-role"] => vec![("<role-name>", "Client role name")],
         ["set" | "delete", "ap"] => vec![("<ap-name>", "AP name")],
         ["set" | "delete", "ssid-profile"] => vec![("<profile>", "SSID profile name")],
@@ -977,6 +980,7 @@ fn command_description(cmd: &str) -> &'static str {
         _ => "Available option",
     }
 }
+#[allow(clippy::too_many_lines)]
 fn option_description(tokens: &[&str], opt: &str) -> &'static str {
     if let Some((root, prop)) = active_value_context(tokens) {
         if value_options_for(root, &prop).iter().any(|v| *v == opt) {
@@ -1293,11 +1297,11 @@ fn render_users_table(users: &[serde_json::Value]) -> String {
     let mut out = String::new();
     out.push_str(&fmt_row(&headers));
     out.push('\n');
-    for i in 0..cols {
+    for (i, &width) in widths.iter().enumerate().take(cols) {
         if i > 0 {
             out.push_str("─┼─");
         }
-        for _ in 0..widths[i] {
+        for _ in 0..width {
             out.push('─');
         }
     }
@@ -1338,11 +1342,11 @@ fn render_aligned(headers: &[String], rows: &[Vec<String>]) -> String {
     let mut out = String::new();
     out.push_str(&fmt_row(headers));
     out.push('\n');
-    for i in 0..cols {
+    for (i, &width) in widths.iter().enumerate().take(cols) {
         if i > 0 {
             out.push_str("─┼─");
         }
-        for _ in 0..widths[i] {
+        for _ in 0..width {
             out.push('─');
         }
     }
@@ -1398,9 +1402,9 @@ fn render_aps_table(aps: &[serde_json::Value]) -> String {
     let mut out = String::new();
     out.push_str(&fmt_row(&headers));
     out.push('\n');
-    for i in 0..cols {
+    for (i, &width) in widths.iter().enumerate().take(cols) {
         if i > 0 { out.push_str("─┼─"); }
-        for _ in 0..widths[i] { out.push('─'); }
+        for _ in 0..width { out.push('─'); }
     }
     out.push('\n');
     for row in &rows {
@@ -1542,9 +1546,9 @@ fn render_mdns_table(devices: &[serde_json::Value], filter: Option<&str>, now_ms
     let mut out = String::new();
     out.push_str(&fmt_row(&headers));
     out.push('\n');
-    for i in 0..cols {
+    for (i, &width) in widths.iter().enumerate().take(cols) {
         if i > 0 { out.push_str("─┼─"); }
-        for _ in 0..widths[i] { out.push('─'); }
+        for _ in 0..width { out.push('─'); }
     }
     out.push('\n');
     for row in &rows {
@@ -1845,7 +1849,8 @@ async fn users_view(cfg: &CliConfig, view: UsersView<'_>) -> Result<String, Box<
 }
 
 /// One line of the detail view, as `  label<pad> value`.
-fn detail_line(out: &mut String, label: &str, value: String) {
+fn detail_line(out: &mut String, label: &str, value: impl AsRef<str>) {
+    let value = value.as_ref();
     out.push_str(&format!("  {label:<18} {value}\n"));
 }
 
@@ -1909,6 +1914,7 @@ impl TimelineEvent {
 
 /// Keep the first second readable and show both endpoints and duration for
 /// each handshake phase, relative to association.
+#[allow(clippy::items_after_statements, clippy::too_many_lines)]
 fn user_detail_timeline(u: &serde_json::Value) -> Option<String> {
     let offset = |key: &str| timeline_offset(u, key);
     let mut events = vec![TimelineEvent::Point("assoc", 0)];
@@ -2124,6 +2130,7 @@ fn user_detail_fingerprint(u: &serde_json::Value) -> Vec<(String, String)> {
 /// renders a slice of, with every field laid out grouped by topic). `now_ms`
 /// is the controller's clock, from the API envelope, so "ago" strings use
 /// the same time base as the data.
+#[allow(clippy::many_single_char_names, clippy::similar_names, clippy::too_many_lines)]
 fn render_user_detail(u: &serde_json::Value, now_ms: u64) -> String {
     let s = |k: &str| u.get(k).and_then(|v| v.as_str()).map(String::from);
     let n = |k: &str| u.get(k).and_then(serde_json::Value::as_u64);
@@ -2726,6 +2733,7 @@ impl Drop for CompiledRegex {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn grep_text(text: &str, args: &[String]) -> Result<String, String> {
     let mut ignore_case = false;
     let mut invert = false;
@@ -2742,7 +2750,8 @@ fn grep_text(text: &str, args: &[String]) -> Result<String, String> {
             let chars: Vec<char> = a[1..].chars().collect();
             let mut j = 0usize;
             while j < chars.len() {
-                match chars[j] {
+                let Some(&ch) = chars.get(j) else { break; };
+                match ch {
                     'i' => ignore_case = true,
                     'v' => invert = true,
                     'n' => line_numbers = true,
@@ -2927,6 +2936,7 @@ async fn apply_pipeline(
     Ok(out)
 }
 
+#[allow(clippy::similar_names, clippy::too_many_lines)]
 async fn execute_main(cfg: &CliConfig, args: &[String]) -> Result<CommandOutput, Box<dyn Error>> {
     let cmd = args.first().map_or("", std::string::String::as_str);
     let rest = &args[1..];
@@ -3451,12 +3461,13 @@ fn read_byte() -> std::io::Result<Option<u8>> {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn read_interactive_line(
     prompt: &str,
     history: &[String],
     ctx: &CompletionContext,
 ) -> std::io::Result<Option<String>> {
-    let _raw = if let Some(r) = RawMode::enter() { r } else {
+    let Some(_raw) = RawMode::enter() else {
         print!("{prompt}");
         let _ = std::io::stdout().flush();
         let mut line = String::new();
@@ -3781,9 +3792,8 @@ async fn interactive(cfg: &CliConfig) -> Result<(), Box<dyn Error>> {
     let mut history: Vec<String> = Vec::new();
     loop {
         let ctx = fetch_completion_context(cfg).await;
-        let line = match read_interactive_line("wavetail> ", &history, &ctx)? {
-            Some(l) => l,
-            None => break,
+        let Some(line) = read_interactive_line("wavetail> ", &history, &ctx)? else {
+            break;
         };
         let trimmed = line.trim();
         if trimmed.is_empty() {

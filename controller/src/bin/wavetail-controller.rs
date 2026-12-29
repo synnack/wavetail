@@ -140,6 +140,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     rt.block_on(async_main())
 }
 
+#[allow(clippy::items_after_statements, clippy::too_many_lines)]
 async fn async_main() -> Result<(), Box<dyn Error>> {
     wavetail_core::eap_relay::capture_runtime_handle();
     let mut args = std::env::args().skip(1);
@@ -574,6 +575,7 @@ pub async fn graceful_shutdown_with(
 
 /// Like `graceful_shutdown_with` but with the LAN-IP discovery injected, so
 /// tests can pin the "own endpoint is skipped" rule without eth0.
+#[allow(clippy::items_after_statements)]
 pub async fn graceful_shutdown_with_env(
     store: &Arc<StateStore>,
     controller_id: &str,
@@ -694,6 +696,7 @@ mod shutdown_tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::items_after_statements)]
     async fn shutdown_flushes_when_clickhouse_configured() {
         let store = Arc::new(StateStore::new("controller0"));
         store.set_local(
@@ -717,12 +720,11 @@ mod shutdown_tests {
             let mut total = 0;
             loop {
                 match sock.read(&mut buf[total..]) {
-                    Ok(0) => break,
+                    Ok(0) | Err(_) => break,
                     Ok(n) => {
                         total += n;
                         if buf[..total].windows(4).any(|w| w == b"\r\n\r\n") { break; }
                     }
-                    Err(_) => break,
                 }
             }
             let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");

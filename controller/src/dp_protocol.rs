@@ -1,6 +1,7 @@
 //! Control-plane ↔ dataplane-worker protocol types, client-shard hashing, and
 //! the classic-BPF fanout program used to steer uplink raw frames to shards.
 
+#![allow(clippy::cast_possible_truncation)] // explicit range-bounded casts; keep conversions branch-free
 use serde::{Deserialize, Serialize};
 
 /// Stable 8-bit client flow hash. The AP raw hook writes the same byte into

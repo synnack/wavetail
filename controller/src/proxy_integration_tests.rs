@@ -6,6 +6,7 @@
 //! DHCPv4/DHCPv6 relay, exact-copy RA relay with `OtherConfig`, peer RA cache
 //! sync, roaming, controller uplink failure, and AP tunnel/BFD failure.
 
+#![allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // explicit range-bounded casts; keep conversions branch-free
 use crate::proxy::ProxyEngine;
 use crate::proxy_io::{emit_ownership_announcements, handle_tunnel_frame, handle_wired_frame, solicit_missing_vlans, ProxyShared};
 use crate::{StateKey, StateStore};
@@ -183,6 +184,7 @@ fn finish_ipv4(f: &mut [u8]) {
     ip[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn dhcpv6_frame(
     msg_type: u8,
     client_mac: [u8; 6],

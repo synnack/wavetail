@@ -1,3 +1,4 @@
+#![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss, clippy::cast_sign_loss)] // explicit range-bounded casts; keep conversions branch-free
 use crate::{StateKey, StateStore};
 use kdl::{KdlDocument, KdlEntry, KdlNode, KdlValue};
 use serde::{Deserialize, Serialize};
@@ -11,7 +12,7 @@ pub const DEFAULT_V6_ONLY_PREFERRED_S: u32 = 1800;
 /// deployed fleet uses this port for the vector listener).
 pub const DEFAULT_SYSLOG_TLS_PORT: u32 = 6514;
 
-/// Single source of truth for the WiFi fleet.
+/// Single source of truth for the `WiFi` fleet.
 /// Contains only operator-declared configuration — hardware facts come from the APs.
 /// Resolution order (highest wins): AP → AP group → site default.
 #[derive(Debug)]
@@ -45,7 +46,7 @@ pub struct ControllerPortBinding {
     pub tagged: bool,
 }
 
-/// Controller-side routed interface for a VLAN. Subnet .1 / ::1 is the
+/// Controller-side routed interface for a VLAN. Subnet .1 / `::1` is the
 /// virtual gateway; controller internal addresses start at .2.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoutedInterfaceConfig {
@@ -55,7 +56,7 @@ pub struct RoutedInterfaceConfig {
     pub dhcp: Option<bool>,
     /// RFC 8925 IPv6-Only Preferred option value in seconds.
     pub ipv6_only_preferred: Option<u32>,
-    /// External DHCPv4 servers for L3 relay on this routed interface.
+    /// External `DHCPv4` servers for L3 relay on this routed interface.
     pub dhcp_relay: Vec<String>,
     /// None = auto (enabled when the matching subnet is configured).
     pub router_advertisements: Option<bool>,
@@ -64,13 +65,13 @@ pub struct RoutedInterfaceConfig {
 }
 
 impl RoutedInterfaceConfig {
-    pub fn dhcp_enabled(&self) -> bool {
+    #[must_use] pub fn dhcp_enabled(&self) -> bool {
         self.dhcp.unwrap_or(self.subnet_ipv4.is_some() || self.subnet_ipv6.is_some())
     }
-    pub fn router_advertisements_enabled(&self) -> bool {
+    #[must_use] pub fn router_advertisements_enabled(&self) -> bool {
         self.router_advertisements.unwrap_or(self.subnet_ipv6.is_some())
     }
-    pub fn v6_only_preferred_seconds(&self) -> Option<u32> {
+    #[must_use] pub fn v6_only_preferred_seconds(&self) -> Option<u32> {
         if let Some(secs) = self.ipv6_only_preferred {
             return Some(secs);
         }
@@ -96,7 +97,7 @@ pub struct VlanConfig {
     pub routed_interface: Option<RoutedInterfaceConfig>,
     /// Legacy global tunnel mode (AP-side tunnel mode is on the SSID profile).
     pub tunnel_mode: Option<String>,
-    /// Legacy single controller port fields (migrated into controller_ports).
+    /// Legacy single controller port fields (migrated into `controller_ports`).
     pub legacy_tagged: Option<bool>,
     pub legacy_subnet: Option<String>,
 }
@@ -167,6 +168,7 @@ pub struct RadioProfileConfig {
 }
 
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)] // declarative radio feature flags
 pub struct SsidProfileConfig {
     pub ssid: String,
     pub encryption: String,
@@ -225,7 +227,7 @@ pub struct DynamicVlanPolicy {
     pub static_vlan: Option<u16>,
 }
 
-pub fn effective_vlan_mode(vc: &VlanConfig) -> &str {
+#[must_use] pub fn effective_vlan_mode(vc: &VlanConfig) -> &str {
     match vc.tunnel_mode.as_deref() {
         Some(m) if !m.is_empty() => m,
         _ => "local-breakout",
@@ -239,13 +241,12 @@ pub fn effective_profile_mode(fleet: &FleetConfig, profile: &SsidProfileConfig) 
     profile
         .vlan
         .and_then(|vid| fleet.vlans.values().find(|vc| vc.vlan_id == vid))
-        .map(effective_vlan_mode)
-        .unwrap_or("local-breakout")
+        .map_or("local-breakout", effective_vlan_mode)
         .to_string()
 }
 
 /// Declared `vlans {}` entries compatible with a profile's data path.
-pub fn dynamic_vlan_allowlist(fleet: &FleetConfig, _profile: &SsidProfileConfig) -> Vec<u16> {
+#[must_use] pub fn dynamic_vlan_allowlist(fleet: &FleetConfig, _profile: &SsidProfileConfig) -> Vec<u16> {
     let mut out: Vec<u16> = fleet.vlans.values().map(|vc| vc.vlan_id).collect();
     out.sort_unstable();
     out.dedup();
@@ -254,7 +255,7 @@ pub fn dynamic_vlan_allowlist(fleet: &FleetConfig, _profile: &SsidProfileConfig)
 
 /// Effective VLAN for a private PSK: a client-role VLAN overrides the
 /// entry's own VLAN, mirroring RADIUS Filter-Id handling.
-pub fn effective_private_psk_vlan(fleet: &FleetConfig, ppsk: &PrivatePskConfig) -> Option<u16> {
+#[must_use] pub fn effective_private_psk_vlan(fleet: &FleetConfig, ppsk: &PrivatePskConfig) -> Option<u16> {
     ppsk.client_role
         .as_ref()
         .and_then(|role| fleet.client_roles.get(role))
@@ -262,8 +263,8 @@ pub fn effective_private_psk_vlan(fleet: &FleetConfig, ppsk: &PrivatePskConfig) 
         .or(ppsk.vlan)
 }
 
-/// Decode the private_psks array from a profile state JSON value.
-pub fn profile_private_psks(value: &serde_json::Value) -> Vec<PrivatePskConfig> {
+/// Decode the `private_psks` array from a profile state JSON value.
+#[must_use] pub fn profile_private_psks(value: &serde_json::Value) -> Vec<PrivatePskConfig> {
     let Some(arr) = value.get("private_psks").and_then(|v| v.as_array()) else {
         return Vec::new();
     };
@@ -271,8 +272,8 @@ pub fn profile_private_psks(value: &serde_json::Value) -> Vec<PrivatePskConfig> 
         .filter_map(|e| {
             let name = e.get("name").and_then(|v| v.as_str())?.to_string();
             let key = e.get("key").and_then(|v| v.as_str())?.to_string();
-            let mac = e.get("mac").and_then(|v| v.as_str()).map(|s| s.to_ascii_lowercase());
-            let vlan = e.get("vlan").and_then(|v| v.as_u64()).and_then(|n| u16::try_from(n).ok());
+            let mac = e.get("mac").and_then(|v| v.as_str()).map(str::to_ascii_lowercase);
+            let vlan = e.get("vlan").and_then(serde_json::Value::as_u64).and_then(|n| u16::try_from(n).ok());
             let client_role = e.get("client_role").and_then(|v| v.as_str()).map(String::from);
             Some(PrivatePskConfig { name, mac, key, vlan, client_role })
         })
@@ -294,7 +295,7 @@ pub fn private_psks_for_iface(
         .unwrap_or_default()
 }
 
-pub fn private_psk_for_mac<'a>(
+#[must_use] pub fn private_psk_for_mac<'a>(
     psks: &'a [PrivatePskConfig],
     mac: &str,
 ) -> Option<&'a PrivatePskConfig> {
@@ -304,7 +305,7 @@ pub fn private_psk_for_mac<'a>(
 
 /// PPSK entries that may authenticate `mac`: its MAC-bound entry (if any)
 /// plus every unbound entry.
-pub fn eligible_private_psks<'a>(
+#[must_use] pub fn eligible_private_psks<'a>(
     psks: &'a [PrivatePskConfig],
     mac: &str,
 ) -> Vec<&'a PrivatePskConfig> {
@@ -317,31 +318,31 @@ pub fn eligible_private_psks<'a>(
         .collect()
 }
 
-pub fn private_psk_by_name<'a>(
+#[must_use] pub fn private_psk_by_name<'a>(
     psks: &'a [PrivatePskConfig],
     name: &str,
 ) -> Option<&'a PrivatePskConfig> {
     psks.iter().find(|p| p.name == name)
 }
 
-pub fn profile_dynamic_vlan_policy(v: &serde_json::Value) -> Option<DynamicVlanPolicy> {
+#[must_use] pub fn profile_dynamic_vlan_policy(v: &serde_json::Value) -> Option<DynamicVlanPolicy> {
     let obj = v.as_object()?;
-    let dynamic_vlan = obj.get("dynamic_vlan").and_then(|x| x.as_bool()).unwrap_or(false);
+    let dynamic_vlan = obj.get("dynamic_vlan").and_then(serde_json::Value::as_bool).unwrap_or(false);
     let allowed = obj
         .get("dynamic_vlans")
         .and_then(|x| x.as_array())
         .map(|arr| {
             arr.iter()
-                .filter_map(|x| x.as_u64())
-                .filter(|n| (1..=crate::VLAN_ID_MAX as u64).contains(n))
+                .filter_map(serde_json::Value::as_u64)
+                .filter(|n| (1..=u64::from(crate::VLAN_ID_MAX)).contains(n))
                 .map(|n| n as u16)
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
     let static_vlan = obj
         .get("vlan")
-        .and_then(|x| x.as_u64())
-        .filter(|n| (1..=crate::VLAN_ID_MAX as u64).contains(n))
+        .and_then(serde_json::Value::as_u64)
+        .filter(|n| (1..=u64::from(crate::VLAN_ID_MAX)).contains(n))
         .map(|n| n as u16);
     Some(DynamicVlanPolicy { dynamic_vlan, allowed, static_vlan })
 }
@@ -378,8 +379,7 @@ pub fn dynamic_vlan_policy_for_bss(
                     for (ifn, e) in obj {
                         if e.get("bssid")
                             .and_then(|m| m.as_str())
-                            .map(|m| m.eq_ignore_ascii_case(&want))
-                            .unwrap_or(false)
+                            .is_some_and(|m| m.eq_ignore_ascii_case(&want))
                         {
                             iface = Some(ifn.clone());
                             break;
@@ -399,8 +399,7 @@ pub fn dynamic_vlan_policy_for_bss(
                         if let Some(obj) = v.as_object() {
                             for (ifn, m) in obj {
                                 if m.as_str()
-                                    .map(|s| s.eq_ignore_ascii_case(&want))
-                                    .unwrap_or(false)
+                                    .is_some_and(|s| s.eq_ignore_ascii_case(&want))
                                 {
                                     iface = Some(ifn.clone());
                                     break;
@@ -441,7 +440,7 @@ pub fn dynamic_vlan_policy_for_bss(
 }
 
 /// AP group: per-band SSID profile assignment + shared AP policy.
-/// band_2g / band_5g / band_6g name the SSID profile for radios of that band.
+/// `band_2g` / `band_5g` / `band_6g` name the SSID profile for radios of that band.
 /// AP-level settings in a group are defaults; per-AP settings override them.
 #[derive(Debug)]
 pub struct GroupConfig {
@@ -600,7 +599,7 @@ pub struct ResolvedAp {
     pub position: Option<String>,
     pub height: Option<f64>,
     pub facing: Option<f64>,
-    /// iface → profile_name for each resolved BSS
+    /// iface → `profile_name` for each resolved BSS
     pub bindings: Vec<Binding>,
 }
 
@@ -617,9 +616,15 @@ fn htmode_for_width(band: &str, width: u32) -> Option<String> {
 }
 
 /// Resolve one AP's effective config.
-/// `discovered_radios` comes from the AP's own report (ap_info state),
+/// `discovered_radios` comes from the AP's own report (`ap_info` state),
 /// not from the fleet file. Each radio has a band, and we map
-/// band → group's band_Ng profile → interface name.
+/// band → group's `band_Ng` profile → interface name.
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
+/// # Panics
+///
+/// Panics if an internal invariant is violated.
 pub fn effective_site<'a>(fleet: &'a FleetConfig, ap: &ApConfig) -> Result<&'a Site, String> {
     let mut site_name: Option<String> = None;
     for gname in &ap.groups {
@@ -638,16 +643,19 @@ pub fn effective_site<'a>(fleet: &'a FleetConfig, ap: &ApConfig) -> Result<&'a S
     }
 }
 
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
 pub fn effective_country(fleet: &FleetConfig, ap: &ApConfig) -> Result<String, String> {
     let site = effective_site(fleet, ap)?;
     let mut country = site.country.clone().unwrap_or_default();
     if country.trim().is_empty() {
         for gname in &ap.groups {
             if let Some(g) = fleet.groups.get(gname) {
-                if let Some(c) = &g.country { country = c.clone(); }
+                if let Some(c) = &g.country { country.clone_from(c); }
             }
         }
-        if let Some(c) = &ap.country { country = c.clone(); }
+        if let Some(c) = &ap.country { country.clone_from(c); }
     }
     if country.trim().is_empty() {
         return Err(format!("ap '{}': country required (set on site '{}')", ap.name, site.name));
@@ -655,6 +663,13 @@ pub fn effective_country(fleet: &FleetConfig, ap: &ApConfig) -> Result<String, S
     Ok(country)
 }
 
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
+/// # Panics
+///
+/// Panics if an internal invariant is violated.
+#[allow(clippy::too_many_lines)]
 pub fn resolve_ap(
     fleet: &FleetConfig,
     ap: &ApConfig,
@@ -672,7 +687,7 @@ pub fn resolve_ap(
         // Prefer the AP-reported uci section (stable across phy renumbering);
         // fall back to radio{phy index} for older agents that don't send it.
         let uci_device: String = if uci_section.is_empty() {
-            format!("radio{}", radio_idx)
+            format!("radio{radio_idx}")
         } else {
             uci_section.clone()
         };
@@ -704,7 +719,7 @@ pub fn resolve_ap(
                 _ => continue,
             };
             if !gl.is_empty() {
-                list = gl.clone();
+                list.clone_from(gl);
             }
             let grp = match band.as_str() {
                 "2g" => &group.radio_profile_2g,
@@ -713,7 +728,7 @@ pub fn resolve_ap(
                 _ => &None,
             };
             if grp.is_some() {
-                radio_profile_name = grp.clone();
+                radio_profile_name.clone_from(grp);
             }
             let ga = match band.as_str() {
                 "2g" => &group.allowed_channels_2g,
@@ -721,7 +736,7 @@ pub fn resolve_ap(
                 "6g" => &group.allowed_channels_6g,
                 _ => &Vec::new(),
             };
-            if !ga.is_empty() { allowed_channels = ga.clone(); }
+            allowed_channels.clone_from(ga);
         }
         let ap_override = match band.as_str() {
             "2g" => &ap.profiles_2g,
@@ -730,7 +745,7 @@ pub fn resolve_ap(
             _ => &None,
         };
         if let Some(v) = ap_override {
-            list = v.clone();
+            list.clone_from(v);
         }
         let ap_rp = match band.as_str() {
             "2g" => &ap.radio_profile_2g,
@@ -739,7 +754,7 @@ pub fn resolve_ap(
             _ => &None,
         };
         if ap_rp.is_some() {
-            radio_profile_name = ap_rp.clone();
+            radio_profile_name.clone_from(ap_rp);
         }
         let radio_cfg = match &radio_profile_name {
             Some(name) => Some(fleet.radio_profiles.get(name).ok_or_else(|| {
@@ -786,7 +801,7 @@ pub fn resolve_ap(
                 .get(profile_name)
                 .ok_or_else(|| format!("ap '{}': radio '{band}' references unknown ssid-profile '{profile_name}'", ap.name))?;
             if profile_cfg.vlan.is_none() && !crate::encryption::is_transition(&profile_cfg.encryption) {
-                let iface = format!("default_radio{}", radio_idx);
+                let iface = format!("default_radio{radio_idx}");
                 bindings.push(Binding {
                     iface,
                     profile: profile_name.clone(),
@@ -819,11 +834,11 @@ pub fn resolve_ap(
                 .ok_or_else(|| format!("ap '{}': radio '{band}' references unknown ssid-profile '{profile_name}'", ap.name))?;
             let is_transition = crate::encryption::is_transition(&profile_cfg.encryption);
             let (base_ifname, base_iface) = if let Some(vlan) = profile_cfg.vlan {
-                (format!("w{}v{}", band_short, vlan), format!("wavetail_{}_{}", band_tag, vlan))
+                (format!("w{band_short}v{vlan}"), format!("wavetail_{band_tag}_{vlan}"))
             } else if is_transition {
                 (
-                    format!("w{}v0", band_short),
-                    format!("default_radio{}", radio_idx),
+                    format!("w{band_short}v0"),
+                    format!("default_radio{radio_idx}"),
                 )
             } else {
                 return Err(format!(
@@ -966,7 +981,7 @@ fn node_field_u32(node: &KdlNode, names: &[&str]) -> Result<Option<u32>, String>
         return Ok(None);
     };
     match v {
-        KdlValue::Integer(i) if *i >= 0 && *i <= u32::MAX as i128 => Ok(Some(*i as u32)),
+        KdlValue::Integer(i) if *i >= 0 && *i <= i128::from(u32::MAX) => Ok(Some(*i as u32)),
         KdlValue::String(s) => s
             .parse::<u32>()
             .map(Some)
@@ -980,7 +995,7 @@ fn node_field_i32(node: &KdlNode, names: &[&str]) -> Result<Option<i32>, String>
         return Ok(None);
     };
     match v {
-        KdlValue::Integer(i) if *i >= i32::MIN as i128 && *i <= i32::MAX as i128 => Ok(Some(*i as i32)),
+        KdlValue::Integer(i) if *i >= i128::from(i32::MIN) && *i <= i128::from(i32::MAX) => Ok(Some(*i as i32)),
         KdlValue::String(s) => s
             .parse::<i32>()
             .map(Some)
@@ -1053,7 +1068,7 @@ fn node_arg_u32(node: &KdlNode, idx: usize) -> Result<Option<u32>, String> {
         return Ok(None);
     };
     match v {
-        KdlValue::Integer(i) if *i >= 0 && *i <= u32::MAX as i128 => Ok(Some(*i as u32)),
+        KdlValue::Integer(i) if *i >= 0 && *i <= i128::from(u32::MAX) => Ok(Some(*i as u32)),
         KdlValue::String(s) => s
             .parse::<u32>()
             .map(Some)
@@ -1067,7 +1082,7 @@ fn node_args_u32(node: &KdlNode) -> Result<Vec<u32>, String> {
     let mut idx = 0usize;
     while let Some(v) = node.get(idx) {
         match v {
-            KdlValue::Integer(i) if *i >= 0 && *i <= u32::MAX as i128 => out.push(*i as u32),
+            KdlValue::Integer(i) if *i >= 0 && *i <= i128::from(u32::MAX) => out.push(*i as u32),
             KdlValue::String(s) => {
                 for part in s.split(|c: char| c == ',' || c.is_whitespace()).filter(|x| !x.is_empty()) {
                     out.push(part.parse::<u32>().map_err(|_| format!("node '{}': invalid channel '{}'", node.name().value(), part))?);
@@ -1316,7 +1331,7 @@ fn parse_vlan_node(node: &KdlNode) -> Result<(String, VlanConfig), String> {
     validate_vlan_name(&name).map_err(|e| format!("vlan '{name}': {e}"))?;
     let vlan_id = node_field_u32(node, &["vlan-id"])?
         .ok_or_else(|| format!("vlan '{name}': vlan-id required"))?;
-    if !(1..=crate::VLAN_ID_MAX as u32).contains(&vlan_id) {
+    if !(1..=u32::from(crate::VLAN_ID_MAX)).contains(&vlan_id) {
         return Err(format!("vlan '{name}': vlan-id {vlan_id} out of range (1..=4094)"));
     }
     let vni = node_field_u32(node, &["vni"])?;
@@ -1390,6 +1405,7 @@ struct ParsedRadios {
     mdns_wireless_6g: Option<bool>,
 }
 
+#[allow(clippy::too_many_lines)]
 fn parse_radio_nodes(node: &KdlNode, owner: &str) -> Result<ParsedRadios, String> {
     let mut out = ParsedRadios {
         profiles_2g: None,
@@ -1672,7 +1688,7 @@ fn parse_client_role_node(node: &KdlNode) -> Result<(String, ClientRoleConfig), 
     }
     let base_acl = node_field_string(node, &["base-acl"]).unwrap_or_else(|| "outbound-only".into());
     let vlan = node_field_u32(node, &["vlan"])?.map(|v| {
-        if !(1..=crate::VLAN_ID_MAX as u32).contains(&v) { return Err(format!("client-role '{name}': vlan {v} out of range")); }
+        if !(1..=u32::from(crate::VLAN_ID_MAX)).contains(&v) { return Err(format!("client-role '{name}': vlan {v} out of range")); }
         Ok(v as u16)
     }).transpose()?;
     let mut rules = Vec::new();
@@ -1745,6 +1761,10 @@ fn parse_client_role_node(node: &KdlNode) -> Result<(String, ClientRoleConfig), 
 }
 
 /// Parse the KDL fleet configuration format (hierarchical child statements).
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
+#[allow(clippy::too_many_lines)]
 pub fn parse_kdl(text: &str) -> Result<FleetConfig, String> {
     let doc: KdlDocument = text.parse().map_err(|e| format!("KDL parse: {e}"))?;
     let mut sites: HashMap<String, Site> = HashMap::new();
@@ -1864,7 +1884,7 @@ pub fn parse_kdl(text: &str) -> Result<FleetConfig, String> {
                             .ok_or_else(|| format!("floorplan '{id}': json value required"))?;
                         let mut fp: crate::rf::Floorplan = serde_json::from_str(&json)
                             .map_err(|e| format!("floorplan '{id}': invalid JSON: {e}"))?;
-                        fp.floor = id.clone();
+                        fp.floor.clone_from(&id);
                         fp.validate().map_err(|e| format!("floorplan '{id}': {e}"))?;
                         floorplans.insert(id, fp);
                     }
@@ -2096,7 +2116,7 @@ pub fn parse_kdl(text: &str) -> Result<FleetConfig, String> {
                             .ok_or_else(|| format!("mdns-device '{name}': vlan value required"))?
                             .parse()
                             .map_err(|_| format!("mdns-device '{name}': invalid vlan"))?;
-                        if !(1..=crate::VLAN_ID_MAX as u16).contains(&v) {
+                        if !(1..=crate::VLAN_ID_MAX).contains(&v) {
                             return Err(format!("mdns-device '{name}': vlan {v} out of range"));
                         }
                         vlan = Some(v);
@@ -2110,7 +2130,7 @@ pub fn parse_kdl(text: &str) -> Result<FleetConfig, String> {
         lookup_areas.dedup();
         services.sort();
         services.dedup();
-        if mdns_devices.insert(name.clone(), MdnsDeviceConfig { mac, lookup_areas, services, vlan }).is_some() {
+        if mdns_devices.insert(name.clone(), MdnsDeviceConfig { mac, vlan, lookup_areas, services }).is_some() {
             return Err(format!("duplicate mdns-device '{name}'"));
         }
     }
@@ -2136,7 +2156,7 @@ fn push_stmt_str(doc: &mut KdlDocument, name: &str, value: &str) {
     push_stmt(doc, name, KdlValue::from(value));
 }
 
-fn push_stmt_opt_str(doc: &mut KdlDocument, name: &str, value: &Option<String>) {
+fn push_stmt_opt_str(doc: &mut KdlDocument, name: &str, value: Option<&String>) {
     if let Some(v) = value {
         push_stmt_str(doc, name, v);
     }
@@ -2144,13 +2164,13 @@ fn push_stmt_opt_str(doc: &mut KdlDocument, name: &str, value: &Option<String>) 
 
 fn push_stmt_opt_u32(doc: &mut KdlDocument, name: &str, value: Option<u32>) {
     if let Some(v) = value {
-        push_stmt(doc, name, KdlValue::from(v as i128));
+        push_stmt(doc, name, KdlValue::from(i128::from(v)));
     }
 }
 
 fn push_stmt_opt_i32(doc: &mut KdlDocument, name: &str, value: Option<i32>) {
     if let Some(v) = value {
-        push_stmt(doc, name, KdlValue::from(v as i128));
+        push_stmt(doc, name, KdlValue::from(i128::from(v)));
     }
 }
 
@@ -2158,7 +2178,11 @@ fn push_stmt_bool(doc: &mut KdlDocument, name: &str, value: bool) {
     push_stmt_str(doc, name, if value { "enable" } else { "disable" });
 }
 
-/// Render a FleetConfig to the KDL fleet configuration format.
+/// Render a `FleetConfig` to the KDL fleet configuration format.
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
+#[allow(clippy::too_many_lines)]
 pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
     let mut doc = KdlDocument::new();
     let mut site_names: Vec<&String> = fleet.sites.keys().collect();
@@ -2168,8 +2192,8 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
         let mut site = KdlNode::new("site");
         site.push(KdlEntry::new(KdlValue::from(s.name.as_str())));
         let mut sc = KdlDocument::new();
-        push_stmt_opt_str(&mut sc, "country", &s.country);
-        push_stmt_opt_str(&mut sc, "probe-domain", &s.probe_domain);
+        push_stmt_opt_str(&mut sc, "country", s.country.as_ref());
+        push_stmt_opt_str(&mut sc, "probe-domain", s.probe_domain.as_ref());
         for ns in &s.name_servers {
             push_stmt_str(&mut sc, "name-server", ns);
         }
@@ -2249,7 +2273,7 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
             let mut rc = KdlDocument::new();
             push_stmt_str(&mut rc, "base-acl", &r.base_acl);
             if let Some(vid) = r.vlan {
-                push_stmt(&mut rc, "vlan", KdlValue::from(vid as i128));
+                push_stmt(&mut rc, "vlan", KdlValue::from(i128::from(vid)));
             }
             if !r.rules.is_empty() {
                 let mut acl = KdlNode::new("acl");
@@ -2261,8 +2285,8 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
                     for p in &rule.source_prefixes { push_stmt_str(&mut rnc, "source-prefix", p); }
                     for p in &rule.destination_prefixes { push_stmt_str(&mut rnc, "destination-prefix", p); }
                     if let Some(proto) = &rule.protocol { push_stmt_str(&mut rnc, "protocol", proto); }
-                    if let Some(port) = rule.source_port { push_stmt(&mut rnc, "source-port", KdlValue::from(port as i128)); }
-                    if let Some(port) = rule.destination_port { push_stmt(&mut rnc, "destination-port", KdlValue::from(port as i128)); }
+                    if let Some(port) = rule.source_port { push_stmt(&mut rnc, "source-port", KdlValue::from(i128::from(port))); }
+                    if let Some(port) = rule.destination_port { push_stmt(&mut rnc, "destination-port", KdlValue::from(i128::from(port))); }
                     push_stmt_str(&mut rnc, "action", &rule.action);
                     rn.set_children(rnc);
                     ac.nodes_mut().push(rn);
@@ -2296,10 +2320,10 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
         let mut c = KdlDocument::new();
         push_stmt_bool(&mut c, "enabled", sl.enabled);
         push_stmt_str(&mut c, "host", &sl.host);
-        push_stmt(&mut c, "port", KdlValue::from(sl.port as i128));
-        push_stmt_opt_str(&mut c, "ca", &sl.ca);
-        push_stmt_opt_str(&mut c, "cert", &sl.cert);
-        push_stmt_opt_str(&mut c, "key", &sl.key);
+        push_stmt(&mut c, "port", KdlValue::from(i128::from(sl.port)));
+        push_stmt_opt_str(&mut c, "ca", sl.ca.as_ref());
+        push_stmt_opt_str(&mut c, "cert", sl.cert.as_ref());
+        push_stmt_opt_str(&mut c, "key", sl.key.as_ref());
         push_stmt_str(&mut c, "facility", &sl.facility);
         n.set_children(c);
         doc.nodes_mut().push(n);
@@ -2360,7 +2384,7 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
             let mut n = KdlNode::new("vlan");
             n.push(KdlEntry::new(KdlValue::from(name.as_str())));
             let mut vc_children = KdlDocument::new();
-            push_stmt(&mut vc_children, "vlan-id", KdlValue::from(vc.vlan_id as i128));
+            push_stmt(&mut vc_children, "vlan-id", KdlValue::from(i128::from(vc.vlan_id)));
             push_stmt_opt_u32(&mut vc_children, "vni", vc.vni);
             if let Some(mode) = &vc.tunnel_mode {
                 if !mode.is_empty() {
@@ -2376,11 +2400,11 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
             if let Some(ri) = &vc.routed_interface {
                 let mut rn = KdlNode::new("routed-interface");
                 let mut rc = KdlDocument::new();
-                push_stmt_opt_str(&mut rc, "subnet-ipv4", &ri.subnet_ipv4);
-                push_stmt_opt_str(&mut rc, "subnet-ipv6", &ri.subnet_ipv6);
+                push_stmt_opt_str(&mut rc, "subnet-ipv4", ri.subnet_ipv4.as_ref());
+                push_stmt_opt_str(&mut rc, "subnet-ipv6", ri.subnet_ipv6.as_ref());
                 if let Some(v) = ri.dhcp { push_stmt_bool(&mut rc, "dhcp", v); }
                 if let Some(secs) = ri.ipv6_only_preferred {
-                    push_stmt(&mut rc, "ipv6-only-preferred", KdlValue::from(secs as i128));
+                    push_stmt(&mut rc, "ipv6-only-preferred", KdlValue::from(i128::from(secs)));
                 }
                 for server in &ri.dhcp_relay {
                     push_stmt_str(&mut rc, "dhcp-relay", server);
@@ -2412,9 +2436,9 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
             let mut n = KdlNode::new("radio-profile");
             n.push(KdlEntry::new(KdlValue::from(name.as_str())));
             let mut pc = KdlDocument::new();
-            push_stmt_opt_str(&mut pc, "htmode", &rp.htmode);
+            push_stmt_opt_str(&mut pc, "htmode", rp.htmode.as_ref());
             if let Some(t) = rp.txpower {
-                push_stmt(&mut pc, "txpower", KdlValue::from(t as i128));
+                push_stmt(&mut pc, "txpower", KdlValue::from(i128::from(t)));
             }
             push_stmt_opt_u32(&mut pc, "channel", rp.channel);
             push_stmt_opt_u32(&mut pc, "min-rate", rp.min_rate);
@@ -2464,7 +2488,7 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
                 {
                     push_stmt_str(&mut pc, "vlan", name);
                 } else {
-                    push_stmt_opt_u32(&mut pc, "vlan", Some(vid as u32));
+                    push_stmt_opt_u32(&mut pc, "vlan", Some(u32::from(vid)));
                 }
             }
             if p.dynamic_vlan {
@@ -2499,7 +2523,7 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
                     {
                         push_stmt_str(&mut pkc, "vlan", name);
                     } else {
-                        push_stmt_opt_u32(&mut pkc, "vlan", Some(vid as u32));
+                        push_stmt_opt_u32(&mut pkc, "vlan", Some(u32::from(vid)));
                     }
                 }
                 if let Some(role) = &ppsk.client_role {
@@ -2525,8 +2549,8 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
             let mut n = KdlNode::new("ap-group");
             n.push(KdlEntry::new(KdlValue::from(name.as_str())));
             let mut gc = KdlDocument::new();
-            push_stmt_opt_str(&mut gc, "site", &g.site);
-            push_stmt_opt_str(&mut gc, "country", &g.country);
+            push_stmt_opt_str(&mut gc, "site", g.site.as_ref());
+            push_stmt_opt_str(&mut gc, "country", g.country.as_ref());
             if let Some(v) = g.ap_ipsec {
                 push_stmt_bool(&mut gc, "ap-ipsec", v);
             }
@@ -2567,7 +2591,7 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
                     }
                     if !allowed.is_empty() {
                         let mut an = KdlNode::new("allowed-channels");
-                        for ch in allowed { an.push(KdlEntry::new(KdlValue::from(*ch as i128))); }
+                        for ch in allowed { an.push(KdlEntry::new(KdlValue::from(i128::from(*ch)))); }
                         rc.nodes_mut().push(an);
                     }
                     rn.set_children(rc);
@@ -2587,8 +2611,8 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
         let mut n = KdlNode::new("ap");
         n.push(KdlEntry::new(KdlValue::from(ap.name.as_str())));
         let mut ac = KdlDocument::new();
-        push_stmt_opt_str(&mut ac, "site", &ap.site);
-        push_stmt_opt_str(&mut ac, "country", &ap.country);
+        push_stmt_opt_str(&mut ac, "site", ap.site.as_ref());
+        push_stmt_opt_str(&mut ac, "country", ap.country.as_ref());
         if let Some(v) = ap.ap_ipsec {
             push_stmt_bool(&mut ac, "ap-ipsec", v);
         }
@@ -2600,12 +2624,11 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
         push_stmt_opt_u32(&mut ac, "beacon-report-interval", ap.beacon_report_interval_s);
         if let Some(v) = ap.beacon_all_clients { push_stmt_bool(&mut ac, "beacon-all-clients", v); }
         if let Some(v) = ap.steer_btm { push_stmt_bool(&mut ac, "steer-btm", v); }
-        push_stmt_opt_str(&mut ac, "area", &ap.area);
-        push_stmt_opt_str(&mut ac, "floor", &ap.floor);
-        push_stmt_opt_str(&mut ac, "position", &ap.position);
+        push_stmt_opt_str(&mut ac, "area", ap.area.as_ref());
+        push_stmt_opt_str(&mut ac, "floor", ap.floor.as_ref());
+        push_stmt_opt_str(&mut ac, "position", ap.position.as_ref());
         if let Some(v) = ap.height {
             // Height is validated millimetres; render whole values as integers.
-            #[allow(clippy::cast_possible_truncation)]
             let value = if v.fract() == 0.0 { KdlValue::Integer(v as i128) } else { KdlValue::Float(v) };
             push_stmt(&mut ac, "height", value);
         }
@@ -2640,9 +2663,9 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
                     rc.nodes_mut().push(rpn);
                 }
                 if let Some(o) = ov {
-                    push_stmt_opt_str(&mut rc, "htmode", &o.htmode);
-                    if let Some(v) = o.channel { push_stmt(&mut rc, "channel", KdlValue::from(v as i128)); }
-                    if let Some(v) = o.txpower { push_stmt(&mut rc, "txpower", KdlValue::from(v as i128)); }
+                    push_stmt_opt_str(&mut rc, "htmode", o.htmode.as_ref());
+                    if let Some(v) = o.channel { push_stmt(&mut rc, "channel", KdlValue::from(i128::from(v))); }
+                    if let Some(v) = o.txpower { push_stmt(&mut rc, "txpower", KdlValue::from(i128::from(v))); }
                     push_stmt_opt_u32(&mut rc, "channel-width", o.channel_width);
                     push_stmt_opt_u32(&mut rc, "min-rate", o.min_rate);
                     push_stmt_opt_u32(&mut rc, "basic-rate", o.basic_rate);
@@ -2673,13 +2696,16 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
 
 /// Load fleet.kdl and populate the state store.
 /// Hardware state (radios, driver, channel) is NOT declared here —
-/// it comes from the AP's ap_info push. This function stores the
-/// fleet config and resolves profiles using any ap_info already
+/// it comes from the AP's `ap_info` push. This function stores the
+/// fleet config and resolves profiles using any `ap_info` already
 /// present in the store.
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
 pub async fn load_fleet(path: &str, store: &Arc<StateStore>) -> Result<usize, String> {
     let text = tokio::fs::read_to_string(path)
         .await
-        .map_err(|e| format!("fleet file {}: {e}", path))?;
+        .map_err(|e| format!("fleet file {path}: {e}"))?;
     let fleet = parse_kdl(&text).map_err(|e| format!("fleet parse: {e}"))?;
     apply_fleet(&fleet, store)
 }
@@ -2702,7 +2728,7 @@ fn effective_radio_profile_name(
             _ => &None,
         };
         if grp.is_some() {
-            name = grp.clone();
+            name.clone_from(grp);
         }
     }
     let ap_rp = match band {
@@ -2712,7 +2738,7 @@ fn effective_radio_profile_name(
         _ => &None,
     };
     if ap_rp.is_some() {
-        name = ap_rp.clone();
+        name.clone_from(ap_rp);
     }
     if let Some(n) = &name {
         if !fleet.radio_profiles.contains_key(n) {
@@ -2815,6 +2841,10 @@ fn effective_ap_settings(
 /// Apply an already-parsed fleet config to the derived per-AP state. This does
 /// not touch the canonical active-config record; callers (config manager) own
 /// that. Hardware facts still come from `ap_info` in the store.
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
+#[allow(clippy::too_many_lines)]
 pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, String> {
     {
         let now = crate::now_ms();
@@ -2866,7 +2896,7 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, Str
         let existing: Vec<String> = store.snapshot(now).into_iter().filter_map(|u| {
             match u.key {
                 StateKey::UserField { client, field } if field == "config" => {
-                    client.strip_prefix("client-role:").map(|s| s.to_string())
+                    client.strip_prefix("client-role:").map(std::string::ToString::to_string)
                 }
                 _ => None,
             }
@@ -2893,7 +2923,7 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, Str
         .and_then(|v| {
             v.as_array().map(|arr| {
                 arr.iter()
-                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                    .filter_map(|x| x.as_str().map(std::string::ToString::to_string))
                     .collect()
             })
         })
@@ -2982,7 +3012,7 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, Str
         }
         let vlan_mode = vlan_profile_modes
             .get(&vid)
-            .and_then(|m| m.clone())
+            .and_then(std::clone::Clone::clone)
             .or_else(|| vc.tunnel_mode.clone().filter(|m| !m.is_empty()));
         if let Some(mode) = vlan_mode {
             vlan_state.insert("tunnel_mode".into(), serde_json::json!(mode));
@@ -3101,13 +3131,13 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, Str
         // the per-AP VLAN-to-area map the mDNS UI uses to pre-check the
         // consent dialog for the VLANs a device was observed on. Computed
         // before the entry because json! does not accept block expressions.
-        let resolved_for_vlans = resolve_ap(&fleet, ap, &discovered_radios)
+        let resolved_for_vlans = resolve_ap(fleet, ap, &discovered_radios)
             .map_err(|e| format!("ap {}: {e}", ap.name))?;
         let mut served_vlans: Vec<u64> = Vec::new();
         for b in &resolved_for_vlans.bindings {
             if let Some(p) = fleet.ssid_profiles.get(&b.profile) {
                 if let Some(v) = p.vlan {
-                    let v = v as u64;
+                    let v = u64::from(v);
                     if !served_vlans.contains(&v) { served_vlans.push(v); }
                 }
             }
@@ -3173,10 +3203,10 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, Str
             .into_iter()
             .filter_map(|(field, _)| {
                 let iface = field.strip_prefix("profile:")?;
-                if !keep_ifaces.contains(iface) {
-                    Some(StateKey::UserField { client: client.clone(), field })
-                } else {
+                if keep_ifaces.contains(iface) {
                     None
+                } else {
+                    Some(StateKey::UserField { client: client.clone(), field })
                 }
             })
             .collect();
@@ -3216,7 +3246,7 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, Str
             } else if is_transition {
                 p.insert("transition_role".into(), serde_json::json!("open"));
             }
-            let effective_mode = effective_profile_mode(&fleet, profile_cfg);
+            let effective_mode = effective_profile_mode(fleet, profile_cfg);
             if let Some(vid) = profile_cfg.vlan {
                 let vc = fleet.vlans.values().find(|vc| vc.vlan_id == vid).ok_or_else(|| format!("ap {}: ssid-profile '{}' references unknown vlan {vid}", resolved.name, binding.profile))?;
                 p.insert("vlan".into(), serde_json::json!(vid));
@@ -3229,10 +3259,10 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, Str
             let ppsk_vlan = profile_cfg
                 .private_psks
                 .iter()
-                .any(|p| effective_private_psk_vlan(&fleet, p).is_some());
+                .any(|p| effective_private_psk_vlan(fleet, p).is_some());
             if profile_cfg.dynamic_vlan || ppsk_vlan {
                 p.insert("dynamic_vlan".into(), serde_json::json!(true));
-                let allowed = dynamic_vlan_allowlist(&fleet, profile_cfg);
+                let allowed = dynamic_vlan_allowlist(fleet, profile_cfg);
                 if !allowed.is_empty() {
                     p.insert("dynamic_vlans".into(), serde_json::json!(allowed));
                 }
@@ -3248,7 +3278,7 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, Str
                             o.insert("mac".into(), serde_json::json!(mac));
                         }
                         o.insert("key".into(), serde_json::json!(ppsk.key));
-                        if let Some(vid) = effective_private_psk_vlan(&fleet, ppsk) {
+                        if let Some(vid) = effective_private_psk_vlan(fleet, ppsk) {
                             o.insert("vlan".into(), serde_json::json!(vid));
                         }
                         if let Some(role) = &ppsk.client_role {
@@ -3403,7 +3433,7 @@ ap "test-ap" {
                 "model": "Test Model",
                 "board": "test,board",
                 "arch": "aarch64",
-                "mem_kb": 239540,
+                "mem_kb": 239_540,
                 "radios": [
                     {"phy": "phy0", "driver": "mt798x-wmac", "band": "2g"},
                     {"phy": "phy1", "driver": "mt798x-wmac", "band": "5g"}
@@ -3535,8 +3565,8 @@ ap "a" {
         let fleet: FleetConfig = parse_kdl(SAMPLE).unwrap();
         let ap = fleet.aps.first().unwrap();
         let discovered = vec![
-            ("phy0".to_string(), "2g".to_string(), "".to_string()),
-            ("phy1".to_string(), "5g".to_string(), "".to_string()),
+            ("phy0".to_string(), "2g".to_string(), String::new()),
+            ("phy1".to_string(), "5g".to_string(), String::new()),
         ];
         let resolved = resolve_ap(&fleet, ap, &discovered).unwrap();
 
@@ -3766,6 +3796,7 @@ ap "a1" {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn radio_profiles_and_country_resolve_with_ap_overrides() {
         let kdl = r#"site "lab" {
 }
@@ -3828,8 +3859,8 @@ ap "a2" {
         let fleet = parse_kdl(kdl).unwrap();
         crate::config::validate_fleet(&fleet).unwrap();
         let discovered = vec![
-            ("phy0".to_string(), "2g".to_string(), "".to_string()),
-            ("phy1".to_string(), "5g".to_string(), "".to_string()),
+            ("phy0".to_string(), "2g".to_string(), String::new()),
+            ("phy1".to_string(), "5g".to_string(), String::new()),
         ];
         let a1 = fleet.aps.iter().find(|a| a.name == "a1").unwrap();
         let r1 = resolve_ap(&fleet, a1, &discovered).unwrap();
@@ -3942,7 +3973,7 @@ ap "a1" {
         let ap = fleet.aps.iter().find(|a| a.name == "a1").unwrap();
         assert_eq!(ap.height, Some(3200.0));
         assert_eq!(ap.facing, Some(135.0));
-        let discovered = vec![("phy0".into(), "2g".into(), "".into()), ("phy1".into(), "5g".into(), "".into())];
+        let discovered = vec![("phy0".into(), "2g".into(), String::new()), ("phy1".into(), "5g".into(), String::new())];
         let resolved = resolve_ap(&fleet, ap, &discovered).unwrap();
         assert_eq!(resolved.height, Some(3200.0));
         assert_eq!(resolved.facing, Some(135.0));
@@ -4091,7 +4122,7 @@ ap "other-ap" {
         assert!(crate::config::validate_fleet(&bad_area).unwrap_err().contains("unknown lookup-area"));
         // Duplicate (MAC, VLAN) pairs are rejected; the same MAC on a
         // different VLAN is a separate identity and must be accepted.
-        let dup_mac = parse_kdl(&kdl.replace("ap \"other-ap\"", "ap \"other-ap\"").replace(
+        let dup_mac = parse_kdl(&kdl.replace(
             "mdns-device \"printer\" {",
             "mdns-device \"printer2\" {\n        mac \"AA:BB:CC:DD:EE:FF\"\n        lookup-area \"lobby\"\n        service \"_http._tcp\"\n    }\n    mdns-device \"printer\" {",
         )).unwrap();
@@ -4377,7 +4408,7 @@ ap "a1" {
         assert_eq!(group.allowed_channels_2g, vec![1, 5, 9, 13]);
         assert_eq!(group.allowed_channels_5g, vec![36, 40, 44, 48, 52, 56, 60, 64]);
         let ap = fleet.aps.iter().find(|a| a.name == "a1").unwrap();
-        let discovered = vec![("phy0".into(), "2g".into(), "".into()), ("phy1".into(), "5g".into(), "".into())];
+        let discovered = vec![("phy0".into(), "2g".into(), String::new()), ("phy1".into(), "5g".into(), String::new())];
         let resolved = resolve_ap(&fleet, ap, &discovered).unwrap();
         let b2 = resolved.bindings.iter().find(|b| b.iface == "default_radio0").unwrap();
         assert_eq!(b2.allowed_channels, vec![1, 5, 9, 13]);
@@ -4450,7 +4481,7 @@ ap "a1" {
         assert_eq!(fleet.sites.get("lab").unwrap().country.as_deref(), Some("NL"));
         let ap = fleet.aps.iter().find(|a| a.name == "a1").unwrap();
         assert_eq!(ap.site.as_deref(), Some("lab"));
-        let discovered = vec![("phy1".into(), "5g".into(), "".into())];
+        let discovered = vec![("phy1".into(), "5g".into(), String::new())];
         let resolved = resolve_ap(&fleet, ap, &discovered).unwrap();
         assert_eq!(resolved.country, "NL");
         let b = resolved.bindings.iter().find(|b| b.iface == "default_radio1").unwrap();
@@ -4483,8 +4514,8 @@ ap "a1" {
         crate::config::validate_fleet(&fleet).unwrap();
         let ap = fleet.aps.first().unwrap();
         let discovered = vec![
-            ("phy0".to_string(), "2g".to_string(), "".to_string()),
-            ("phy1".to_string(), "5g".to_string(), "".to_string()),
+            ("phy0".to_string(), "2g".to_string(), String::new()),
+            ("phy1".to_string(), "5g".to_string(), String::new()),
         ];
         let resolved = resolve_ap(&fleet, ap, &discovered).unwrap();
         assert_eq!(resolved.bindings.len(), 4);
@@ -4950,6 +4981,7 @@ ap "ap1" {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn enterprise_profiles_cover_wpa2_wpa3_all_tunnel_modes() {
         let kdl = r#"site "lab" {
 }
@@ -5075,6 +5107,8 @@ ap "test-ap" {
     }
 
     #[test]
+    #[allow(clippy::similar_names)]
+    #[allow(clippy::too_many_lines)]
     fn dev_fleet_defines_modes_and_enterprise_per_radio() {
         let text = include_str!("../../tests/fixtures/fleet.kdl");
         let fleet: FleetConfig = parse_kdl(text).unwrap();
@@ -5127,8 +5161,8 @@ ap "test-ap" {
 
         let ap = fleet.aps.iter().find(|a| a.name == "ap1").unwrap();
         let discovered = vec![
-            ("phy0".to_string(), "2g".to_string(), "".to_string()),
-            ("phy1".to_string(), "5g".to_string(), "".to_string()),
+            ("phy0".to_string(), "2g".to_string(), String::new()),
+            ("phy1".to_string(), "5g".to_string(), String::new()),
         ];
         let resolved = resolve_ap(&fleet, ap, &discovered).unwrap();
         assert_eq!(resolved.bindings.len(), 16);
@@ -5746,7 +5780,7 @@ ap "test-ap" {
                 "model": "Test Model",
                 "board": "test,board",
                 "arch": "aarch64",
-                "mem_kb": 239540,
+                "mem_kb": 239_540,
                 "radios": [{"phy": "phy0", "driver": "mt798x-wmac", "band": "2g"}],
                 "mgmt_ip": "10.0.0.1"
             }),

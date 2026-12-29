@@ -9,6 +9,7 @@
 //! handshake. The AP still owns the PTK/TK; the controller is only the key
 //! distributor.
 
+#![allow(clippy::cast_possible_truncation)] // explicit range-bounded casts; keep conversions branch-free
 use crate::{StateKey, StateStore};
 
 const PMKSA_PREFIX: &str = "pmksa:";

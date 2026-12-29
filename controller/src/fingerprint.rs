@@ -7,6 +7,7 @@
 //! earlier non-empty fields, and all raw source data is exposed alongside the
 //! derived classification so conflicting signals stay visible.
 
+#![allow(clippy::cast_possible_truncation)] // explicit range-bounded casts; keep conversions branch-free
 use crate::{now_ms, StateKey, StateStore};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};

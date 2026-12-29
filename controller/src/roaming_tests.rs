@@ -8,6 +8,7 @@
 //! dataplane sink). The client side is a small independent 802.11r/OKC peer
 //! that verifies the controller's M3 contents and derives its own TK.
 
+#![allow(clippy::cast_possible_truncation)] // explicit range-bounded casts; keep conversions branch-free
 use crate::ft_keys::*;
 use crate::ptk::{self, EapolKey};
 use crate::{StateKey, StateStore};
@@ -259,7 +260,7 @@ fn ft_key_material(
     )
 }
 
-#[allow(clippy::similar_names)]
+#[allow(clippy::similar_names, clippy::too_many_arguments)]
 fn verify_m3(
     eapol: &[u8],
     kck: &[u8; 16],
@@ -590,7 +591,6 @@ async fn emulated_keyed_ft_sae_roam_uses_reported_sae_pmk() {
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)]
 async fn emulated_keyed_okc_roam_reuses_pmk_with_target_pmkid() {
     let _eap_lock = crate::eap_relay::test_lock().await;
     let store = Arc::new(StateStore::new("roam-keyed-okc"));
@@ -853,7 +853,6 @@ async fn non_keyed_roam_for_mode(mode: &str) {
 
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)]
 async fn emulated_non_keyed_ft_and_okc_roam() {
     let _eap_lock = crate::eap_relay::test_lock().await;
     for mode in ["gre-decrypted", "vxlan", "local-breakout"] {

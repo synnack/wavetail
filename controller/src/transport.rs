@@ -1,3 +1,4 @@
+#![allow(clippy::cast_possible_truncation)] // explicit range-bounded casts; keep conversions branch-free
 use crate::peer::{
     message_from_legacy_json, message_from_proto, message_to_legacy_json, message_to_proto,
     PeerMessage, PeerSync, PEER_PROTO_VERSION,
@@ -779,7 +780,6 @@ mod tests {
 
     #[tokio::test]
     #[allow(clippy::similar_names)]
-    #[allow(clippy::too_many_lines)]
     async fn controller_tls_requires_client_certificate() {
         let tmp = tempfile_dir();
         let (ca, cert, key) = test_certs(&tmp);
@@ -814,8 +814,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::similar_names)]
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::similar_names, clippy::too_many_lines)]
     async fn peer_server_syncs_updates_between_two_stores() {
         let tmp = tempfile_dir();
         let (ca, cert, key) = test_certs(&tmp);

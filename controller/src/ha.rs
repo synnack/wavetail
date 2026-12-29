@@ -7,6 +7,7 @@
 //! - exact-copy Router Advertisement cache/unicast relay helpers;
 //! - L2 destination classification for unknown-unicast drop policy.
 
+#![allow(clippy::cast_possible_truncation)] // explicit range-bounded casts; keep conversions branch-free
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 

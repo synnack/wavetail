@@ -8,6 +8,7 @@
 //! every layer contributes attenuation and reflection, and the remainder is
 //! transmittance.
 
+#![allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap, clippy::cast_precision_loss, clippy::cast_sign_loss)] // explicit range-bounded casts; keep conversions branch-free
 use crate::{StateKey, StateStore};
 use serde::{Deserialize, Serialize};
 use serde::de::Error as _;
@@ -1532,7 +1533,6 @@ pub struct SvgTrace {
     pub warnings: Vec<String>,
 }
 
-#[allow(clippy::too_many_lines)]
 fn scan_dimension_text(svg: &str) -> Vec<f64> {
     let mut out = Vec::new();
     let lower = svg.to_ascii_lowercase();
@@ -1564,8 +1564,7 @@ fn scan_dimension_text(svg: &str) -> Vec<f64> {
 /// # Errors
 ///
 /// Returns an error when the operation fails or input is invalid.
-#[allow(clippy::similar_names)]
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::similar_names, clippy::too_many_lines)]
 pub fn trace_svg(svg: &str, explicit_scale: Option<f64>, explicit_width_m: Option<f64>, explicit_height_m: Option<f64>) -> Result<SvgTrace, String> {
     let vb = find_svg_viewbox(svg);
     let (view_min_x, view_min_y, view_w, view_h) = if let Some(v) = vb {
@@ -2065,6 +2064,7 @@ fn point_segment_distance(px: f64, py: f64, a: Point2, b: Point2) -> f64 {
     ((px - cx) * (px - cx) + (py - cy) * (py - cy)).sqrt()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_eps_grid(
     cols: usize,
     rows: usize,
@@ -2189,7 +2189,7 @@ fn fdtd_signals_for_ap(
 /// # Errors
 ///
 /// Returns an error when the operation fails or input is invalid.
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 pub fn simulate(
     floor: &str,
     band: &str,
@@ -2208,7 +2208,7 @@ pub fn simulate(
 /// # Errors
 ///
 /// Returns an error when the operation fails or input is invalid.
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub fn simulate_with_filter(
     floor: &str,
     band: &str,
@@ -2366,6 +2366,7 @@ pub struct WaveGrid {
 /// # Errors
 ///
 /// Returns an error when the operation fails or input is invalid.
+#[allow(clippy::too_many_arguments)]
 pub fn build_wave_grid(
     floor: &str,
     band: &str,
@@ -3104,6 +3105,7 @@ fn channel_regulatory_penalty(ap: &ApRfInput, ch: u32, width: u32) -> f64 {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn assign_channels_for_band(
     band_aps: &[usize],
     sim_aps: &[ApRfInput],
@@ -3187,7 +3189,6 @@ fn channel_assignment_total_score(
 /// # Errors
 ///
 /// Returns an error when the operation fails or input is invalid.
-#[allow(clippy::too_many_lines)]
 pub fn plan_channels_and_power(
     floorplans: &[Floorplan],
     profiles: &HashMap<String, WallProfile, impl std::hash::BuildHasher>,
@@ -3202,7 +3203,7 @@ pub fn plan_channels_and_power(
 /// # Errors
 ///
 /// Returns an error when the operation fails or input is invalid.
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub fn plan_channels_and_power_with_override(
     floorplans: &[Floorplan],
     profiles: &HashMap<String, WallProfile, impl std::hash::BuildHasher>,
@@ -4291,8 +4292,7 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::similar_names)]
-    #[allow(clippy::many_single_char_names)]
+    #[allow(clippy::many_single_char_names, clippy::similar_names)]
     fn fdtd_coverage_matches_helmholtz_solver() {
         let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/wavetail-stacked-offices");
         let svg = std::fs::read_to_string(base.join("svg/06-thin-frame.svg")).unwrap();
