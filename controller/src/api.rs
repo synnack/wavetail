@@ -2537,9 +2537,9 @@ fn build_desired_state(store: &StateStore, cn: &str) -> Vec<u8> {
             for vid in vids {
                 let key = vid.to_string();
                 if let Some(vc) = all_vlans.get(&key) {
-                    // The AP only needs its tunnel identity plus the optional
-                    // br100.<vid> L3 subnet. Controller ports, routed-interface
-                    // DHCP/RA policy, and nameservers stay on the controller.
+                    // The AP only needs its tunnel identity. Controller ports,
+                    // routed-interface DHCP/RA policy, nameservers, and L3
+                    // subnets stay on the controller.
                     let mut entry = serde_json::Map::new();
                     if let Some(v) = vc.get("vni") {
                         entry.insert("vni".into(), v.clone());
@@ -2551,17 +2551,6 @@ fn build_desired_state(store: &StateStore, cn: &str) -> Vec<u8> {
                         .or_else(|| vc.get("tunnel_mode").and_then(|v| v.as_str()))
                         .unwrap_or("local-breakout");
                     entry.insert("tunnel_mode".into(), serde_json::json!(mode));
-                    let subnet = vc
-                        .get("subnet")
-                        .and_then(|v| v.as_str())
-                        .or_else(|| {
-                            vc.get("routed_interface")
-                                .and_then(|ri| ri.get("subnet_ipv4"))
-                                .and_then(|v| v.as_str())
-                        });
-                    if let Some(subnet) = subnet {
-                        entry.insert("subnet".into(), serde_json::json!(subnet));
-                    }
                     used_vlans.insert(key, serde_json::Value::Object(entry));
                 }
             }
@@ -5410,7 +5399,8 @@ ap "a1" {
         assert_eq!(body["vlans"]["101"]["tunnel_mode"], "gre-raw-crypted",
             "AP VLAN tunnel mode must come from the profile, not global vlans");
         assert_eq!(body["vlans"]["101"]["vni"], 101);
-        assert_eq!(body["vlans"]["101"]["subnet"], "10.0.101.0/24");
+        assert!(body["vlans"]["101"].get("subnet").is_none(),
+            "AP VLANs carry no L3 subnet: {}", body["vlans"]["101"]);
         assert!(body["vlans"]["101"].get("controller_ports").is_none(),
             "controller port bindings are controller-side: {}", body["vlans"]["101"]);
         assert!(body["vlans"]["101"].get("routed_interface").is_none(),
