@@ -89,7 +89,9 @@ if [ -d "$ROOT/etc/wifictl" ]; then
                 mv "$item" "$ROOT/etc/wavetail/$name"
             fi
         done
-        rmdir "$ROOT/etc/wifictl" 2>/dev/null || true
+        # Everything skipped above lost to an identical-or-newer destination
+        # file, so whatever remains has no value; remove it all.
+        rm -rf "$ROOT/etc/wifictl"
     fi
 fi
 
