@@ -22,11 +22,14 @@ mkdir -p "$stage/usr/sbin" "$stage/etc/init.d" "$stage/etc/config" "$stage/etc/w
 cp "$root/ap/$pkg/files/etc/init.d/$name" "$stage/etc/init.d/"
 cp "$root/ap/$pkg/files/etc/config/$name" "$stage/etc/config/"
 cp "$root/ap/$pkg/files/etc/wavetail/$conf" "$stage/etc/wavetail/"
+# Pre-rename layout migration; every package ships it so whichever is
+# installed first provides /usr/sbin/wavetail-migrate to the init scripts.
+cp "$root/ap/migrate-from-wifictl.sh" "$stage/usr/sbin/wavetail-migrate"
 if [ "$pkg" = agent ]; then
   cp "$root/ap/ap-info.sh" "$stage/usr/sbin/wavetail-ap-info"
   chmod 755 "$stage/usr/sbin/wavetail-ap-info"
 fi
-chmod 755 "$stage/usr/sbin/$name" "$stage/etc/init.d/$name"
+chmod 755 "$stage/usr/sbin/$name" "$stage/etc/init.d/$name" "$stage/usr/sbin/wavetail-migrate"
 chmod 644 "$stage/etc/wavetail/$conf" "$stage/etc/config/$name"
 set -- "$sdk/staging_dir/host/bin/apk" mkpkg \
   --info "name:$name" --info "version:0.1.0-r1" \

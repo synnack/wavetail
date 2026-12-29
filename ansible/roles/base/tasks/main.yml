@@ -1,4 +1,12 @@
 ---
+- name: Migrate pre-rename wifictl layout to wavetail
+  # Must run before the pki role: /etc/wavetail/pki only exists (with the
+  # real CA) once /etc/wifictl has been moved into place, and every cert
+  # task is creates-guarded on those files.
+  ansible.builtin.script: migrate-from-wifictl.sh
+  args:
+    creates: /var/lib/wavetail/.migrated-from-wifictl
+
 - name: Install base packages
   ansible.builtin.apt:
     name:

@@ -171,6 +171,23 @@
     group: root
     mode: "0755"
 
+- name: Read deployed RADIUS secrets so the rename does not rotate them
+  # The AP-facing secret must keep matching the profiles' radius-secret in
+  # fleet.kdl and the upstream secret must keep matching the real upstream
+  # server. An inventory override still wins when set explicitly.
+  ansible.builtin.shell: |
+    set -eu
+    f=/etc/wavetail/controller.toml
+    [ -f "$f" ] || exit 0
+    sed -n 's/^radius_ap_secret *= *"\([^"]*\)".*/ap \1/p; s/^radius_upstream_secret *= *"\([^"]*\)".*/upstream \1/p' "$f"
+  register: deployed_radius_secrets
+  changed_when: false
+
+- name: Set deployed RADIUS secrets as template fallbacks
+  ansible.builtin.set_fact:
+    deployed_radius_ap_secret: "{{ (deployed_radius_secrets.stdout_lines | default([], true)) | select('match', '^ap ') | first | default('', true) | regex_replace('^ap ', '') }}"
+    deployed_radius_upstream_secret: "{{ (deployed_radius_secrets.stdout_lines | default([], true)) | select('match', '^upstream ') | first | default('', true) | regex_replace('^upstream ', '') }}"
+
 - name: Write controller config
   ansible.builtin.template:
     src: controller.toml.j2

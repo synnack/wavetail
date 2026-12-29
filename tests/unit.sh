@@ -364,3 +364,5 @@ if [ "${1:-}" = "--with-sdk" ]; then
   ./ap/build-package.sh sta-sim "$sdk" >/dev/null
   echo "AP apk builds OK"
 fi
+echo "== wifictl -> wavetail migration =="
+sh tests/migration.sh

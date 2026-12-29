@@ -4,6 +4,8 @@ START=96
 USE_PROCD=1
 
 start_service() {
+	# One-shot migration from the pre-rename wifictl layout (idempotent).
+	[ -x /usr/sbin/wavetail-migrate ] && /usr/sbin/wavetail-migrate || true
 	# LED configuration: disable blue dome, set white dome to brightness 1
 	# (also persisted via uci by the agent's desired-state uci relay)
 	[ -d /sys/class/leds/blue:dome ] && echo 0 > /sys/class/leds/blue:dome/brightness

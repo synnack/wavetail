@@ -148,25 +148,50 @@ attach_wifi_bridge() {
 }
 
 # Split-MAC mode: wifi netdevs stay out of the bridge; raw 802.11 frames move
-# between the driver's wavetail0 netdev and the controller over gre100.
+# between the driver's capture netdev (wavetail0, resolved by data_dev)
+# and the controller over gre100.
 detach_wifi_bridge() {
     for w in $(ls /sys/class/net/ | grep -- '^phy[0-9]*-ap'); do
         ip link set "$w" nomaster 2>/dev/null
     done
 }
 
-# Split-MAC mode: wavetail0 is the bridge port that injects controller-encrypted
-# 802.11 frames into the driver and carries uplink raw frames to gre100.
-ensure_wavetail_bridge() {
+# Split-MAC mode: the raw 802.11 frames move between the patched driver's
+# capture netdev and the controller over gre100. The renamed module names
+# the netdev wavetail0; APs still running the pre-rename module expose it
+# as wifictl0, so resolve whichever the loaded driver actually created.
+data_dev() {
     if ip link show wavetail0 >/dev/null 2>&1; then
-        ip link set wavetail0 mtu 9000 2>/dev/null
-        ip link set wavetail0 master br100 2>/dev/null
-        ip link set wavetail0 up 2>/dev/null
+        echo wavetail0
+    else
+        echo wifictl0
+    fi
+}
+
+# Resolve a patched-driver module parameter path, falling back to the
+# pre-rename wifictl_* name for APs still on the old module.
+mt76_param() {
+    if [ -e "$1" ]; then
+        echo "$1"
+    else
+        echo "$1" | sed 's/wavetail_/wifictl_/'
+    fi
+}
+
+# Split-MAC mode: the capture netdev is the bridge port that injects
+# controller-encrypted 802.11 frames into the driver and carries uplink
+# raw frames to gre100.
+ensure_wavetail_bridge() {
+    dev=$(data_dev)
+    if ip link show "$dev" >/dev/null 2>&1; then
+        ip link set "$dev" mtu 9000 2>/dev/null
+        ip link set "$dev" master br100 2>/dev/null
+        ip link set "$dev" up 2>/dev/null
         # Pipeline the uplink across both cores without reordering: the
-        # mt7915 NAPI/raw-hook kthreads stay on CPU0, and wavetail0 RPS
-        # moves the bridge/gretap/eth0 TX backlog to CPU1.
-        [ -w /sys/class/net/wavetail0/queues/rx-0/rps_cpus ] && \
-            echo 2 > /sys/class/net/wavetail0/queues/rx-0/rps_cpus 2>/dev/null
+        # mt7915 NAPI/raw-hook kthreads stay on CPU0, and the capture dev
+        # RPS moves the bridge/gretap/eth0 TX backlog to CPU1.
+        [ -w "/sys/class/net/$dev/queues/rx-0/rps_cpus" ] && \
+            echo 2 > "/sys/class/net/$dev/queues/rx-0/rps_cpus" 2>/dev/null
         for d in /proc/[0-9]*; do
             c=$(cat "$d/comm" 2>/dev/null) || continue
             case "$c" in
@@ -175,7 +200,7 @@ ensure_wavetail_bridge() {
             esac
         done
     else
-        echo "tunnel-setup: WARNING: wavetail0 missing (custom mt7915e wavetail_nokey module not loaded)" >&2
+        echo "tunnel-setup: WARNING: no capture netdev (custom mt7915e wavetail_nokey module not loaded)" >&2
     fi
 }
 
@@ -415,7 +440,7 @@ disable_unknown_unicast_flood() {
     # Tunnel ports keep flood enabled so a client's broadcast/multicast is
     # delivered to its controller owner once; local-breakout ports on br-lan
     # are intentionally left untouched.
-    for w in /sys/class/net/w[0-9]v* /sys/class/net/w[0-9]d* /sys/class/net/phy[0-9]*-ap /sys/class/net/wavetail0; do
+    for w in /sys/class/net/w[0-9]v* /sys/class/net/w[0-9]d* /sys/class/net/phy[0-9]*-ap /sys/class/net/wavetail0 /sys/class/net/wifictl0; do
         [ -e "$w" ] || continue
         name=$(basename "$w")
         [ -e "/sys/class/net/br100/brif/$name" ] || continue
@@ -462,14 +487,15 @@ raw_chunk_size() {
 }
 
 set_mt76_frag_size() {
-    local chunk
-    if [ ! -w /sys/module/mt76/parameters/wavetail_frag_size ]; then
-        echo "tunnel-setup: WARNING: mt76 wavetail_frag_size unavailable; raw chunks stay at the module default" >&2
+    local chunk p
+    p=$(mt76_param /sys/module/mt76/parameters/wavetail_frag_size)
+    if [ ! -w "$p" ]; then
+        echo "tunnel-setup: WARNING: mt76 frag_size param unavailable; raw chunks stay at the module default" >&2
         return 0
     fi
     chunk=$(raw_chunk_size "$1") || return 0
-    echo "$chunk" > /sys/module/mt76/parameters/wavetail_frag_size 2>/dev/null || \
-        echo "tunnel-setup: WARNING: failed to set mt76 wavetail_frag_size=$chunk" >&2
+    echo "$chunk" > "$p" 2>/dev/null || \
+        echo "tunnel-setup: WARNING: failed to set mt76 frag_size=$chunk" >&2
 }
 
 l2tun_available() {
@@ -789,12 +815,15 @@ MYIP=$(detect_ip)
 
 case "$1" in
     teardown)
-        [ -w /sys/module/mt7915e/parameters/wavetail_tunnel_iface ] && \
-            echo none > /sys/module/mt7915e/parameters/wavetail_tunnel_iface 2>/dev/null || true
-        [ -w /sys/module/mt76/parameters/wavetail_uplink_iface ] && \
-            echo none > /sys/module/mt76/parameters/wavetail_uplink_iface 2>/dev/null || true
-        [ -w /sys/module/mt76/parameters/wavetail_frag_size ] && \
-            echo 1900 > /sys/module/mt76/parameters/wavetail_frag_size 2>/dev/null || true
+        p=$(mt76_param /sys/module/mt7915e/parameters/wavetail_tunnel_iface)
+        [ -w "$p" ] && \
+            echo none > "$p" 2>/dev/null || true
+        p=$(mt76_param /sys/module/mt76/parameters/wavetail_uplink_iface)
+        [ -w "$p" ] && \
+            echo none > "$p" 2>/dev/null || true
+        p=$(mt76_param /sys/module/mt76/parameters/wavetail_frag_size)
+        [ -w "$p" ] && \
+            echo 1900 > "$p" 2>/dev/null || true
         failed=0
         for d in /sys/class/net/vxlan* /sys/class/net/gre[0-9]* /sys/class/net/l2tun*; do
             [ -e "$d" ] || continue
@@ -831,7 +860,7 @@ case "$1" in
         fi
 
         # l2tun decapsulates GRE/VXLAN itself and injects raw 802.11 frames
-        # straight into wavetail0.  Load the module if pushed but not yet
+        # straight into the driver's capture netdev.  Load the module if pushed but not yet
         # loaded (fresh boot), then drop the stock tunnel netdevs (and ip_gre,
         # which owns GRE protocol 0) before configuring l2tun peers.
         L2TUN=0
@@ -842,8 +871,9 @@ case "$1" in
                 [ "$(cat "$d/decap" 2>/dev/null)" = "none" ] || \
                     echo none > "$d/decap" 2>/dev/null || true
             done
-            [ -w /sys/module/mt7915e/parameters/wavetail_tunnel_iface ] && \
-                echo none > /sys/module/mt7915e/parameters/wavetail_tunnel_iface 2>/dev/null || true
+            p=$(mt76_param /sys/module/mt7915e/parameters/wavetail_tunnel_iface)
+            [ -w "$p" ] && \
+                echo none > "$p" 2>/dev/null || true
             for d in /sys/class/net/vxlan* /sys/class/net/gre[0-9]*; do
                 [ -e "$d" ] || continue
                 name=$(basename "$d")
@@ -904,10 +934,12 @@ case "$1" in
                         ip link set "l2tun${vid}" mtu 9000 2>/dev/null || true
                         ip link set "l2tun${vid}" nomaster 2>/dev/null || true
                         ip link set "l2tun${vid}" up
-                        [ -w /sys/module/mt7915e/parameters/wavetail_tunnel_iface ] && \
-                            echo none > /sys/module/mt7915e/parameters/wavetail_tunnel_iface 2>/dev/null || true
-                        [ -w /sys/module/mt76/parameters/wavetail_uplink_iface ] && \
-                            echo "l2tun${vid}" > /sys/module/mt76/parameters/wavetail_uplink_iface 2>/dev/null || true
+                        p=$(mt76_param /sys/module/mt7915e/parameters/wavetail_tunnel_iface)
+                        [ -w "$p" ] && \
+                            echo none > "$p" 2>/dev/null || true
+                        p=$(mt76_param /sys/module/mt76/parameters/wavetail_uplink_iface)
+                        [ -w "$p" ] && \
+                            echo "l2tun${vid}" > "$p" 2>/dev/null || true
                         set_mt76_frag_size "$UNDERLAY_IP"
                     else
                         [ "$PROTECTION" = none ] || exit 1
@@ -915,31 +947,34 @@ case "$1" in
                             ip link add "$dev" type gretap local "$UNDERLAY_IP" remote "$CTL1" ikey "$vid" okey "$vid"
                         ip link set "$dev" mtu 9000 2>/dev/null || true
                         ip link set "$dev" up
-                        if [ -w /sys/module/mt7915e/parameters/wavetail_tunnel_iface ]; then
+                        p=$(mt76_param /sys/module/mt7915e/parameters/wavetail_tunnel_iface)
+                        if [ -w "$p" ]; then
                             ip link set "$dev" nomaster 2>/dev/null || true
-                            echo "$dev" > /sys/module/mt7915e/parameters/wavetail_tunnel_iface 2>/dev/null || true
+                            [ -w "$p" ] && echo "$dev" > "$p" 2>/dev/null || true
                         else
                             ip link set "$dev" master br100 2>/dev/null || true
                             bridge_port_vlan "$dev" "$vid"
                         fi
-                        [ -w /sys/module/mt76/parameters/wavetail_uplink_iface ] && \
-                            echo "$dev" > /sys/module/mt76/parameters/wavetail_uplink_iface 2>/dev/null || true
+                        p=$(mt76_param /sys/module/mt76/parameters/wavetail_uplink_iface)
+                        [ -w "$p" ] && \
+                            echo "$dev" > "$p" 2>/dev/null || true
                         set_mt76_frag_size "$UNDERLAY_IP"
                     fi
                     bridge vlan add dev br100 vid "$vid" self 2>/dev/null || true
-                    if ip link show wavetail0 >/dev/null 2>&1; then
+                    dcap=$(data_dev)
+                    if ip link show "$dcap" >/dev/null 2>&1; then
                         if [ "$L2TUN" = "1" ]; then
-                            echo wavetail0 > "/sys/class/net/l2tun${vid}/inject" 2>/dev/null || true
+                            echo "$dcap" > "/sys/class/net/l2tun${vid}/inject" 2>/dev/null || true
                         fi
-                        ip link set wavetail0 mtu 9000 2>/dev/null || true
-                        ip link set wavetail0 master br100 2>/dev/null || true
-                        ip link set wavetail0 up 2>/dev/null || true
-                        bridge_port_vlan wavetail0 "$vid"
+                        ip link set "$dcap" mtu 9000 2>/dev/null || true
+                        ip link set "$dcap" master br100 2>/dev/null || true
+                        ip link set "$dcap" up 2>/dev/null || true
+                        bridge_port_vlan "$dcap" "$vid"
                         bridge vlan add dev br100 vid "$vid" self 2>/dev/null || true
-                        set_rps_cpu1 wavetail0
+                        set_rps_cpu1 "$dcap"
                         # Keep NAPI/TX threads schedulable on both cores:
                         # local-breakout/gre-decrypted modes need CPU1 for the upper
-                        # stack path, not just split-MAC's wavetail0 backlog.
+                        # stack path, not just split-MAC's capture-dev backlog.
                         for d in /proc/[0-9]*; do
                             c=$(cat "$d/comm" 2>/dev/null) || continue
                             case "$c" in
@@ -1004,7 +1039,7 @@ case "$1" in
         cleanup_extras local-breakout
         # Local breakout: client frames egress the AP's local LAN (VLAN 5).
         # The wifi ifaces belong to br-lan, not the tunnel bridge.
-        ip link set wavetail0 nomaster 2>/dev/null
+        ip link set "$(data_dev)" nomaster 2>/dev/null
         configure_local_breakout_ports
         disable_unknown_unicast_flood
         ;;
@@ -1017,7 +1052,7 @@ case "$1" in
         [ -n "$UNDERLAY_IP" ] || UNDERLAY_IP="$MYIP"
         ensure_bridge
         attach_wifi_bridge
-        ip link set wavetail0 nomaster 2>/dev/null
+        ip link set "$(data_dev)" nomaster 2>/dev/null
 
         if vxlan_matches "$VNI" "$CTL1" "$CTL2"; then
             : # already correct, no-op
@@ -1064,15 +1099,17 @@ case "$1" in
         # header + MIC + 802.11 header), so the tunnel/bridge MTU needs room.
         ip link set gre100 mtu 9000 2>/dev/null
         ip link set br100 mtu 9000 2>/dev/null
-        # Wifi netdevs stay out of br100; wavetail0 + gre100 are the only ports.
+        # Wifi netdevs stay out of br100; the capture netdev + gre100 are the only ports.
         detach_wifi_bridge
         ensure_wavetail_bridge
-        if [ -w /sys/module/mt7915e/parameters/wavetail_tunnel_iface ]; then
+        p=$(mt76_param /sys/module/mt7915e/parameters/wavetail_tunnel_iface)
+        if [ -w "$p" ]; then
             ip link set gre100 nomaster 2>/dev/null || true
-            echo gre100 > /sys/module/mt7915e/parameters/wavetail_tunnel_iface 2>/dev/null || true
+            echo gre100 > "$p" 2>/dev/null || true
         fi
-        [ -w /sys/module/mt76/parameters/wavetail_uplink_iface ] && \
-            echo gre100 > /sys/module/mt76/parameters/wavetail_uplink_iface 2>/dev/null || true
+        p=$(mt76_param /sys/module/mt76/parameters/wavetail_uplink_iface)
+        [ -w "$p" ] && \
+            echo gre100 > "$p" 2>/dev/null || true
         set_mt76_frag_size "$UNDERLAY_IP"
         # Remove vxlan if present (mode switch)
         ip link del vxlan100 2>/dev/null
@@ -1088,7 +1125,7 @@ case "$1" in
         [ -n "$UNDERLAY_IP" ] || UNDERLAY_IP="$MYIP"
         ensure_bridge
         attach_wifi_bridge
-        ip link set wavetail0 nomaster 2>/dev/null
+        ip link set "$(data_dev)" nomaster 2>/dev/null
         if gre_matches "$CTL1" "$CTL2"; then
             :
         else

@@ -8,6 +8,8 @@ USE_PROCD=1
 PROG=/usr/sbin/wavetail-sta-sim
 
 start_service() {
+	# One-shot migration from the pre-rename wifictl layout (idempotent).
+	[ -x /usr/sbin/wavetail-migrate ] && /usr/sbin/wavetail-migrate || true
 	local iface bssid ssid psk clients suite mic start_ms mac_base band rate data_rate
 	config_load wavetail-sta-sim
 	config_get iface main iface 'mon0'

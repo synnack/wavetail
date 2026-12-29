@@ -200,14 +200,16 @@ fn tunnel_setup_gre_is_splitmac_layout() {
     // only; wifi netdevs stay out and the MTU carries CCMP/802.11 overhead.
     let script = include_str!("../../ap/tunnel-setup.sh");
     assert!(script.contains("ensure_wavetail_bridge"), "wavetail0 bridge helper missing");
-    assert!(script.contains("ip link set wavetail0 master br100"), "wavetail0 must join br100");
+    // The capture netdev resolves through data_dev (wavetail0 on the
+    // renamed module, wifictl0 on the pre-rename one) and must join br100.
+    assert!(script.contains("ip link set \"$dev\" master br100"), "capture netdev must join br100");
     assert!(script.contains("detach_wifi_bridge"), "split-MAC must detach wifi ifaces");
     assert!(script.contains("ip link set gre100 mtu 9000"), "split-MAC gre MTU missing");
     assert!(script.contains("ip link set br100 mtu 9000"), "split-MAC bridge MTU missing");
     assert!(script.contains("ip link set eth0 mtu"), "underlay port MTU sync missing");
     assert!(script.contains("restore_brlan_mtu"), "br-lan MTU must be restored after port attach");
     assert!(script.contains("ip link set br-lan mtu"), "underlay bridge MTU restore missing");
-    assert!(script.contains("wavetail0/queues/rx-0/rps_cpus"), "split-MAC RPS steering missing");
+    assert!(script.contains("\"/sys/class/net/$dev/queues/rx-0/rps_cpus\""), "split-MAC RPS steering missing");
     assert!(script.contains("taskset -p -c 0"), "split-MAC NAPI pinning missing");
 }
 
@@ -275,7 +277,7 @@ fn l2tun_fast_path_covers_gre_vxlan_and_dual_l2_hash() {
     assert!(script.contains("l2tun_peer_matches"), "tunnel-setup must preserve live BFD peer active state");
     assert!(script.contains("l2tun${vid}"), "per-VLAN l2tun device missing");
     assert!(script.contains("decap"), "decap netdev wiring missing");
-    assert!(script.contains("echo wavetail0 > \"/sys/class/net/l2tun${vid}/inject\""),
+    assert!(script.contains("echo \"$dcap\" > \"/sys/class/net/l2tun${vid}/inject\""),
             "raw downlink direct inject wiring missing");
     assert!(!script.contains("rmmod ip_gre"),
             "direct netfilter decap must not unload stock ip_gre");
@@ -791,10 +793,10 @@ fn tunnel_setup_multi_is_vlan_aware() {
     assert!(script.contains("/sys/class/net/br100/brif/$name"), "AP BUM drop must be scoped to br100 ports");
     assert!(script.contains("ip -6 route get"), "IPv6 underlay route detection missing");
     assert!(script.contains("link_has_remote()"), "IPv6-safe remote matching missing");
-    assert!(multi.contains("bridge_port_vlan wavetail0 \"$vid\""), "split-MAC wavetail0 VLAN binding missing");
+    assert!(multi.contains("bridge_port_vlan \"$dcap\" \"$vid\""), "split-MAC capture-dev VLAN binding missing");
     assert!(script.contains("set_rps_cpu1()"), "RPS helper missing");
     assert!(multi.contains("set_rps_cpu1 \"$ifname\""), "BSS RX must be steered off the NAPI core");
-    assert!(multi.contains("set_rps_cpu1 wavetail0"), "split-MAC wavetail0 RPS steering missing");
+    assert!(multi.contains("set_rps_cpu1 \"$dcap\""), "split-MAC capture-dev RPS steering missing");
     assert!(multi.contains("taskset -p -c 0-1"), "NAPI/TX threads must be schedulable on both cores");
 }
 
