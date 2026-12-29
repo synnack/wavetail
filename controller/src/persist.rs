@@ -149,31 +149,28 @@ pub async fn load_state(url: &str, store: &StateStore) -> Result<usize, String> 
             loaded += 1;
         }
     }
+    store.clear_persist_dirty();
     store.mark_clean();
     Ok(loaded)
 }
 
-pub async fn flush_state(url: &str, store: &StateStore) -> Result<usize, String> {
-    let updates = store.snapshot(now_ms());
-    if updates.is_empty() {
-        return Ok(0);
-    }
+async fn flush_updates(url: &str, updates: &[crate::TypedStateUpdate]) -> Result<usize, String> {
     let mut body = String::from(
         "INSERT INTO wavetail.state (kind,k1,k2,value,version_ts,version_controller,version_seq,expires_at_ms) FORMAT JSONEachRow\n",
     );
-    for u in &updates {
+    for u in updates {
         let (kind, k1, k2) = match &u.key {
-            StateKey::UserField { client, field } => ("user_field", client.clone(), field.clone()),
-            StateKey::Pmk { client, pmkid } => ("pmk", client.clone(), pmkid.clone()),
+            StateKey::UserField { client, field } => ("user_field", client.as_str(), field.as_str()),
+            StateKey::Pmk { client, pmkid } => ("pmk", client.as_str(), pmkid.as_str()),
         };
-        let value = serde_json::to_string(&u.value).unwrap_or_else(|_| "null".to_string());
+        let value = serde_json::to_string(&u.value.to_json()).unwrap_or_else(|_| "null".to_string());
         let row = serde_json::json!({
             "kind": kind,
             "k1": k1,
             "k2": k2,
             "value": value,
             "version_ts": u.version.timestamp_ms,
-            "version_controller": u.version.controller_id,
+            "version_controller": u.version.controller_id.as_ref(),
             "version_seq": u.version.seq,
             "expires_at_ms": u.expires_at_ms,
         });
@@ -184,14 +181,32 @@ pub async fn flush_state(url: &str, store: &StateStore) -> Result<usize, String>
     Ok(updates.len())
 }
 
+/// Flush only changed keys since the previous flush. Pending entries are
+/// requeued on failure so the next interval retries them without losing state.
+pub async fn flush_state(url: &str, store: &StateStore) -> Result<usize, String> {
+    const MAX_BATCHES: usize = 64;
+    let mut total = 0usize;
+    for _ in 0..MAX_BATCHES {
+        let updates = store.drain_persist_dirty(4096);
+        if updates.is_empty() {
+            return Ok(total);
+        }
+        if let Err(e) = flush_updates(url, &updates).await {
+            store.requeue_persist_dirty(updates);
+            return Err(e);
+        }
+        total += updates.len();
+    }
+    Ok(total)
+}
+
 pub async fn persistence_loop(url: String, store: std::sync::Arc<StateStore>, interval_ms: u64) {
     let mut tick = tokio::time::interval(Duration::from_millis(interval_ms.max(100)));
     loop {
         tick.tick().await;
-        if store.take_dirty() {
+        if store.has_persist_dirty() {
             if let Err(e) = flush_state(&url, &store).await {
                 eprintln!("state flush error: {e}");
-                store.mark_dirty();
             }
         }
     }
@@ -298,6 +313,46 @@ mod roundtrip_tests {
             let _ = sock.shutdown().await;
         });
         addr
+    }
+
+    async fn serve_capture() -> (std::net::SocketAddr, tokio::sync::oneshot::Receiver<String>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 65536];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let resp = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+            let _ = tx.send(req);
+        });
+        (addr, rx)
+    }
+
+    #[tokio::test]
+    async fn flush_state_only_sends_dirty_keys() {
+        let store = std::sync::Arc::new(StateStore::new("persist-dirty"));
+        let old_key = StateKey::UserField { client: "pd:old".into(), field: "ap".into() };
+        let new_key = StateKey::UserField { client: "pd:new".into(), field: "ap".into() };
+        store.set_local(old_key.clone(), serde_json::json!("ap-old"), None);
+        let (addr, _rx) = serve_capture().await;
+        assert_eq!(flush_state(&format!("http://{addr}"), &store).await.unwrap(), 1);
+
+        // Repeated updates to the same key coalesce to one row; previously
+        // flushed keys are not re-sent.
+        store.set_local(new_key.clone(), serde_json::json!("v1"), None);
+        store.set_local(new_key.clone(), serde_json::json!("v2"), None);
+        let (addr, rx) = serve_capture().await;
+        assert_eq!(flush_state(&format!("http://{addr}"), &store).await.unwrap(), 1);
+        let req = rx.await.unwrap();
+        let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+        assert!(body.contains("pd:new"), "dirty key missing: {body}");
+        assert!(body.contains("v2"), "latest coalesced value missing: {body}");
+        assert!(!body.contains("pd:old"), "unchanged key re-sent: {body}");
+        assert!(!store.has_persist_dirty(), "flush must drain dirty set");
     }
 
     #[tokio::test]

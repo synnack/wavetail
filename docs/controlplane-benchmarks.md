@@ -81,6 +81,11 @@ path.
 - The RADIUS reactor now drains all ready sockets/`recvmmsg` batches before
   running fused EAP completions, keeping kernel queues moving and separating
   reactor I/O time from accept-path CPU time in the benchmark.
+- Persistence now tracks a coalesced dirty-key map and flushes only changed
+  keys to ClickHouse, instead of snapshotting and JSON-serializing the whole
+  state map on every dirty interval. A live `perf record` on controller0 showed
+  the old full-snapshot `persistence_loop` dominating CPU after the Wavetail
+  migration; failed flushes requeue only the failed batch for retry.
 - The peer link now uses typed prost `PeerMessage` frames over mTLS with
   4-byte length framing. Hot `StateValue` variants (`Pmk`, `Pmksa`, `M1`,
   `Identity`, accounting, etc.) are encoded directly instead of materializing
@@ -175,6 +180,8 @@ multi-connection live-update pool (rolling-upgrade JSON fallback remains).
 - ~~Index PMK/PMKSA keys and remove `PmksaRecord.pmk` heap allocation~~ (done).
 - ~~Two-phase reactor drain~~ (done: collect fused completions while draining
   epoll-ready sockets, then run completion work).
+- ~~Full-state ClickHouse snapshot on every dirty tick~~ (done: coalesced
+  dirty-key persistence with typed updates and failed-batch requeue).
 - Pass known accept context (BSSID, profile/targets, blacklist state) into the
   M1 path to skip redundant lookups.
 - Revisit RADIUS MD5/HMAC cost (software MD5 vs faster implementation) if

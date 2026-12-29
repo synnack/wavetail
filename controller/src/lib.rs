@@ -719,6 +719,10 @@ pub struct StateStore {
     seq: AtomicU64,
     pending: Mutex<VecDeque<PendingUpdate>>,
     pending_notify: tokio::sync::Notify,
+    /// Latest unpersisted value per changed key. Coalesces repeated updates
+    /// so persistence flushes only dirty keys instead of snapshotting the
+    /// entire state map on every interval.
+    persist_dirty: FastMap<Arc<StateKey>, StoredValue>,
     dirty: AtomicBool,
     mutation_seq: AtomicU64,
     config_mutation_seq: AtomicU64,
@@ -970,6 +974,7 @@ impl StateStore {
             seq: AtomicU64::new(0),
             pending: Mutex::new(VecDeque::new()),
             pending_notify: tokio::sync::Notify::new(),
+            persist_dirty: FastMap::with_hasher(FastBuild::default()),
             dirty: AtomicBool::new(false),
             mutation_seq: AtomicU64::new(0),
             config_mutation_seq: AtomicU64::new(0),
@@ -1647,6 +1652,9 @@ impl StateStore {
             }
         };
         if should_apply {
+            if track {
+                self.persist_dirty.insert(key_arc.clone(), stored.clone());
+            }
             if queue {
                 self.pending.lock().unwrap().push_back(PendingUpdate {
                     key: key_arc.clone(),
@@ -2683,6 +2691,62 @@ impl StateStore {
             });
         }
         q.len()
+    }
+
+    /// Drain up to `limit` dirty persistence entries, keeping the latest
+    /// coalesced value per key. Returns typed updates to avoid JSON work for
+    /// the entire state map on each flush interval.
+    pub(crate) fn drain_persist_dirty(&self, limit: usize) -> Vec<TypedStateUpdate> {
+        if limit == 0 || self.persist_dirty.is_empty() {
+            return Vec::new();
+        }
+        let keys: Vec<Arc<StateKey>> = self
+            .persist_dirty
+            .iter()
+            .take(limit)
+            .map(|e| e.key().clone())
+            .collect();
+        let mut out = Vec::with_capacity(keys.len());
+        for key in keys {
+            if let Some((key, stored)) = self.persist_dirty.remove(&key) {
+                out.push(TypedStateUpdate {
+                    key: (*key).clone(),
+                    value: (*stored.value).clone(),
+                    version: (*stored.version).clone(),
+                    expires_at_ms: stored.expires_at_ms,
+                });
+            }
+        }
+        out
+    }
+
+    pub(crate) fn requeue_persist_dirty(&self, updates: Vec<TypedStateUpdate>) {
+        for u in updates {
+            let stored = StoredValue {
+                value: Arc::new(u.value),
+                version: Arc::new(u.version),
+                expires_at_ms: u.expires_at_ms,
+            };
+            let key = Arc::new(u.key);
+            match self.persist_dirty.entry(key) {
+                dashmap::mapref::entry::Entry::Occupied(mut e) => {
+                    if *stored.version > *e.get().version {
+                        e.insert(stored);
+                    }
+                }
+                dashmap::mapref::entry::Entry::Vacant(e) => {
+                    e.insert(stored);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn clear_persist_dirty(&self) {
+        self.persist_dirty.clear();
+    }
+
+    pub fn has_persist_dirty(&self) -> bool {
+        !self.persist_dirty.is_empty()
     }
 
     pub fn take_dirty(&self) -> bool {
