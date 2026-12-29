@@ -569,17 +569,11 @@ fn send_prepared_wire_for_client_with<F: FnMut(i32, &[u8])>(
         send(idx, wire);
         return;
     }
-    let active = match shared.active_ifaces.read() {
-        Ok(a) => a,
-        Err(_) => return,
-    };
+    let Ok(active) = shared.active_ifaces.read() else { return };
     if active.is_empty() {
         return;
     }
-    let client_ifaces = match shared.client_ifaces.read() {
-        Ok(m) => m,
-        Err(_) => return,
-    };
+    let Ok(client_ifaces) = shared.client_ifaces.read() else { return };
     let learned = client_ifaces
         .get(client)
         .and_then(|name| active.get(name.as_str()))
@@ -642,7 +636,7 @@ fn send_raw_chunks_for_client_with<F: FnMut(i32, &[u8])>(
         wire.extend_from_slice(&WAVETAIL_ETH_P.to_be_bytes());
         wire.extend_from_slice(&splitmac::FRAG_MAGIC);
         wire.extend_from_slice(&id.to_be_bytes());
-        wire.push(if end == raw.len() { 0 } else { 1 });
+        wire.push(u8::from(end != raw.len()));
         wire.push(flow);
         wire.extend_from_slice(&(pos as u16).to_be_bytes());
         wire.extend_from_slice(&total.to_be_bytes());
@@ -1008,10 +1002,7 @@ pub(crate) fn spawn_eapol_tx_thread(active_ifaces: Arc<RwLock<FastMap<String, i3
                     let mut src = [0u8; 6];
                     src.copy_from_slice(&raw[10..16]);
                     let wire = splitmac::wrap_raw_80211(&raw, &src);
-                    let active = match active_ifaces.read() {
-                        Ok(a) => a,
-                        Err(_) => continue,
-                    };
+                    let Ok(active) = active_ifaces.read() else { continue };
                     if active.is_empty() {
                         eprintln!("eapol-tx: no active split-MAC ifaces, frame dropped");
                         continue;

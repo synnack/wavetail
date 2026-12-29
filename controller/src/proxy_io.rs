@@ -1285,10 +1285,7 @@ fn record_dhcpv4_reply_lease(
 fn record_tunnel_binding(
     shared: &Arc<Mutex<ProxyShared>>, clean: &[u8], ethertype: u16, now: u64,
 ) {
-    let store = match shared.lock().unwrap().store.clone() {
-        Some(store) => store,
-        None => return,
-    };
+    let Some(store) = shared.lock().unwrap().store.clone() else { return };
     let expires = Some(now.saturating_add(crate::HOUR_MS));
     if clean.len() < 2 * ETH_ALEN {
         return;

@@ -1288,7 +1288,7 @@ mod aesni {
             if di == 0 && data.len() <= 32 {
                 let mut padded = [0u8; 32];
                 padded[..data.len()].copy_from_slice(data);
-                let blocks = if data.len() > 16 { 2 } else if data.is_empty() { 0 } else { 1 };
+                let blocks = if data.len() > 16 { 2 } else { usize::from(!data.is_empty()) };
                 if blocks > 0 {
                     state = ghash_tail_vpclmul(state, padded.as_ptr(), blocks, powers, rev);
                 }
@@ -4124,8 +4124,8 @@ mod eap_relay_tests {
         let acct_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
         let auth_addr = auth_sock.local_addr().unwrap();
         let acct_addr = acct_sock.local_addr().unwrap();
-        let auth_log: Arc<std::sync::Mutex<Vec<Vec<u8>>>> = Default::default();
-        let acct_log: Arc<std::sync::Mutex<Vec<Vec<u8>>>> = Default::default();
+        let auth_log: Arc<std::sync::Mutex<Vec<Vec<u8>>>> = Arc::default();
+        let acct_log: Arc<std::sync::Mutex<Vec<Vec<u8>>>> = Arc::default();
         auth_sock.set_read_timeout(Some(std::time::Duration::from_millis(50))).unwrap();
         acct_sock.set_read_timeout(Some(std::time::Duration::from_millis(50))).unwrap();
 
@@ -4136,10 +4136,7 @@ mod eap_relay_tests {
             let log = auth_log.clone();
             std::thread::spawn(move || loop {
                 let mut buf = vec![0u8; 4096];
-                let (n, src) = match sock.recv_from(&mut buf) {
-                    Ok(x) => x,
-                    Err(_) => continue, // timeout → check nothing, keep looping
-                };
+                let Ok((n, src)) = sock.recv_from(&mut buf) else { continue };
                 buf.truncate(n);
                 log.lock().unwrap().push(buf.clone());
                 let Ok(pkt) = Packet::parse(&buf) else { continue };
@@ -4209,10 +4206,7 @@ mod eap_relay_tests {
             let log = acct_log.clone();
             std::thread::spawn(move || loop {
                 let mut buf = vec![0u8; 4096];
-                let (n, src) = match sock.recv_from(&mut buf) {
-                    Ok(x) => x,
-                    Err(_) => continue,
-                };
+                let Ok((n, src)) = sock.recv_from(&mut buf) else { continue };
                 buf.truncate(n);
                 log.lock().unwrap().push(buf.clone());
                 let Ok(pkt) = Packet::parse(&buf) else { continue };

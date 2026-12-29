@@ -499,7 +499,7 @@ pub async fn spawn_with_socket(
                 if roles_dirty {
                     let (roles, clients) = acl_snapshot(&store, crate::now_ms());
                     let mut st = state.lock().unwrap();
-                    st.acl_roles = roles.clone();
+                    st.acl_roles.clone_from(&roles);
                     st.acl_clients = clients.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
                     let msg = CtrlMsg::Acl {
                         roles,
@@ -593,7 +593,7 @@ pub async fn spawn_with_socket(
                             }
                         }
                         let mut st = state.lock().unwrap();
-                        st.ifaces = ifaces.clone();
+                        st.ifaces.clone_from(&ifaces);
                         st.iface_gen = st.iface_gen.wrapping_add(1).max(1);
                         let msg = CtrlMsg::Ifaces {
                             gen: st.iface_gen,

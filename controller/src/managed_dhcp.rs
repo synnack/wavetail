@@ -136,7 +136,7 @@ fn controller_partition(start: u32, end: u32, index: usize, count: usize) -> Opt
     let total = end.checked_sub(start)?.checked_add(1)?;
     let base = total / count;
     let rem = total % count;
-    let len = base + if index < rem { 1 } else { 0 };
+    let len = base + u32::from(index < rem);
     if len == 0 { return None; }
     let offset = index.saturating_mul(base).saturating_add(index.min(rem));
     let p_start = start.checked_add(offset)?;
@@ -784,8 +784,8 @@ impl ManagedDhcp {
             1 => {
                 let lease = if let Some(mut lease) = existing {
                     lease.expires_at_ms = now.saturating_add(u64::from(OFFER_LEASE_SECONDS) * 1000);
-                    lease.hostname = req.hostname.clone();
-                    lease.client_id = req.client_id.clone();
+                    lease.hostname.clone_from(&req.hostname);
+                    lease.client_id.clone_from(&req.client_id);
                     lease
                 } else {
                     let Some((ip, partition)) = ({
@@ -812,10 +812,7 @@ impl ManagedDhcp {
                 let wanted = req.requested_ip.or_else(|| {
                     if req.ciaddr == [0; 4] { None } else { Some(u32::from_be_bytes(req.ciaddr)) }
                 });
-                let (start, end) = match dynamic_range(subnet, controller_count) {
-                    Some(v) => v,
-                    None => return ManagedOutcome::Consumed,
-                };
+                let Some((start, end)) = dynamic_range(subnet, controller_count) else { return ManagedOutcome::Consumed };
                 let in_pool = |ip: u32| ip >= start && ip <= end;
                 if let Some(mut lease) = existing {
                     if let Some(want) = wanted {
@@ -833,8 +830,8 @@ impl ManagedDhcp {
                         }
                     }
                     lease.expires_at_ms = now.saturating_add(u64::from(DEFAULT_LEASE_SECONDS) * 1000);
-                    lease.hostname = req.hostname.clone();
-                    lease.client_id = req.client_id.clone();
+                    lease.hostname.clone_from(&req.hostname);
+                    lease.client_id.clone_from(&req.client_id);
                     let ip = lease.ip;
                     self.put_lease(store, vlan, lease);
                     ManagedOutcome::Reply(build_reply(

@@ -3259,10 +3259,7 @@ pub async fn accounting_tick(store: &StateStore, now: u64) -> usize {
         };
         let in_o = cur_in.saturating_sub(session.base_in);
         let out_o = cur_out.saturating_sub(session.base_out);
-        let client_mac = match crate::ha::parse_mac(client) {
-            Ok(m) => m,
-            Err(_) => continue,
-        };
+        let Ok(client_mac) = crate::ha::parse_mac(client) else { continue };
         let Ok(pkt) = build_accounting_packet(
             &cfg, &client_mac, &bssid, ssid, &session, ACCT_STATUS_STOP, Some(ACCT_TERMINATE_IDLE_TIMEOUT), in_o, out_o,
             next_radius_id(),

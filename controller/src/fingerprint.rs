@@ -143,7 +143,7 @@ fn load_oui_db() -> &'static OuiDb {
             paths.push(p.to_string());
         }
         for path in paths {
-            let meta = match std::fs::metadata(&path) { Ok(m) => m, Err(_) => continue };
+            let Ok(meta) = std::fs::metadata(&path) else { continue };
             let files: Vec<std::path::PathBuf> = if meta.is_dir() {
                 ["oui.txt", "oui.csv", "mam.csv", "mas.csv", "iab.csv", "oui36.csv"]
                     .iter()
@@ -378,7 +378,7 @@ fn merge_array_field(obj: &mut Map<String, Value>, key: &str, vals: &[String], c
 }
 
 pub fn record_mdns(store: &StateStore, mac: &str, frame: &[u8]) {
-    let payload = match mdns_payload(frame) { Some(p) => p, None => return };
+    let Some(payload) = mdns_payload(frame) else { return };
     if payload.len() < 12 { return; }
     let qd = u16::from_be_bytes([payload[4], payload[5]]) as usize;
     let an = u16::from_be_bytes([payload[6], payload[7]]) as usize;
@@ -1772,8 +1772,8 @@ fn classify_with_db(f: &HashMap<String, Value>, db: &HuginnDb) -> DeviceClass {
         out.confidence = Some(match conf { 3 => "high", 2 => "medium", _ => "low" }.into());
         for h in &hits {
             evidence.push(h.evidence.clone());
-            if out.device_os.is_none() { out.device_os = h.os.clone(); }
-            if out.device_db.is_none() { out.device_db = h.db.clone(); }
+            out.device_os.clone_from(&h.os);
+            out.device_db.clone_from(&h.db);
         }
         out.conflicts = conflicts;
     }

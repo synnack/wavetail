@@ -387,7 +387,7 @@ fn top_channels(metrics: &[InterfaceMetric], by_noise: bool, limit: usize) -> Ve
         if m.channel <= 0 { continue; }
         let Some(band) = band_for_freq(m.freq_mhz) else { continue };
         let ent = map.entry((band.clone(), m.channel)).or_insert(Agg {
-            band, channel: m.channel, hosts: Default::default(),
+            band, channel: m.channel, hosts: std::collections::HashSet::default(),
             max_airtime: 0.0, sum_airtime: 0.0, n: 0.0, max_noise: NOISE_FLOOR_ABSENT_DBM,
         });
         ent.hosts.insert(m.host.clone());

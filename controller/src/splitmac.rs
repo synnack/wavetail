@@ -89,7 +89,7 @@ pub const MAX_RAW_FRAME: usize = 16384;
         let mut frame = Vec::with_capacity(FRAG_HDR_LEN + chunk.len());
         frame.extend_from_slice(&FRAG_MAGIC);
         frame.extend_from_slice(&id.to_be_bytes());
-        frame.push(if end == raw.len() { 0 } else { 1 });
+        frame.push(u8::from(end != raw.len()));
         frame.push(0);
         frame.extend_from_slice(&(pos as u16).to_be_bytes());
         frame.extend_from_slice(&total.to_be_bytes());

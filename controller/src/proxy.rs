@@ -77,8 +77,8 @@ pub struct MdnsPolicy {
     pub wireless_to_wireless: [bool; BAND_COUNT],
     pub whitelist_active: bool,
     /// Allowed service types per (MAC, VLAN) — the same MAC on two VLANs
-    /// is two separate mDNS identities with isolated entries. One hash
-    /// lookup on the hot path.
+    /// is two separate mDNS identities with isolated entries. VLAN None is
+    /// a legacy unrestricted entry. One hash lookup on the hot path.
     pub devices: HashMap<([u8; 6], Option<u16>), HashSet<String>>,
 }
 
@@ -226,8 +226,8 @@ impl ProxyEngine {
                                 }
                             }
                         }
-                        // The entry's single VLAN. Same MAC on another VLAN
-                        // is a separate entry.
+                        // The entry's single VLAN, or None for a legacy
+                        // unrestricted entry.
                         let vlan = d.get("vlans").and_then(|v| v.as_array())
                             .and_then(|vs| vs.first())
                             .and_then(serde_json::Value::as_u64)
@@ -596,7 +596,12 @@ impl ProxyEngine {
         pol: &MdnsPolicy, mac: &[u8; 6], vlan: Option<u16>, services: &[String],
     ) -> bool {
         if services.is_empty() { return false; }
+        // Exact (MAC, VLAN) entry first; a legacy unrestricted entry (None)
+        // is the fallback for any VLAN.
         if let Some(allowed) = pol.devices.get(&(*mac, vlan)) {
+            return services.iter().any(|s| allowed.contains(s));
+        }
+        if let Some(allowed) = pol.devices.get(&(*mac, None)) {
             return services.iter().any(|s| allowed.contains(s));
         }
         false

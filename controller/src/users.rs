@@ -604,7 +604,7 @@ pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
             if let Some(list) = profiles.get(ap) {
                 if let Some((_, v, b, open, splitmac)) = list.iter().find(|(s, _, _, _, _)| s == ssid) {
                     if vlan.is_none() { vlan = *v; }
-                    if band.is_none() { band = b.clone(); }
+                    band.clone_from(b);
                     open_profile = *open;
                     splitmac_profile = *splitmac;
                 }

@@ -1367,14 +1367,8 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
             readers.push(std::thread::spawn(move || {
                 let mut buf = [0u8; 8192];
                 while !stop.load(AtomicOrdering::Relaxed) {
-                    let (n, peer) = match sock.recv_from(&mut buf) {
-                        Ok(r) => r,
-                        Err(_) => continue,
-                    };
-                    let req = match crate::radius::Packet::parse(&buf[..n]) {
-                        Ok(p) => p,
-                        Err(_) => continue,
-                    };
+                    let Ok((n, peer)) = sock.recv_from(&mut buf) else { continue };
+                    let Ok(req) = crate::radius::Packet::parse(&buf[..n]) else { continue };
                     if req.code == 4 {
                         let mut acc = crate::radius::Packet {
                             code: 5,
