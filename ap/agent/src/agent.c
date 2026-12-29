@@ -4824,10 +4824,12 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 		 * authorizes stations on the controller's behalf). */
 		if (controller_keyed) {
 			snprintf(cmd, sizeof(cmd),
-				"uci set wireless.%s.wavetail_controller_keyed='1'", sec);
+				"uci -q delete wireless.%s.wifictl_controller_keyed && "
+				"uci set wireless.%s.wavetail_controller_keyed='1'", sec, sec);
 		} else {
 			snprintf(cmd, sizeof(cmd),
-				"uci -q delete wireless.%s.wavetail_controller_keyed", sec);
+				"uci -q delete wireless.%s.wifictl_controller_keyed && "
+				"uci -q delete wireless.%s.wavetail_controller_keyed", sec, sec);
 		}
 		(void)system(cmd);
 		/* OKC/FT PMKSA cache: non-keyed OKC uses hostapd's own PMKSA

@@ -639,6 +639,8 @@ fn controller_keyed_uci_layer_is_wired() {
     assert!(src.contains("controller_keyed"), "desired-state controller_keyed flag not read");
     assert!(src.contains("wavetail_controller_keyed="),
             "UCI option for the patched hostapd not written");
+    assert!(src.contains("delete wireless.%s.wifictl_controller_keyed"),
+            "legacy pre-rename UCI option must be removed when applying the wavetail option");
     assert!(src.contains("wavetail_keyed_bssids"),
             "mt76 keyed BSSID module param not written");
     assert!(src.contains("keyed ⊆ raw"), "keyed BSSes must ride the raw split-MAC path");
