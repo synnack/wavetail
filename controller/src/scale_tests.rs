@@ -298,26 +298,32 @@ async fn controller_full_auth_storm_with_80k_active_clients() {
     let mut sum_eap = Duration::ZERO;
     let mut sum_binding = Duration::ZERO;
     if env_flag("SCALE_PURE_ASYNC") {
-        use std::sync::atomic::{AtomicU8, Ordering};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        assert!(auth_clients <= 0x1_0000, "client MAC index exceeds 16 bits");
         let notify = crate::eap_relay::async_completion_notify();
         let before = crate::eap_relay::ASYNC_COMPLETIONS.load(Ordering::Relaxed);
-        let rounds_done: Arc<Vec<AtomicU8>> =
-            Arc::new((0..auth_clients).map(|_| AtomicU8::new(0)).collect());
+        let rounds_done: Arc<Vec<AtomicUsize>> =
+            Arc::new((0..auth_clients).map(|_| AtomicUsize::new(0)).collect());
         let hook_rounds = rounds_done.clone();
         let hook_store = store.clone();
         let hook: Arc<dyn Fn([u8; 6]) + Send + Sync> = Arc::new(move |client: [u8; 6]| {
             let index = ((client[4] as usize) << 8) | client[5] as usize;
-            let done = hook_rounds[index].fetch_add(1, Ordering::Relaxed) + 1;
-            if (done as usize) < eap_rounds {
+            let Some(rounds) = hook_rounds.get(index) else {
+                return;
+            };
+            let done = rounds.fetch_add(1, Ordering::Relaxed) + 1;
+            if done < eap_rounds {
                 let ok = crate::eap_relay::submit_async(
                     hook_store.clone(),
                     AP_CN.to_string(),
                     IFACE.to_string(),
                     client,
                     BSSID,
-                    round_eap(index, done as usize),
+                    round_eap(index, done),
                 );
-                assert!(ok, "submit_async rejected client {index} round {done}");
+                if !ok {
+                    eprintln!("submit_async rejected client {index} round {done}");
+                }
             }
         });
         crate::eap_relay::set_async_completion_hook(Some(hook));

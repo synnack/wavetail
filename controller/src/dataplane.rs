@@ -1048,12 +1048,15 @@ pub(crate) fn take_test_raw_frames() -> Vec<Vec<u8>> {
 pub fn send_raw_client_frame(raw_80211: Vec<u8>) {
     #[cfg(test)]
     {
-        if EAPOL_TX.get().is_none() {
+        if let Some(tx) = EAPOL_TX.get() {
+            TEST_RAW_FRAMES.with(|f| f.borrow_mut().push(raw_80211.clone()));
+            let _ = tx.send(raw_80211);
+        } else {
             TEST_RAW_FRAMES.with(|f| f.borrow_mut().push(raw_80211));
-            return;
         }
-        TEST_RAW_FRAMES.with(|f| f.borrow_mut().push(raw_80211.clone()));
+        return;
     }
+    #[cfg(not(test))]
     if let Some(tx) = EAPOL_TX.get() {
         let _ = tx.send(raw_80211);
     }

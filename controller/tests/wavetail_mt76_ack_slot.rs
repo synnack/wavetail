@@ -19,8 +19,10 @@ fn mt76_patch_exposes_sta_ack_slot_module_parameter() {
         "sta_ack_slot setter missing"
     );
     assert!(
-        MT76_PATCH.contains("sscanf(val, \"%u %u %x:%x:%x:%x:%x:%x\""),
-        "sta_ack_slot must parse `band slot mac`"
+        MT76_PATCH.contains("static int wavetail_parse_uint(") &&
+        MT76_PATCH.contains("wavetail_hexval(p[0])") &&
+        MT76_PATCH.contains("*p != '\\0'"),
+        "sta_ack_slot must parse and strictly validate `band slot mac`"
     );
     assert!(
         MT76_PATCH.contains("band >= 2 || slot >= 32"),
@@ -29,6 +31,20 @@ fn mt76_patch_exposes_sta_ack_slot_module_parameter() {
     assert!(
         MT76_PATCH.contains("mt7915_wavetail_ack_register(phy);"),
         "phy must register with the sta_ack_slot band table at init"
+    );
+    assert!(
+        MT76_PATCH.contains("static DEFINE_MUTEX(wavetail_ack_lock);"),
+        "sta_ack_slot phy table must be mutex-protected"
+    );
+    assert!(
+        MT76_PATCH.contains("mt7915_wavetail_ack_unregister(phy);") &&
+        MT76_PATCH.contains("mt7915_wavetail_ack_unregister(&dev->phy);"),
+        "phy entries must be cleared on unregister to avoid stale pointers"
+    );
+    assert!(
+        MT76_PATCH.contains("if (!p[0] || !p[1])") &&
+        MT76_PATCH.contains("is_zero_ether_addr(addr) || is_multicast_ether_addr(addr)"),
+        "sta_ack_slot must strictly validate MAC framing and unicast addresses"
     );
 }
 
@@ -47,7 +63,7 @@ fn mt76_patch_programs_muar_slot_entries() {
         "MUAR setter must send the MUAR_UPDATE command"
     );
     assert!(
-        MT76_PATCH.contains("return mt7915_mcu_muar_set(phy, slot * 2, addr, true);"),
+        MT76_PATCH.contains("mt7915_mcu_muar_set(phy, slot * 2, addr, true)"),
         "sta_ack_slot must map a slot to its even MUAR index"
     );
     assert!(
