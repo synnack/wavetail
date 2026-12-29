@@ -19,7 +19,9 @@ With `options mt7915e wavetail_nokey=Y`:
 
 ## Experiment artifacts
 
-- `999-wavetail-nokey.patch` — the mt7915 patch (7 lines of effect)
+- `999-wavetail-nokey.patch` — the mt7915 patch (keyless split-MAC,
+  raw uplink/downlink, and the write-only `sta_ack_slot` MUAR ACK-slot
+  module parameter used by wavetail-sta-sim)
 - `999-wavetail-sta-rate.patch` — optional STA-sim TX rate injection for
   legacy, HT, VHT and HE SU (`sta_he=1` by default; injected VHT MCS 10/11
   selects HE SU)

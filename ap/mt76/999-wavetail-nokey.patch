@@ -381,7 +381,7 @@
  #include <linux/hwmon.h>
  #include <linux/hwmon-sysfs.h>
  #include <linux/of.h>
-@@ -408,7 +410,11 @@
+@@ -408,10 +410,15 @@
  
  	ieee80211_hw_set(hw, HAS_RATE_CONTROL);
  	ieee80211_hw_set(hw, SUPPORTS_TX_ENCAP_OFFLOAD);
@@ -394,7 +394,11 @@
  	ieee80211_hw_set(hw, SUPPORTS_MULTI_BSSID);
  	ieee80211_hw_set(hw, WANT_MONITOR_VIF);
  	ieee80211_hw_set(hw, SUPPORTS_TX_FRAG);
-@@ -1220,6 +1226,335 @@
++	mt7915_wavetail_ack_register(phy);
+ 
+ 	hw->max_tx_fragments = 4;
+ 
+@@ -1220,6 +1227,335 @@
  		mt7986_wmac_disable(dev);
  }
  
@@ -730,7 +734,7 @@
  int mt7915_register_device(struct mt7915_dev *dev)
  {
  	struct mt7915_phy *phy2;
-@@ -1259,6 +1594,12 @@
+@@ -1259,6 +1595,12 @@
  	if (ret)
  		goto stop_hw;
  
@@ -743,7 +747,7 @@
  	ret = mt7915_thermal_init(&dev->phy);
  	if (ret)
  		goto unreg_dev;
-@@ -1291,6 +1632,7 @@
+@@ -1291,6 +1633,7 @@
  unreg_thermal:
  	mt7915_unregister_thermal(&dev->phy);
  unreg_dev:
@@ -751,7 +755,7 @@
  	mt76_unregister_device(&dev->mt76);
  stop_hw:
  	mt7915_stop_hardware(dev);
-@@ -1308,6 +1650,7 @@
+@@ -1308,6 +1651,7 @@
  	mt7915_unregister_thermal(&dev->phy);
  	mt76_unregister_device(&dev->mt76);
  	mt7915_stop_hardware(dev);
@@ -761,7 +765,52 @@
  }
 --- a/mt7915/main.c
 +++ b/mt7915/main.c
-@@ -36,7 +36,7 @@
+@@ -8,6 +8,44 @@
+ #include "mt7915.h"
+ #include "mcu.h"
+ 
++static struct mt7915_phy *wavetail_ack_phys[2];
++
++void mt7915_wavetail_ack_register(struct mt7915_phy *phy)
++{
++	if (phy && phy->mt76 && phy->mt76->band_idx < 2)
++		wavetail_ack_phys[phy->mt76->band_idx] = phy;
++}
++
++static int wavetail_sta_ack_slot_set(const char *val,
++				     const struct kernel_param *kp)
++{
++	unsigned int band, slot, mac[6];
++	u8 addr[ETH_ALEN];
++	struct mt7915_phy *phy;
++
++	(void)kp;
++	if (sscanf(val, "%u %u %x:%x:%x:%x:%x:%x", &band, &slot,
++		   &mac[0], &mac[1], &mac[2], &mac[3], &mac[4], &mac[5]) != 8 ||
++	    band >= 2 || slot >= 32)
++		return -EINVAL;
++	for (int i = 0; i < 6; i++) {
++		if (mac[i] > 0xff)
++			return -EINVAL;
++		addr[i] = mac[i];
++	}
++	phy = wavetail_ack_phys[band];
++	if (!phy)
++		return -ENODEV;
++	return mt7915_mcu_muar_set(phy, slot * 2, addr, true);
++}
++
++static const struct kernel_param_ops wavetail_sta_ack_slot_ops = {
++	.set = wavetail_sta_ack_slot_set,
++};
++module_param_cb(sta_ack_slot, &wavetail_sta_ack_slot_ops, NULL, 0200);
++MODULE_PARM_DESC(sta_ack_slot,
++		 "wavetail: write-only band slot mac MUAR ACK-slot mapping");
++
+ static bool mt7915_dev_running(struct mt7915_dev *dev)
+ {
+ 	struct mt7915_phy *phy;
+@@ -36,7 +74,7 @@
  			goto out;
  
  		ret = mt7915_mcu_set_mac(dev, dev->phy.mt76->band_idx,
@@ -770,7 +819,7 @@
  		if (ret)
  			goto out;
  
-@@ -50,7 +50,7 @@
+@@ -50,7 +88,7 @@
  			goto out;
  
  		ret = mt7915_mcu_set_mac(dev, phy->mt76->band_idx,
@@ -779,7 +828,7 @@
  		if (ret)
  			goto out;
  
-@@ -362,6 +362,15 @@
+@@ -362,6 +400,15 @@
  	return ret;
  }
  
@@ -795,7 +844,7 @@
  static int mt7915_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
  			  struct ieee80211_vif *vif, struct ieee80211_sta *sta,
  			  struct ieee80211_key_conf *key)
-@@ -383,6 +392,15 @@
+@@ -383,6 +430,15 @@
  		return -EOPNOTSUPP;
  	}
  
@@ -811,7 +860,7 @@
  	/* The hardware does not support per-STA RX GTK, fallback
  	 * to software mode for these.
  	 */
-@@ -1351,7 +1369,7 @@
+@@ -1351,7 +1407,7 @@
  	struct mt7915_dev *dev = mt7915_hw_dev(hw);
  	struct mt7915_sta *msta = (struct mt7915_sta *)sta->drv_priv;
  
@@ -820,6 +869,53 @@
  		set_bit(MT_WCID_FLAG_HDR_TRANS, &msta->wcid.flags);
  	else
  		clear_bit(MT_WCID_FLAG_HDR_TRANS, &msta->wcid.flags);
+--- a/mt7915/mcu.c
++++ b/mt7915/mcu.c
+@@ -650,6 +650,44 @@
+ 	}
+ }
+ 
++static unsigned int wavetail_muar_mode = 1;
++module_param(wavetail_muar_mode, uint, 0644);
++MODULE_PARM_DESC(wavetail_muar_mode, "wavetail: MUAR update mode value");
++static int wavetail_muar_band = -1;
++module_param(wavetail_muar_band, int, 0644);
++MODULE_PARM_DESC(wavetail_muar_band, "wavetail: override MUAR band/group");
++
++int mt7915_mcu_muar_set(struct mt7915_phy *phy, u8 index,
++			const u8 *addr, bool enable)
++{
++	struct mt7915_dev *dev = phy->dev;
++	struct {
++		u8 mode;
++		u8 force_clear;
++		u8 clear_bitmap[8];
++		u8 entry_count;
++		u8 write;
++		u8 band;
++		u8 index;
++		u8 bssid;
++		u8 addr[ETH_ALEN];
++	} __packed req = {
++		.mode = wavetail_muar_mode,
++		.entry_count = 1,
++		.write = 1,
++		.band = wavetail_muar_band >= 0 ? wavetail_muar_band :
++			phy->mt76->band_idx,
++		.index = index,
++	};
++
++	if (enable)
++		ether_addr_copy(req.addr, addr);
++
++	return mt76_mcu_send_msg(&dev->mt76, MCU_EXT_CMD(MUAR_UPDATE), &req,
++				 sizeof(req), true);
++}
++EXPORT_SYMBOL_GPL(mt7915_mcu_muar_set);
++
+ static int
+ mt7915_mcu_muar_config(struct mt7915_phy *phy, struct ieee80211_vif *vif,
+ 		       bool bssid, bool enable)
 --- a/mt7915/mt7915.h
 +++ b/mt7915/mt7915.h
 @@ -9,6 +9,8 @@
@@ -831,3 +927,13 @@
  #define MT7915_MAX_INTERFACES		19
  #define MT7915_WTBL_SIZE		288
  #define MT7916_WTBL_SIZE		544
+@@ -479,6 +481,9 @@
+ 			    struct ieee80211_vif *vif, bool enable);
+ int mt7915_mcu_add_bss_info(struct mt7915_phy *phy,
+ 			    struct ieee80211_vif *vif, int enable);
++int mt7915_mcu_muar_set(struct mt7915_phy *phy, u8 index,
++			const u8 *addr, bool enable);
++void mt7915_wavetail_ack_register(struct mt7915_phy *phy);
+ int __mt7915_mcu_add_sta(struct mt7915_dev *dev, struct ieee80211_vif *vif,
+ 			 struct ieee80211_sta *sta, struct mt76_wcid *wcid,
+ 			 int conn_state, bool newly);
