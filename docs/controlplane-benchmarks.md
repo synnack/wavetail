@@ -26,6 +26,7 @@ rate is full authentications per second (`2000 / elapsed`).
 | Batched shared RADIUS reactor + batching | 133-148 ms | 13.5-15.0k | ~130-144 ms | `sendmmsg`/`recvmmsg`, shared sockets, no per-exchange timer/socket registration |
 | Dedicated epoll reactor thread + bounded batching | 96-112 ms | 17.8-20.9k | ~128-163 ms | Best observed 95.5 ms (~20.9k full auth/s) |
 | Latest reactor slots + direct frame/RNG/attr optimizations | 111-112 ms | ~17.8k | ~152-158 ms | Measured under high host load; best single run before final slot tweak was 95.5 ms |
+| Typed desired-state protobuf + hot user-key index | 95.1 ms | ~21.0k | ~122 ms | Best observed run; hot `StateKey` lookups/repeated writes reuse indexed `Arc<StateKey>` |
 
 Full association + binding + EAP storm (HTTP JSON assoc/binding, 2,000 clients,
 6 EAP rounds, 80k active) measured ~226-241 ms (~8.3-8.8k auth/s) before the
@@ -132,9 +133,9 @@ for apply logic, but no JSON crosses the AP/controller wire.
   forks, or blocking timers.
 
 ### 4. Remaining CPU cuts toward 40k full auths/s
-- Remove `StateKey` String allocations on hot lookups (client-keyed secondary
-  index / interned keys) for `user_field_bool/u64`, `identity_matches`,
-  `m1_lookup`, `set_m1_record`, role updates, etc.
+- ~~Remove `StateKey` String allocations on hot lookups~~ (done: field ->
+  client -> `Arc<StateKey>` index for hot user fields and EAPOL m1/tx_replay;
+  still evaluate a secondary index for PMK/PMKSA writes).
 - Coalesce/batch state writes and peer-pending queue pushes; evaluate folding
   `eap_auth_at` into PMK state if schema/peer compatibility allows.
 - Pass known accept context (BSSID, profile/targets, blacklist state) into the
