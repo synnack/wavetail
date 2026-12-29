@@ -2553,7 +2553,7 @@ fn status_color(value: &str) -> Option<&'static str> {
 
 fn colorize_detail(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + text.len() / 4);
-    for (idx, line) in text.split_inclusive('\n').enumerate() {
+    for line in text.split_inclusive('\n') {
         let (body, nl) = match line.strip_suffix('\n') {
             Some(body) => (body, "\n"),
             None => (line, ""),
@@ -2562,7 +2562,7 @@ fn colorize_detail(text: &str) -> String {
             out.push_str(nl);
             continue;
         }
-        if idx == 0 {
+        if !body.starts_with(' ') {
             out.push_str(ANSI_BOLD_CYAN);
             out.push_str(body);
             out.push_str(ANSI_RESET);
@@ -3931,6 +3931,10 @@ mod tests {
         assert!(colored.contains(&format!("{ANSI_GREEN}online{ANSI_RESET}")));
         assert!(colored.contains(&format!("{ANSI_RED}controller0=up, controller1=down{ANSI_RESET}")));
         assert!(colored.contains(&format!("{ANSI_BOLD_CYAN}  interfaces{ANSI_RESET}\n")));
+        let controllers = "controller0\n  uplink:           healthy\n\ncontroller1\n  uplink:           healthy\n";
+        let colored = colorize_detail(controllers);
+        assert!(colored.contains(&format!("{ANSI_BOLD_CYAN}controller0{ANSI_RESET}\n")));
+        assert!(colored.contains(&format!("{ANSI_BOLD_CYAN}controller1{ANSI_RESET}\n")));
 
         let ctx = CompletionContext::default();
         let colored = colorize_help(&help_text("show", &ctx));
