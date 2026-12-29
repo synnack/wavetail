@@ -30,6 +30,7 @@ pub fn record_client_addr(
         Some(serde_json::Value::Array(a)) => {
             a.into_iter().filter_map(|v| v.as_str().map(String::from)).collect()
         }
+        Some(serde_json::Value::String(s)) => vec![s],
         _ => Vec::new(),
     };
     let mut changed = false;
@@ -48,6 +49,7 @@ pub fn record_client_addr(
 /// First address of a client field — what the user table and UI display.
 pub fn first_client_addr(v: Option<&serde_json::Value>) -> Option<String> {
     match v? {
+        serde_json::Value::String(s) => Some(s.clone()),
         serde_json::Value::Array(a) => a.first().and_then(|x| x.as_str()).map(String::from),
         _ => None,
     }
