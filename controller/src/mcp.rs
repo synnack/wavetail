@@ -5,7 +5,7 @@
 //! thin wrappers over the bearer-authenticated `/v1/read/*` endpoints, so an
 //! MCP client (e.g. an LLM agent) can peruse configuration, live state,
 //! telemetry aggregates and logs with a read-only API key. The stdio loop
-//! lives in the `wifictl-mcp` binary; everything here is transport-free and
+//! lives in the `wavetail-mcp` binary; everything here is transport-free and
 //! unit tested.
 
 use crate::remote::RemoteController;
@@ -271,7 +271,7 @@ pub async fn handle_message_with_redact(
             "result": {
                 "protocolVersion": PROTOCOL_VERSION,
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "wifictl-mcp", "version": env!("CARGO_PKG_VERSION")},
+                "serverInfo": {"name": "wavetail-mcp", "version": env!("CARGO_PKG_VERSION")},
             },
         })),
         "notifications/initialized" | "initialized" => None,

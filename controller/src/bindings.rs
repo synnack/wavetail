@@ -196,32 +196,32 @@ fn agent_mtu_sets_eth0_and_bounds_tls_mss() {
 
 #[test]
 fn tunnel_setup_gre_is_splitmac_layout() {
-    // gre mode is raw-802.11 split-MAC: the AP bridge has gre100 + wifictl0
+    // gre mode is raw-802.11 split-MAC: the AP bridge has gre100 + wavetail0
     // only; wifi netdevs stay out and the MTU carries CCMP/802.11 overhead.
     let script = include_str!("../../ap/tunnel-setup.sh");
-    assert!(script.contains("ensure_wifictl_bridge"), "wifictl0 bridge helper missing");
-    assert!(script.contains("ip link set wifictl0 master br100"), "wifictl0 must join br100");
+    assert!(script.contains("ensure_wavetail_bridge"), "wavetail0 bridge helper missing");
+    assert!(script.contains("ip link set wavetail0 master br100"), "wavetail0 must join br100");
     assert!(script.contains("detach_wifi_bridge"), "split-MAC must detach wifi ifaces");
     assert!(script.contains("ip link set gre100 mtu 9000"), "split-MAC gre MTU missing");
     assert!(script.contains("ip link set br100 mtu 9000"), "split-MAC bridge MTU missing");
     assert!(script.contains("ip link set eth0 mtu"), "underlay port MTU sync missing");
     assert!(script.contains("restore_brlan_mtu"), "br-lan MTU must be restored after port attach");
     assert!(script.contains("ip link set br-lan mtu"), "underlay bridge MTU restore missing");
-    assert!(script.contains("wifictl0/queues/rx-0/rps_cpus"), "split-MAC RPS steering missing");
+    assert!(script.contains("wavetail0/queues/rx-0/rps_cpus"), "split-MAC RPS steering missing");
     assert!(script.contains("taskset -p -c 0"), "split-MAC NAPI pinning missing");
 }
 
 #[test]
 fn ap_raw_splitmac_bypasses_bridge() {
-    let patch = include_str!("../../ap/mt76/999-wifictl-nokey.patch");
-    assert!(patch.contains("wifictl_uplink_iface"), "uplink tunnel iface param missing");
+    let patch = include_str!("../../ap/mt76/999-wavetail-nokey.patch");
+    assert!(patch.contains("wavetail_uplink_iface"), "uplink tunnel iface param missing");
     assert!(patch.contains("dev_queue_xmit"), "raw uplink must bypass bridge");
-    assert!(patch.contains("mt7915_wifictl_rx_handler"), "raw downlink rx_handler missing");
+    assert!(patch.contains("mt7915_wavetail_rx_handler"), "raw downlink rx_handler missing");
     assert!(patch.contains("netdev_rx_handler_register"), "downlink rx_handler registration missing");
     assert!(patch.contains("rtnl_lock"), "rx_handler registration must hold RTNL");
     let script = include_str!("../../ap/tunnel-setup.sh");
-    assert!(script.contains("wifictl_tunnel_iface"), "downlink tunnel param not wired");
-    assert!(script.contains("wifictl_uplink_iface"), "uplink tunnel param not wired");
+    assert!(script.contains("wavetail_tunnel_iface"), "downlink tunnel param not wired");
+    assert!(script.contains("wavetail_uplink_iface"), "uplink tunnel param not wired");
     assert!(script.contains("nomaster"), "raw tunnel must leave the bridge");
 }
 
@@ -242,7 +242,7 @@ fn protected_fast_path_requires_authenticated_input_and_output() {
     assert!(script.matches("[ \"$PROTECTION\" = none ] || exit 1").count() >= 3);
     assert!(script.contains("echo \"$PROTECTION\" >"));
     assert!(script.contains("AllowedIPs = $ctl/$bits"));
-    assert!(!script.contains("wifictl-ipsec-psk"));
+    assert!(!script.contains("wavetail-ipsec-psk"));
     let agent = include_str!("../../ap/agent/src/agent.c");
     assert!(!agent.contains("ip xfrm policy flush"));
     assert!(agent.contains("/v1/agent/transport"));
@@ -275,7 +275,7 @@ fn l2tun_fast_path_covers_gre_vxlan_and_dual_l2_hash() {
     assert!(script.contains("l2tun_peer_matches"), "tunnel-setup must preserve live BFD peer active state");
     assert!(script.contains("l2tun${vid}"), "per-VLAN l2tun device missing");
     assert!(script.contains("decap"), "decap netdev wiring missing");
-    assert!(script.contains("echo wifictl0 > \"/sys/class/net/l2tun${vid}/inject\""),
+    assert!(script.contains("echo wavetail0 > \"/sys/class/net/l2tun${vid}/inject\""),
             "raw downlink direct inject wiring missing");
     assert!(!script.contains("rmmod ip_gre"),
             "direct netfilter decap must not unload stock ip_gre");
@@ -285,13 +285,13 @@ fn l2tun_fast_path_covers_gre_vxlan_and_dual_l2_hash() {
 fn mt76_splitmac_chunks_large_raw_frames() {
     // A-MSDUs can exceed the mt7981 underlay maxmtu (2030); the AP RX hook
     // must chunk them over 0x88B5 instead of relying on IP fragmentation.
-    let patch = include_str!("../../ap/mt76/999-wifictl-nokey.patch");
-    assert!(patch.contains("WIFICTL_FRAG_SIZE_MAX\t1900"), "chunk size cap missing");
-    assert!(patch.contains("wifictl_frag_size"), "runtime chunk size parameter missing");
-    assert!(patch.contains("WIFICTL_FRAG_HDR_LEN"), "chunk header missing");
-    assert!(patch.contains("wifictl_frag_id"), "fragment id missing");
+    let patch = include_str!("../../ap/mt76/999-wavetail-nokey.patch");
+    assert!(patch.contains("WAVETAIL_FRAG_SIZE_MAX\t1900"), "chunk size cap missing");
+    assert!(patch.contains("wavetail_frag_size"), "runtime chunk size parameter missing");
+    assert!(patch.contains("WAVETAIL_FRAG_HDR_LEN"), "chunk header missing");
+    assert!(patch.contains("wavetail_frag_id"), "fragment id missing");
     let script = include_str!("../../ap/tunnel-setup.sh");
-    assert!(script.contains("raw_chunk_size()") && script.contains("wifictl_frag_size"),
+    assert!(script.contains("raw_chunk_size()") && script.contains("wavetail_frag_size"),
             "tunnel-setup must program the dynamic raw chunk size");
     let l2tun = include_str!("../../ap/l2tun/l2tun.c");
     assert!(l2tun.contains("l2tun_reasm_push") && l2tun.contains("L2TUN_RAW_SLOTS"),
@@ -300,7 +300,7 @@ fn mt76_splitmac_chunks_large_raw_frames() {
 
 #[test]
 fn controller_retries_tunnel_reconcile_after_boot() {
-    let bin = include_str!("bin/wifictl-controller.rs");
+    let bin = include_str!("bin/wavetail-controller.rs");
     assert!(bin.contains("tunnel_reconciled"), "boot-time tunnel reconcile retry missing");
     assert!(bin.contains("!tick_reconciled.load"), "reconcile must retry until LAN IP is ready");
     assert!(bin.contains("check_uplink_health"),
@@ -325,7 +325,7 @@ fn controller_underlay_mtu_comes_from_inventory() {
     assert!(base.contains("mtu {{ underlay_mtu }}"), "base role must apply the underlay MTU to the interface");
     assert!(base.contains("rps_cpus"), "base role must spread interface RX across cores");
     assert!(base.contains("net.core.rmem_max"), "base role must allow large AF_PACKET rcvbuf");
-    assert!(base.contains("wifictl-underlay.service"), "base role must persist MTU/RPS across boots");
+    assert!(base.contains("wavetail-underlay.service"), "base role must persist MTU/RPS across boots");
     assert!(base.contains("net.ipv4.ip_forward = 1"), "base role must enable IPv4 forwarding for L3 routed interfaces");
     assert!(base.contains("net.ipv6.conf.all.forwarding = 1"), "base role must enable IPv6 forwarding for L3 routed interfaces");
     assert!(base.contains("net.ipv6.conf.all.accept_ra = 2"), "IPv6 forwarding must preserve RA acceptance on the underlay");
@@ -362,7 +362,7 @@ fn ap_never_sends_router_advertisements() {
     assert!(ap.contains("network.lan6.device='@lan'"), "AP DHCPv6 client must attach to @lan");
     assert!(ap.contains("network.lan6.reqaddress='try'"), "AP DHCPv6 client must try RA/DHCPv6 address");
     assert!(ap.contains("network.lan6.reqprefix='no'"), "AP must not request prefix delegation");
-    assert!(!ap.contains("cat > /etc/sysctl.d/99-wifictl-ipv6.conf"), "AP IPv6 must be UCI/netifd managed");
+    assert!(!ap.contains("cat > /etc/sysctl.d/99-wavetail-ipv6.conf"), "AP IPv6 must be UCI/netifd managed");
 }
 
 #[test]
@@ -372,8 +372,8 @@ fn clickhouse_memory_is_tuned_for_small_fleet() {
     let tasks = include_str!("../../ansible/roles/clickhouse/tasks/main.yml");
     assert!(tasks.contains("<max_server_memory_usage>1073741824</max_server_memory_usage>"));
     assert!(tasks.contains("MemoryHigh=1G"));
-    assert!(tasks.contains("wifictl.channel_live_5m"));
-    assert!(tasks.contains("wifictl.channel_live_5m_mv"));
+    assert!(tasks.contains("wavetail.channel_live_5m"));
+    assert!(tasks.contains("wavetail.channel_live_5m_mv"));
     assert!(tasks.contains("<merge_max_block_size>1024</merge_max_block_size>"));
     assert!(tasks.contains("<merge_max_block_size_bytes>1048576</merge_max_block_size_bytes>"));
     assert!(tasks.contains("<metric_log remove=\"1\"/>"), "internal ClickHouse logs burn controller CPU");
@@ -405,9 +405,9 @@ fn agent_upstream_socket_timeouts_are_set() {
 fn tunnel_setup_loads_pushed_l2tun_kmod_and_falls_back_cleanly() {
     let src = include_str!("../../ap/tunnel-setup.sh");
     // The module file is the deployment artifact; check it is loaded from there.
-    assert!(src.contains("/etc/wifictl/kmods/l2tun/l2tun.ko"), "kmod path missing");
+    assert!(src.contains("/etc/wavetail/kmods/l2tun/l2tun.ko"), "kmod path missing");
     // Explicit insmod (not modprobe): no /lib/modules dependency, rule-9 safe.
-    assert!(src.contains("insmod /etc/wifictl/kmods/l2tun/l2tun.ko"), "kmod is not loaded on reconcile");
+    assert!(src.contains("insmod /etc/wavetail/kmods/l2tun/l2tun.ko"), "kmod is not loaded on reconcile");
     // Loading happens inside the reconcile path (multi mode), guarded by
     // non-fatal failure: absent module ⇒ stock fallback still works.
     let ensure = src.find("l2tun_ensure()").expect("l2tun_ensure present");
@@ -470,10 +470,10 @@ fn agent_sniffs_eapol_on_multiple_radios() {
     let caps = ["16", "32", "64"];
     assert!(caps.iter().any(|c| src.contains(&format!("#define MAX_EAPOL {c}"))), "multi-BSS eapol array missing");
     assert!(src.contains("eapol_append_splitmac_ifaces"), "bss.runtime splitmac eapol discovery missing");
-    assert!(src.contains("/etc/wifictl/bss.runtime"), "eapol must read desired-state BSS table");
+    assert!(src.contains("/etc/wavetail/bss.runtime"), "eapol must read desired-state BSS table");
     assert!(src.contains("strtok_r(list, \",\""), "comma-separated eapol iface parse missing");
     assert!(src.contains("eapol_open_monitor"), "per-radio monitor helper missing");
-    assert!(src.contains("wifictl_EapolReport"), "eapol report must include reporting iface");
+    assert!(src.contains("wavetail_EapolReport"), "eapol report must include reporting iface");
     assert!(src.contains("eapol_attach_filter"), "monitor socket filter missing");
     assert!(src.contains("SO_ATTACH_FILTER"), "monitor socket must filter in kernel");
     assert!(src.contains("0x888e"), "EAPoL ethertype filter missing");
@@ -506,7 +506,7 @@ fn ap_enables_bridge_netfilter_for_flow_offload() {
 fn agent_init_does_not_hardcode_vxlan_tunnel_mode() {
     // The agent applies the controller's desired tunnel mode; a hardcoded
     // vxlan boot call tears down gre/split-MAC tunnels on every restart.
-    let init = include_str!("../../ap/agent/files/etc/init.d/wifictl-agent");
+    let init = include_str!("../../ap/agent/files/etc/init.d/wavetail-agent");
     assert!(!init.contains("tunnel-setup vxlan"), "init script must not force vxlan mode");
 }
 
@@ -520,9 +520,9 @@ fn agent_applies_multi_profile_bss_and_raw_bssids() {
     assert!(src.contains("auth_server"), "multi-profile RADIUS auth_server apply missing");
     assert!(src.contains("acct_server"), "multi-profile RADIUS acct_server apply missing");
     assert!(src.contains("dae_client"), "multi-profile RADIUS DAS apply missing");
-    assert!(src.contains("/etc/wifictl/vlans.runtime"), "VLAN runtime file missing");
-    assert!(src.contains("/etc/wifictl/bss.runtime"), "BSS runtime file missing");
-    assert!(src.contains("/etc/wifictl/bss.sections"), "desired section list missing");
+    assert!(src.contains("/etc/wavetail/vlans.runtime"), "VLAN runtime file missing");
+    assert!(src.contains("/etc/wavetail/bss.runtime"), "BSS runtime file missing");
+    assert!(src.contains("/etc/wavetail/bss.sections"), "desired section list missing");
     assert!(src.contains("uci set wireless.%s.device='%s'"), "BSS radio device not set");
     assert!(src.contains("uci set wireless.%s.ifname='%s'"), "stable ifname not set");
     assert!(
@@ -530,7 +530,7 @@ fn agent_applies_multi_profile_bss_and_raw_bssids() {
         "stale wifi-iface sections must be disabled"
     );
     assert!(
-        src.contains("/sys/module/mt76/parameters/wifictl_raw_bssids"),
+        src.contains("/sys/module/mt76/parameters/wavetail_raw_bssids"),
         "raw BSSID sysfs write missing"
     );
     assert!(src.contains("iface_for_bssid"), "EAPoL BSSID->iface resolution missing");
@@ -635,13 +635,13 @@ fn controller_keyed_uci_layer_is_wired() {
     // keyed param list -> authorize channel. All pieces must stay connected.
     let src = include_str!("../../ap/agent/src/agent.c");
     assert!(src.contains("controller_keyed"), "desired-state controller_keyed flag not read");
-    assert!(src.contains("wifictl_controller_keyed="),
+    assert!(src.contains("wavetail_controller_keyed="),
             "UCI option for the patched hostapd not written");
-    assert!(src.contains("wifictl_keyed_bssids"),
+    assert!(src.contains("wavetail_keyed_bssids"),
             "mt76 keyed BSSID module param not written");
     assert!(src.contains("keyed ⊆ raw"), "keyed BSSes must ride the raw split-MAC path");
     assert!(src.contains("run_authorize"), "authorize executor missing");
-    assert!(src.contains("wifictl_authorize"),
+    assert!(src.contains("wavetail_authorize"),
             "ubus call for the patched hostapd authorize method missing");
     // Authorize actions carry the CLIENT MAC; g_keyed_map holds BSS MAC ->
     // ifname. The agent must try each keyed BSS (hostapd returns NOT_FOUND
@@ -652,7 +652,7 @@ fn controller_keyed_uci_layer_is_wired() {
     let ra_body = &src[ra..ra_end];
     assert!(!ra_body.contains("!strcasecmp(g_keyed_map[j].mac, mac)"),
             "run_authorize must not match client MAC against BSS MAC");
-    assert!(ra_body.contains("ubus_invoke(g_ubus, id, \"wifictl_authorize\""),
+    assert!(ra_body.contains("ubus_invoke(g_ubus, id, \"wavetail_authorize\""),
             "run_authorize must use direct ubus_invoke, not a shell/ubus fork");
     assert!(ra_body.contains("sscanf(mac, \"%2x:%2x:%2x:%2x:%2x:%2x%1s\""),
             "run_authorize must validate the controller-supplied MAC");
@@ -684,12 +684,12 @@ fn controller_keyed_uci_layer_is_wired() {
     let api = include_str!("../src/api.rs");
     assert!(api.contains("new_assoc") && api.contains("invalidate_client_handshake"),
             "controller must invalidate previous keys on new association");
-    let patch = include_str!("../../ap/hostapd/700-wifictl-controller-keyed.patch");
-    assert!(patch.contains("wifictl_controller_keyed"), "hostapd config option missing");
-    assert!(patch.contains("wifictl_authorize"), "hostapd ubus authorize method missing");
+    let patch = include_str!("../../ap/hostapd/700-wavetail-controller-keyed.patch");
+    assert!(patch.contains("wavetail_controller_keyed"), "hostapd config option missing");
+    assert!(patch.contains("wavetail_authorize"), "hostapd ubus authorize method missing");
     assert!(patch.contains("ap_sta_set_authorized(hapd, sta, 1)"),
             "authorize must use the same call wpa_auth uses post-handshake");
-    assert!(patch.contains("if (!hapd->conf->wifictl_controller_keyed) {") &&
+    assert!(patch.contains("if (!hapd->conf->wavetail_controller_keyed) {") &&
             patch.contains("ieee802_1x_new_station(hapd, sta);") &&
             patch.contains("wpa_auth_sta_associated(hapd->wpa_auth, sta->wpa_sm);"),
             "hostapd_new_assoc_sta must skip its own 802.1X/4WH state machine for keyed BSSes");
@@ -697,45 +697,45 @@ fn controller_keyed_uci_layer_is_wired() {
             "hostapd must emit an individual per-client assoc ubus event so the controller starts M1 immediately");
     // Both downlink entry points (netdev TX and gretap rx_handler) must strip
     // the Ethernet header before xmit_frame parses the 802.11 header.
-    let mt76 = include_str!("../../ap/mt76/999-wifictl-nokey.patch");
-    let rx = mt76.find("mt7915_wifictl_rx_handler(struct sk_buff **pskb)")
+    let mt76 = include_str!("../../ap/mt76/999-wavetail-nokey.patch");
+    let rx = mt76.find("mt7915_wavetail_rx_handler(struct sk_buff **pskb)")
         .expect("gretap rx_handler present");
-    let rx_end = mt76[rx..].find("mt7915_wifictl_tunnel_clear").map(|o| rx + o).unwrap_or(mt76.len());
+    let rx_end = mt76[rx..].find("mt7915_wavetail_tunnel_clear").map(|o| rx + o).unwrap_or(mt76.len());
     let rx_body = &mt76[rx..rx_end];
     assert!(!rx_body.contains("skb_pull(skb, ETH_HLEN)"),
             "gretap RX already pulled the Ethernet header; rx_handler must not pull again");
     assert!(mt76.contains("Always clear and re-register"),
             "tunnel_iface setter must rebind after the gretap device is recreated");
     assert!(mt76.contains("!ieee80211_has_protected(hdr->frame_control))") &&
-            mt76.contains("wifictl_bssid_is_keyed(hdr->addr2)"),
+            mt76.contains("wavetail_bssid_is_keyed(hdr->addr2)"),
             "downlink tx path must accept plaintext EAPoL for keyed BSSes");
     assert!(mt76.contains("info->band = phy->chandef.chan->band;"),
             "injected raw frames must set info->band for 5 GHz rate selection");
-    let mt76_rate = include_str!("../../ap/mt76/999-wifictl-sta-rate.patch");
+    let mt76_rate = include_str!("../../ap/mt76/999-wavetail-sta-rate.patch");
     assert!(mt76_rate.contains("info->control.rates[0].count > 0") &&
             mt76_rate.contains("tx_rate->count > 0"),
             "injected-rate fixup must only apply when a rate was explicitly requested; \
              zeroed rates otherwise pin raw split-MAC downlink to legacy 1 Mbps");
     let role = include_str!("../../ansible/roles/ap/tasks/main.yml");
-    assert!(role.contains("wifictl_controller_keyed"),
-            "AP role must emit wifictl_controller_keyed into the generated hostapd config");
+    assert!(role.contains("wavetail_controller_keyed"),
+            "AP role must emit wavetail_controller_keyed into the generated hostapd config");
 }
 
 #[test]
 fn ap_role_is_bootstrap_only() {
     // The AP ansible role bootstraps (agent/telemetry, PKI, controller
     // address, packages, wired reachability, RA/DHCP suppression). Wi-Fi
-    // config, br100/tunnels and IPsec config belong to wifictl.
+    // config, br100/tunnels and IPsec config belong to wavetail.
     let role = include_str!("../../ansible/roles/ap/tasks/main.yml");
     assert!(!role.contains("uci set wireless.") && !role.contains("uci commit wireless"),
             "AP role must not configure wireless UCI");
     assert!(!role.contains("swanctl.conf"), "AP role must not write IPsec config");
-    assert!(!role.contains("wifictl-vxlan.init"), "AP role must not create br100/vxlan");
-    assert!(!role.contains("ip link add br100"), "br100 is created by wifictl, not ansible");
+    assert!(!role.contains("wavetail-vxlan.init"), "AP role must not create br100/vxlan");
+    assert!(!role.contains("ip link add br100"), "br100 is created by wavetail, not ansible");
     assert!(role.contains("agent.conf"), "AP role must install agent config");
     let ts = include_str!("../../ap/tunnel-setup.sh");
-    assert!(ts.contains("ipsec-config)") && ts.contains("/etc/swanctl/conf.d/wifictl.conf"),
-            "wifictl tunnel-setup must generate the IPsec config");
+    assert!(ts.contains("ipsec-config)") && ts.contains("/etc/swanctl/conf.d/wavetail.conf"),
+            "wavetail tunnel-setup must generate the IPsec config");
     let src = include_str!("../../ap/agent/src/agent.c");
     assert!(src.contains("execl(\"/usr/sbin/tunnel-setup\"") && src.contains("\"ipsec-config\""),
             "agent must invoke tunnel-setup ipsec-config when ipsec is enabled");
@@ -765,8 +765,8 @@ fn tunnel_setup_multi_is_vlan_aware() {
     assert!(!multi.is_empty(), "multi branch missing");
     assert!(multi.contains("vlan_filtering 1"), "br100 must be VLAN-aware");
     assert!(multi.contains("ip link set br100 mtu 9000"), "split-MAC bridge MTU missing");
-    assert!(multi.contains("/etc/wifictl/vlans.runtime"), "VLAN runtime input missing");
-    assert!(multi.contains("/etc/wifictl/bss.runtime"), "BSS runtime input missing");
+    assert!(multi.contains("/etc/wavetail/vlans.runtime"), "VLAN runtime input missing");
+    assert!(multi.contains("/etc/wavetail/bss.runtime"), "BSS runtime input missing");
     assert!(script.contains("bridge_port_vlan()"), "per-port VLAN helper missing");
     assert!(
         multi.contains(r#"ip link add link br100 name "$vif" type vlan id "$vid""#),
@@ -791,21 +791,21 @@ fn tunnel_setup_multi_is_vlan_aware() {
     assert!(script.contains("/sys/class/net/br100/brif/$name"), "AP BUM drop must be scoped to br100 ports");
     assert!(script.contains("ip -6 route get"), "IPv6 underlay route detection missing");
     assert!(script.contains("link_has_remote()"), "IPv6-safe remote matching missing");
-    assert!(multi.contains("bridge_port_vlan wifictl0 \"$vid\""), "split-MAC wifictl0 VLAN binding missing");
+    assert!(multi.contains("bridge_port_vlan wavetail0 \"$vid\""), "split-MAC wavetail0 VLAN binding missing");
     assert!(script.contains("set_rps_cpu1()"), "RPS helper missing");
     assert!(multi.contains("set_rps_cpu1 \"$ifname\""), "BSS RX must be steered off the NAPI core");
-    assert!(multi.contains("set_rps_cpu1 wifictl0"), "split-MAC wifictl0 RPS steering missing");
+    assert!(multi.contains("set_rps_cpu1 wavetail0"), "split-MAC wavetail0 RPS steering missing");
     assert!(multi.contains("taskset -p -c 0-1"), "NAPI/TX threads must be schedulable on both cores");
 }
 
 #[test]
 fn mt76_raw_bssids_filters_per_bss() {
-    let patch = include_str!("../../ap/mt76/999-wifictl-nokey.patch");
-    assert!(patch.contains("module_param_string(wifictl_raw_bssids"), "raw BSSID module param missing");
-    assert!(patch.contains("EXPORT_SYMBOL_GPL(wifictl_raw_bssids)"), "raw BSSID symbol not exported");
-    assert!(patch.contains("wifictl_bssid_is_raw(hdr->addr1)"), "raw RX hook not scoped to BSSID");
+    let patch = include_str!("../../ap/mt76/999-wavetail-nokey.patch");
+    assert!(patch.contains("module_param_string(wavetail_raw_bssids"), "raw BSSID module param missing");
+    assert!(patch.contains("EXPORT_SYMBOL_GPL(wavetail_raw_bssids)"), "raw BSSID symbol not exported");
+    assert!(patch.contains("wavetail_bssid_is_raw(hdr->addr1)"), "raw RX hook not scoped to BSSID");
     assert!(
-        patch.contains("vif && wifictl_bssid_is_raw(vif->addr)"),
+        patch.contains("vif && wavetail_bssid_is_raw(vif->addr)"),
         "keyless set_key override must be scoped to raw BSS"
     );
     assert!(
@@ -817,7 +817,7 @@ fn mt76_raw_bssids_filters_per_bss() {
 #[test]
 fn ensure_bridge_hairpin_configures_bridge_port() {
     use std::process::Command;
-    if std::env::var("WIFICTL_HAIRPIN_NETNS_INNER").ok().as_deref() == Some("1") {
+    if std::env::var("WAVETAIL_HAIRPIN_NETNS_INNER").ok().as_deref() == Some("1") {
         let run = |args: &[&str]| {
             let status = Command::new(args[0])
                 .args(&args[1..])
@@ -845,7 +845,7 @@ fn ensure_bridge_hairpin_configures_bridge_port() {
         .args([
             "-Urn",
             "env",
-            "WIFICTL_HAIRPIN_NETNS_INNER=1",
+            "WAVETAIL_HAIRPIN_NETNS_INNER=1",
             exe.to_str().expect("test executable path"),
             "--exact",
             "bindings::ensure_bridge_hairpin_configures_bridge_port",
@@ -890,7 +890,7 @@ fn splitmac_tap_hairpins_client_to_client() {
 
 #[test]
 fn controller_reconciles_per_vlan_tunnels_at_startup() {
-    let main = include_str!("../src/bin/wifictl-controller.rs");
+    let main = include_str!("../src/bin/wavetail-controller.rs");
     assert!(main.contains("startup tunnel reconcile"), "controller must reconcile tunnels at startup");
     let ts = include_str!("../src/tunnel_state.rs");
     assert!(ts.contains("split0.vlan"), "split-MAC TAP VLAN state missing");
@@ -911,7 +911,7 @@ fn controller_local_benchmarks_cover_hot_paths() {
     let src = include_str!("bench.rs");
     assert!(manifest.contains("name = \"controller\""), "controller bench target missing");
     assert!(manifest.contains("harness = false"), "local bench needs custom harness");
-    assert!(bench.contains("wifictl_core::bench::run()"), "bench target must call bench::run");
+    assert!(bench.contains("wavetail_core::bench::run()"), "bench target must call bench::run");
     for marker in [
         "ptk::ccmp_encrypt",
         "ptk::ccmp_decrypt",
@@ -964,29 +964,29 @@ fn evpn_ownership_and_syslog_services_are_wired() {
     ] {
         assert!(evpn.contains(marker), "EVPN ownership/mobility marker missing: {marker}");
     }
-    let main = include_str!("bin/wifictl-controller.rs");
-    assert!(main.contains("wifictl_core::evpn::sync"), "controller must reconcile EVPN Type-2 ownership");
+    let main = include_str!("bin/wavetail-controller.rs");
+    assert!(main.contains("wavetail_core::evpn::sync"), "controller must reconcile EVPN Type-2 ownership");
     let metrics = include_str!("../src/metrics.rs");
-    assert!(metrics.contains("wifictl_evpn_type2_local_routes"), "EVPN metrics missing");
+    assert!(metrics.contains("wavetail_evpn_type2_local_routes"), "EVPN metrics missing");
     let frr = include_str!("../../ansible/roles/evpn/templates/frr.conf.j2");
     assert!(frr.contains("groups['aps']"), "FRR BFD template must cover all inventory APs");
     assert!(frr.contains("peer {{ hostvars[ap].ansible_host }}"), "FRR BFD peer template missing AP loop");
     assert!(frr.contains("advertise-all-vni"), "FRR EVPN advertise-all-vni missing");
     assert!(frr.contains("ns.peer_ip"), "FRR BGP peer must use resolved inventory IPv4, not DNS hostname");
-    let vxlan = include_str!("../../ansible/roles/evpn/templates/wifictl-vxlan.service.j2");
+    let vxlan = include_str!("../../ansible/roles/evpn/templates/wavetail-vxlan.service.j2");
     assert!(vxlan.contains("bridge fdb del 00:00:00:00:00:00"),
             "VXLAN service must prune stale static FDB entries (self-IP loop guard)");
     assert!(vxlan.contains("grep \"^00:00:00:00:00:00 dst \"")
             && vxlan.contains("cut -d\" \" -f3")
             && vxlan.contains("case \"$ip\" in"),
             "VXLAN FDB pruning must select only all-zero static dst entries");
-    let tasks = include_str!("../../ansible/roles/wifictl/tasks/main.yml");
-    assert!(tasks.contains("wifictl-syslog"), "syslog service deployment missing");
+    let tasks = include_str!("../../ansible/roles/wavetail/tasks/main.yml");
+    assert!(tasks.contains("wavetail-syslog"), "syslog service deployment missing");
     assert!(tasks.contains("syslog.toml.j2"), "syslog config template missing");
-    assert!(include_str!("../../ansible/roles/wifictl/templates/syslog.toml.j2").contains("journal_units"));
+    assert!(include_str!("../../ansible/roles/wavetail/templates/syslog.toml.j2").contains("journal_units"));
     let ap_tasks = include_str!("../../ansible/roles/ap/tasks/main.yml");
     assert!(ap_tasks.contains("libnl-core200"), "AP telemetry libnl runtime dependency missing");
-    let syslog_bin = include_str!("bin/wifictl-syslog.rs");
+    let syslog_bin = include_str!("bin/wavetail-syslog.rs");
     assert!(syslog_bin.contains("try_send"), "syslog queue must be nonblocking");
     assert!(syslog_bin.contains("journal_units"), "syslog multi-unit journal config missing");
     let syslog = include_str!("../src/syslog.rs");
@@ -996,8 +996,8 @@ fn evpn_ownership_and_syslog_services_are_wired() {
 #[test]
 fn telemetry_collector_bounds_interface_array() {
     let src = include_str!("../../ap/telemetry/src/node_exp.c");
-    assert!(src.contains("WIFICTL_MAX_IFACES"), "interface count bound missing");
-    assert!(src.contains("ctx->if_count >= WIFICTL_MAX_IFACES"), "list_interface_handler overflow guard missing");
+    assert!(src.contains("WAVETAIL_MAX_IFACES"), "interface count bound missing");
+    assert!(src.contains("ctx->if_count >= WAVETAIL_MAX_IFACES"), "list_interface_handler overflow guard missing");
     assert!(src.contains("* 100.0 / 255.0"), "hostapd 0..255 airtime utilization must be converted to percent");
 }
 
@@ -1017,18 +1017,18 @@ fn radio_profiles_floorplan_and_admin_ui_are_wired() {
         assert!(agent.contains(marker), "AP agent radio profile apply missing: {marker}");
     }
     let api = include_str!("../src/api.rs");
-    assert!(!api.contains("/v1/ui"), "UI must be served by the separate wifictl-ui process");
-    let main = include_str!("bin/wifictl-controller.rs");
+    assert!(!api.contains("/v1/ui"), "UI must be served by the separate wavetail-ui process");
+    let main = include_str!("bin/wavetail-controller.rs");
     assert!(main.contains("transport::server_config(&cfg.cert, &cfg.key, &cfg.ca)?);"),
             "controller API listener must stay strict mTLS");
     let ui_server = include_str!("../src/ui_server.rs");
-    for marker in ["/v1/ui/login", "wifictl_session", "x-csrf-token", "audit", "Content-Security-Policy"] {
+    for marker in ["/v1/ui/login", "wavetail_session", "x-csrf-token", "audit", "Content-Security-Policy"] {
         assert!(ui_server.contains(marker), "standalone UI server missing: {marker}");
     }
-    assert!(include_str!("bin/wifictl-ui.rs").contains("RemoteController::new"),
-            "wifictl-ui must talk to controller over mTLS");
+    assert!(include_str!("bin/wavetail-ui.rs").contains("RemoteController::new"),
+            "wavetail-ui must talk to controller over mTLS");
     let auth = include_str!("../src/auth.rs");
-    for marker in ["argon2", "pbkdf2", "HMAC_SHA256", "wifictl_session", "Role::Admin"] {
+    for marker in ["argon2", "pbkdf2", "HMAC_SHA256", "wavetail_session", "Role::Admin"] {
         assert!(auth.contains(marker), "UI auth/RBAC primitive missing: {marker}");
     }
     assert!(include_str!("../src/oidc.rs").contains("OidcClient"), "OIDC login support missing");
@@ -1074,8 +1074,8 @@ fn radio_profiles_floorplan_and_admin_ui_are_wired() {
     for marker in ["Calibrate scale", "Draw wall", "applyImport", "data_base64", "fp-import-preview", "fp-edit-only", "Edit floorplan", "fpEditMode = false", "Read-only view"] {
         assert!(ui_html.contains(marker) || ui_js.contains(marker), "floorplan review UI missing: {marker}");
     }
-    let ansible = include_str!("../../ansible/roles/wifictl/tasks/main.yml");
-    for marker in ["wifictl-floorplan-worker", "poppler-utils", "wifictl-floorplan-venv", "ifcopenshell"] {
+    let ansible = include_str!("../../ansible/roles/wavetail/tasks/main.yml");
+    for marker in ["wavetail-floorplan-worker", "poppler-utils", "wavetail-floorplan-venv", "ifcopenshell"] {
         assert!(ansible.contains(marker), "floorplan worker deployment missing: {marker}");
     }
     let ui_server_src = include_str!("../src/ui_server.rs");
@@ -1217,7 +1217,7 @@ fn keyed_path_audit_hardening_present() {
             "agent must query hostapd get_clients for port-authorized state");
     // mt76 audit fixes: bounded header parsing, NUL-safe BSSID list parser,
     // dev_queue_xmit moved outside rx_lock, and tunnel setter locking/refs.
-    let mt76 = include_str!("../../ap/mt76/999-wifictl-nokey.patch");
+    let mt76 = include_str!("../../ap/mt76/999-wavetail-nokey.patch");
     for marker in [
         "len < (int)sizeof(struct ieee80211_hdr)",
         "if (!p[0] || !p[1])",
@@ -1225,9 +1225,9 @@ fn keyed_path_audit_hardening_present() {
         "__skb_queue_tail(tx_list, skb)",
         "__skb_queue_tail(tx_list, nskb)",
         "while ((skb = __skb_dequeue(&tx_list)) != NULL)",
-        "DEFINE_MUTEX(wifictl_tunnel_lock)",
-        "wifictl_owner_ndev",
-        "mt7915_wifictl_unregister(dev);\n \n \tmt76_free_device",
+        "DEFINE_MUTEX(wavetail_tunnel_lock)",
+        "wavetail_owner_ndev",
+        "mt7915_wavetail_unregister(dev);\n \n \tmt76_free_device",
     ] {
         assert!(mt76.contains(marker), "mt76 audit hardening missing: {marker}");
     }
@@ -1259,8 +1259,8 @@ fn ft_eap_psk_sae_neighbor_preprovisioning_is_wired() {
     ] {
         assert!(agent.contains(marker), "agent FT RRB wiring marker missing: {marker}");
     }
-    let patch = include_str!("../../ap/hostapd/700-wifictl-controller-keyed.patch");
-    assert!(!patch.contains("wifictl_ft_key"),
+    let patch = include_str!("../../ap/hostapd/700-wavetail-controller-keyed.patch");
+    assert!(!patch.contains("wavetail_ft_key"),
             "hostapd already has FT RRB; no custom FT ubus patch needed");
 }
 
@@ -1307,11 +1307,11 @@ fn controller_keyed_ft_and_okc_are_wired() {
     assert!(fleet.contains("pub okc: bool"), "ssid-profile OKC flag missing");
     let agent = include_str!("../../ap/agent/src/agent.c");
     for marker in [
-        "run_pmksa", "PMKSA_ADD", "wifictl_pmksa_del", "g_pmksa_applied",
+        "run_pmksa", "PMKSA_ADD", "wavetail_pmksa_del", "g_pmksa_applied",
         "query_sta_key", "post_keyed_tk", "report_sta_pmk",
-        "wifictl_sta_info", "wifictl_sta_pmk", "g_sae_ifnames",
-        "auth_cache='1'", "wifictl_ClientAssocReport", "sta_key_info(ifname, mac, &ft, &akm, NULL, 0)",
-        "desired_profile_hash", "fetch_pmksa_on_demand", "wifictl_pmksa_add",
+        "wavetail_sta_info", "wavetail_sta_pmk", "g_sae_ifnames",
+        "auth_cache='1'", "wavetail_ClientAssocReport", "sta_key_info(ifname, mac, &ft, &akm, NULL, 0)",
+        "desired_profile_hash", "fetch_pmksa_on_demand", "wavetail_pmksa_add",
         "ifname_is_pmksa", "g_pmksa_ifnames", "g_ondemand_pmksa",
         "ondemand_pmksa_forget", "authorize %s on %s method=%s",
         "post_disconnect", "/v1/agent/disconnect",
@@ -1325,10 +1325,10 @@ fn controller_keyed_ft_and_okc_are_wired() {
     let ui = include_str!("../src/ui/ui.js");
     assert!(ui.contains("(mt.expected_mtu ?? 0) > 0"),
             "AP detail must not display a zero expected path MTU");
-    let patch = include_str!("../../ap/hostapd/700-wifictl-controller-keyed.patch");
+    let patch = include_str!("../../ap/hostapd/700-wavetail-controller-keyed.patch");
     for marker in [
-        "wifictl_sta_key", "wifictl_sta_pmk", "wifictl_sta_info",
-        "wifictl_pmksa_del", "wifictl_pmksa_add",
+        "wavetail_sta_key", "wavetail_sta_pmk", "wavetail_sta_info",
+        "wavetail_pmksa_del", "wavetail_pmksa_add",
         "Derived PMK-R1 from controller PMKSA",
         "WPA_KEY_MGMT_FT", "wpa_auth_pmksa_remove",
         "#ifdef CONFIG_SAE", "#ifdef CONFIG_IEEE80211R_AP",
@@ -1342,7 +1342,7 @@ fn controller_keyed_ft_and_okc_are_wired() {
     assert!(patch.contains("#endif /* CONFIG_SAE */") &&
             patch.contains("#endif /* CONFIG_IEEE80211R_AP */"),
             "hostapd ubus patch must guard optional SAE/FT struct members");
-    assert!(!patch.contains("wifictl_ft_key"),
+    assert!(!patch.contains("wavetail_ft_key"),
             "hostapd should use its own FT implementation, not a custom key hook");
 }
 
@@ -1399,7 +1399,7 @@ fn transition_mode_wiring_and_help_warnings() {
     assert!(agent.contains("hidden_ssid"), "agent must apply hidden SSID for the OWE BSS");
     assert!(agent.contains("ignore_broadcast_ssid='1'"),
             "hidden OWE BSS must clear the beacon SSID");
-    let cli = include_str!("bin/wifictl.rs");
+    let cli = include_str!("bin/wavetail.rs");
     assert!(cli.contains("open+enhanced-open"), "CLI must offer transition mode");
     assert!(cli.contains("doubles the beacons per radio"),
             "CLI help must warn that transition doubles beacons");
@@ -1414,7 +1414,7 @@ fn multiprocess_dataplane_worker_wiring() {
     for m in ["dp_protocol", "dp_supervisor", "dp_worker"] {
         assert!(lib.contains(&format!("pub mod {m};")), "missing {m} module");
     }
-    let worker = include_str!("bin/wifictl-dp-worker.rs");
+    let worker = include_str!("bin/wavetail-dp-worker.rs");
     assert!(worker.contains("dp_worker::run_from_args"), "worker binary entrypoint missing");
     let supervisor = include_str!("dp_supervisor.rs");
     for m in [
@@ -1442,13 +1442,13 @@ fn multiprocess_dataplane_worker_wiring() {
     let proto = include_str!("dp_protocol.rs");
     assert!(proto.contains("build_fanout_cbpf"), "uplink shard BPF fanout missing");
     assert!(proto.contains("shard_hash_mac"), "client shard hash missing");
-    let controller = include_str!("bin/wifictl-controller.rs");
+    let controller = include_str!("bin/wavetail-controller.rs");
     assert!(controller.contains("dp_supervisor::spawn"), "controller must spawn shard workers");
     assert!(controller.contains("dataplane_shards"), "shard count must be configurable");
-    let ansible = include_str!("../../ansible/roles/wifictl/tasks/main.yml");
-    assert!(ansible.contains("wifictl-dp-worker"), "ansible must install worker binary");
-    assert!(ansible.contains("RuntimeDirectory=wifictl"), "systemd runtime dir for dp socket missing");
-    let mt76 = include_str!("../../ap/mt76/999-wifictl-nokey.patch");
+    let ansible = include_str!("../../ansible/roles/wavetail/tasks/main.yml");
+    assert!(ansible.contains("wavetail-dp-worker"), "ansible must install worker binary");
+    assert!(ansible.contains("RuntimeDirectory=wavetail"), "systemd runtime dir for dp socket missing");
+    let mt76 = include_str!("../../ap/mt76/999-wavetail-nokey.patch");
     assert!(mt76.contains("p[5] = flow;"), "AP chunk header must carry client flow hash");
     assert!(mt76.contains("flow ^= fm[i];"), "AP flow hash must be client-MAC XOR");
 }
@@ -1489,7 +1489,7 @@ fn client_blacklist_and_kick_reauth_are_wired() {
             "RADIUS proxy must cancel in-flight auth for blacklisted/kicked clients");
     let agent = include_str!("../../ap/agent/src/agent.c");
     for m in [
-        "run_blacklist", "run_client_actions", "del_client", "wifictl_pmksa_del",
+        "run_blacklist", "run_client_actions", "del_client", "wavetail_pmksa_del",
         "CLIENT_POLICY_BAN_TIME_MS", "CLIENT_POLICY_REBAN_S", "client_policy_mac",
         "ban_time", "list_bans", "reconcile_existing_bans",
         "ban_has_cb", "iface_has_ban",
@@ -1562,7 +1562,7 @@ fn dynamic_vlan_agent_and_dataplane_contract() {
         "hostapd vlan_file option missing"
     );
     assert!(
-        agent.contains("/etc/wifictl/dvlan-%s.vlan"),
+        agent.contains("/etc/wavetail/dvlan-%s.vlan"),
         "allowlist vlan_file path missing"
     );
     assert!(
@@ -1615,12 +1615,12 @@ fn controller_vlan_port_configuration_contract() {
     let cfg = include_str!("../src/config.rs");
     assert!(cfg.contains("controller-port") && cfg.contains("invalid controller-port"),
         "controller-port validation missing");
-    let cli = include_str!("../src/bin/wifictl.rs");
-    assert!(cli.contains("controller-port"), "wifictl controller-port option missing");
+    let cli = include_str!("../src/bin/wavetail.rs");
+    assert!(cli.contains("controller-port"), "wavetail controller-port option missing");
     let ts = include_str!("../src/tunnel_state.rs");
     assert!(ts.contains("desired_controller_ports") && ts.contains("reconcile_controller_ports"),
         "controller port reconcile missing");
-    assert!(ts.contains("/etc/wifictl/controller-ports.runtime"),
+    assert!(ts.contains("/etc/wavetail/controller-ports.runtime"),
         "controller port runtime tracking missing");
     assert!(ts.contains("bridge vlan add dev {port} vid {vid} pvid untagged"),
         "untagged controller port attachment missing");
@@ -1656,8 +1656,8 @@ fn client_role_acl_nft_is_wired_to_agent_and_desired_state() {
     assert!(api.contains("\"acl_nft\": crate::acl::nft_ruleset"), "desired state must carry acl_nft");
     let agent = include_str!("../../ap/agent/src/agent.c");
     assert!(agent.contains("apply_desired_acl_nft"), "AP agent must apply acl_nft");
-    assert!(agent.contains("nft -f /etc/wifictl/acl.nft"), "AP agent must load the nft ruleset");
-    assert!(agent.contains("nft delete table bridge wifictl_acl"), "AP agent must remove the ACL table when empty");
+    assert!(agent.contains("nft -f /etc/wavetail/acl.nft"), "AP agent must load the nft ruleset");
+    assert!(agent.contains("nft delete table bridge wavetail_acl"), "AP agent must remove the ACL table when empty");
     assert!(agent.contains("!strcmp(key, \"acl_nft\")"), "acl_nft must be volatile in desired profile hash");
 }
 
@@ -1667,7 +1667,7 @@ fn private_psk_agent_hostapd_and_controller_contract() {
     for marker in [
         "write_private_psk_file",
         "keyid=%s",
-        "|wifictl_name=%s",
+        "|wavetail_name=%s",
         "wpa_psk_file",
         "sae_password_file",
         "sae_track_password='64'",
@@ -1681,9 +1681,9 @@ fn private_psk_agent_hostapd_and_controller_contract() {
         assert!(agent.contains(marker), "agent private PSK wiring missing: {marker}");
     }
     for marker in [
-        "relay_wifictl_auth",
+        "relay_wavetail_auth",
         "hostapd_auth_tx_ubus",
-        "wifictl_auth_tx",
+        "wavetail_auth_tx",
         "/v1/agent/auth",
         "const char *effective_key = key;",
         "const char *uci_key = key;",
@@ -1694,13 +1694,13 @@ fn private_psk_agent_hostapd_and_controller_contract() {
         assert!(agent.contains(marker), "agent controller-keyed PPSK marker missing: {marker}");
     }
     assert!(!agent.contains("auth_drain_timer"),
-            "wifictl-auth relay must be event-driven, not timer-polled");
-    let patch = include_str!("../../ap/hostapd/700-wifictl-controller-keyed.patch");
+            "wavetail-auth relay must be event-driven, not timer-polled");
+    let patch = include_str!("../../ap/hostapd/700-wavetail-controller-keyed.patch");
     for marker in [
-        "wifictl_name", "psk_name", "used_pw", "PTK_valid", "sae_passwords",
-        "wifictl_auth_tx", "wifictl-auth", "hostapd_ubus_notify_wifictl_auth",
-        "WLAN_FC_STYPE_AUTH", "!hapd->conf->wifictl_controller_keyed",
-        "!bss->wifictl_controller_keyed",
+        "wavetail_name", "psk_name", "used_pw", "PTK_valid", "sae_passwords",
+        "wavetail_auth_tx", "wavetail-auth", "hostapd_ubus_notify_wavetail_auth",
+        "WLAN_FC_STYPE_AUTH", "!hapd->conf->wavetail_controller_keyed",
+        "!bss->wavetail_controller_keyed",
     ] {
         assert!(patch.contains(marker), "hostapd PPSK patch marker missing: {marker}");
     }
@@ -1740,15 +1740,15 @@ fn agent_bus_is_nonblocking_and_used_for_auth_and_eap() {
         assert!(agent.contains(marker), "agent bus wiring missing: {marker}");
     }
     // Auth and EAPOL paths must not call the synchronous HTTPS helper.
-    let relay = agent.rfind("static void relay_wifictl_auth(").expect("relay_wifictl_auth");
+    let relay = agent.rfind("static void relay_wavetail_auth(").expect("relay_wavetail_auth");
     let relay_end = agent[relay..].find("\n}\n").map(|o| relay + o).unwrap_or(agent.len());
     let relay_body = &agent[relay..relay_end];
     assert!(relay_body.contains("agent_bus_request") && !relay_body.contains("https_request"),
-            "wifictl auth relay must use the async bus, not blocking HTTPS");
+            "wavetail auth relay must use the async bus, not blocking HTTPS");
     assert!(!agent.contains("eapol_drain_timer") && !agent.contains("eapol_ring"),
             "EAPOL reporting must be event-driven over the async bus");
     assert!(!agent.contains("auth_drain_timer"),
-            "wifictl-auth relay must be event-driven, not timer-polled");
+            "wavetail-auth relay must be event-driven, not timer-polled");
     let er = agent.find("static void eapol_report_80211(").expect("eapol_report_80211");
     let er_end = agent[er..].find("\n}\n").map(|o| er + o).unwrap_or(agent.len());
     assert!(agent[er..er_end].contains("agent_bus_request") &&
@@ -1757,7 +1757,7 @@ fn agent_bus_is_nonblocking_and_used_for_auth_and_eap() {
     assert!(bus.contains("uloop_fd_add") && bus.contains("SSL_connect") &&
             bus.contains("SSL_ERROR_WANT_READ") && bus.contains("SSL_ERROR_WANT_WRITE"),
             "agent bus client must be a non-blocking uloop/OpenSSL state machine");
-    assert!(bus.contains("wifictl_AgentBusMessage_fields") && bus.contains("pb_encode") &&
+    assert!(bus.contains("wavetail_AgentBusMessage_fields") && bus.contains("pb_encode") &&
             bus.contains("BUS_PROTO 1"),
             "agent bus client must speak the protobuf framed protocol");
     assert!(header.contains("agent_bus_request") && header.contains("agent_bus_cb_t") &&
@@ -1779,10 +1779,10 @@ fn agent_bus_is_nonblocking_and_used_for_auth_and_eap() {
             e2e.contains("/v1/agent/auth") && e2e.contains("/v1/agent/eap"),
             "C agent bus end-to-end harness/tests must cover EAP and SAE auth");
     let unit = include_str!("../../tests/unit.sh");
-    assert!(unit.contains("WIFICTL_AGENT_BUS_HARNESS") &&
+    assert!(unit.contains("WAVETAIL_AGENT_BUS_HARNESS") &&
             unit.contains("c_agent_bus_e2e_eap_storm_768_full_reauths"),
             "unit.sh must build/run the C agent bus end-to-end tests");
-    let ctl_tmpl = include_str!("../../ansible/roles/wifictl/templates/controller.toml.j2");
+    let ctl_tmpl = include_str!("../../ansible/roles/wavetail/templates/controller.toml.j2");
     let ap_tmpl = include_str!("../../ansible/roles/ap/templates/agent.conf.j2");
     assert!(ctl_tmpl.contains("bus_listen = \"[::]:7446\""),
             "controller must listen on the agent bus port");
@@ -1799,8 +1799,8 @@ fn controller_deploys_restart_serially_with_a_gap() {
             ctrl_play.contains("serial: 1") &&
             ctrl_play.contains("any_errors_fatal: true"),
             "controller play must deploy one controller at a time");
-    let handlers = include_str!("../../ansible/roles/wifictl/handlers/main.yml");
-    let start = handlers.find("- name: Restart wifictl-controller").expect("controller restart handler");
+    let handlers = include_str!("../../ansible/roles/wavetail/handlers/main.yml");
+    let start = handlers.find("- name: Restart wavetail-controller").expect("controller restart handler");
     let end = handlers[start + 1..]
         .find("\n- name:")
         .map(|o| start + 1 + o)
@@ -1808,7 +1808,7 @@ fn controller_deploys_restart_serially_with_a_gap() {
     let body = &handlers[start..end];
     assert!(body.contains("throttle: 1"),
             "controller restart handler must serialize across hosts");
-    assert!(body.contains("systemctl restart wifictl-controller") &&
+    assert!(body.contains("systemctl restart wavetail-controller") &&
             body.contains("sleep 35") &&
             body.contains("groups['controllers'] | length"),
             "controller restarts must wait at least 35 seconds between controllers");
@@ -1905,7 +1905,7 @@ fn agent_bus_requests_use_worker_tasks_not_threads_runtimes_or_forks() {
 
 #[test]
 fn controller_threads_and_eap_relay_are_bounded_async_workers() {
-    let main = include_str!("bin/wifictl-controller.rs");
+    let main = include_str!("bin/wavetail-controller.rs");
     assert!(main.contains("const MAX_BLOCKING_THREADS: usize = 3"),
             "controller blocking pool must be bounded below 4 threads");
     assert!(main.contains(".max_blocking_threads(MAX_BLOCKING_THREADS)"),
@@ -1926,7 +1926,7 @@ fn controller_threads_and_eap_relay_are_bounded_async_workers() {
     assert!(relay.contains("handle.spawn(async move {") &&
             relay.contains("let out = handle_eap_response_inner("),
             "dataplane EAP dispatch must spawn async tasks on the runtime");
-    let ansible = include_str!("../../ansible/roles/wifictl/tasks/main.yml");
+    let ansible = include_str!("../../ansible/roles/wavetail/tasks/main.yml");
     assert!(ansible.contains("LimitNOFILE=65536"),
             "controller service must allow 1024-client EAP sessions and sockets");
 }

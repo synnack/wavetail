@@ -1,5 +1,5 @@
-#ifndef WIFICTL_OPS_PROBE_H
-#define WIFICTL_OPS_PROBE_H
+#ifndef WAVETAIL_OPS_PROBE_H
+#define WAVETAIL_OPS_PROBE_H
 
 #include <stddef.h>
 

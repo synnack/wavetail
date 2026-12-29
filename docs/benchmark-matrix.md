@@ -58,7 +58,7 @@ local-breakout: clients on VLAN 5 via DHCP, target controller-A underlay; tunnel
 Same platform and method: four DHCP STAs (cudy-00/cudy-01 on 2g/5g), all four
 simultaneously, iperf3 `-t 10 -O 2 -P 4` per STA, UP = STA→controller0, DOWN =
 controller0→STA (`-R`), rates in Mbit/s (`sum_received`). Target controller0;
-IPsec off (plain underlay); `wifictl-controller` on controller0/controller1 and
+IPsec off (plain underlay); `wavetail-controller` on controller0/controller1 and
 `l2tun.ko` from this tree.
 
 | Mode | UP A2g | UP A5g | UP B2g | UP B5g | **UP agg** | DOWN A2g | DOWN A5g | DOWN B2g | DOWN B5g | **DOWN agg** |

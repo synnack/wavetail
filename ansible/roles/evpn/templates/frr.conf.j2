@@ -1,8 +1,8 @@
-{% set peer_host = wifictl_peer.split(':')[0] %}
+{% set peer_host = wavetail_peer.split(':')[0] %}
 {% set ns = namespace(peer_ip=peer_host) %}
 {% for c in groups['controllers'] | default([]) %}
 {% if c != inventory_hostname and (c == peer_host or hostvars[c].ansible_host | default('') == peer_host or hostvars[c].pki_dns_name | default('') == peer_host) %}
-{% set ns.peer_ip = hostvars[c].wifictl_ip | default(hostvars[c].ansible_facts.default_ipv4.address | default(peer_host)) %}
+{% set ns.peer_ip = hostvars[c].wavetail_ip | default(hostvars[c].ansible_facts.default_ipv4.address | default(peer_host)) %}
 {% endif %}
 {% endfor %}
 frr defaults traditional

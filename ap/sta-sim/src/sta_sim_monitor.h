@@ -1,6 +1,6 @@
 /* Linux monitor-vif framing, shared with the socket-filter tests. */
-#ifndef WIFICTL_STA_SIM_MONITOR_H
-#define WIFICTL_STA_SIM_MONITOR_H
+#ifndef WAVETAIL_STA_SIM_MONITOR_H
+#define WAVETAIL_STA_SIM_MONITOR_H
 
 #include <linux/filter.h>
 #include <stdbool.h>

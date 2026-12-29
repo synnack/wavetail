@@ -1,5 +1,5 @@
 #!/bin/sh
-# switch-mode.sh <mode> — set tunnel-mode on all profiles through wifictl,
+# switch-mode.sh <mode> — set tunnel-mode on all profiles through wavetail,
 # commit via the controller API (peer sync + tunnel reconcile + agent
 # desired-state update). Waits for the agent to apply.
 MODE="$1"
@@ -10,9 +10,9 @@ MODE="$1"
 TUNNEL_IP="${TUNNEL_IP:-${OVERLAY_PREFIX}.${CTL##*.}}"
 timeout 20 ssh -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new root@$CTL "
   tmp=\$(mktemp);
-  wifictl show configuration > \$tmp;
+  wavetail show configuration > \$tmp;
   sed -i 's/tunnel-mode \"[^\"]*\"/tunnel-mode \"$MODE\"/g' \$tmp;
-  wifictl load override \$tmp && wifictl commit;
+  wavetail load override \$tmp && wavetail commit;
   rm -f \$tmp
 " 2>&1 | tail -2
 echo "waiting 45s for agent to apply $MODE..."

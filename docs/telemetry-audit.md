@@ -1,8 +1,8 @@
-# AP telemetry audit: `ap_node_exporter` -> `wifictl-telemetry`
+# AP telemetry audit: `ap_node_exporter` -> `wavetail-telemetry`
 
 Status: rewrite implemented in `ap/telemetry` and deployed on `ap-1`; see `docs/implementation-status.md` for verified gaps. Source reviewed: `EventInfra/ap_node_exporter`
 (`node_exp.c`, `nl80211.h`, old LEDE Makefile), copied as reference only.
-Target: separate OpenWrt apk `wifictl-telemetry` in C, read-only collector,
+Target: separate OpenWrt apk `wavetail-telemetry` in C, read-only collector,
 OTLP over mTLS push, single-process event loop, dynamic shared OpenSSL/libnl.
 
 ## What the old exporter covers
@@ -44,7 +44,7 @@ OTLP over mTLS push, single-process event loop, dynamic shared OpenSSL/libnl.
   with dynamic libnl/libubus/libubox/OpenSSL (and OTLP/HTTP transport), no
   Vector/Beats/OTel Collector on AP.
 - **Architecture split:** telemetry is read-only; policy/control (profiles,
-  beacon requests, BTM, BFD, EVPN, upgrades) stays in `wifictl-agent`.
+  beacon requests, BTM, BFD, EVPN, upgrades) stays in `wavetail-agent`.
 
 ## Data source split
 

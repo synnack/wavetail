@@ -100,7 +100,7 @@ fn seed_active_clients(store: &StateStore, now: u64) {
                 "session_id": session_id,
                 "ap": AP_CN,
                 "bssid": mac_str(&BSSID),
-                "ssid": "wifictl-eap",
+                "ssid": "wavetail-eap",
                 "started_ms": now.saturating_sub(60_000),
                 "base_in": 0,
                 "base_out": 0,
@@ -168,8 +168,8 @@ fn seed_ap(store: &StateStore) {
         serde_json::json!({
             "ifaces": "default_radio0",
             "ifname": IFACE,
-            "profile_name": "wifictl-eap",
-            "ssid": "wifictl-eap",
+            "profile_name": "wavetail-eap",
+            "ssid": "wavetail-eap",
             "encryption": "wpa2",
             "key": "",
             "controller_keyed": true,
@@ -224,7 +224,7 @@ async fn full_auth_client(store: &Arc<StateStore>, index: usize) -> (Duration, D
     let client = client_mac(index);
     let mac = mac_str(&client);
     let assoc = format!(
-        r#"{{"mac":"{mac}","vlan":100,"band":"2g","ssid":"wifictl-eap","iface":"{IFACE}","authorized":false,"new_assoc":true}}"#
+        r#"{{"mac":"{mac}","vlan":100,"band":"2g","ssid":"wavetail-eap","iface":"{IFACE}","authorized":false,"new_assoc":true}}"#
     );
     let t0 = Instant::now();
     if !env_flag("SCALE_SKIP_ASSOC") {

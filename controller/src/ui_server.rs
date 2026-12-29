@@ -1,4 +1,4 @@
-//! Standalone browser-facing admin UI server (`wifictl-ui`).
+//! Standalone browser-facing admin UI server (`wavetail-ui`).
 //!
 //! Runs in its own process, separate from the controller control plane. It
 //! authenticates users (local RBAC sessions; OIDC hooks), serves the static UI,
@@ -18,7 +18,7 @@ use tokio_rustls::TlsAcceptor;
 
 const MAX_HEADER: usize = 64 * 1024;
 const MAX_BODY: usize = 64 * 1024 * 1024;
-const OIDC_STATE_COOKIE: &str = "wifictl_oidc_state";
+const OIDC_STATE_COOKIE: &str = "wavetail_oidc_state";
 const MAX_OIDC_PENDING: usize = 4096;
 
 pub struct UiServer {
@@ -580,9 +580,9 @@ mod tests {
 
     #[test]
     fn cookies_and_security_headers_are_parsed_and_emitted() {
-        let c = parse_cookies(Some(&"a=1; wifictl_session=abc".to_string()));
+        let c = parse_cookies(Some(&"a=1; wavetail_session=abc".to_string()));
         assert_eq!(c.get("a").map(String::as_str), Some("1"));
-        assert_eq!(c.get("wifictl_session").map(String::as_str), Some("abc"));
+        assert_eq!(c.get("wavetail_session").map(String::as_str), Some("abc"));
         let resp = http_response("200 OK", "text/plain", b"ok", &[]);
         let text = String::from_utf8_lossy(&resp);
         assert!(text.contains("Content-Security-Policy:"));
@@ -723,7 +723,7 @@ mod tests {
 
     fn test_pki() -> (PathBuf, PathBuf, PathBuf) {
         let dir = std::env::temp_dir().join(format!(
-            "wifictl-ui-oidc-{}-{}",
+            "wavetail-ui-oidc-{}-{}",
             std::process::id(),
             now_ms()
         ));
@@ -797,7 +797,7 @@ mod tests {
         let auth_state = auth();
         let oidc = Arc::new(crate::oidc::OidcClient::new(crate::oidc::OidcConfig {
             issuer: base.clone(),
-            client_id: "wifictl-ui".into(),
+            client_id: "wavetail-ui".into(),
             client_secret: "secret".into(),
             redirect_uri: format!("{base}/v1/ui/oidc/callback"),
             ca_file: None,
@@ -823,16 +823,16 @@ mod tests {
         let text = String::from_utf8_lossy(&resp);
         assert!(text.starts_with("HTTP/1.1 302 Found"), "{text}");
         assert!(text.contains(&format!("Location: {base}/authorize?")), "{text}");
-        assert!(text.contains("Set-Cookie: wifictl_oidc_state="), "{text}");
+        assert!(text.contains("Set-Cookie: wavetail_oidc_state="), "{text}");
         assert!(text.contains("Path=/v1/ui/oidc"), "{text}");
         assert!(text.contains("HttpOnly"), "{text}");
         assert!(text.contains("SameSite=Lax"), "{text}");
         let state_line = text
             .lines()
-            .find(|l| l.starts_with("Set-Cookie: wifictl_oidc_state="))
+            .find(|l| l.starts_with("Set-Cookie: wavetail_oidc_state="))
             .unwrap();
         let state = state_line
-            .strip_prefix("Set-Cookie: wifictl_oidc_state=")
+            .strip_prefix("Set-Cookie: wavetail_oidc_state=")
             .unwrap()
             .split(';')
             .next()
@@ -850,16 +850,16 @@ mod tests {
         let resp = server.handle(req(&callback, None)).await;
         assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 400"), "{}", String::from_utf8_lossy(&resp));
         assert!(server.oidc_pending.lock().unwrap().contains_key(&state), "missing cookie must not consume state");
-        let resp = server.handle(req(&callback, Some("wifictl_oidc_state=wrong"))).await;
+        let resp = server.handle(req(&callback, Some("wavetail_oidc_state=wrong"))).await;
         assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 400"), "{}", String::from_utf8_lossy(&resp));
         assert!(server.oidc_pending.lock().unwrap().contains_key(&state), "wrong cookie must not consume state");
-        let resp = server.handle(req(&callback, Some(&format!("wifictl_oidc_state={state}")))).await;
+        let resp = server.handle(req(&callback, Some(&format!("wavetail_oidc_state={state}")))).await;
         let text = String::from_utf8_lossy(&resp);
         assert!(text.starts_with("HTTP/1.1 502 Bad Gateway"), "{text}");
-        assert!(text.contains("Set-Cookie: wifictl_oidc_state=; Path=/v1/ui/oidc"), "{text}");
+        assert!(text.contains("Set-Cookie: wavetail_oidc_state=; Path=/v1/ui/oidc"), "{text}");
         assert!(text.contains("Max-Age=0"), "{text}");
         assert!(!server.oidc_pending.lock().unwrap().contains_key(&state), "state must be consumed");
-        let resp = server.handle(req(&callback, Some(&format!("wifictl_oidc_state={state}")))).await;
+        let resp = server.handle(req(&callback, Some(&format!("wavetail_oidc_state={state}")))).await;
         let text = String::from_utf8_lossy(&resp);
         assert!(text.starts_with("HTTP/1.1 400 Bad Request"), "{text}");
         assert!(text.contains("invalid or expired state"), "{text}");

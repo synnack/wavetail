@@ -745,7 +745,7 @@ pub fn nft_ruleset(store: &StateStore, at: u64, ap_filter: Option<&str>) -> Opti
     clients.dedup();
 
     let mut out = String::new();
-    out.push_str("table bridge wifictl_acl {\n");
+    out.push_str("table bridge wavetail_acl {\n");
     out.push_str("    set allowed_ephemeral_udp {\n        type inet_service\n        flags interval\n        elements = { ");
     let ranges = allowed_ephemeral_udp_ranges();
     let elems: Vec<String> = ranges.iter().map(|(a, b)| if a == b { format!("{a}") } else { format!("{a}-{b}") }).collect();
@@ -925,7 +925,7 @@ pub fn apply_nft_ruleset(ruleset: Option<&str>) -> Result<(), String> {
         cmd.args(["-f", "-"]);
         let mut child = cmd.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).spawn().map_err(|e| format!("nft spawn: {e}"))?;
         if let Some(mut stdin) = child.stdin.take() {
-            let mut script = String::from("table bridge wifictl_acl\ndelete table bridge wifictl_acl\n");
+            let mut script = String::from("table bridge wavetail_acl\ndelete table bridge wavetail_acl\n");
             script.push_str(text);
             stdin.write_all(script.as_bytes()).map_err(|e| format!("nft stdin: {e}"))?;
         }
@@ -939,7 +939,7 @@ pub fn apply_nft_ruleset(ruleset: Option<&str>) -> Result<(), String> {
         cmd.args(["-f", "-"]);
         let mut child = cmd.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().map_err(|e| format!("nft spawn: {e}"))?;
         if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(b"table bridge wifictl_acl\ndelete table bridge wifictl_acl\n");
+            let _ = stdin.write_all(b"table bridge wavetail_acl\ndelete table bridge wavetail_acl\n");
         }
         let _ = child.wait();
         Ok(())
@@ -1274,7 +1274,7 @@ mod tests {
         store.set_local(StateKey::UserField { client: "ap:ap1".into(), field: "profile:w5v102".into() }, serde_json::json!({"ifname":"w5v102","splitmac":false,"tunnel_mode":"vxlan"}), None);
         let txt = nft_ruleset(&store, crate::now_ms(), None).expect("ruleset");
         eprintln!("{txt}");
-        assert!(txt.contains("table bridge wifictl_acl"), "{txt}");
+        assert!(txt.contains("table bridge wavetail_acl"), "{txt}");
         assert!(txt.contains("map role_out") && txt.contains("aa:bb:cc:dd:ee:ff : goto role_0_in"), "{txt}");
         assert!(txt.contains("map role_in") && txt.contains("aa:bb:cc:dd:ee:ff : goto role_0_out"), "{txt}");
         assert!(txt.contains("tcp dport 5986"), "{txt}");

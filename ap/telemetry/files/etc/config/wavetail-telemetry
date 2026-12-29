@@ -1,0 +1,2 @@
+config wavetail-telemetry 'main'
+	option enabled '0'

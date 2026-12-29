@@ -1,5 +1,5 @@
-#ifndef WIFICTL_BFD_TIMER_H
-#define WIFICTL_BFD_TIMER_H
+#ifndef WAVETAIL_BFD_TIMER_H
+#define WAVETAIL_BFD_TIMER_H
 
 #include <stdint.h>
 

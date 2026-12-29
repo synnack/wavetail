@@ -52,15 +52,15 @@
 #define BIT(x) (1ULL<<(x))
 
 
-#define WIFICTL_MAX_IFACES 64
+#define WAVETAIL_MAX_IFACES 64
 
 struct client_context {
 	FILE *stream;
 	int nl80211_id;
 	struct nl_sock *nls;
 	int if_count;
-	uint32_t if_index[WIFICTL_MAX_IFACES];
-	uint32_t if_num_sta[WIFICTL_MAX_IFACES];
+	uint32_t if_index[WAVETAIL_MAX_IFACES];
+	uint32_t if_num_sta[WAVETAIL_MAX_IFACES];
 };
 
 static int finish_handler(struct nl_msg *msg, void *arg)
@@ -600,7 +600,7 @@ static int list_interface_handler(struct nl_msg *in_msg, void *arg)
 	if (!tb_msg[NL80211_ATTR_IFINDEX]) {
 		return NL_SKIP;
 	}
-	if (ctx->if_count >= WIFICTL_MAX_IFACES) {
+	if (ctx->if_count >= WAVETAIL_MAX_IFACES) {
 		return NL_SKIP;
 	}
 	ctx->if_index[ctx->if_count] = nla_get_u32(tb_msg[NL80211_ATTR_IFINDEX]);
@@ -770,7 +770,7 @@ int show_metrics(FILE *stream) {
 }
 
 
-/* wifictl-telemetry: single-process libnl collector -> OTLP/HTTP protobuf over mTLS.
+/* wavetail-telemetry: single-process libnl collector -> OTLP/HTTP protobuf over mTLS.
  * No inbound HTTP, no fork-per-connection. Initial libnl-only implementation;
  * ubus/11k/event integration is added in the collector rewrite.
  */
@@ -1094,7 +1094,7 @@ static void build_resource(struct pbuf *resource)
 	char hostname[128] = "unknown";
 	gethostname(hostname, sizeof(hostname) - 1);
 	hostname[sizeof(hostname) - 1] = 0;
-	pb_put_kv(resource, 1, "service.name", "wifictl-telemetry");
+	pb_put_kv(resource, 1, "service.name", "wavetail-telemetry");
 	pb_put_kv(resource, 1, "host.name", hostname);
 }
 
@@ -2289,7 +2289,7 @@ static void collect_timer_cb(struct uloop_timeout *timer)
 
 int main(int argc, char **argv)
 {
-	const char *config_path = (argc > 1) ? argv[1] : "/etc/wifictl/telemetry.conf";
+	const char *config_path = (argc > 1) ? argv[1] : "/etc/wavetail/telemetry.conf";
 	if (load_config(config_path, &g_cfg) < 0) {
 		fprintf(stderr, "cannot read config %s\n", config_path);
 		return 1;
@@ -2316,7 +2316,7 @@ int main(int argc, char **argv)
 		memset(&g_subscriber, 0, sizeof(g_subscriber));
 		g_subscriber.cb = ubus_notify_cb;
 		g_subscriber.new_obj_cb = ubus_new_obj_cb;
-		g_subscriber.obj.name = "wifictl-telemetry";
+		g_subscriber.obj.name = "wavetail-telemetry";
 		if (ubus_register_subscriber(g_ubus, &g_subscriber) < 0)
 			fprintf(stderr, "failed to register ubus subscriber\n");
 	} else {

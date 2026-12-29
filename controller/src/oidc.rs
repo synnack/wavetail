@@ -128,7 +128,7 @@ struct Claims {
     role: Option<String>,
     roles: Option<Vec<String>>,
     groups: Option<Vec<String>>,
-    wifictl_role: Option<String>,
+    wavetail_role: Option<String>,
     iss: Option<String>,
     aud: Option<Audience>,
     exp: Option<u64>,
@@ -578,13 +578,13 @@ fn claim_values_by_name(claims: &Claims, name: &str) -> Vec<String> {
         "role" => claims.role.iter().cloned().collect(),
         "roles" => claims.roles.clone().unwrap_or_default(),
         "groups" => claims.groups.clone().unwrap_or_default(),
-        "wifictl_role" => claims.wifictl_role.iter().cloned().collect(),
+        "wavetail_role" => claims.wavetail_role.iter().cloned().collect(),
         other => claims.extra.get(other).map(claim_values).unwrap_or_default(),
     }
 }
 
 fn parse_role(claims: &Claims, role_claim: Option<&str>) -> Role {
-    let claim_name = role_claim.unwrap_or("wifictl_role");
+    let claim_name = role_claim.unwrap_or("wavetail_role");
     let lower: Vec<String> = claim_values_by_name(claims, claim_name)
         .into_iter()
         .map(|v| v.trim().to_ascii_lowercase())
@@ -859,7 +859,7 @@ mod tests {
     fn test_cfg() -> OidcConfig {
         OidcConfig {
             issuer: "https://issuer.example".into(),
-            client_id: "wifictl-ui".into(),
+            client_id: "wavetail-ui".into(),
             client_secret: "secret".into(),
             redirect_uri: "https://ui.example/v1/ui/oidc/callback".into(),
             ca_file: None,
@@ -878,12 +878,12 @@ mod tests {
         let mut obj = serde_json::json!({
             "iss": "https://issuer.example",
             "sub": "user-123",
-            "aud": "wifictl-ui",
+            "aud": "wavetail-ui",
             "exp": now + 600,
             "iat": now - 10,
             "nonce": nonce,
             "preferred_username": "alice",
-            "wifictl_role": "redacted-viewer+basic-operations",
+            "wavetail_role": "redacted-viewer+basic-operations",
         });
         if alg != "ES256" && alg != "ES384" {
             obj["at_hash"] = Value::String(at_hash_for(alg, access_token).unwrap());
@@ -929,11 +929,11 @@ mod tests {
 
     #[test]
     fn role_mapping_uses_configured_claim_and_defaults_to_viewer() {
-        let admin = Claims { wifictl_role: Some("admin".into()), ..Default::default() };
+        let admin = Claims { wavetail_role: Some("admin".into()), ..Default::default() };
         assert_eq!(parse_role(&admin, None), Role::Admin);
-        let full = Claims { wifictl_role: Some("full-viewer".into()), ..Default::default() };
+        let full = Claims { wavetail_role: Some("full-viewer".into()), ..Default::default() };
         assert_eq!(parse_role(&full, None), Role::FullViewer);
-        let op = Claims { wifictl_role: Some("operator".into()), ..Default::default() };
+        let op = Claims { wavetail_role: Some("operator".into()), ..Default::default() };
         assert_eq!(parse_role(&op, None), Role::RedactedBasicOps);
         let none = Claims { email: Some("x@example.com".into()), ..Default::default() };
         assert_eq!(parse_role(&none, None), Role::RedactedViewer);
@@ -945,10 +945,10 @@ mod tests {
         assert_eq!(parse_role(&roles, None), Role::RedactedViewer);
         assert_eq!(parse_role(&roles, Some("roles")), Role::Admin);
         let custom = Claims {
-            extra: HashMap::from([("wifictl_roles".to_string(), Value::String("admin".into()))]),
+            extra: HashMap::from([("wavetail_roles".to_string(), Value::String("admin".into()))]),
             ..Default::default()
         };
-        assert_eq!(parse_role(&custom, Some("wifictl_roles")), Role::Admin);
+        assert_eq!(parse_role(&custom, Some("wavetail_roles")), Role::Admin);
         let email = Claims { email: Some("admin".into()), ..Default::default() };
         assert_eq!(parse_role(&email, Some("email")), Role::Admin);
     }
@@ -1038,15 +1038,15 @@ mod tests {
         assert!(verify_id_token(&sign_rsa(&kp, &header, &bad_hash), &cfg, &jwks, "nonce-1", "access-1").is_err());
 
         let mut multi_aud = payload.clone();
-        multi_aud["aud"] = serde_json::json!(["wifictl-ui", "other"]);
+        multi_aud["aud"] = serde_json::json!(["wavetail-ui", "other"]);
         assert!(verify_id_token(&sign_rsa(&kp, &header, &multi_aud), &cfg, &jwks, "nonce-1", "access-1").is_err());
         let mut multi_aud_azp = multi_aud.clone();
-        multi_aud_azp["azp"] = Value::String("wifictl-ui".into());
+        multi_aud_azp["azp"] = Value::String("wavetail-ui".into());
         assert!(verify_id_token(&sign_rsa(&kp, &header, &multi_aud_azp), &cfg, &jwks, "nonce-1", "access-1").is_err());
         let mut multi_aud_same = payload.clone();
-        multi_aud_same["aud"] = serde_json::json!(["wifictl-ui", "wifictl-ui"]);
+        multi_aud_same["aud"] = serde_json::json!(["wavetail-ui", "wavetail-ui"]);
         assert!(verify_id_token(&sign_rsa(&kp, &header, &multi_aud_same), &cfg, &jwks, "nonce-1", "access-1").is_err());
-        multi_aud_same["azp"] = Value::String("wifictl-ui".into());
+        multi_aud_same["azp"] = Value::String("wavetail-ui".into());
         assert!(verify_id_token(&sign_rsa(&kp, &header, &multi_aud_same), &cfg, &jwks, "nonce-1", "access-1").is_ok());
         let mut wrong_azp = multi_aud_same.clone();
         wrong_azp["azp"] = Value::String("other".into());
@@ -1200,7 +1200,7 @@ mod tests {
     fn mock_cfg(base: &str) -> OidcConfig {
         OidcConfig {
             issuer: base.to_string(),
-            client_id: "wifictl-ui".into(),
+            client_id: "wavetail-ui".into(),
             client_secret: "secret".into(),
             redirect_uri: format!("{base}/v1/ui/oidc/callback"),
             ca_file: None,
@@ -1238,7 +1238,7 @@ mod tests {
                     if method != "POST" {
                         return (405, "{}".into());
                     }
-                    let expected = format!("Basic {}", b64_standard_encode(b"wifictl-ui:secret"));
+                    let expected = format!("Basic {}", b64_standard_encode(b"wavetail-ui:secret"));
                     if headers.get("authorization") != Some(&expected) {
                         return (401, "{}".into());
                     }
@@ -1259,7 +1259,7 @@ mod tests {
                     (200, serde_json::json!({
                         "sub": "user-123",
                         "preferred_username": "alice",
-                        "wifictl_role": "operator",
+                        "wavetail_role": "operator",
                     }).to_string())
                 }
                 _ => (404, "{}".into()),
@@ -1300,7 +1300,7 @@ mod tests {
                     }).to_string(),
                 ),
                 "/token" => {
-                    if !body.contains("client_id=wifictl-ui") || !body.contains("client_secret=secret") || !body.contains("code_verifier=verifier-2") {
+                    if !body.contains("client_id=wavetail-ui") || !body.contains("client_secret=secret") || !body.contains("code_verifier=verifier-2") {
                         return (400, "{}".into());
                     }
                     (200, serde_json::json!({

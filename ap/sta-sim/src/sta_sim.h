@@ -22,13 +22,13 @@
  * PSK uses descriptor v2 and HMAC-SHA1-128. PSK-SHA256 uses v3 and CMAC.
  *
  * Usage:
- *   wifictl-sta-sim -i <mon> -b <bssid> -s <ssid> -p <psk>
+ *   wavetail-sta-sim -i <mon> -b <bssid> -s <ssid> -p <psk>
  *                   [-n clients] [-r start-ms] [-k suite] [-m cmac|sha1]
  *
  * Build: ap/build-package.sh sta-sim <sdk>  (host tests: tests/unit.sh)
  */
-#ifndef WIFICTL_STA_SIM_H
-#define WIFICTL_STA_SIM_H
+#ifndef WAVETAIL_STA_SIM_H
+#define WAVETAIL_STA_SIM_H
 
 #include <stdint.h>
 #include <stddef.h>

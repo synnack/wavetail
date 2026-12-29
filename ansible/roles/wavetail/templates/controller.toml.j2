@@ -1,0 +1,34 @@
+controller_id = "{{ inventory_hostname }}"
+controllers = [{% for ctl in groups["controllers"] | default([]) %}"{{ ctl }}"{% if not loop.last %}, {% endif %}{% endfor %}]
+listen = "[::]:7443"
+api_listen = "[::]:7444"
+api_url = "https://{% if ':' in wavetail_ip %}[{{ wavetail_ip }}]{% else %}{{ wavetail_ip }}{% endif %}:7444"
+bus_listen = "[::]:7446"
+peer = "{{ wavetail_peer }}"
+peer_name = "{{ wavetail_peer_name }}"
+cert = "/etc/wavetail/pki/controller.crt"
+key = "/etc/wavetail/pki/controller.key"
+ca = "/etc/wavetail/pki/ca.crt"
+clickhouse_url = "http://[::1]:8123"
+state_flush_ms = 1000
+fleet_path = "/etc/wavetail/fleet.kdl"
+git_dir = "/var/lib/wavetail/fleet"
+git_mode = "{{ wavetail_git_mode | default('local') }}"
+{% if wavetail_git_remote is defined and wavetail_git_remote %}
+git_remote = "{{ wavetail_git_remote }}"
+{% endif %}
+git_branch = "{{ wavetail_git_branch | default('main') }}"
+{% if wavetail_git_push is defined %}
+git_push = {{ wavetail_git_push | lower }}
+{% endif %}
+git_poll_s = 30
+expire_interval_s = 30
+binding_max_age_s = 1800
+radius_listen = "[::]:1812"
+radius_acct_upstream = "[::1]:18201"
+radius_acct_listen = "[::]:1813"
+radius_radsec_listen = "[::]:2083"
+radius_upstream = "[::1]:18200"
+radius_ap_secret = "{{ radius_ap_secret | default('wavetail-ap-secret') }}"
+radius_upstream_secret = "{{ radius_upstream_secret | default('wavetail-upstream-secret') }}"
+radius_timeout_ms = 5000

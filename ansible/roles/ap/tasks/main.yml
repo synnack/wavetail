@@ -1,14 +1,14 @@
 ---
 - name: Read AP certificate from CA host
   ansible.builtin.slurp:
-    src: /etc/wifictl/pki/aps/{{ inventory_hostname }}.crt
+    src: /etc/wavetail/pki/aps/{{ inventory_hostname }}.crt
   delegate_to: "{{ groups['controllers'][0] }}"
   register: ap_cert_b64
   changed_when: false
 
 - name: Read AP private key from CA host
   ansible.builtin.slurp:
-    src: /etc/wifictl/pki/aps/{{ inventory_hostname }}.key
+    src: /etc/wavetail/pki/aps/{{ inventory_hostname }}.key
   delegate_to: "{{ groups['controllers'][0] }}"
   register: ap_key_b64
   changed_when: false
@@ -16,7 +16,7 @@
 
 - name: Read CA certificate from CA host
   ansible.builtin.slurp:
-    src: /etc/wifictl/pki/ca.crt
+    src: /etc/wavetail/pki/ca.crt
   delegate_to: "{{ groups['controllers'][0] }}"
   register: ap_ca_b64
   changed_when: false
@@ -37,9 +37,9 @@
     dest: "{{ playbook_dir }}/../ap/out/install-tunnel-setup.sh"
     content: |
       #!/bin/sh
-      cat > /usr/sbin/tunnel-setup <<'WIFICTL_EOF'
+      cat > /usr/sbin/tunnel-setup <<'WAVETAIL_EOF'
       {{ lookup('file', playbook_dir + '/../ap/tunnel-setup.sh') }}
-      WIFICTL_EOF
+      WAVETAIL_EOF
       chmod 755 /usr/sbin/tunnel-setup
     mode: "0755"
   delegate_to: localhost
@@ -66,21 +66,21 @@
       sed -i "s|'wpa', 'wpa_pairwise',|'wpa', 'wpa_pairwise', 'rsn_pairwise',|" "$g"
     fi
 
-- name: Emit wifictl_controller_keyed into generated hostapd config
+- name: Emit wavetail_controller_keyed into generated hostapd config
   ansible.builtin.raw: |
     changed=0
     f=/usr/share/ucode/wifi/ap.uc
-    if [ -f "$f" ] && ! grep -q "wifictl_controller_keyed" "$f"; then
-      sed -i "s|'ctrl_interface', 'ap_isolate',|'ctrl_interface', 'ap_isolate', 'wifictl_controller_keyed',|" "$f"
+    if [ -f "$f" ] && ! grep -q "wavetail_controller_keyed" "$f"; then
+      sed -i "s|'ctrl_interface', 'ap_isolate',|'ctrl_interface', 'ap_isolate', 'wavetail_controller_keyed',|" "$f"
       changed=1
     fi
     g=/usr/share/schema/wireless.wifi-iface.json
-    if [ -f "$g" ] && ! grep -q '"wifictl_controller_keyed"' "$g"; then
-      sed -i '/"wpa_pairwise": { "type": "string" },/a\\		"wifictl_controller_keyed": { "type": "string" },' "$g"
+    if [ -f "$g" ] && ! grep -q '"wavetail_controller_keyed"' "$g"; then
+      sed -i '/"wpa_pairwise": { "type": "string" },/a\\		"wavetail_controller_keyed": { "type": "string" },' "$g"
       changed=1
     fi
     if [ -f "$g" ] && ! grep -q '"owe_groups"' "$g"; then
-      sed -i '/"wifictl_controller_keyed": { "type": "string" },/a\\		"owe_groups": { "type": "string" },' "$g"
+      sed -i '/"wavetail_controller_keyed": { "type": "string" },/a\\		"owe_groups": { "type": "string" },' "$g"
       changed=1
     fi
     if [ "$changed" = 1 ] && [ -x /etc/init.d/network ]; then
@@ -93,29 +93,29 @@
 - name: Install AP PKI material and telemetry config
   ansible.builtin.raw: |
     set -e
-    mkdir -p /etc/wifictl/pki
-    chmod 700 /etc/wifictl/pki
-    printf '%s' '{{ ap_cert_b64.content | b64decode }}' > /etc/wifictl/pki/ap.crt
-    chmod 644 /etc/wifictl/pki/ap.crt
-    printf '%s' '{{ ap_key_b64.content | b64decode }}' > /etc/wifictl/pki/ap.key
-    chmod 600 /etc/wifictl/pki/ap.key
-    printf '%s' '{{ ap_ca_b64.content | b64decode }}' > /etc/wifictl/pki/ca.crt
-    chmod 644 /etc/wifictl/pki/ca.crt
-    printf '%s' '{{ lookup('file', playbook_dir + '/../ap/telemetry/files/etc/wifictl/telemetry.conf') }}' > /etc/wifictl/telemetry.conf
-    chmod 644 /etc/wifictl/telemetry.conf
-    chown root:root /etc/wifictl/telemetry.conf
-    printf '%s' '{{ lookup('template', 'agent.conf.j2') }}' > /etc/wifictl/agent.conf
-    chmod 644 /etc/wifictl/agent.conf
-    chown root:root /etc/wifictl/agent.conf
-    if [ -x /etc/init.d/wifictl-telemetry ]; then
-      uci set wifictl-telemetry.main.enabled=1
-      uci commit wifictl-telemetry
-      /etc/init.d/wifictl-telemetry restart
+    mkdir -p /etc/wavetail/pki
+    chmod 700 /etc/wavetail/pki
+    printf '%s' '{{ ap_cert_b64.content | b64decode }}' > /etc/wavetail/pki/ap.crt
+    chmod 644 /etc/wavetail/pki/ap.crt
+    printf '%s' '{{ ap_key_b64.content | b64decode }}' > /etc/wavetail/pki/ap.key
+    chmod 600 /etc/wavetail/pki/ap.key
+    printf '%s' '{{ ap_ca_b64.content | b64decode }}' > /etc/wavetail/pki/ca.crt
+    chmod 644 /etc/wavetail/pki/ca.crt
+    printf '%s' '{{ lookup('file', playbook_dir + '/../ap/telemetry/files/etc/wavetail/telemetry.conf') }}' > /etc/wavetail/telemetry.conf
+    chmod 644 /etc/wavetail/telemetry.conf
+    chown root:root /etc/wavetail/telemetry.conf
+    printf '%s' '{{ lookup('template', 'agent.conf.j2') }}' > /etc/wavetail/agent.conf
+    chmod 644 /etc/wavetail/agent.conf
+    chown root:root /etc/wavetail/agent.conf
+    if [ -x /etc/init.d/wavetail-telemetry ]; then
+      uci set wavetail-telemetry.main.enabled=1
+      uci commit wavetail-telemetry
+      /etc/init.d/wavetail-telemetry restart
     fi
-    if [ -x /etc/init.d/wifictl-agent ]; then
-      uci set wifictl-agent.main.enabled=1
-      uci commit wifictl-agent
-      /etc/init.d/wifictl-agent restart
+    if [ -x /etc/init.d/wavetail-agent ]; then
+      uci set wavetail-agent.main.enabled=1
+      uci commit wavetail-agent
+      /etc/init.d/wavetail-agent restart
     fi
 
 - name: Ensure AP VXLAN userspace and kernel packages are installed
@@ -156,13 +156,13 @@
 - name: Enable bridge netfilter so hardware flow offload sees bridged local-breakout flows
   ansible.builtin.raw: |
     apk info -e kmod-br-netfilter >/dev/null 2>&1 || apk add --no-cache kmod-br-netfilter
-    echo br_netfilter > /etc/modules.d/99-wifictl-br-netfilter
+    echo br_netfilter > /etc/modules.d/99-wavetail-br-netfilter
     modprobe br_netfilter 2>/dev/null || true
-    cat > /etc/sysctl.d/99-wifictl-brnetfilter.conf <<'EOF'
+    cat > /etc/sysctl.d/99-wavetail-brnetfilter.conf <<'EOF'
     net.bridge.bridge-nf-call-iptables=1
     net.bridge.bridge-nf-call-ip6tables=1
     EOF
-    sysctl -e -p /etc/sysctl.d/99-wifictl-brnetfilter.conf >/dev/null 2>&1 || true
+    sysctl -e -p /etc/sysctl.d/99-wavetail-brnetfilter.conf >/dev/null 2>&1 || true
     nft flush flowtable inet fw4 ft 2>/dev/null || true
 
 - name: Put br100 in a firewall zone so fw4 includes tunnel ports in the flowtable
@@ -184,7 +184,7 @@
 
 - name: APs are L2 bridges, not IPv6 routers (no RA/DHCPv6/ULA)
   ansible.builtin.raw: |
-    rm -f /etc/sysctl.d/99-wifictl-ipv6.conf
+    rm -f /etc/sysctl.d/99-wavetail-ipv6.conf
     uci -q delete network.globals.ula_prefix
     uci -q delete network.lan.ip6assign
     uci set dhcp.lan.ignore='1'

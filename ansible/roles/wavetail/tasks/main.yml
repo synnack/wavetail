@@ -1,0 +1,384 @@
+---
+- name: Ensure git is installed for controller config history
+  ansible.builtin.apt:
+    name: git
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Ensure controller IPv6 router advertisement package is installed
+  ansible.builtin.apt:
+    name:
+      - radvd
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Remove legacy external DHCP server from controllers
+  ansible.builtin.apt:
+    name:
+      - isc-dhcp-server
+    state: absent
+    purge: true
+
+- name: Ensure radvd config path exists for controller ReadWritePaths
+  ansible.builtin.file:
+    path: /etc/radvd.conf
+    state: touch
+    owner: root
+    group: root
+    mode: "0644"
+    modification_time: preserve
+    access_time: preserve
+
+- name: Install Huginn-Muninn fingerprint data repository (sparse checkout)
+  ansible.builtin.shell:
+    cmd: |
+      set -euo pipefail
+      repo=/var/lib/wavetail/huginn-muninn
+      if [ ! -d "$repo/.git" ]; then
+        rm -rf "$repo"
+        git clone --depth 1 --filter=blob:none --no-checkout https://github.com/Ringmast4r/Huginn-Muninn.git "$repo"
+      fi
+      git -C "$repo" sparse-checkout init --no-cone
+      git -C "$repo" sparse-checkout set \
+        '/Combinations/json/dhcp_combinations.json' \
+        '/Combinations/satori_device_map.json' \
+        '/Satori_Fingerprints/json/dhcp.json' \
+        '/Satori_Fingerprints/json/dhcpv6.json' \
+        '/AppleDB/json/devices.json' \
+        '/DHCPv6_Enterprise/json/dhcp6_enterprise.json' \
+        '/Devices/csv/device.csv'
+      git -C "$repo" checkout -q main
+  args:
+    creates: /var/lib/wavetail/huginn-muninn/Devices/csv/device.csv
+
+- name: Install Huginn-Muninn daily update helper
+  ansible.builtin.copy:
+    dest: /usr/local/bin/wavetail-huginn-update
+    owner: root
+    group: root
+    mode: "0755"
+    content: |
+      #!/bin/sh
+      set -eu
+      repo=/var/lib/wavetail/huginn-muninn
+      old=$(git -C "$repo" rev-parse HEAD)
+      git -C "$repo" fetch --depth=1 --filter=blob:none origin +refs/heads/main:refs/remotes/origin/main
+      new=$(git -C "$repo" rev-parse origin/main)
+      if [ "$old" != "$new" ]; then
+        git -C "$repo" reset --hard origin/main
+        systemctl try-restart wavetail-controller.service
+      fi
+
+- name: Install Huginn-Muninn daily update service
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/wavetail-huginn-update.service
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      [Unit]
+      Description=Update Huginn-Muninn fingerprint data
+      After=network-online.target
+      Wants=network-online.target
+
+      [Service]
+      Type=oneshot
+      ExecStart=/usr/local/bin/wavetail-huginn-update
+
+- name: Install Huginn-Muninn daily update timer
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/wavetail-huginn-update.timer
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      [Unit]
+      Description=Daily Huginn-Muninn fingerprint data update
+
+      [Timer]
+      OnCalendar=*-*-* 03:30:00
+      RandomizedDelaySec=10m
+      Persistent=true
+      Unit=wavetail-huginn-update.service
+
+      [Install]
+      WantedBy=timers.target
+
+- name: Enable Huginn-Muninn daily update timer
+  ansible.builtin.systemd_service:
+    name: wavetail-huginn-update.timer
+    daemon_reload: true
+    enabled: true
+    state: started
+
+- name: Create wavetail config directory
+  ansible.builtin.file:
+    path: /etc/wavetail
+    state: directory
+    owner: root
+    group: root
+    mode: "0750"
+
+- name: Create floorplan asset directory
+  ansible.builtin.file:
+    path: /var/lib/wavetail/floorplans
+    state: directory
+    owner: root
+    group: root
+    mode: "0750"
+
+- name: Create swanctl drop-in directory
+  ansible.builtin.file:
+    path: /etc/swanctl/conf.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0750"
+
+- name: Install wavetail-controller binary
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/../controller/target/release/wavetail-controller"
+    dest: /usr/local/bin/wavetail-controller
+    owner: root
+    group: root
+    mode: "0755"
+  notify: Restart wavetail-controller
+
+- name: Install wavetail dataplane worker binary
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/../controller/target/release/wavetail-dp-worker"
+    dest: /usr/local/bin/wavetail-dp-worker
+    owner: root
+    group: root
+    mode: "0755"
+  notify: Restart wavetail-controller
+
+- name: Install wavetail CLI
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/../controller/target/release/wavetail"
+    dest: /usr/local/bin/wavetail
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Install wavetail MCP bridge
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/../controller/target/release/wavetail-mcp"
+    dest: /usr/local/bin/wavetail-mcp
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Write controller config
+  ansible.builtin.template:
+    src: controller.toml.j2
+    dest: /etc/wavetail/controller.toml
+    owner: root
+    group: root
+    mode: "0640"
+  notify: Restart wavetail-controller
+
+- name: Create controller config git directory
+  ansible.builtin.file:
+    path: /var/lib/wavetail/fleet
+    state: directory
+    owner: root
+    group: root
+    mode: "0700"
+
+- name: Install controller systemd unit
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/wavetail-controller.service
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      [Unit]
+      Description=wavetail controller
+      After=network-online.target
+      Wants=network-online.target
+
+      [Service]
+      ExecStart=/usr/local/bin/wavetail-controller --config /etc/wavetail/controller.toml
+      RuntimeDirectory=wavetail
+      RuntimeDirectoryMode=0750
+      Restart=on-failure
+      RestartSec=2
+      LimitNOFILE=65536
+      NoNewPrivileges=true
+      ProtectSystem=strict
+      ProtectHome=true
+      PrivateTmp=true
+      ReadWritePaths=/etc/wavetail /var/lib/wavetail/fleet /var/lib/wavetail/floorplans /etc/swanctl /etc/radvd.conf
+
+      [Install]
+      WantedBy=multi-user.target
+  notify: Restart wavetail-controller
+
+- name: Enable and start controller service
+  ansible.builtin.systemd_service:
+    name: wavetail-controller
+    daemon_reload: true
+    enabled: true
+    state: started
+
+- name: Install wavetail-ui binary
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/../controller/target/release/wavetail-ui"
+    dest: /usr/local/bin/wavetail-ui
+    owner: root
+    group: root
+    mode: "0755"
+  notify: Restart wavetail-ui
+
+- name: Write wavetail-ui config
+  ansible.builtin.template:
+    src: ui.toml.j2
+    dest: /etc/wavetail/ui.toml
+    owner: root
+    group: root
+    mode: "0640"
+  notify: Restart wavetail-ui
+
+- name: Ensure wavetail-ui session secret exists
+  ansible.builtin.shell:
+    cmd: umask 077; [ -s /etc/wavetail/ui-session-secret ] || openssl rand -hex 32 > /etc/wavetail/ui-session-secret
+  args:
+    creates: /etc/wavetail/ui-session-secret
+
+- name: Secure wavetail-ui session secret
+  ansible.builtin.file:
+    path: /etc/wavetail/ui-session-secret
+    owner: root
+    group: root
+    mode: "0600"
+  notify: Restart wavetail-ui
+
+- name: Create wavetail-ui log directory
+  ansible.builtin.file:
+    path: /var/log/wavetail
+    state: directory
+    owner: root
+    group: root
+    mode: "0750"
+
+- name: Install wavetail-ui systemd unit
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/wavetail-ui.service
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      [Unit]
+      Description=wavetail browser admin UI
+      After=network-online.target wavetail-controller.service
+      Wants=network-online.target wavetail-controller.service
+
+      [Service]
+      ExecStart=/usr/local/bin/wavetail-ui --config /etc/wavetail/ui.toml
+      Restart=on-failure
+      RestartSec=2
+      NoNewPrivileges=true
+      ProtectSystem=strict
+      ProtectHome=true
+      PrivateTmp=true
+      ReadOnlyPaths=/etc/letsencrypt
+      ReadWritePaths=/var/log/wavetail
+
+      [Install]
+      WantedBy=multi-user.target
+  notify: Restart wavetail-ui
+
+- name: Enable and start wavetail-ui service
+  ansible.builtin.systemd_service:
+    name: wavetail-ui
+    daemon_reload: true
+    enabled: true
+    state: started
+
+- name: Install wavetail-syslog binary
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/../controller/target/release/wavetail-syslog"
+    dest: /usr/local/bin/wavetail-syslog
+    owner: root
+    group: root
+    mode: "0755"
+  notify: Restart wavetail-syslog
+
+- name: Write wavetail-syslog config
+  ansible.builtin.template:
+    src: syslog.toml.j2
+    dest: /etc/wavetail/syslog.toml
+    owner: root
+    group: root
+    mode: "0640"
+  notify: Restart wavetail-syslog
+
+- name: Install wavetail-syslog systemd unit
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/wavetail-syslog.service
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      [Unit]
+      Description=wavetail syslog-TLS northbound forwarder
+      After=network-online.target wavetail-controller.service
+      Wants=network-online.target wavetail-controller.service
+
+      [Service]
+      ExecStart=/usr/local/bin/wavetail-syslog --config /etc/wavetail/syslog.toml
+      Restart=always
+      RestartSec=2
+      NoNewPrivileges=true
+      ProtectSystem=strict
+      ProtectHome=true
+      PrivateTmp=true
+
+      [Install]
+      WantedBy=multi-user.target
+  notify: Restart wavetail-syslog
+
+- name: Enable and start wavetail-syslog service
+  ansible.builtin.systemd_service:
+    name: wavetail-syslog
+    daemon_reload: true
+    enabled: true
+    state: started
+
+- name: Install floorplan import worker
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/../controller/worker/floorplan_worker.py"
+    dest: /usr/local/bin/wavetail-floorplan-worker
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Ensure floorplan worker system packages are installed
+  ansible.builtin.apt:
+    name:
+      - poppler-utils
+      - python3-venv
+      - python3-pip
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Ensure optional DWG converter is installed
+  ansible.builtin.shell: |
+    if apt-cache show libredwg-tools >/dev/null 2>&1; then
+      apt-get install -y --no-install-recommends libredwg-tools
+    fi
+  args:
+    creates: /usr/bin/dwg2dxf
+
+- name: Ensure floorplan worker Python environment
+  ansible.builtin.shell: |
+    set -e
+    python3 -m venv /opt/wavetail-floorplan-venv
+    /opt/wavetail-floorplan-venv/bin/pip install --no-cache-dir --quiet       ezdxf==1.4.5 ifcopenshell==0.9.0.post1 pillow==13.0.0
+    touch /opt/wavetail-floorplan-venv/.installed
+  args:
+    creates: /opt/wavetail-floorplan-venv/.installed

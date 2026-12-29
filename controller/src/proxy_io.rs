@@ -2613,7 +2613,7 @@ veth102_br        102 PVID Egress Untagged
         // circuit id; bss map: iface -> BSSID for the remote id.
         store.set_local(
             crate::StateKey::UserField { client: "ap:ap-1".into(), field: "profile:default_radio0".into() },
-            serde_json::json!({"ifname": "w2v5", "band": "5g", "ssid": "wifictl-eap"}),
+            serde_json::json!({"ifname": "w2v5", "band": "5g", "ssid": "wavetail-eap"}),
             None,
         );
         store.set_local(
@@ -2647,7 +2647,7 @@ veth102_br        102 PVID Egress Untagged
         let cid_len = body[1] as usize;
         assert_eq!(
             std::str::from_utf8(&body[2..2 + cid_len]).unwrap(),
-            "ap-1/5GHz/wifictl-eap",
+            "ap-1/5GHz/wavetail-eap",
             "circuit id names AP, band and ESSID"
         );
         assert_eq!(

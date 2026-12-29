@@ -481,7 +481,7 @@ int main(int argc, char **argv)
 	OPENSSL_cleanse(clients, sizeof(clients));
 	return rc;
 usage:
-	fprintf(stderr, "usage: wifictl-sta-sim -i <monitor> -p <psk|-> "
+	fprintf(stderr, "usage: wavetail-sta-sim -i <monitor> -p <psk|-> "
 		"(-b <bssid> -s <ssid> | -P <bssid,ssid,count> ...) "
 		"[-n clients] [-r start-ms] [-B 2g|5g] [-M mac-base] [-E] [-S ipv4-base] "
 		"[-k psk2|wpa2 (CCMP) or psk3|wpa3 (GCMP)] [-m sha1|cmac] "

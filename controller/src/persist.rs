@@ -134,7 +134,7 @@ fn apply_loaded_row(store: &StateStore, row: &Value, now_ms: u64) -> bool {
 
 pub async fn load_state(url: &str, store: &StateStore) -> Result<usize, String> {
     let query = "SELECT kind, k1, k2, value, version_ts, version_controller, version_seq, expires_at_ms \
-                 FROM wifictl.state \
+                 FROM wavetail.state \
                  ORDER BY kind, k1, k2, version_ts DESC, version_controller DESC, version_seq DESC \
                  LIMIT 1 BY kind, k1, k2 FORMAT JSONEachRow";
     let text = clickhouse_post(url, query).await?;
@@ -159,7 +159,7 @@ pub async fn flush_state(url: &str, store: &StateStore) -> Result<usize, String>
         return Ok(0);
     }
     let mut body = String::from(
-        "INSERT INTO wifictl.state (kind,k1,k2,value,version_ts,version_controller,version_seq,expires_at_ms) FORMAT JSONEachRow\n",
+        "INSERT INTO wavetail.state (kind,k1,k2,value,version_ts,version_controller,version_seq,expires_at_ms) FORMAT JSONEachRow\n",
     );
     for u in &updates {
         let (kind, k1, k2) = match &u.key {
@@ -224,7 +224,7 @@ mod roundtrip_tests {
     use crate::{StateKey, StateStore};
 
     fn clickhouse_url() -> Option<String> {
-        std::env::var("WIFICTL_TEST_CLICKHOUSE").ok()
+        std::env::var("WAVETAIL_TEST_CLICKHOUSE").ok()
     }
 
     #[test]
@@ -269,7 +269,7 @@ mod roundtrip_tests {
     #[tokio::test]
     async fn flush_and_load_round_trip() {
         let Some(url) = clickhouse_url() else {
-            eprintln!("skipping: set WIFICTL_TEST_CLICKHOUSE to run");
+            eprintln!("skipping: set WAVETAIL_TEST_CLICKHOUSE to run");
             return;
         };
         let store = std::sync::Arc::new(StateStore::new("test-ctl"));

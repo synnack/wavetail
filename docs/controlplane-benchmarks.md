@@ -9,7 +9,7 @@ Primary benchmark:
 
 ```sh
 SCALE_SKIP_ASSOC=1 SCALE_SKIP_EAP=0 SCALE_SKIP_BINDING=1 SCALE_EAP_ROUNDS=6 \
-  wifictl_core --exact scale_tests::controller_full_auth_storm_with_80k_active_clients --nocapture
+  wavetail_core --exact scale_tests::controller_full_auth_storm_with_80k_active_clients --nocapture
 ```
 
 This drives 2,000 concurrent full authentications, each with 6 EAP rounds

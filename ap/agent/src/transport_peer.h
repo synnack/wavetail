@@ -1,5 +1,5 @@
-#ifndef WIFICTL_TRANSPORT_PEER_H
-#define WIFICTL_TRANSPORT_PEER_H
+#ifndef WAVETAIL_TRANSPORT_PEER_H
+#define WAVETAIL_TRANSPORT_PEER_H
 
 #include <arpa/inet.h>
 #include <stdbool.h>

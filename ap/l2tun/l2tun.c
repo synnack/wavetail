@@ -491,7 +491,7 @@ static bool l2tun_wg_dev(const struct net_device *dev)
 {
 	return dev && dev->rtnl_link_ops &&
 		!strcmp(dev->rtnl_link_ops->kind, "wireguard") &&
-		!strcmp(dev->name, "wifictl-wg");
+		!strcmp(dev->name, "wavetail-wg");
 }
 
 static bool l2tun_esp(const struct xfrm_state *x, const struct l2tun_peer *p, bool rx)
@@ -1123,7 +1123,7 @@ static void l2tun_protected_xmit(struct sk_buff *skb, struct net_device *dev,
 	skb->mac_len = 0;
 	memset(skb->cb, 0, sizeof(skb->cb));
 	if (protection == L2TUN_WG) {
-		struct net_device *wg = dev_get_by_name(net, "wifictl-wg");
+		struct net_device *wg = dev_get_by_name(net, "wavetail-wg");
 
 		if (!l2tun_wg_dev(wg) || !netif_running(wg) || skb->len > READ_ONCE(wg->mtu)) {
 			if (wg)

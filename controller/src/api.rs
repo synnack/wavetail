@@ -3528,7 +3528,7 @@ async fn route_read(
             }
             let sql = format!(
                 "SELECT toUnixTimestamp64Milli(ts) AS t, host, event, ifname, message \
-                 FROM wifictl.otlp_logs \
+                 FROM wavetail.otlp_logs \
                  WHERE ts > now() - INTERVAL {minutes} MINUTE{filter} \
                  ORDER BY ts DESC LIMIT {limit} FORMAT JSONEachRow"
             );
@@ -3780,8 +3780,8 @@ mod tests {
         let ok = route(&store, "GET", "/metrics", b"", true, Some("controller0"), None).await;
         let text = String::from_utf8_lossy(&ok);
         assert!(text.contains("200 OK"));
-        assert!(text.contains("wifictl_controller_up 1"));
-        assert!(text.contains("wifictl_ap_status"));
+        assert!(text.contains("wavetail_controller_up 1"));
+        assert!(text.contains("wavetail_ap_status"));
     }
 
     #[tokio::test]
@@ -3829,13 +3829,13 @@ mod agent_tests {
         let store = StateStore::new("controller0");
         store.set_local(
             StateKey::UserField { client: "ap:ap1".into(), field: "profile".into() },
-            serde_json::json!({"ssid": "wifictl-lab", "encryption": "psk2", "key": "secret"}),
+            serde_json::json!({"ssid": "wavetail-lab", "encryption": "psk2", "key": "secret"}),
             None,
         );
         let resp = route(&store, "GET", "/v1/agent/desired", b"", false, Some("ap1"), None).await;
         let text = String::from_utf8_lossy(&resp);
         assert!(text.contains("200 OK"));
-        assert!(text.contains("wifictl-lab"));
+        assert!(text.contains("wavetail-lab"));
         let other = route(&store, "GET", "/v1/agent/desired", b"", false, Some("other-ap"), None).await;
         assert!(String::from_utf8_lossy(&other).contains("\"profile\":null"));
     }
@@ -4792,9 +4792,9 @@ ap "a1" {
     async fn dynamic_vlan_assoc_reports_preserve_override_and_validate_vlan() {
         let store = StateStore::new("dvlan-api");
         store.set_local(
-            StateKey::UserField { client: "ap:ap2".into(), field: "profile:wifictl_5g_102".into() },
+            StateKey::UserField { client: "ap:ap2".into(), field: "profile:wavetail_5g_102".into() },
             serde_json::json!({
-                "ifaces": "wifictl_5g_102", "ifname": "w5v102", "vlan": 102,
+                "ifaces": "wavetail_5g_102", "ifname": "w5v102", "vlan": 102,
                 "dynamic_vlan": true, "dynamic_vlans": [100, 102],
                 "ssid": "gr", "encryption": "wpa2-enterprise", "key": "",
             }),
@@ -4869,7 +4869,7 @@ ap "a1" {
         store.set_local(
             StateKey::UserField { client: "ap:ap2".into(), field: "profile:default_radio0".into() },
             serde_json::json!({"ifaces": "default_radio0", "ifname": "phy0-ap0",
-                               "ssid": "wifictl-keyed", "encryption": "psk2", "key": "hunter2"}),
+                               "ssid": "wavetail-keyed", "encryption": "psk2", "key": "hunter2"}),
             None,
         );
         let body = br#"{"mac":"02:00:00:00:00:01","vlan":100,"band":"2g","iface":"phy0-ap0"}"#;
@@ -4934,7 +4934,7 @@ ap "a1" {
         store.set_local(
             StateKey::UserField { client: "ap:ap2".into(), field: "profile:default_radio0".into() },
             serde_json::json!({"ifaces": "default_radio0", "ifname": "phy0-ap0",
-                               "ssid": "wifictl-keyed", "encryption": "psk2", "key": "hunter2"}),
+                               "ssid": "wavetail-keyed", "encryption": "psk2", "key": "hunter2"}),
             None,
         );
         store.set_local(
@@ -5048,8 +5048,8 @@ ap "a1" {
         let resp = route(&store, "POST", "/v1/agent/keyed", keyed, false, Some("ap2"), None).await;
         assert!(resp.starts_with(b"HTTP/1.1 200"));
         store.set_local(
-            StateKey::UserField { client: "ap:ap2".into(), field: "profile:wifictl_5g_102".into() },
-            serde_json::json!({"ifaces": "wifictl_5g_102", "ifname": "w5v102",
+            StateKey::UserField { client: "ap:ap2".into(), field: "profile:wavetail_5g_102".into() },
+            serde_json::json!({"ifaces": "wavetail_5g_102", "ifname": "w5v102",
                                "ssid": "trans", "encryption": "open", "key": "",
                                "owe_transition_ifname": "w5v102_owe",
                                "transition_role": "open",
@@ -5057,8 +5057,8 @@ ap "a1" {
             None,
         );
         store.set_local(
-            StateKey::UserField { client: "ap:ap2".into(), field: "profile:wifictl_5g_102_owe".into() },
-            serde_json::json!({"ifaces": "wifictl_5g_102_owe", "ifname": "w5v102_owe",
+            StateKey::UserField { client: "ap:ap2".into(), field: "profile:wavetail_5g_102_owe".into() },
+            serde_json::json!({"ifaces": "wavetail_5g_102_owe", "ifname": "w5v102_owe",
                                "ssid": "transOWE", "encryption": "enhanced-open", "key": "",
                                "owe_transition_ifname": "w5v102",
                                "transition_role": "owe", "hidden_ssid": true,
@@ -5107,13 +5107,13 @@ ap "a1" {
     async fn desired_includes_only_vlans_used_by_ap_profiles() {
         let store = StateStore::new("ctl");
         store.set_local(
-            StateKey::UserField { client: "ap:dev1".into(), field: "profile:wifictl_5g_100".into() },
-            serde_json::json!({"ifaces":"wifictl_5g_100","ifname":"w5v100","vlan":100,"tunnel_mode":"vxlan","ssid":"vx","encryption":"psk2","key":"k"}),
+            StateKey::UserField { client: "ap:dev1".into(), field: "profile:wavetail_5g_100".into() },
+            serde_json::json!({"ifaces":"wavetail_5g_100","ifname":"w5v100","vlan":100,"tunnel_mode":"vxlan","ssid":"vx","encryption":"psk2","key":"k"}),
             None,
         );
         store.set_local(
-            StateKey::UserField { client: "ap:dev1".into(), field: "profile:wifictl_5g_102".into() },
-            serde_json::json!({"ifaces":"wifictl_5g_102","ifname":"w5v102","vlan":102,"dynamic_vlan":true,"dynamic_vlans":[100,101],"tunnel_mode":"gre-raw-crypted","ssid":"gr","encryption":"psk2","key":"k"}),
+            StateKey::UserField { client: "ap:dev1".into(), field: "profile:wavetail_5g_102".into() },
+            serde_json::json!({"ifaces":"wavetail_5g_102","ifname":"w5v102","vlan":102,"dynamic_vlan":true,"dynamic_vlans":[100,101],"tunnel_mode":"gre-raw-crypted","ssid":"gr","encryption":"psk2","key":"k"}),
             None,
         );
         for vid in [100, 101, 102, 999] {
@@ -5232,7 +5232,7 @@ ap "ap1" {
 "#;
 
     fn manager(tag: &str) -> (Arc<ConfigManager>, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!("wifictl-api-{tag}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("wavetail-api-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let store = Arc::new(StateStore::new("controller0"));
@@ -5773,7 +5773,7 @@ mod blacklist_config_api_tests {
 
     #[tokio::test]
     async fn admin_blacklist_updates_config_and_hides_user_row() {
-        let dir = std::env::temp_dir().join(format!("wifictl-blacklist-api-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("wavetail-blacklist-api-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let store = Arc::new(StateStore::new("controller0"));

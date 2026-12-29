@@ -1,5 +1,5 @@
-#ifndef WIFICTL_LB_PROXY_PKT_H
-#define WIFICTL_LB_PROXY_PKT_H
+#ifndef WAVETAIL_LB_PROXY_PKT_H
+#define WAVETAIL_LB_PROXY_PKT_H
 
 #include "arp_snoop_pkt.h"
 

@@ -1,5 +1,5 @@
-#ifndef WIFICTL_ARP_SNOOP_PKT_H
-#define WIFICTL_ARP_SNOOP_PKT_H
+#ifndef WAVETAIL_ARP_SNOOP_PKT_H
+#define WAVETAIL_ARP_SNOOP_PKT_H
 
 /* MAC->address binding tables for the controller binding report (tunnel
  * mode). Sizing rule: 256 associated clients per radio minimum, with a

@@ -1,5 +1,5 @@
 /*
- * wifictl-agent - fleet-managed 11k beacon-report policy overrides.
+ * wavetail-agent - fleet-managed 11k beacon-report policy overrides.
  *
  * The controller ships beacon_snr_dbm / beacon_interval_s /
  * beacon_all_clients in the desired state (sourced from the fleet.kdl
@@ -10,8 +10,8 @@
  *
  * Host-testable: see tests/beacon_policy_test.c (only needs json-c).
  */
-#ifndef WIFICTL_BEACON_POLICY_H
-#define WIFICTL_BEACON_POLICY_H
+#ifndef WAVETAIL_BEACON_POLICY_H
+#define WAVETAIL_BEACON_POLICY_H
 
 #include <json-c/json.h>
 #include <stdbool.h>
@@ -38,4 +38,4 @@ static inline void beacon_policy_apply_json(struct json_object *root,
 		*all_clients = json_object_get_boolean(o);
 }
 
-#endif /* WIFICTL_BEACON_POLICY_H */
+#endif /* WAVETAIL_BEACON_POLICY_H */

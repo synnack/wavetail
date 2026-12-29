@@ -1,19 +1,19 @@
 //! Split-MAC controller data plane (userspace).
 //!
-//! Uplink: raw protected 802.11 frames arrive from the AP's `wifictl` netdev
+//! Uplink: raw protected 802.11 frames arrive from the AP's `wavetail` netdev
 //! inside Ethernet frames with EtherType 0x88B5 over the AP's gretap tunnel.
 //! We decrypt with the client's TK and inject the resulting plain 802.3 frame
 //! into br100 through a TAP port.
 //!
 //! Downlink: plain 802.3 frames sent by the controller's bridge/stack are
 //! read from the TAP port, encrypted with the destination client's TK, wrapped
-//! in 0x88B5 and sent over the client's AP gretap tunnel. The AP's wifictl
+//! in 0x88B5 and sent over the client's AP gretap tunnel. The AP's wavetail
 //! netdev injects the 802.11 MPDU through its normal TX path without crypto.
 //!
 //! Both directions use AF_PACKET on the controller; no kernel crypto/XDP is
 //! required (the AES crate uses AES-NI on x86_64).
 
-pub(crate) use crate::splitmac::WIFICTL_ETH_P;
+pub(crate) use crate::splitmac::WAVETAIL_ETH_P;
 use crate::splitmac;
 use crate::StateStore;
 use std::collections::HashMap;
@@ -84,15 +84,15 @@ pub(crate) struct Shared {
     pub(crate) iface_gen: AtomicU64,
     pub(crate) log_count: AtomicU64,
     /// Default untagged PVID of the split-MAC TAP (first line of
-    /// /etc/wifictl/split0.vlan). Other VLANs travel 802.1Q-tagged.
+    /// /etc/wavetail/split0.vlan). Other VLANs travel 802.1Q-tagged.
     pub(crate) split_default_vlan: AtomicU16,
 }
 
-/// First line of /etc/wifictl/split0.vlan: the untagged split-MAC PVID.
+/// First line of /etc/wavetail/split0.vlan: the untagged split-MAC PVID.
 /// Returns None on a missing/partial/invalid file so callers can retain the
 /// last known-good value.
 pub(crate) fn read_split_default_vlan_opt() -> Option<u16> {
-    std::fs::read_to_string("/etc/wifictl/split0.vlan")
+    std::fs::read_to_string("/etc/wavetail/split0.vlan")
         .ok()
         .and_then(|s| s.lines().next().and_then(|l| l.trim().parse::<u16>().ok()))
         .filter(|v| (1..=4094).contains(v))
@@ -374,7 +374,7 @@ pub(crate) fn index_for_name(name: &str) -> Option<i32> {
 pub(crate) fn send_wire(fd: RawFd, ifindex: i32, wire: &[u8]) {
     let mut sll: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
     sll.sll_family = libc::AF_PACKET as u16;
-    sll.sll_protocol = WIFICTL_ETH_P.to_be();
+    sll.sll_protocol = WAVETAIL_ETH_P.to_be();
     sll.sll_ifindex = ifindex;
     sll.sll_halen = 6;
     sll.sll_addr[..6].copy_from_slice(&[0xff; 6]);
@@ -561,7 +561,7 @@ fn send_wire_for_client_with<F: FnMut(i32, &[u8])>(
         wire.reserve(14 + raw.len());
         wire.extend_from_slice(&[0xff; 6]);
         wire.extend_from_slice(aa);
-        wire.extend_from_slice(&WIFICTL_ETH_P.to_be_bytes());
+        wire.extend_from_slice(&WAVETAIL_ETH_P.to_be_bytes());
         wire.extend_from_slice(raw);
         send_prepared_wire_for_client_with(shared, client, &wire, send);
     });
@@ -591,7 +591,7 @@ fn send_raw_chunks_for_client_with<F: FnMut(i32, &[u8])>(
         let mut wire = Vec::with_capacity(14 + splitmac::FRAG_HDR_LEN + chunk.len());
         wire.extend_from_slice(&[0xff; 6]);
         wire.extend_from_slice(aa);
-        wire.extend_from_slice(&WIFICTL_ETH_P.to_be_bytes());
+        wire.extend_from_slice(&WAVETAIL_ETH_P.to_be_bytes());
         wire.extend_from_slice(&splitmac::FRAG_MAGIC);
         wire.extend_from_slice(&id.to_be_bytes());
         wire.push(if end == raw.len() { 0 } else { 1 });
@@ -636,7 +636,7 @@ pub(crate) fn send_downlink_single_with<F: FnMut(i32, &[u8])>(
         wire.reserve(14 + eth.len() + 64);
         wire.extend_from_slice(&[0xff; 6]);
         wire.extend_from_slice(&crypto.aa);
-        wire.extend_from_slice(&WIFICTL_ETH_P.to_be_bytes());
+        wire.extend_from_slice(&WAVETAIL_ETH_P.to_be_bytes());
         match splitmac::append_downlink_for_crypto_into(
             crypto, client, eth, pn, sc, 0, &mut wire,
         ) {
@@ -1128,7 +1128,7 @@ pub fn spawn(store: Arc<StateStore>) {
             return;
         }
     };
-    let rx_fd = match open_packet_socket(WIFICTL_ETH_P) {
+    let rx_fd = match open_packet_socket(WAVETAIL_ETH_P) {
         Ok(fd) => fd,
         Err(e) => {
             eprintln!("dataplane: cannot open AF_PACKET rx socket: {e}");
@@ -1191,7 +1191,7 @@ pub fn spawn(store: Arc<StateStore>) {
                             .args(["link", "set", &tap_name, "up"])
                             .status();
                         if let Some(vid) = split_default {
-                            if let Ok(v) = std::fs::read_to_string("/etc/wifictl/split0.vlan") {
+                            if let Ok(v) = std::fs::read_to_string("/etc/wavetail/split0.vlan") {
                                 let _ = std::process::Command::new("bridge")
                                     .args(["vlan", "del", "dev", &tap_name, "vid", "1"])
                                     .status();
@@ -1579,7 +1579,7 @@ mod tests {
         let mut reasm = splitmac::ChunkReassembler::new();
         let mut full = None;
         for wire in &wires {
-            assert_eq!(&wire[12..14], &splitmac::WIFICTL_ETH_P.to_be_bytes());
+            assert_eq!(&wire[12..14], &splitmac::WAVETAIL_ETH_P.to_be_bytes());
             full = reasm.push(&wire[14..], now).unwrap();
         }
         assert!(full.unwrap().len() > 300);
@@ -1756,7 +1756,7 @@ mod tests {
         // The TX AF_PACKET socket must use protocol 0; otherwise the kernel
         // queues every incoming 0x88B5 frame to it as well (and nobody reads).
         let src = include_str!("dataplane.rs");
-        assert!(src.contains("open_packet_socket(WIFICTL_ETH_P)"));
+        assert!(src.contains("open_packet_socket(WAVETAIL_ETH_P)"));
         assert!(src.contains("open_packet_socket(0)"));
     }
 

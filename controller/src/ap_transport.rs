@@ -13,8 +13,8 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 
-const DIR: &str = "/etc/wifictl/transport";
-const WG: &str = "wifictl-wg";
+const DIR: &str = "/etc/wavetail/transport";
+const WG: &str = "wavetail-wg";
 const TABLE: &str = "51820";
 const PORT: u16 = 51820;
 static CREDENTIALS: Mutex<()> = Mutex::new(());
@@ -31,7 +31,7 @@ fn controller_cert_cn_from_pem(pem: &[u8]) -> Result<String, String> {
 }
 
 fn controller_cert_cn() -> Result<String, String> {
-    let pem = fs::read("/etc/wifictl/pki/controller.crt")
+    let pem = fs::read("/etc/wavetail/pki/controller.crt")
         .map_err(|e| format!("read controller certificate: {e}"))?;
     controller_cert_cn_from_pem(&pem)
 }
@@ -232,7 +232,7 @@ pub(crate) fn peers(store: &StateStore, local_default: &str) -> Result<Vec<Peer>
 // One atomic nft transaction. These checks cover cached tunnel routes,
 // absent SAs, and the interval before a peer has supplied its public key.
 fn guard_rules(peers: &[Peer]) -> String {
-    let table = "inet wifictl_transport";
+    let table = "inet wavetail_transport";
     let mut s = format!("add table {table}\ndelete table {table}\n");
     if peers.is_empty() { return s; }
     s.push_str(&format!("add table {table}\n"));
@@ -242,8 +242,8 @@ fn guard_rules(peers: &[Peer]) -> String {
     for p in peers {
         let family = if p.remote.is_ipv6() { "ip6" } else { "ip" };
         for proto in ["meta l4proto gre", "udp dport 4789"] {
-            let inbound = if p.wireguard { "iifname \"wifictl-wg\"" } else { "meta ipsec exists" };
-            let outbound = if p.wireguard { "oifname \"wifictl-wg\"" } else { "rt ipsec exists" };
+            let inbound = if p.wireguard { "iifname \"wavetail-wg\"" } else { "meta ipsec exists" };
+            let outbound = if p.wireguard { "oifname \"wavetail-wg\"" } else { "rt ipsec exists" };
             for (hook, dir, check) in [("input", "saddr", inbound), ("output", "daddr", outbound)] {
                 let rule = format!("add rule {table} {hook} {family} {dir} {} {proto}", p.remote);
                 s.push_str(&format!("{rule} {check} return\n{rule} counter drop\n"));
@@ -255,7 +255,7 @@ fn guard_rules(peers: &[Peer]) -> String {
 }
 
 pub(crate) fn guard(peers: &[Peer]) -> Result<(), String> {
-    if peers.is_empty() && run("nft", &["list", "table", "inet", "wifictl_transport"], None).is_err() {
+    if peers.is_empty() && run("nft", &["list", "table", "inet", "wavetail_transport"], None).is_err() {
         return Ok(());
     }
     run("nft", &["-f", "-"], Some(&guard_rules(peers))).map(|_| ())
@@ -290,7 +290,7 @@ fn wg_rules(family: &str, enabled: bool) -> Result<(), String> {
 
 pub(crate) fn wireguard(peers: &[Peer]) -> Result<(), String> {
     let wg: Vec<_> = peers.iter().filter(|p| p.wireguard).collect();
-    let exists = Path::new("/sys/class/net/wifictl-wg").exists();
+    let exists = Path::new("/sys/class/net/wavetail-wg").exists();
     if wg.is_empty() && !exists { return Ok(()); }
     if exists {
         run("wg", &["show", WG, "public-key"], None)?;
@@ -339,7 +339,7 @@ mod tests {
             local: "2001:db8::1".parse().unwrap(), wireguard: true, public_key: None, mtu: 2000, slot: 0,
         }];
         let rules = guard_rules(&peers);
-        assert!(rules.contains("ip6 daddr 2001:db8::2 meta l4proto gre oifname \"wifictl-wg\" return"));
+        assert!(rules.contains("ip6 daddr 2001:db8::2 meta l4proto gre oifname \"wavetail-wg\" return"));
         assert!(rules.contains("ip6 saddr 2001:db8::2 udp dport 4789 counter drop"));
         assert!(!wg_config(&peers, "test").unwrap().contains("[Peer]"));
         peers[0].public_key = Some(format!("{}=", "B".repeat(43)));
@@ -357,7 +357,7 @@ mod tests {
 
     #[test]
     fn controller_cert_cn_comes_from_certificate_subject() {
-        let dir = std::env::temp_dir().join(format!("wifictl-ap-transport-cn-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("wavetail-ap-transport-cn-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let key = dir.join("key.pem");

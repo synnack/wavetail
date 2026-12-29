@@ -17,16 +17,16 @@ Two parts:
 
 - Debian 13, Ansible-managed. OpenSSL CA on both, controller leaf certs, AP
   leaf certs (clientAuth), mTLS peer links on `:7443`.
-- **wifictl-controller** (Rust): in-memory versioned state store (DashMap,
-  LWW, TTL), ClickHouse persistence (`wifictl.state`, ReplacingMergeTree),
+- **wavetail-controller** (Rust): in-memory versioned state store (DashMap,
+  LWW, TTL), ClickHouse persistence (`wavetail.state`, ReplacingMergeTree),
   mTLS peer snapshot/update/ack sync, first-join gated on NTP sync.
 - **Admin API** on `:7444` (mTLS, controller-cert role check; AP certs limited
   to `/health` and `/v1/pmk/get`), plus bearer **API keys** (redacted-viewer/full-viewer/redacted-viewer+basic-operations/admin,
   plaintext token, stored in fleet config; legacy PBKDF2 hashes accepted) for automation and MCP.
 - **MCP endpoint** at `https://<controller>/mcp` (port 443, public ACME
   certificate): tools for config, live state, telemetry, logs, diff. A stdio
-  bridge (`wifictl-mcp`) also exists.
-- **wifictl CLI**: full configuration workflow (Juniper-style candidate/
+  bridge (`wavetail-mcp`) also exists.
+- **wavetail CLI**: full configuration workflow (Juniper-style candidate/
   commit/rollback with git history), health, snapshot, clients, client
   addresses, RADIUS accounting, PMK lookup.
 - **Client roles**: fleet-declared `client-role` policies (base ACL
@@ -50,7 +50,7 @@ Two parts:
 - **Ordered graceful shutdown**: health flip → peer-takeover window → BFD
   AdminDown per AP → withdrawal window → final flush. Machine-checked.
 - **Prometheus `/metrics`** (10s cache) and **syslog-TLS northbound**
-  (`wifictl-syslog`, RFC 5424 over mTLS, destination from fleet config).
+  (`wavetail-syslog`, RFC 5424 over mTLS, destination from fleet config).
 - **Floorplan pipeline**: sandboxed import worker (SVG/PDF/DXF/DWG/IFC),
   review/scale UI, FDTD-based RF simulation and planning.
 
@@ -59,16 +59,16 @@ Two parts:
 - Three APs (ap-1/ap-2/ap-3, OpenWrt 25.12.6) fully managed: cert, mTLS
   telemetry + agent, per-WLAN SSIDs across four forwarding modes, NTP,
   VXLAN/GRE tunnels, BFD to both controllers.
-- **wifictl-agent** (C, uloop, no inbound listener): desired-state apply via
+- **wavetail-agent** (C, uloop, no inbound listener): desired-state apply via
   UCI (SSIDs, encryption, VLANs, per-radio settings, RADIUS/DAS), BTM
   steering execution with ping-pong guardrails, EVPN binding reporting,
   BFD (decoupled from the control plane via its own thread), tunnels and
   IPsec, EAPoL monitoring on desired-state BSS interfaces, graceful
   shutdown with BFD AdminDown.
-- **wifictl-telemetry** (C, uloop): libnl station/survey metrics, hostapd
+- **wavetail-telemetry** (C, uloop): libnl station/survey metrics, hostapd
   ubus status/clients/events, OTLP push over mTLS with bounded queues,
   AP syslog streaming to ClickHouse.
-- **wifictl-sta-sim**: virtual STA simulator for scale testing.
+- **wavetail-sta-sim**: virtual STA simulator for scale testing.
 - ap-ipsec is per-AP in fleet config; the lab currently runs it disabled
   (factory images lack xfrm modules).
 
@@ -77,7 +77,7 @@ Two parts:
 - **AP-side RadSec**: AP hostapd cannot do TLS to the controller
   (`wpad-openssl`: "TLS not supported"); enterprise auth is UDP RADIUS
   AP→controller. RadSec exists only controller↔FreeRADIUS.
-- **Static lab secrets** (`wifictl-ap-secret`, `wifictl-upstream-secret`,
+- **Static lab secrets** (`wavetail-ap-secret`, `wavetail-upstream-secret`,
   test FreeRADIUS user) in Ansible templates. Per-AP secrets needed before
   any production claim.
 - **mt76 survey counters are garbage** — `iw survey` busy/RX/TX report
@@ -345,7 +345,7 @@ AP syslog previously existed only in logd's RAM ring: invisible from the
 controller and lost on reboot — precisely where failure-mode forensics
 happens (the ap-1 recovery was entirely logread-over-SSH).
 
-`wifictl-telemetry` now tails it natively over ubus (no `logread` child
+`wavetail-telemetry` now tails it natively over ubus (no `logread` child
 process, no plaintext `syslogd -R`):
 - object `log`, method `read` with `{stream:1, oneshot:0}` — logd hands back
   a pipe fd and streams the whole ring first, then new lines as they are
@@ -357,7 +357,7 @@ process, no plaintext `syslogd -R`):
 - fixed 256-line ring caps volume (EAPoL-logging lesson), flushed each
   30s cycle; dropped only when every endpoint accepted the push.
 - exported as OTLP logs on the same mTLS endpoints (`/v1/logs`), landing in
-  `wifictl.otlp_logs` with `attributes['source']='syslog'`. No Vector
+  `wavetail.otlp_logs` with `attributes['source']='syslog'`. No Vector
   changes needed — the existing `otlp.logs → logs_flat → clickhouse_logs`
   path passed it through untouched.
 - `report_logs = true|false` in telemetry.conf gates it (default true).
@@ -380,7 +380,7 @@ sta ifaces, or add a /32 route via br100 for the controller endpoints.
 
 ### Provisioning must rebuild packages first (2026-12-20)
 
-The ap role installs `wifictl-agent`/`wifictl-telemetry` from the prebuilt
+The ap role installs `wavetail-agent`/`wavetail-telemetry` from the prebuilt
 apks in `ap/out/` — hand-pushed binaries on the AP get **overwritten** by
 the next playbook run (this silently reverted the profile-iface fix on all
 three APs mid-verification). Workflow: run `ap/build-package.sh agent|telemetry`
@@ -427,9 +427,9 @@ the tunnel (2.0–2.9 ms).
   deterministic attachment/ForwardVia planner, local Type-2 MAC/IP registry
   reconciliation via `vxclients`, stale-route withdrawal on roaming/failover,
   and upstream-MAC redirect to the healthy peer VTEP during uplink-only
-  failure. Metrics: `wifictl_evpn_type2_local_routes`,
-  `wifictl_evpn_type2_withdrawals`, `wifictl_evpn_forward_via_clients`,
-  `wifictl_evpn_redirected_upstream_macs`.
+  failure. Metrics: `wavetail_evpn_type2_local_routes`,
+  `wavetail_evpn_type2_withdrawals`, `wavetail_evpn_forward_via_clients`,
+  `wavetail_evpn_redirected_upstream_macs`.
 - **Controller HA state fixes**: `owner_epoch` is client-relevant and exposed;
   AP local endpoints are keyed per controller (`local_endpoint:<controller>`)
   so BFD reports from both controllers no longer overwrite each other.
@@ -438,10 +438,10 @@ the tunnel (2.0–2.9 ms).
   address instead of controller ephemeral source port, preventing stale-session
   table exhaustion across controller restarts. All lab APs report BFD up on
   both controllers.
-- **Syslog-TLS northbound**: separate `wifictl-syslog` process deployed via
+- **Syslog-TLS northbound**: separate `wavetail-syslog` process deployed via
   Ansible with bounded nonblocking queue, journald JSON -> RFC 5424, mTLS
   destination config from active `fleet.kdl` (`syslog { ... }`), configurable
-  via `wifictl set syslog ...`; verified live forwarding to a TLS sink.
+  via `wavetail set syslog ...`; verified live forwarding to a TLS sink.
 - **Prometheus `/metrics`**: expanded for event-network/39C3-style dashboards:
   host CPU/memory/load/uptime/process/fds/TCP/conntrack and per-interface
   counters; AP online/warning/offline and client counts by band/SSID/VLAN/AP/
@@ -460,14 +460,14 @@ the tunnel (2.0–2.9 ms).
 ## Floorplan import worker (2026-12-24)
 
 - Added a separate sandboxed Python worker (`controller/worker/floorplan_worker.py`,
-  deployed as `/usr/local/bin/wifictl-floorplan-worker` with a dedicated
-  `/opt/wifictl-floorplan-venv`). The controller never parses uploaded CAD/PDF/
+  deployed as `/usr/local/bin/wavetail-floorplan-worker` with a dedicated
+  `/opt/wavetail-floorplan-venv`). The controller never parses uploaded CAD/PDF/
   IFC files in-process.
 - Controller-side bridge (`controller/src/floorplan_import.rs`) enforces upload/
   model size limits, runs the worker in a private temp directory with
   `RLIMIT_CPU/AS/FSIZE/NOFILE`, `PR_SET_NO_NEW_PRIVS`, umask 077 and drops to
   `nobody` when root. Source assets are stored content-addressed under
-  `/var/lib/wifictl/floorplans`.
+  `/var/lib/wavetail/floorplans`.
 - Worker emits a canonical model schema and generates sanitized SVG previews
   (no scripts/foreignObject/external references; PNG/JPEG background embedded
   as data URLs).

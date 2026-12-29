@@ -1,3 +1,3 @@
 fn main() {
-    wifictl_core::bench::run();
+    wavetail_core::bench::run();
 }

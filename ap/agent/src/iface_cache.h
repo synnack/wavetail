@@ -1,5 +1,5 @@
 /*
- * wifictl-agent - hostapd iface cache identity merge.
+ * wavetail-agent - hostapd iface cache identity merge.
  *
  * poll_clients() refreshes the hostapd object list every cycle; the ubus
  * lookup callback only knows id+name and memsets the rest. The cached BSS
@@ -7,8 +7,8 @@
  * the 11k/11v paths and the controller's channel fill, so a refresh must
  * merge by name instead of overwriting. Host-testable (iface_cache_test.c).
  */
-#ifndef WIFICTL_IFACE_CACHE_H
-#define WIFICTL_IFACE_CACHE_H
+#ifndef WAVETAIL_IFACE_CACHE_H
+#define WAVETAIL_IFACE_CACHE_H
 
 #include <stdbool.h>
 #include <string.h>
@@ -77,4 +77,4 @@ static inline bool iface_cache_complete(const struct iface_entry *cache, int n)
 	return true;
 }
 
-#endif /* WIFICTL_IFACE_CACHE_H */
+#endif /* WAVETAIL_IFACE_CACHE_H */

@@ -146,7 +146,7 @@ static bool lb_build_circuit(const struct lb_identity *id, char *out, size_t cap
 
 static void lb_refresh_identities(void)
 {
-	const char *path = "/etc/wifictl/bss.identity";
+	const char *path = "/etc/wavetail/bss.identity";
 	struct stat st;
 	if (stat(path, &st) != 0) {
 		g_identity_count = 0;
@@ -242,7 +242,7 @@ static int lb_vlan_for_mac(const uint8_t mac[6])
 
 static void lb_refresh_mdns_policy(void)
 {
-	const char *path = "/etc/wifictl/mdns.policy";
+	const char *path = "/etc/wavetail/mdns.policy";
 	struct stat st;
 	if (stat(path, &st) != 0) {
 		if (g_mdns_policy_mtime || g_mdns_policy_ino) {
@@ -759,7 +759,7 @@ static int refresh_local_ifaces(void)
 	int old_br = g_br_ifindex;
 
 	g_lb_ifindex_count = 0;
-	FILE *f = fopen("/etc/wifictl/bss.runtime", "r");
+	FILE *f = fopen("/etc/wavetail/bss.runtime", "r");
 	if (f) {
 		char line[512];
 		while (fgets(line, sizeof(line), f)) {

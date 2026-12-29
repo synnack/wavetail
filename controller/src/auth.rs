@@ -14,8 +14,8 @@ use std::sync::{Arc, RwLock};
 use std::num::NonZeroU32;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const SESSION_COOKIE: &str = "wifictl_session";
-pub const CSRF_COOKIE: &str = "wifictl_csrf";
+pub const SESSION_COOKIE: &str = "wavetail_session";
+pub const CSRF_COOKIE: &str = "wavetail_csrf";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Role {

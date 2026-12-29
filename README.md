@@ -95,7 +95,7 @@ automatically on GitHub.
 - MCP endpoint (`https://<controller>/mcp`, Streamable HTTP JSON-RPC on 443)
   exposing the configuration, live state, telemetry aggregates and logs as
   MCP tools for LLM agents, authenticated with a bearer API key. A stdio
-  bridge (`wifictl-mcp`) against the same read API is also included for
+  bridge (`wavetail-mcp`) against the same read API is also included for
   clients that only speak stdio. UI assets comply with a strict
   Content-Security-Policy and support local accounts or OIDC.
 - Ansible provisioning for controllers; AP preparation is limited to bootstrap
@@ -180,9 +180,9 @@ automatically on GitHub.
 
 ```sh
 # on the controller (admin cert via CLI): generate a key and commit it
-wifictl set api-key mcp key-generate                   # prints the token once; stored plaintext in fleet.kdl
-wifictl set api-key mcp role redacted-viewer           # default; or full-viewer / redacted-viewer+basic-operations / admin
-wifictl commit
+wavetail set api-key mcp key-generate                   # prints the token once; stored plaintext in fleet.kdl
+wavetail set api-key mcp role redacted-viewer           # default; or full-viewer / redacted-viewer+basic-operations / admin
+wavetail commit
 ```
 
 Point any MCP client at `https://<controller>/mcp` (port 443, public ACME certificate) with header
@@ -191,11 +191,11 @@ Point any MCP client at `https://<controller>/mcp` (port 443, public ACME certif
 ### Deployment and tooling
 
 - Ansible roles for controller installation (base, PKI, RADIUS, ClickHouse,
-  Vector, wifictl, EVPN, IPsec) and a minimal AP bootstrap role.
+  Vector, wavetail, EVPN, IPsec) and a minimal AP bootstrap role.
 - Reproducible AP apk builds via `ap/build-package.sh` using an OpenWrt SDK.
 - Example inventory at `ansible/inventory.yml.example`; keep real inventory
   local and out of version control.
-- Virtual STA simulator (`wifictl-sta-sim`) and network-namespace test helpers
+- Virtual STA simulator (`wavetail-sta-sim`) and network-namespace test helpers
   for scale and protocol testing.
 - Rust unit/integration tests, host-compiled C packet tests, proxy integration
   tests and lab end-to-end scripts.
@@ -266,7 +266,7 @@ other referenced documents are also kept in `docs/spec`.
 
 ## License
 
-wifictl is licensed under **GPL-2.0-or-later** — chosen for maximum
+wavetail is licensed under **GPL-2.0-or-later** — chosen for maximum
 compatibility with the OpenWrt ecosystem, whose base system and packages are
 predominantly GPL-2.0-or-later. The one library with additional terms is
 `rustici` (the strongSwan vici client, LGPL-2.1-or-later), used by the

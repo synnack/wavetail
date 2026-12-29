@@ -1,0 +1,6 @@
+api_url = "https://{% if ':' in wavetail_ip %}[{{ wavetail_ip }}]{% else %}{{ wavetail_ip }}{% endif %}:7444"
+cert = "/etc/wavetail/pki/controller.crt"
+key = "/etc/wavetail/pki/controller.key"
+ca = "/etc/wavetail/pki/ca.crt"
+journal_units = ["wavetail-controller", "wavetail-ui"]
+stdin = false

@@ -1,4 +1,4 @@
-wifictl — third-party software notices
+wavetail — third-party software notices
 =======================================
 
 This project includes code from the following third-party projects.
@@ -49,10 +49,10 @@ libubus — LGPL-2.1. Copyright (c) 2010-2024 OpenWrt project and contributors.
 
 json-c — MIT. Copyright (c) 2009-2024 Eric Haszlakiewicz and contributors.
 
-libnl (runtime for wifictl-telemetry) — LGPL-2.1.
+libnl (runtime for wavetail-telemetry) — LGPL-2.1.
 
 strongSwan (swanctl, runtime dependency when IPsec is enabled) — GPL-2.0-or-later.
 
 --- License of this project --------------------------------------------
 
-wifictl itself is licensed under GPL-2.0-or-later. See the LICENSE file.
+wavetail itself is licensed under GPL-2.0-or-later. See the LICENSE file.

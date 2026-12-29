@@ -149,7 +149,7 @@ fn pin_process_threads(cpu: usize) {
 }
 
 fn worker_binary() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("WIFICTL_DP_WORKER") {
+    if let Ok(p) = std::env::var("WAVETAIL_DP_WORKER") {
         let p = PathBuf::from(p);
         if p.exists() {
             return Some(p);
@@ -157,13 +157,13 @@ fn worker_binary() -> Option<PathBuf> {
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            let p = dir.join("wifictl-dp-worker");
+            let p = dir.join("wavetail-dp-worker");
             if p.exists() {
                 return Some(p);
             }
         }
     }
-    let p = PathBuf::from("/usr/local/bin/wifictl-dp-worker");
+    let p = PathBuf::from("/usr/local/bin/wavetail-dp-worker");
     p.exists().then_some(p)
 }
 
@@ -196,7 +196,7 @@ fn attach_split_taps(shards: usize) {
     if !std::path::Path::new("/sys/class/net/br100").exists() {
         return;
     }
-    let split_vlans = std::fs::read_to_string("/etc/wifictl/split0.vlan")
+    let split_vlans = std::fs::read_to_string("/etc/wavetail/split0.vlan")
         .ok()
         .map(|s| {
             s.lines()
@@ -394,10 +394,10 @@ pub async fn spawn_with_socket(
     shards: usize,
     socket_path: Option<String>,
 ) -> Result<(), String> {
-    let bin = worker_binary().ok_or_else(|| "wifictl-dp-worker binary not found".to_string())?;
+    let bin = worker_binary().ok_or_else(|| "wavetail-dp-worker binary not found".to_string())?;
     let cpus = online_cpus();
     let shards = shards.max(1).min(cpus.len().max(1));
-    let socket_path = socket_path.unwrap_or_else(|| "/run/wifictl/dp.sock".to_string());
+    let socket_path = socket_path.unwrap_or_else(|| "/run/wavetail/dp.sock".to_string());
     if let Some(parent) = std::path::Path::new(&socket_path).parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("create dp socket dir: {e}"))?;
     }

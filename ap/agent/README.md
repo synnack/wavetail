@@ -1,6 +1,6 @@
-# wifictl-agent
+# wavetail-agent
 
-Tiny OpenWrt AP control agent (separate apk from `wifictl-telemetry`).
+Tiny OpenWrt AP control agent (separate apk from `wavetail-telemetry`).
 
 Current implementation: 802.11k client beacon-report sampling policy via
 hostapd ubus:
@@ -11,8 +11,8 @@ hostapd ubus:
   beacon reports.
 - No inbound network listener; single-process `uloop` event loop.
 
-Configuration: `/etc/wifictl/agent.conf` (TOML), service
-`/etc/init.d/wifictl-agent` (UCI `wifictl-agent.main.enabled`).
+Configuration: `/etc/wavetail/agent.conf` (TOML), service
+`/etc/init.d/wavetail-agent` (UCI `wavetail-agent.main.enabled`).
 
 The agent applies desired-state profiles over the mTLS channel (SSIDs,
 encryption, VLANs, per-radio settings, RADIUS/DAS), executes BTM steering

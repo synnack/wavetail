@@ -1,4 +1,4 @@
-// wifictl fleet configuration — single source of truth
+// wavetail fleet configuration — single source of truth
 //
 // Global VLANs are forwarding domains carrying the VXLAN VNI, controller
 // physical port edges and optional controller routed-interface. Each SSID
@@ -63,155 +63,155 @@ vlans {
 // --- SSID profiles: 4 modes + 4 enterprise per radio (dev AP) ---
 ssid-profiles {
     ssid-profile "dev-local-2g" {
-        ssid "wifictl-local-2g"
+        ssid "wavetail-local-2g"
         encryption "wpa2-psk"
-        key "wifictl-lab-test-key"
+        key "wavetail-lab-test-key"
         vlan 5
         tunnel-mode local-breakout
         dtim-period 5
     }
     ssid-profile "dev-vxlan-2g" {
-        ssid "wifictl-vxlan-2g"
+        ssid "wavetail-vxlan-2g"
         encryption "wpa2-psk"
-        key "wifictl-lab-test-key"
+        key "wavetail-lab-test-key"
         vlan 100
         tunnel-mode vxlan
         dtim-period 5
     }
     ssid-profile "dev-gre-plain-2g" {
-        ssid "wifictl-greplain-2g"
+        ssid "wavetail-greplain-2g"
         encryption "wpa2-psk"
-        key "wifictl-lab-test-key"
+        key "wavetail-lab-test-key"
         vlan 101
         tunnel-mode gre-decrypted
         dtim-period 5
     }
     ssid-profile "dev-gre-2g" {
-        ssid "wifictl-gre-2g"
+        ssid "wavetail-gre-2g"
         encryption "wpa2-psk"
-        key "wifictl-lab-test-key"
+        key "wavetail-lab-test-key"
         vlan 102
         tunnel-mode gre-raw-crypted
         dtim-period 5
     }
     ssid-profile "dev-eap-local-2g" {
-        ssid "wifictl-eap-local-2g"
+        ssid "wavetail-eap-local-2g"
         encryption "wpa3-enterprise"
         vlan 5
         tunnel-mode local-breakout
         dtim-period 5
         radius-server "10.0.0.44"
-        radius-secret "wifictl-ap-secret"
+        radius-secret "wavetail-ap-secret"
     }
     ssid-profile "dev-eap-gre-2g" {
-        ssid "wifictl-eap-gre-2g"
+        ssid "wavetail-eap-gre-2g"
         encryption "wpa3-enterprise"
         vlan 102
         tunnel-mode gre-raw-crypted
         dtim-period 5
         radius-server "10.0.0.44"
-        radius-secret "wifictl-ap-secret"
+        radius-secret "wavetail-ap-secret"
     }
     ssid-profile "dev-eap2-local-2g" {
-        ssid "wifictl-eap2-local-2g"
+        ssid "wavetail-eap2-local-2g"
         encryption "wpa2-enterprise"
         vlan 5
         tunnel-mode local-breakout
         dtim-period 5
         radius-server "10.0.0.44"
-        radius-secret "wifictl-ap-secret"
+        radius-secret "wavetail-ap-secret"
     }
     ssid-profile "dev-eap2-gre-2g" {
-        ssid "wifictl-eap2-gre-2g"
+        ssid "wavetail-eap2-gre-2g"
         encryption "wpa2-enterprise"
         vlan 102
         tunnel-mode gre-raw-crypted
         dtim-period 5
         radius-server "10.0.0.44"
-        radius-secret "wifictl-ap-secret"
+        radius-secret "wavetail-ap-secret"
     }
 
     ssid-profile "dev-local-5g" {
-        ssid "wifictl-local-5g"
+        ssid "wavetail-local-5g"
         encryption "wpa2-psk"
-        key "wifictl-lab-test-key"
+        key "wavetail-lab-test-key"
         vlan 5
         tunnel-mode local-breakout
         dtim-period 5
     }
     ssid-profile "dev-vxlan-5g" {
-        ssid "wifictl-vxlan-5g"
+        ssid "wavetail-vxlan-5g"
         encryption "wpa2-psk"
-        key "wifictl-lab-test-key"
+        key "wavetail-lab-test-key"
         vlan 100
         tunnel-mode vxlan
         dtim-period 5
     }
     ssid-profile "dev-gre-plain-5g" {
-        ssid "wifictl-greplain-5g"
+        ssid "wavetail-greplain-5g"
         encryption "wpa2-psk"
-        key "wifictl-lab-test-key"
+        key "wavetail-lab-test-key"
         vlan 101
         tunnel-mode gre-decrypted
         dtim-period 5
     }
     ssid-profile "dev-gre-5g" {
-        ssid "wifictl-gre-5g"
+        ssid "wavetail-gre-5g"
         encryption "wpa2-psk"
-        key "wifictl-lab-test-key"
+        key "wavetail-lab-test-key"
         vlan 102
         tunnel-mode gre-raw-crypted
         dtim-period 5
     }
     ssid-profile "dev-eap-local-5g" {
-        ssid "wifictl-eap-local-5g"
+        ssid "wavetail-eap-local-5g"
         encryption "wpa3-enterprise"
         vlan 5
         tunnel-mode local-breakout
         dtim-period 5
         radius-server "10.0.0.44"
-        radius-secret "wifictl-ap-secret"
+        radius-secret "wavetail-ap-secret"
     }
     ssid-profile "dev-eap-gre-5g" {
-        ssid "wifictl-eap-gre-5g"
+        ssid "wavetail-eap-gre-5g"
         encryption "wpa3-enterprise"
         vlan 102
         tunnel-mode gre-raw-crypted
         dtim-period 5
         radius-server "10.0.0.44"
-        radius-secret "wifictl-ap-secret"
+        radius-secret "wavetail-ap-secret"
     }
     ssid-profile "dev-eap2-local-5g" {
-        ssid "wifictl-eap2-local-5g"
+        ssid "wavetail-eap2-local-5g"
         encryption "wpa2-enterprise"
         vlan 5
         tunnel-mode local-breakout
         dtim-period 5
         radius-server "10.0.0.44"
-        radius-secret "wifictl-ap-secret"
+        radius-secret "wavetail-ap-secret"
     }
     ssid-profile "dev-eap2-gre-5g" {
-        ssid "wifictl-eap2-gre-5g"
+        ssid "wavetail-eap2-gre-5g"
         encryption "wpa2-enterprise"
         vlan 102
         tunnel-mode gre-raw-crypted
         dtim-period 5
         radius-server "10.0.0.44"
-        radius-secret "wifictl-ap-secret"
+        radius-secret "wavetail-ap-secret"
     }
 
     ssid-profile "lab-psk-2g" {
-        ssid "wifictl-lab"
+        ssid "wavetail-lab"
         encryption "wpa2-psk"
-        key "wifictl-lab-test-key"
+        key "wavetail-lab-test-key"
         vlan 5
         tunnel-mode local-breakout
         dtim-period 5
     }
     ssid-profile "lab-psk-5g" {
-        ssid "wifictl-lab-5g"
+        ssid "wavetail-lab-5g"
         encryption "wpa2-psk"
-        key "wifictl-lab-test-key"
+        key "wavetail-lab-test-key"
         vlan 5
         tunnel-mode local-breakout
         dtim-period 5

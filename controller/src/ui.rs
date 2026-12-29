@@ -2008,7 +2008,7 @@ ap "ap1" {
 "#;
 
     fn manager(tag: &str) -> (Arc<ConfigManager>, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!("wifictl-ui-{tag}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("wavetail-ui-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let store = Arc::new(StateStore::new("controller0"));
@@ -2306,7 +2306,7 @@ ap "ap1" {
     #[tokio::test]
     async fn floorplan_worker_import_apply_and_scale() {
         let store = Arc::new(StateStore::new("ctl"));
-        let tmp = std::env::temp_dir().join(format!("wifictl-fp-ui-{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("wavetail-fp-ui-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
         let fleet = tmp.join("fleet.kdl");

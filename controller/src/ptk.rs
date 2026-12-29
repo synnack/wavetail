@@ -3,7 +3,7 @@
 //! The controller terminates key handling for tunneled SSIDs: it holds the PMK
 //! (from the RADIUS MSK, or computed from the PSK), derives the PTK from the
 //! 4-way handshake nonces, and owns the TK for uplink decryption. The AP stays
-//! keyless on the RX side (mt7915 wifictl_nokey experiment).
+//! keyless on the RX side (mt7915 wavetail_nokey experiment).
 
 use crate::{StateKey, StateStore};
 use crate::splitmac::mac_str;
@@ -4098,7 +4098,7 @@ mod keyed_tests {
             &store,
             client,
             bssid,
-            "wifictl-eap",
+            "wavetail-eap",
             true,
             &[0x33u8; 16],
             &[0x22u8; 16],
@@ -4238,7 +4238,7 @@ mod eap_relay_tests {
                 field: "profile:default_radio0".into(),
             },
             serde_json::json!({"ifaces": "default_radio0", "ifname": "phy0-ap0",
-                               "ssid": "wifictl-eap-keyed", "encryption": "wpa2",
+                               "ssid": "wavetail-eap-keyed", "encryption": "wpa2",
                                "key": ""}),
             None,
         );
@@ -4419,7 +4419,7 @@ mod eap_relay_tests {
             upstream: mock.auth_addr,
             acct_upstream: mock.acct_addr,
             secret: Arc::new(secret.clone()),
-            nas_identifier: "wifictl-test".into(),
+            nas_identifier: "wavetail-test".into(),
             timeout: std::time::Duration::from_millis(1500),
         };
         // Process-global config: this is the only test that installs it.
@@ -4443,7 +4443,7 @@ mod eap_relay_tests {
                 field: "profile:default_radio0".into(),
             },
             serde_json::json!({"ifaces": "default_radio0", "ifname": "phy0-ap0",
-                               "ssid": "wifictl-eap-keyed", "encryption": "wpa2",
+                               "ssid": "wavetail-eap-keyed", "encryption": "wpa2",
                                "key": ""}),
             None,
         );
@@ -4471,7 +4471,7 @@ mod eap_relay_tests {
             assert!(pkt
                 .get_string(crate::radius::ATTR_CALLED_STATION_ID)
                 .unwrap()
-                .starts_with(&format!("{bssid_s}:wifictl-eap-keyed")));
+                .starts_with(&format!("{bssid_s}:wavetail-eap-keyed")));
             assert!(pkt.get(crate::radius::ATTR_MESSAGE_AUTHENTICATOR).is_some());
         }
 
@@ -4487,7 +4487,7 @@ mod eap_relay_tests {
         // PMK captured from the MS-MPPE keys (recv||send, first 32 bytes).
         let pmk_rec = store
             .get(
-                &StateKey::Pmk { client: client_s.into(), pmkid: "wifictl-eap-keyed".into() },
+                &StateKey::Pmk { client: client_s.into(), pmkid: "wavetail-eap-keyed".into() },
                 crate::now_ms(),
             )
             .expect("PMK captured on accept");
@@ -4638,7 +4638,7 @@ mod eap_relay_tests {
             key: StateKey::UserField { client: stale_s.into(), field: "tk".into() },
             value: serde_json::json!({
                 "tk": "11".repeat(16), "kek": "22".repeat(16),
-                "aa": bssid_s, "ssid": "wifictl-eap-keyed",
+                "aa": bssid_s, "ssid": "wavetail-eap-keyed",
                 "kck_verified": true, "suite": "ccmp", "at_ms": old_ts,
             }),
             version: crate::Version { timestamp_ms: old_ts, controller_id: "c".into(), seq: 1 },
@@ -4648,7 +4648,7 @@ mod eap_relay_tests {
             key: StateKey::UserField { client: stale_s.into(), field: "acct".into() },
             value: serde_json::json!({
                 "session_id": "stale-session", "ap": cn, "bssid": bssid_s,
-                "ssid": "wifictl-eap-keyed", "started_ms": old_ts,
+                "ssid": "wavetail-eap-keyed", "started_ms": old_ts,
                 "base_in": 0, "base_out": 0, "last_ms": old_ts,
                 "in_octets": 0, "out_octets": 0, "open": true,
             }),
@@ -4722,7 +4722,7 @@ mod identity_lifecycle_tests {
         store.set_local(
             StateKey::UserField { client: "ap:ap1".into(), field: "profile:default_radio0".into() },
             serde_json::json!({"ifaces": "default_radio0", "ifname": "phy0-ap0",
-                               "ssid": "wifictl-psk", "encryption": "psk2", "key": "hunter2"}),
+                               "ssid": "wavetail-psk", "encryption": "psk2", "key": "hunter2"}),
             None,
         );
         // M1 + genuine M2 from the PSK PMK.
@@ -4740,7 +4740,7 @@ mod identity_lifecycle_tests {
             }),
             Some(now + 300_000),
         );
-        let pmk = pmk_from_psk("hunter2", "wifictl-psk");
+        let pmk = pmk_from_psk("hunter2", "wavetail-psk");
         let snonce = [9u8; 32];
         let ptk = derive_ptk(&pmk, &bssid, &client_mac, &anonce, &snonce);
         let kck: [u8; 16] = ptk[0..16].try_into().unwrap();
@@ -4781,13 +4781,13 @@ mod identity_lifecycle_tests {
         store.set_local(
             StateKey::UserField { client: "ap:ap1".into(), field: "profile:default_radio0".into() },
             serde_json::json!({"ifaces": "default_radio0", "ifname": "phy0-ap0",
-                               "ssid": "wifictl-eap", "encryption": "wpa2", "key": ""}),
+                               "ssid": "wavetail-eap", "encryption": "wpa2", "key": ""}),
             None,
         );
         let now = crate::now_ms();
         // PMK from the captured MSK path (simulate a prior accept).
         store.set_local(
-            StateKey::Pmk { client: client.into(), pmkid: "wifictl-eap".into() },
+            StateKey::Pmk { client: client.into(), pmkid: "wavetail-eap".into() },
             serde_json::json!({"pmk": crate::radius::test_hex(&[0x5au8; 32]), "msk": "", "pmkid": ""}),
             None,
         );
@@ -4849,7 +4849,7 @@ mod tests {
     /// the python client frame can be diffed byte by byte.
     #[test]
     fn dump_m2_bytes_for_live_diff() {
-        let pmk = pmk_from_psk("wifictl-lab-test-key", "wifictl-keyed-2g");
+        let pmk = pmk_from_psk("wavetail-lab-test-key", "wavetail-keyed-2g");
         let client = [0x02u8, 0, 0, 0, 0, 0x42];
         let bssid = [0x9eu8, 0xaf, 0xca, 0xe4, 0x19, 0xd8];
         let mut anonce = [0u8; 32];
@@ -4999,20 +4999,20 @@ mod tests {
         let client = "02:00:00:00:00:30";
         let now = crate::now_ms();
         store.set_local(
-            StateKey::Pmk { client: client.into(), pmkid: "wifictl-keyed-eap-2g".into() },
+            StateKey::Pmk { client: client.into(), pmkid: "wavetail-keyed-eap-2g".into() },
             serde_json::json!({"pmk": "11".repeat(32)}),
             None,
         );
-        store_tk(&store, client, "76:63:f8:51:d9:51", "wifictl-keyed-eap-2g",
+        store_tk(&store, client, "76:63:f8:51:d9:51", "wavetail-keyed-eap-2g",
                  true, &[0x22; 16], &[0x33; 16], "ccmp");
         store.set_local(
             StateKey::UserField { client: format!("eapol:{client}"), field: "m1".into() },
             serde_json::json!({"anonce": "44".repeat(32), "rc": 1, "at_ms": now}),
             None,
         );
-        assert!(lookup_radius_pmk(&store, client, "wifictl-keyed-eap-2g", now).is_some());
+        assert!(lookup_radius_pmk(&store, client, "wavetail-keyed-eap-2g", now).is_some());
         invalidate_client_handshake(&store, client);
-        assert!(lookup_radius_pmk(&store, client, "wifictl-keyed-eap-2g", now).is_none(),
+        assert!(lookup_radius_pmk(&store, client, "wavetail-keyed-eap-2g", now).is_none(),
                 "cached PMK must be invalidated on new association");
         assert!(store.get(&StateKey::UserField { client: client.into(), field: "tk".into() }, now)
                 .map(|v| v["kck_verified"] == false).unwrap_or(false));
@@ -5036,7 +5036,7 @@ mod tests {
                 field: "profile:default_radio0".into(),
             },
             serde_json::json!({"ifaces": "default_radio0", "ifname": "phy0-ap0",
-                               "ssid": "wifictl-keyed", "encryption": "psk2",
+                               "ssid": "wavetail-keyed", "encryption": "psk2",
                                "key": "hunter2"}),
             None,
         );
@@ -5097,7 +5097,7 @@ mod tests {
                 field: "profile:default_radio0".into(),
             },
             serde_json::json!({"ifaces": "default_radio0", "ifname": "phy0-ap0",
-                               "ssid": "wifictl-keyed", "encryption": "psk2",
+                               "ssid": "wavetail-keyed", "encryption": "psk2",
                                "key": "hunter2"}),
             None,
         );
@@ -5119,7 +5119,7 @@ mod tests {
             let s: String = ch.iter().collect();
             anonce[i] = u8::from_str_radix(&s, 16).unwrap();
         }
-        let pmk = pmk_from_psk("hunter2", "wifictl-keyed");
+        let pmk = pmk_from_psk("hunter2", "wavetail-keyed");
         let snonce = [9u8; 32];
         let ptk = derive_ptk(&pmk, &bssid, &client, &anonce, &snonce);
         let kck: [u8; 16] = ptk[0..16].try_into().unwrap();
@@ -5203,12 +5203,12 @@ mod tests {
         store.set_local(
             StateKey::UserField { client: "ap:ap1".into(), field: "profile:default_radio0".into() },
             serde_json::json!({"ifaces": "default_radio0", "ifname": "phy0-ap0",
-                               "ssid": "wifictl-lab", "encryption": "psk2",
+                               "ssid": "wavetail-lab", "encryption": "psk2",
                                "key": "hunter2"}),
             None,
         );
         let now = crate::now_ms();
-        let pmk = pmk_from_psk("hunter2", "wifictl-lab");
+        let pmk = pmk_from_psk("hunter2", "wavetail-lab");
         // Shadow-mode M2 needs the M1 record (hostapd sent M1; agent sniffed).
         let anonce = [7u8; 32];
         let anonce_hex: String = anonce.iter().map(|b| format!("{b:02x}")).collect();
@@ -5241,10 +5241,10 @@ mod tests {
 
     #[test]
     fn psk_pmk_is_deterministic() {
-        let a = pmk_from_psk("wifictl-lab-test-key", "wifictl-lab-5g");
-        let b = pmk_from_psk("wifictl-lab-test-key", "wifictl-lab-5g");
+        let a = pmk_from_psk("wavetail-lab-test-key", "wavetail-lab-5g");
+        let b = pmk_from_psk("wavetail-lab-test-key", "wavetail-lab-5g");
         assert_eq!(a, b);
-        let c = pmk_from_psk("other", "wifictl-lab-5g");
+        let c = pmk_from_psk("other", "wavetail-lab-5g");
         assert_ne!(a, c);
     }
 
@@ -5407,8 +5407,8 @@ mod tests {
             StateKey::UserField { client: "ap:ap1".into(), field: "profile:default_radio0".into() },
             serde_json::json!({
                 "ifaces": "default_radio0",
-                "ssid": "wifictl-lab",
-                "key": "wifictl-lab-test-key",
+                "ssid": "wavetail-lab",
+                "key": "wavetail-lab-test-key",
                 "encryption": "psk2"
             }),
             None,
@@ -5417,16 +5417,16 @@ mod tests {
             StateKey::UserField { client: "ap:ap1".into(), field: "profile:default_radio1".into() },
             serde_json::json!({
                 "ifaces": "default_radio1",
-                "ssid": "wifictl-lab-5g",
-                "key": "wifictl-lab-test-key",
+                "ssid": "wavetail-lab-5g",
+                "key": "wavetail-lab-test-key",
                 "encryption": "psk2"
             }),
             None,
         );
         let p0 = find_ap_profile(&store, "ap1", Some("phy0-ap0"), now).unwrap();
-        assert_eq!(p0.0, "wifictl-lab");
+        assert_eq!(p0.0, "wavetail-lab");
         let p1 = find_ap_profile(&store, "ap1", Some("phy1-ap0"), now).unwrap();
-        assert_eq!(p1.0, "wifictl-lab-5g");
+        assert_eq!(p1.0, "wavetail-lab-5g");
     }
 
     #[test]
@@ -5434,16 +5434,16 @@ mod tests {
         let store = StateStore::new("test");
         let now = crate::now_ms();
         for (ifname, ssid, key) in [
-            ("w5v5", "wifictl-local-5g", "local-key"),
-            ("w5v102", "wifictl-gre-5g", "gre-key"),
+            ("w5v5", "wavetail-local-5g", "local-key"),
+            ("w5v102", "wavetail-gre-5g", "gre-key"),
         ] {
             store.set_local(
                 StateKey::UserField {
                     client: "ap:ap1".into(),
-                    field: format!("profile:wifictl_5g_{ifname}"),
+                    field: format!("profile:wavetail_5g_{ifname}"),
                 },
                 serde_json::json!({
-                    "ifaces": format!("wifictl_5g_{ifname}"),
+                    "ifaces": format!("wavetail_5g_{ifname}"),
                     "ifname": ifname,
                     "ssid": ssid,
                     "key": key,
@@ -5453,7 +5453,7 @@ mod tests {
             );
         }
         let p = find_ap_profile(&store, "ap1", Some("w5v102"), now).unwrap();
-        assert_eq!(p.0, "wifictl-gre-5g");
+        assert_eq!(p.0, "wavetail-gre-5g");
         assert_eq!(p.1, "gre-key");
     }
 }
@@ -6437,7 +6437,7 @@ mod eap_pmk_tests {
             serde_json::json!({"pmk": pmk_hex}),
             Some(now + 60_000),
         );
-        let got = lookup_radius_pmk(&store, "02:00:00:00:00:11", "wifictl-eap-gre-5g", now)
+        let got = lookup_radius_pmk(&store, "02:00:00:00:00:11", "wavetail-eap-gre-5g", now)
             .expect("empty-ssid fallback");
         assert_eq!(got, [0x11u8; 32]);
         // Also works when only an arbitrary per-SSID record exists for client.
@@ -6447,7 +6447,7 @@ mod eap_pmk_tests {
             serde_json::json!({"pmk": "22".repeat(32)}),
             Some(now + 60_000),
         );
-        let got2 = lookup_radius_pmk(&store2, "02:00:00:00:00:11", "wifictl-eap-gre-5g", now)
+        let got2 = lookup_radius_pmk(&store2, "02:00:00:00:00:11", "wavetail-eap-gre-5g", now)
             .expect("client fallback");
         assert_eq!(got2, [0x22u8; 32]);
     }
@@ -6549,10 +6549,10 @@ mod enterprise_eap_tests {
         store.set_local(
             StateKey::UserField {
                 client: "ap:ap1".into(),
-                field: "profile:wifictl_5g_102_1".into(),
+                field: "profile:wavetail_5g_102_1".into(),
             },
             serde_json::json!({
-                "ifaces": "wifictl_5g_102_1",
+                "ifaces": "wavetail_5g_102_1",
                 "ifname": "w5v102_1",
                 "ssid": ssid,
                 "key": "",
@@ -6573,7 +6573,7 @@ mod enterprise_eap_tests {
         let pmk = [0x33u8; 32];
         let anonce = [0x11u8; 32];
         let snonce = [0x22u8; 32];
-        let ssid = "wifictl-eap-gre-5g";
+        let ssid = "wavetail-eap-gre-5g";
         let store = setup_store(profile_enc, ssid, &pmk);
         let m1 = eapol_key(0x0088 | descriptor_ver, &anonce, &[]);
         let r1 = handle_eapol(&store, "ap1", &BSSID, &CLIENT, &m1,
@@ -6628,7 +6628,7 @@ mod enterprise_eap_tests {
         let pmk = [0x33u8; 32];
         let anonce = [0x11u8; 32];
         let snonce = [0x22u8; 32];
-        let store = setup_store("wpa2", "wifictl-eap-gre-5g", &pmk);
+        let store = setup_store("wpa2", "wavetail-eap-gre-5g", &pmk);
         // Truncated/non-EAPOL-Key input is rejected.
         assert!(handle_eapol(&store, "ap1", &BSSID, &CLIENT, &[0u8; 10], Some("w5v102_1")).is_err());
         assert!(parse_gtk_kde(&[0xdd, 5, 0, 0]).is_none());
@@ -6680,15 +6680,15 @@ mod enterprise_eap_tests {
     fn psk_profile_ignores_stale_radius_pmk_for_same_client() {
         let store = StateStore::new("test");
         let now = crate::now_ms();
-        let ssid = "wifictl-gre-2g";
-        let psk = "wifictl-lab-test-key";
+        let ssid = "wavetail-gre-2g";
+        let psk = "wavetail-lab-test-key";
         store.set_local(
             StateKey::UserField {
                 client: "ap:ap1".into(),
-                field: "profile:wifictl_2g_102".into(),
+                field: "profile:wavetail_2g_102".into(),
             },
             serde_json::json!({
-                "ifaces": "wifictl_2g_102",
+                "ifaces": "wavetail_2g_102",
                 "ifname": "w2v102",
                 "ssid": ssid,
                 "key": psk,
@@ -6723,7 +6723,7 @@ mod enterprise_eap_tests {
     #[test]
     fn group_key_handshake_does_not_overwrite_ptk_m1_or_store_tk() {
         let pmk = [0x33u8; 32];
-        let store = setup_store("wpa3", "wifictl-eap-gre-5g", &pmk);
+        let store = setup_store("wpa3", "wavetail-eap-gre-5g", &pmk);
         let now = crate::now_ms();
         // Group M1: key type bit 3 clear, ACK set, MIC clear.
         let gm1 = eapol_key(0x0080 | 3, &[0u8; 32], &[]);
@@ -6751,7 +6751,7 @@ mod enterprise_eap_tests {
         let pmk = [0x33u8; 32];
         let anonce = [0x11u8; 32];
         let snonce = [0x22u8; 32];
-        let store = setup_store("wpa2", "wifictl-eap-gre-5g", &pmk);
+        let store = setup_store("wpa2", "wavetail-eap-gre-5g", &pmk);
         let m1 = eapol_key(0x0088 | 2, &anonce, &[]);
         let _ = handle_eapol(&store, "ap1", &BSSID, &CLIENT, &m1,
                              Some("w5v102_1")).unwrap();
@@ -6803,7 +6803,7 @@ mod socket_lifecycle_tests2 {
             upstream: mock.auth_addr,
             acct_upstream: mock.acct_addr,
             secret: std::sync::Arc::new(secret.clone()),
-            nas_identifier: "wifictl-test".into(),
+            nas_identifier: "wavetail-test".into(),
             timeout: std::time::Duration::from_millis(1500),
         };
         crate::eap_relay::init(cfg);
@@ -6822,7 +6822,7 @@ mod socket_lifecycle_tests2 {
         } // guard dropped here: re-locking below from the same thread deadlocks
         // What would the relay's build_access_request produce, and does the mock parse it?
         let p = crate::eap_relay::test_access_request(
-            &client, &bssid, "s", "wifictl-test", &eap, None, &secret, 5,
+            &client, &bssid, "s", "wavetail-test", &eap, None, &secret, 5,
         );
         let encoded = p.encode();
         println!("relay req: len {} id {} code {}", encoded.len(), encoded[1], encoded[0]);
@@ -7102,7 +7102,7 @@ mod ft_controller_tests {
         let md = [0x12, 0x34];
         assert_eq!(crate::ft_keys::mdie(&md), vec![54, 3, 0x12, 0x34, 0]);
         let r1 = [2u8, 0, 0, 0, 0, 2];
-        let ftie = crate::ft_keys::ftie(b"wifictl-1234", &r1, None, None);
+        let ftie = crate::ft_keys::ftie(b"wavetail-123", &r1, None, None);
         assert_eq!(ftie[0], 55);
         assert_eq!(ftie[2..4], [0, 0]); // MIC control
         assert_eq!(&ftie[84..90], &[1, 6, 2, 0, 0, 0]);

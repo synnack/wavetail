@@ -267,15 +267,15 @@ static bool bus_want_write(struct bus_conn *c, const void *buf, size_t len)
 
 static char *bus_make_hello(const char *ap_name, size_t *out_len)
 {
-	wifictl_AgentBusMessage msg = wifictl_AgentBusMessage_init_zero;
+	wavetail_AgentBusMessage msg = wavetail_AgentBusMessage_init_zero;
 	if (!ap_name || strlen(ap_name) >= sizeof(msg.kind.hello.ap))
 		return NULL;
-	msg.which_kind = wifictl_AgentBusMessage_hello_tag;
+	msg.which_kind = wavetail_AgentBusMessage_hello_tag;
 	snprintf(msg.kind.hello.ap, sizeof(msg.kind.hello.ap), "%s", ap_name);
 	msg.kind.hello.proto = BUS_PROTO;
 	unsigned char payload[256];
 	pb_ostream_t stream = pb_ostream_from_buffer(payload, sizeof(payload));
-	if (!pb_encode_delimited(&stream, wifictl_AgentBusMessage_fields, &msg))
+	if (!pb_encode_delimited(&stream, wavetail_AgentBusMessage_fields, &msg))
 		return NULL;
 	size_t flen = stream.bytes_written;
 	if (flen > BUS_MAX_FRAME)
@@ -474,8 +474,8 @@ void agent_bus_set_push_handler(agent_bus_push_cb_t cb)
 
 static void bus_send_push_ack(struct bus_conn *c, uint64_t id, const char *status)
 {
-	wifictl_AgentBusMessage msg = wifictl_AgentBusMessage_init_zero;
-	msg.which_kind = wifictl_AgentBusMessage_response_tag;
+	wavetail_AgentBusMessage msg = wavetail_AgentBusMessage_init_zero;
+	msg.which_kind = wavetail_AgentBusMessage_response_tag;
 	msg.kind.response.id = id;
 	const char *st = status ? status : "200 OK";
 	if (strlen(st) >= sizeof(msg.kind.response.status))
@@ -483,7 +483,7 @@ static void bus_send_push_ack(struct bus_conn *c, uint64_t id, const char *statu
 	snprintf(msg.kind.response.status, sizeof(msg.kind.response.status), "%s", st);
 	unsigned char payload[256];
 	pb_ostream_t stream = pb_ostream_from_buffer(payload, sizeof(payload));
-	if (!pb_encode_delimited(&stream, wifictl_AgentBusMessage_fields, &msg))
+	if (!pb_encode_delimited(&stream, wavetail_AgentBusMessage_fields, &msg))
 		return;
 	size_t n = stream.bytes_written;
 	if (n > BUS_MAX_FRAME)
@@ -507,13 +507,13 @@ static char *bus_body_copy(const pb_bytes_array_t *body, size_t *out_len)
 
 static void bus_handle_frame(struct bus_conn *c, const char *payload, size_t len)
 {
-	wifictl_AgentBusMessage msg = wifictl_AgentBusMessage_init_zero;
+	wavetail_AgentBusMessage msg = wavetail_AgentBusMessage_init_zero;
 	pb_istream_t stream = pb_istream_from_buffer((const pb_byte_t *)payload, len);
-	if (!pb_decode_delimited(&stream, wifictl_AgentBusMessage_fields, &msg)) {
-		pb_release(wifictl_AgentBusMessage_fields, &msg);
+	if (!pb_decode_delimited(&stream, wavetail_AgentBusMessage_fields, &msg)) {
+		pb_release(wavetail_AgentBusMessage_fields, &msg);
 		return;
 	}
-	if (msg.which_kind == wifictl_AgentBusMessage_hello_tag) {
+	if (msg.which_kind == wavetail_AgentBusMessage_hello_tag) {
 		uint32_t proto = msg.kind.hello.proto;
 		if (c->state == BUS_HELLO && proto == BUS_PROTO) {
 			c->state = BUS_READY;
@@ -521,14 +521,14 @@ static void bus_handle_frame(struct bus_conn *c, const char *payload, size_t len
 			c->last_ping_ms = c->state_at_ms;
 			bus_move_pending(c);
 		} else if (proto != BUS_PROTO) {
-			pb_release(wifictl_AgentBusMessage_fields, &msg);
+			pb_release(wavetail_AgentBusMessage_fields, &msg);
 			bus_close(c, "protocol mismatch");
 			return;
 		}
-		pb_release(wifictl_AgentBusMessage_fields, &msg);
+		pb_release(wavetail_AgentBusMessage_fields, &msg);
 		return;
 	}
-	if (msg.which_kind == wifictl_AgentBusMessage_response_tag) {
+	if (msg.which_kind == wavetail_AgentBusMessage_response_tag) {
 		uint64_t id = msg.kind.response.id;
 		const char *status = msg.kind.response.status[0] ?
 				     msg.kind.response.status : NULL;
@@ -545,10 +545,10 @@ static void bus_handle_frame(struct bus_conn *c, const char *payload, size_t len
 			bus_free_req(r);
 		}
 		free(body);
-		pb_release(wifictl_AgentBusMessage_fields, &msg);
+		pb_release(wavetail_AgentBusMessage_fields, &msg);
 		return;
 	}
-	if (msg.which_kind == wifictl_AgentBusMessage_push_tag) {
+	if (msg.which_kind == wavetail_AgentBusMessage_push_tag) {
 		uint64_t id = msg.kind.push.id;
 		const char *path = msg.kind.push.path[0] ? msg.kind.push.path : NULL;
 		uint32_t body_format = msg.kind.push.body_format;
@@ -559,10 +559,10 @@ static void bus_handle_frame(struct bus_conn *c, const char *payload, size_t len
 			handled = g_push_cb(path, body_format, body, blen);
 		free(body);
 		bus_send_push_ack(c, id, handled ? "200 OK" : "404 Not Found");
-		pb_release(wifictl_AgentBusMessage_fields, &msg);
+		pb_release(wavetail_AgentBusMessage_fields, &msg);
 		return;
 	}
-	pb_release(wifictl_AgentBusMessage_fields, &msg);
+	pb_release(wavetail_AgentBusMessage_fields, &msg);
 }
 
 static void bus_consume_frames(struct bus_conn *c)
@@ -822,11 +822,11 @@ static void bus_tick_cb(struct uloop_timeout *t)
 		} else if (c->state == BUS_READY) {
 			if (now - c->last_ping_ms >= BUS_PING_MS) {
 				c->last_ping_ms = now;
-				wifictl_AgentBusMessage msg = wifictl_AgentBusMessage_init_zero;
-				msg.which_kind = wifictl_AgentBusMessage_ping_tag;
+				wavetail_AgentBusMessage msg = wavetail_AgentBusMessage_init_zero;
+				msg.which_kind = wavetail_AgentBusMessage_ping_tag;
 				unsigned char payload[16];
 				pb_ostream_t stream = pb_ostream_from_buffer(payload, sizeof(payload));
-				if (!pb_encode_delimited(&stream, wifictl_AgentBusMessage_fields, &msg)) {
+				if (!pb_encode_delimited(&stream, wavetail_AgentBusMessage_fields, &msg)) {
 					bus_close(c, "ping encode failed");
 				} else {
 					size_t n = stream.bytes_written;
@@ -1033,8 +1033,8 @@ static char *bus_build_request(uint64_t id, const char *method,
 {
 	if (!method || !path || !out_len || body_len > SIZE_MAX - 512)
 		return NULL;
-	wifictl_AgentBusMessage msg = wifictl_AgentBusMessage_init_zero;
-	msg.which_kind = wifictl_AgentBusMessage_request_tag;
+	wavetail_AgentBusMessage msg = wavetail_AgentBusMessage_init_zero;
+	msg.which_kind = wavetail_AgentBusMessage_request_tag;
 	msg.kind.request.id = id;
 	msg.kind.request.body_format = body_format;
 	if (strlen(method) >= sizeof(msg.kind.request.method) ||
@@ -1063,7 +1063,7 @@ static char *bus_build_request(uint64_t id, const char *method,
 		return NULL;
 	}
 	pb_ostream_t stream = pb_ostream_from_buffer(buf, cap);
-	bool ok = pb_encode_delimited(&stream, wifictl_AgentBusMessage_fields, &msg);
+	bool ok = pb_encode_delimited(&stream, wavetail_AgentBusMessage_fields, &msg);
 	free(ba);
 	if (!ok || stream.bytes_written > BUS_MAX_FRAME) {
 		free(buf);

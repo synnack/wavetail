@@ -4,7 +4,7 @@
 all:
   vars:
     # Three-octet prefix for the controller/AP overlay data network.
-    wifictl_tunnel_prefix: "192.0.2.100"
+    wavetail_tunnel_prefix: "192.0.2.100"
   children:
     controllers:
       vars:
@@ -23,21 +23,21 @@ all:
           # Public DNS names for the ACME certificate (UI on 443). Omit to
           # fall back to the internal PKI certificate on port 7445.
           certbot_domains: [controller-a.example.net]
-          wifictl_ip: 192.0.2.10
-          wifictl_hostname: controller-a.example.net
+          wavetail_ip: 192.0.2.10
+          wavetail_hostname: controller-a.example.net
           underlay_mtu: 9000
-          wifictl_peer: "controller-b.example.net:7443"
-          wifictl_peer_name: controller-b.example.net
+          wavetail_peer: "controller-b.example.net:7443"
+          wavetail_peer_name: controller-b.example.net
         controller-b:
           ansible_host: controller-b.example.net
           ansible_user: root
           pki_dns_name: controller-b.example.net
           certbot_domains: [controller-b.example.net]
-          wifictl_ip: 192.0.2.11
-          wifictl_hostname: controller-b.example.net
+          wavetail_ip: 192.0.2.11
+          wavetail_hostname: controller-b.example.net
           underlay_mtu: 9000
-          wifictl_peer: "controller-a.example.net:7443"
-          wifictl_peer_name: controller-a.example.net
+          wavetail_peer: "controller-a.example.net:7443"
+          wavetail_peer_name: controller-a.example.net
     aps:
       vars:
         # NTP servers pushed to the APs (controller addresses and/or external).

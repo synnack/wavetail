@@ -1,5 +1,5 @@
 /*
- * wifictl-agent - 802.11v BSS transition request argument assembly.
+ * wavetail-agent - 802.11v BSS transition request argument assembly.
  *
  * The controller's desired state carries {"btm":[{mac,target,
  * neighbor_report}]}; the candidate list is the controller-built Neighbor
@@ -8,8 +8,8 @@
  * (tests/beacon_obs_test.c). The ubus invocation and per-(client,target)
  * rate limit stay in agent.c.
  */
-#ifndef WIFICTL_STEER_H
-#define WIFICTL_STEER_H
+#ifndef WAVETAIL_STEER_H
+#define WAVETAIL_STEER_H
 
 #include <ctype.h>
 #include <stdbool.h>
@@ -57,4 +57,4 @@ static inline bool steer_btm_args(const char *mac, const char *neighbor_report,
 	return true;
 }
 
-#endif /* WIFICTL_STEER_H */
+#endif /* WAVETAIL_STEER_H */

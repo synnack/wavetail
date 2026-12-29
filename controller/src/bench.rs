@@ -108,7 +108,7 @@ fn fixture_store() -> Arc<StateStore> {
             &store,
             &splitmac::mac_str(&client),
             aa,
-            "wifictl-bench",
+            "wavetail-bench",
             true,
             &[0x11 + i; 16],
             &[0x22 + i; 16],
@@ -127,7 +127,7 @@ pub fn run() {
         spin = spin.wrapping_add(1);
         black_box(spin);
     }
-    println!("wifictl-core local benchmarks (ns/op, lower is better)\n");
+    println!("wavetail-core local benchmarks (ns/op, lower is better)\n");
 
     let tk = [0x11u8; 16];
     let bssid = [0x6e, 0x63, 0xf8, 0x51, 0xd9, 0x52];
@@ -156,7 +156,7 @@ pub fn run() {
 
     // --- PTK / EAPoL / PMK derivation ---
     measure("ptk::pmk_from_psk", 0, || {
-        black_box(ptk::pmk_from_psk("wifictl-lab-test-key", "wifictl-bench"));
+        black_box(ptk::pmk_from_psk("wavetail-lab-test-key", "wavetail-bench"));
     });
     let pmk = [0x33u8; 32];
     let anonce = [1u8; 32];
@@ -419,7 +419,7 @@ pub fn run() {
             },
             radius::Attribute {
                 typ: radius::ATTR_CALLED_STATION_ID,
-                value: b"6e-63-f8-51-d9-52:wifictl-bench".to_vec(),
+                value: b"6e-63-f8-51-d9-52:wavetail-bench".to_vec(),
             },
         ],
     };

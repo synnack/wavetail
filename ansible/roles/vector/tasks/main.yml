@@ -27,7 +27,7 @@
 
 - name: Copy controller certificate for Vector
   ansible.builtin.copy:
-    src: /etc/wifictl/pki/controller.crt
+    src: /etc/wavetail/pki/controller.crt
     dest: /etc/vector/tls/controller.crt
     remote_src: true
     owner: root
@@ -37,7 +37,7 @@
 
 - name: Copy controller private key for Vector
   ansible.builtin.copy:
-    src: /etc/wifictl/pki/controller.key
+    src: /etc/wavetail/pki/controller.key
     dest: /etc/vector/tls/controller.key
     remote_src: true
     owner: root
@@ -47,7 +47,7 @@
 
 - name: Copy CA certificate for Vector
   ansible.builtin.copy:
-    src: /etc/wifictl/pki/ca.crt
+    src: /etc/wavetail/pki/ca.crt
     dest: /etc/vector/tls/ca.crt
     remote_src: true
     owner: root
@@ -79,7 +79,7 @@
         radius_detail:
           type: file
           include:
-            - /var/log/freeradius/radacct/wifictl-detail
+            - /var/log/freeradius/radacct/wavetail-detail
           read_from: beginning
       transforms:
         radius_records:
@@ -178,7 +178,7 @@
           type: clickhouse
           inputs: [radius_accounting_flat]
           endpoint: http://127.0.0.1:8123
-          database: wifictl
+          database: wavetail
           table: radius_accounting
           skip_unknown_fields: true
           date_time_best_effort: true
@@ -193,7 +193,7 @@
           type: clickhouse
           inputs: [radius_detail_flat]
           endpoint: http://127.0.0.1:8123
-          database: wifictl
+          database: wavetail
           table: radius_detail_lines
           skip_unknown_fields: true
           date_time_best_effort: true
@@ -208,7 +208,7 @@
           type: clickhouse
           inputs: [metrics_flat]
           endpoint: http://127.0.0.1:8123
-          database: wifictl
+          database: wavetail
           table: otlp_metrics
           skip_unknown_fields: true
           date_time_best_effort: true
@@ -223,7 +223,7 @@
           type: clickhouse
           inputs: [logs_flat]
           endpoint: http://127.0.0.1:8123
-          database: wifictl
+          database: wavetail
           table: otlp_logs
           skip_unknown_fields: true
           date_time_best_effort: true

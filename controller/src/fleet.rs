@@ -104,7 +104,7 @@ pub struct Site {
     pub name_servers: Vec<String>,
 }
 
-/// Browser UI account stored in fleet.kdl (settable via wifictl). The
+/// Browser UI account stored in fleet.kdl (settable via wavetail). The
 /// password is stored as an Argon2id hash (legacy PBKDF2 accepted), never plaintext.
 #[derive(Debug, Clone)]
 pub struct SyslogConfig {
@@ -826,7 +826,7 @@ pub fn resolve_ap(
                 .ok_or_else(|| format!("ap '{}': radio '{band}' references unknown ssid-profile '{profile_name}'", ap.name))?;
             let is_transition = crate::encryption::is_transition(&profile_cfg.encryption);
             let (base_ifname, base_iface) = if let Some(vlan) = profile_cfg.vlan {
-                (format!("w{}v{}", band_short, vlan), format!("wifictl_{}_{}", band_tag, vlan))
+                (format!("w{}v{}", band_short, vlan), format!("wavetail_{}_{}", band_tag, vlan))
             } else if is_transition {
                 (
                     format!("w{}v0", band_short),
@@ -3438,7 +3438,7 @@ ap "test-ap" {
 
     #[test]
     fn syslog_config_parses_renders_and_validates() {
-        let kdl = SAMPLE.replace("site \"lab\" {\n}", "site \"lab\" {\n}\nsyslog {\n    enabled enable\n    host \"logs.example.net\"\n    port 6514\n    ca \"/etc/wifictl/pki/ca.crt\"\n    cert \"/etc/wifictl/pki/controller.crt\"\n    key \"/etc/wifictl/pki/controller.key\"\n    facility \"local0\"\n}");
+        let kdl = SAMPLE.replace("site \"lab\" {\n}", "site \"lab\" {\n}\nsyslog {\n    enabled enable\n    host \"logs.example.net\"\n    port 6514\n    ca \"/etc/wavetail/pki/ca.crt\"\n    cert \"/etc/wavetail/pki/controller.crt\"\n    key \"/etc/wavetail/pki/controller.key\"\n    facility \"local0\"\n}");
         let fleet = parse_kdl(&kdl).unwrap();
         crate::config::validate_fleet(&fleet).unwrap();
         let sl = fleet.syslog.as_ref().unwrap();
@@ -3617,7 +3617,7 @@ ssid-profiles {
         encryption "wpa2-enterprise"
         key "public-psk"
         radius-server "10.0.0.44"
-        radius-secret "wifictl-ap-secret"
+        radius-secret "wavetail-ap-secret"
         vlan 102
         tunnel-mode gre-raw-crypted
         dynamic-vlan enable
@@ -4509,7 +4509,7 @@ ap "a1" {
         let local2 = resolved
             .bindings
             .iter()
-            .find(|b| b.iface == "wifictl_2g_5")
+            .find(|b| b.iface == "wavetail_2g_5")
             .unwrap();
         assert_eq!(local2.profile, "local-2g");
         assert_eq!(local2.ifname.as_deref(), Some("w2v5"));
@@ -4520,7 +4520,7 @@ ap "a1" {
         let gre5 = resolved
             .bindings
             .iter()
-            .find(|b| b.iface == "wifictl_5g_102")
+            .find(|b| b.iface == "wavetail_5g_102")
             .unwrap();
         assert_eq!(gre5.profile, "gre-5g");
         assert_eq!(gre5.ifname.as_deref(), Some("w5v102"));
@@ -4561,7 +4561,7 @@ ap "a1" {
             .get(
                 &StateKey::UserField {
                     client: "ap:test-ap".into(),
-                    field: "profile:wifictl_5g_102".into(),
+                    field: "profile:wavetail_5g_102".into(),
                 },
                 now,
             )
@@ -4810,7 +4810,7 @@ ap "test-ap" {
             .get(
                 &StateKey::UserField {
                     client: "ap:test-ap".into(),
-                    field: "profile:wifictl_5g_102".into(),
+                    field: "profile:wavetail_5g_102".into(),
                 },
                 now,
             )
@@ -4947,7 +4947,7 @@ ap "ap1" {
             .get(
                 &StateKey::UserField {
                     client: "ap:ap1".into(),
-                    field: "profile:wifictl_2g_102".into(),
+                    field: "profile:wavetail_2g_102".into(),
                 },
                 crate::now_ms(),
             )
@@ -4957,7 +4957,7 @@ ap "ap1" {
             .get(
                 &StateKey::UserField {
                     client: "ap:ap1".into(),
-                    field: "profile:wifictl_2g_5".into(),
+                    field: "profile:wavetail_2g_5".into(),
                 },
                 crate::now_ms(),
             )
@@ -5001,28 +5001,28 @@ ssid-profiles {
         encryption "wpa2"
         vlan 5
         radius-server "10.0.0.44"
-        radius-secret "wifictl-ap-secret"
+        radius-secret "wavetail-ap-secret"
     }
     ssid-profile "eap3-vxlan" {
         ssid "eap3-vxlan"
         encryption "wpa3"
         vlan 100
         radius-server "10.0.0.44"
-        radius-secret "wifictl-ap-secret"
+        radius-secret "wavetail-ap-secret"
     }
     ssid-profile "eap2-greplain" {
         ssid "eap2-greplain"
         encryption "wpa2"
         vlan 101
         radius-server "10.0.0.44"
-        radius-secret "wifictl-ap-secret"
+        radius-secret "wavetail-ap-secret"
     }
     ssid-profile "eap3-gre" {
         ssid "eap3-gre"
         encryption "wpa3"
         vlan 102
         radius-server "10.0.0.44"
-        radius-secret "wifictl-ap-secret"
+        radius-secret "wavetail-ap-secret"
     }
     ssid-profile "psk-2g" {
         ssid "psk-2g"
@@ -5074,7 +5074,7 @@ ap "test-ap" {
                 .get(
                     &StateKey::UserField {
                         client: "ap:test-ap".into(),
-                        field: format!("profile:wifictl_5g_{}", ifname.trim_start_matches("w5v")),
+                        field: format!("profile:wavetail_5g_{}", ifname.trim_start_matches("w5v")),
                     },
                     now,
                 )
@@ -5085,7 +5085,7 @@ ap "test-ap" {
             assert_eq!(p["splitmac"], splitmac);
             assert_eq!(p["key"], "");
             assert_eq!(p["auth_server"], "10.0.0.44");
-            assert_eq!(p["auth_secret"], "wifictl-ap-secret");
+            assert_eq!(p["auth_secret"], "wavetail-ap-secret");
             assert_eq!(p["acct_server"], "10.0.0.44");
             assert_eq!(p["dae_client"], "10.0.0.44");
         }
@@ -5112,30 +5112,30 @@ ap "test-ap" {
         }
         assert_eq!(fleet.vlans.get("vlan100").unwrap().vni, Some(100));
         for (name, vlan, ssid) in [
-            ("dev-eap-local-2g", 5, "wifictl-eap-local-2g"),
-            ("dev-eap-gre-2g", 102, "wifictl-eap-gre-2g"),
-            ("dev-eap-local-5g", 5, "wifictl-eap-local-5g"),
-            ("dev-eap-gre-5g", 102, "wifictl-eap-gre-5g"),
+            ("dev-eap-local-2g", 5, "wavetail-eap-local-2g"),
+            ("dev-eap-gre-2g", 102, "wavetail-eap-gre-2g"),
+            ("dev-eap-local-5g", 5, "wavetail-eap-local-5g"),
+            ("dev-eap-gre-5g", 102, "wavetail-eap-gre-5g"),
         ] {
             let p = fleet.ssid_profiles.get(name).unwrap();
             assert_eq!(p.ssid, ssid);
             assert_eq!(p.encryption, "wpa3-enterprise");
             assert_eq!(p.vlan, Some(vlan));
             assert_eq!(p.radius_server, "10.0.0.44");
-            assert_eq!(p.radius_secret, "wifictl-ap-secret");
+            assert_eq!(p.radius_secret, "wavetail-ap-secret");
         }
         for (name, vlan, ssid) in [
-            ("dev-eap2-local-2g", 5, "wifictl-eap2-local-2g"),
-            ("dev-eap2-gre-2g", 102, "wifictl-eap2-gre-2g"),
-            ("dev-eap2-local-5g", 5, "wifictl-eap2-local-5g"),
-            ("dev-eap2-gre-5g", 102, "wifictl-eap2-gre-5g"),
+            ("dev-eap2-local-2g", 5, "wavetail-eap2-local-2g"),
+            ("dev-eap2-gre-2g", 102, "wavetail-eap2-gre-2g"),
+            ("dev-eap2-local-5g", 5, "wavetail-eap2-local-5g"),
+            ("dev-eap2-gre-5g", 102, "wavetail-eap2-gre-5g"),
         ] {
             let p = fleet.ssid_profiles.get(name).unwrap();
             assert_eq!(p.ssid, ssid);
             assert_eq!(p.encryption, "wpa2-enterprise");
             assert_eq!(p.vlan, Some(vlan));
             assert_eq!(p.radius_server, "10.0.0.44");
-            assert_eq!(p.radius_secret, "wifictl-ap-secret");
+            assert_eq!(p.radius_secret, "wavetail-ap-secret");
         }
         assert!(!fleet.ssid_profiles.contains_key("lab-eap"));
         let default = fleet.groups.get("default").unwrap();
@@ -5154,28 +5154,28 @@ ap "test-ap" {
             .iter()
             .find(|b| b.profile == "dev-eap-local-2g")
             .unwrap();
-        assert_eq!(local_eap.iface, "wifictl_2g_5_1");
+        assert_eq!(local_eap.iface, "wavetail_2g_5_1");
         assert_eq!(local_eap.ifname.as_deref(), Some("w2v5_1"));
         let gre_eap = resolved
             .bindings
             .iter()
             .find(|b| b.profile == "dev-eap-gre-2g")
             .unwrap();
-        assert_eq!(gre_eap.iface, "wifictl_2g_102_1");
+        assert_eq!(gre_eap.iface, "wavetail_2g_102_1");
         assert_eq!(gre_eap.ifname.as_deref(), Some("w2v102_1"));
         let eap2_local = resolved
             .bindings
             .iter()
             .find(|b| b.profile == "dev-eap2-local-2g")
             .unwrap();
-        assert_eq!(eap2_local.iface, "wifictl_2g_5_2");
+        assert_eq!(eap2_local.iface, "wavetail_2g_5_2");
         assert_eq!(eap2_local.ifname.as_deref(), Some("w2v5_2"));
         let eap2_gre = resolved
             .bindings
             .iter()
             .find(|b| b.profile == "dev-eap2-gre-2g")
             .unwrap();
-        assert_eq!(eap2_gre.iface, "wifictl_2g_102_2");
+        assert_eq!(eap2_gre.iface, "wavetail_2g_102_2");
         assert_eq!(eap2_gre.ifname.as_deref(), Some("w2v102_2"));
         let unique_ifaces: std::collections::HashSet<&str> =
             resolved.bindings.iter().map(|b| b.iface.as_str()).collect();
@@ -5196,32 +5196,32 @@ ap "test-ap" {
             .get(
                 &StateKey::UserField {
                     client: "ap:ap1".into(),
-                    field: "profile:wifictl_2g_5_1".into(),
+                    field: "profile:wavetail_2g_5_1".into(),
                 },
                 now,
             )
             .unwrap();
-        assert_eq!(eap["ssid"], "wifictl-eap-local-2g");
+        assert_eq!(eap["ssid"], "wavetail-eap-local-2g");
         assert_eq!(eap["encryption"], "wpa3-enterprise");
         assert_eq!(eap["key"], "");
         assert_eq!(eap["radius_server"], "10.0.0.44");
-        assert_eq!(eap["radius_secret"], "wifictl-ap-secret");
+        assert_eq!(eap["radius_secret"], "wavetail-ap-secret");
         assert_eq!(eap["auth_server"], "10.0.0.44");
         assert_eq!(eap["auth_port"], "1812");
-        assert_eq!(eap["auth_secret"], "wifictl-ap-secret");
+        assert_eq!(eap["auth_secret"], "wavetail-ap-secret");
         assert_eq!(eap["acct_server"], "10.0.0.44");
         assert_eq!(eap["acct_port"], "1813");
-        assert_eq!(eap["acct_secret"], "wifictl-ap-secret");
+        assert_eq!(eap["acct_secret"], "wavetail-ap-secret");
         assert_eq!(eap["dae_client"], "10.0.0.44");
         assert_eq!(eap["dae_port"], "3799");
-        assert_eq!(eap["dae_secret"], "wifictl-ap-secret");
+        assert_eq!(eap["dae_secret"], "wavetail-ap-secret");
         assert_eq!(eap["ifname"], "w2v5_1");
         assert_eq!(eap["tunnel_mode"], "local-breakout");
         let eap_gre = store
             .get(
                 &StateKey::UserField {
                     client: "ap:ap1".into(),
-                    field: "profile:wifictl_2g_102_1".into(),
+                    field: "profile:wavetail_2g_102_1".into(),
                 },
                 now,
             )
@@ -5520,7 +5520,7 @@ ap "test-ap" {
                 )
                 .unwrap_or_else(|| panic!("missing {field}"))
         };
-        let open = get("profile:wifictl_5g_102");
+        let open = get("profile:wavetail_5g_102");
         assert_eq!(open["ifname"], "w5v102");
         assert_eq!(open["ssid"], "trans");
         assert_eq!(open["encryption"], "open");
@@ -5531,7 +5531,7 @@ ap "test-ap" {
         assert_eq!(open["splitmac"], true);
         assert!(open.get("ft").is_none());
 
-        let owe = get("profile:wifictl_5g_102_owe");
+        let owe = get("profile:wavetail_5g_102_owe");
         assert_eq!(owe["ifname"], "w5v102_owe");
         assert_eq!(owe["ssid"], "transOWE");
         assert_eq!(owe["encryption"], "enhanced-open");
@@ -5800,7 +5800,7 @@ ap "test-ap" {
         apply_fleet(&fleet, &store).unwrap();
         let p = store
             .get(
-                &StateKey::UserField { client: "ap:test-ap".into(), field: "profile:wifictl_2g_105".into() },
+                &StateKey::UserField { client: "ap:test-ap".into(), field: "profile:wavetail_2g_105".into() },
                 crate::now_ms(),
             )
             .unwrap();

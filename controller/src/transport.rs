@@ -77,7 +77,7 @@ impl Drop for PeerConnGuard {
 /// Once joined, reconnects are not gated on NTP status; clock divergence is
 /// monitored/alerted separately.
 pub fn ntp_synced() -> bool {
-    if let Ok(v) = std::env::var("WIFICTL_FAKE_NTP_SYNCED") {
+    if let Ok(v) = std::env::var("WAVETAIL_FAKE_NTP_SYNCED") {
         return v == "1" || v == "true";
     }
     let Ok(output) = std::process::Command::new("chronyc").arg("tracking").output() else {
@@ -770,7 +770,7 @@ mod tests {
     async fn peer_server_syncs_updates_between_two_stores() {
         let tmp = tempfile_dir();
         let (ca, cert, key) = test_certs(&tmp);
-        env::set_var("WIFICTL_FAKE_NTP_SYNCED", "1");
+        env::set_var("WAVETAIL_FAKE_NTP_SYNCED", "1");
         let joined = Arc::new(AtomicBool::new(false));
         let a = Arc::new(StateStore::new("a"));
         let b = Arc::new(StateStore::new("b"));
@@ -878,7 +878,7 @@ mod tests {
 
         let pmk = StateKey::Pmk {
             client: "02:00:00:00:00:31".into(),
-            pmkid: "wifictl-eap".into(),
+            pmkid: "wavetail-eap".into(),
         };
         let pmk_value = serde_json::json!({
             "pmk": "ab".repeat(32),
@@ -914,7 +914,7 @@ mod tests {
         client_b_to_a.abort();
         handle_a.abort();
         handle_b.abort();
-        env::remove_var("WIFICTL_FAKE_NTP_SYNCED");
+        env::remove_var("WAVETAIL_FAKE_NTP_SYNCED");
     }
 
     #[tokio::test]
@@ -1032,7 +1032,7 @@ mod tests {
     fn tempfile_dir() -> std::path::PathBuf {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = NEXT.fetch_add(1, Ordering::SeqCst);
-        let d = std::env::temp_dir().join(format!("wifictl-test-{}-{}", std::process::id(), n));
+        let d = std::env::temp_dir().join(format!("wavetail-test-{}-{}", std::process::id(), n));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d

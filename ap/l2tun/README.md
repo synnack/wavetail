@@ -26,7 +26,7 @@ Key properties:
   protocol slot or bind UDP port 4789, so stock modules may stay loaded.
 - Plain (`gre-decrypted`/`vxlan`) decapsulated frames enter the bridge through
   the `l2tun` netdev.  For raw split-MAC (`gre`), the `inject` attribute
-  points at `wifictl0` and inner 0x88B5 Ethernet frames are queued directly
+  points at `wavetail0` and inner 0x88B5 Ethernet frames are queued directly
   to the mt76 raw downlink netdev with `dev_queue_xmit()`, bypassing the
   bridge.
 - Optional `decap` netdev: registers an `rx_handler` on an existing
@@ -35,7 +35,7 @@ Key properties:
 - Optional `protection` (`none`, `ipsec`, `wireguard`): protected GRE/VXLAN
   packets use the same peer template and source-MAC hash, but are routed
   through the selected authenticated transport (ESP transport mode or
-  `wifictl-wg`) and fail closed if it is unavailable. Inbound frames are
+  `wavetail-wg`) and fail closed if it is unavailable. Inbound frames are
   accepted only from the peer endpoint and authenticated transport; protected
   VXLAN GRO is segmented before bridge delivery.
 
@@ -52,4 +52,4 @@ make -C $KDIR ARCH=arm64 CROSS_COMPILE=$TC/aarch64-openwrt-linux-musl- \
 ```
 
 Do not install under `/lib/modules` while testing (rule 9); keep the `.ko`
-in `/etc/wifictl/kmods/l2tun/` and `insmod` it explicitly.
+in `/etc/wavetail/kmods/l2tun/` and `insmod` it explicitly.

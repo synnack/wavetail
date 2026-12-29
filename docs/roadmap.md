@@ -39,7 +39,7 @@ For each AP model (reference AP, legacy MIPS AP (16 MB flash), legacy MIPS AP (m
   headroom. 1 GbE is sufficient for triple-band; 2.5 GbE optional. Old MIPS APs
   are exempt from IPsec re-encryption.
 - No Vector/Beats/Logstash/OTel Collector on any AP; keep AP collector/agent in
-  C, separate OpenWrt apk `wifictl-telemetry` rewritten from
+  C, separate OpenWrt apk `wavetail-telemetry` rewritten from
   `EventInfra/ap_node_exporter` (dynamic shared OpenSSL/libnl); push OTLP over
   mTLS (no Prometheus scrape/per-MAC Prometheus series), single process event
   loop (no fork per connection), event capture, no inbound HTTP exposure.
@@ -107,9 +107,9 @@ VM absent.
 
 ## Phase 2 - AP agent, provisioning, profiles, UI
 
-- Separate `wifictl-telemetry` apk in C (read-only): libnl metrics preferred +
+- Separate `wavetail-telemetry` apk in C (read-only): libnl metrics preferred +
   ubus hostapd-only data/notifications, OTLP/mTLS push, event capture and
-  completeness audit. Separate `wifictl-agent` apk for policy/control:
+  completeness audit. Separate `wavetail-agent` apk for policy/control:
   enrollment/desired-state/UCI/hostapd/health/rollback, beacon-report request
   policy (low-SNR every 15 min, 3-strike blacklist; optional all-clients mode
   disabled for high density), BTM, BFD, EVPN bindings. Prefer OpenWrt-native/C

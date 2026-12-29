@@ -122,14 +122,14 @@
 
 - name: Install ClickHouse schema
   ansible.builtin.copy:
-    dest: /etc/clickhouse-server/wifictl-schema.sql
+    dest: /etc/clickhouse-server/wavetail-schema.sql
     owner: clickhouse
     group: clickhouse
     mode: "0640"
     content: |
-      CREATE DATABASE IF NOT EXISTS wifictl;
+      CREATE DATABASE IF NOT EXISTS wavetail;
 
-      CREATE TABLE IF NOT EXISTS wifictl.otlp_metrics (
+      CREATE TABLE IF NOT EXISTS wavetail.otlp_metrics (
         ts DateTime64(9) CODEC(Delta, ZSTD(1)),
         metric LowCardinality(String) CODEC(ZSTD(1)),
         value Float64 CODEC(ZSTD(1)),
@@ -140,10 +140,10 @@
       ORDER BY (metric, host, ts)
       TTL toDateTime(ts) + INTERVAL 30 DAY DELETE;
 
-      DROP TABLE IF EXISTS wifictl.channel_survey_5m_mv;
-      DROP TABLE IF EXISTS wifictl.channel_survey_5m;
+      DROP TABLE IF EXISTS wavetail.channel_survey_5m_mv;
+      DROP TABLE IF EXISTS wavetail.channel_survey_5m;
 
-      CREATE TABLE IF NOT EXISTS wifictl.channel_live_5m (
+      CREATE TABLE IF NOT EXISTS wavetail.channel_live_5m (
         bucket DateTime,
         metric LowCardinality(String),
         host LowCardinality(String),
@@ -156,8 +156,8 @@
       ORDER BY (metric, host, device, bucket)
       TTL bucket + INTERVAL 90 DAY DELETE;
 
-      CREATE MATERIALIZED VIEW IF NOT EXISTS wifictl.channel_live_5m_mv
-      TO wifictl.channel_live_5m
+      CREATE MATERIALIZED VIEW IF NOT EXISTS wavetail.channel_live_5m_mv
+      TO wavetail.channel_live_5m
       AS
       SELECT
         toStartOfInterval(ts, INTERVAL 5 MINUTE) AS bucket,
@@ -168,7 +168,7 @@
         countIf(metric != 'wlan_active_channel_noise_dbm' OR (value BETWEEN -110 AND -20)) AS value_count,
         minIf(value, metric != 'wlan_active_channel_noise_dbm') AS value_min,
         maxIf(value, metric != 'wlan_active_channel_noise_dbm') AS value_max
-      FROM wifictl.otlp_metrics
+      FROM wavetail.otlp_metrics
       WHERE metric IN (
         'wlan_active_channel_noise_dbm',
         'wlan_active_channel_active_ms',
@@ -181,7 +181,7 @@
         AND labels['device'] NOT LIKE 'sta-%'
       GROUP BY bucket, metric, host, device;
 
-      CREATE TABLE IF NOT EXISTS wifictl.otlp_logs (
+      CREATE TABLE IF NOT EXISTS wavetail.otlp_logs (
         ts DateTime64(9) CODEC(Delta, ZSTD(1)),
         host LowCardinality(String) CODEC(ZSTD(1)),
         event_id String CODEC(ZSTD(1)),
@@ -194,9 +194,9 @@
       ORDER BY (event, host, ts)
       TTL toDateTime(ts) + INTERVAL 30 DAY DELETE;
 
-      ALTER TABLE wifictl.otlp_logs ADD COLUMN IF NOT EXISTS event_id String DEFAULT '' AFTER host;
+      ALTER TABLE wavetail.otlp_logs ADD COLUMN IF NOT EXISTS event_id String DEFAULT '' AFTER host;
 
-      CREATE TABLE IF NOT EXISTS wifictl.radius_detail_lines (
+      CREATE TABLE IF NOT EXISTS wavetail.radius_detail_lines (
         ts DateTime64(9) CODEC(Delta, ZSTD(1)),
         host LowCardinality(String) CODEC(ZSTD(1)),
         line String CODEC(ZSTD(1))
@@ -205,7 +205,7 @@
       ORDER BY (host, ts)
       TTL toDateTime(ts) + INTERVAL 30 DAY DELETE;
 
-      CREATE TABLE IF NOT EXISTS wifictl.radius_accounting (
+      CREATE TABLE IF NOT EXISTS wavetail.radius_accounting (
         ts DateTime64(9) DEFAULT now64(9) CODEC(Delta, ZSTD(1)),
         host LowCardinality(String) CODEC(ZSTD(1)),
         acct_status LowCardinality(String) CODEC(ZSTD(1)),
@@ -226,7 +226,7 @@
       ORDER BY (host, acct_unique_session_id, acct_status, event_epoch)
       TTL toDateTime(ts) + INTERVAL 90 DAY DELETE;
 
-      CREATE TABLE IF NOT EXISTS wifictl.state (
+      CREATE TABLE IF NOT EXISTS wavetail.state (
         kind LowCardinality(String),
         k1 String,
         k2 String,
@@ -259,20 +259,20 @@
 - name: Backfill long-term channel live-state rollup (one-time)
   ansible.builtin.shell: |
     set -e
-    if [ ! -f /var/lib/wifictl-channel-live-backfill-v1 ]; then
-      clickhouse-client -q "TRUNCATE TABLE wifictl.channel_live_5m"
+    if [ ! -f /var/lib/wavetail-channel-live-backfill-v1 ]; then
+      clickhouse-client -q "TRUNCATE TABLE wavetail.channel_live_5m"
       base=$(clickhouse-client -q "SELECT toUnixTimestamp(now())")
       for h in $(seq 0 719); do
         lo=$((base - (h + 1) * 3600))
         hi=$((base - h * 3600))
-        clickhouse-client -q "INSERT INTO wifictl.channel_live_5m
+        clickhouse-client -q "INSERT INTO wavetail.channel_live_5m
           SELECT toStartOfInterval(ts, INTERVAL 5 MINUTE) AS bucket, metric, host,
                  labels['device'] AS device,
                  sumIf(value, metric != 'wlan_active_channel_noise_dbm' OR (value BETWEEN -110 AND -20)) AS value_sum,
                  countIf(metric != 'wlan_active_channel_noise_dbm' OR (value BETWEEN -110 AND -20)) AS value_count,
                  minIf(value, metric != 'wlan_active_channel_noise_dbm') AS value_min,
                  maxIf(value, metric != 'wlan_active_channel_noise_dbm') AS value_max
-          FROM wifictl.otlp_metrics
+          FROM wavetail.otlp_metrics
           WHERE ts >= toDateTime($lo) AND ts < toDateTime($hi)
             AND metric IN ('wlan_active_channel_noise_dbm','wlan_active_channel_active_ms','wlan_active_channel_busy_ms','wlan_active_channel_rx_time_ms','wlan_active_channel_tx_time_ms','wlan_bss_freq_mhz')
             AND labels['device'] != ''
@@ -280,6 +280,6 @@
           GROUP BY bucket, metric, host, device
           SETTINGS max_threads=1, max_block_size=1024"
       done
-      touch /var/lib/wifictl-channel-live-backfill-v1
+      touch /var/lib/wavetail-channel-live-backfill-v1
     fi
   changed_when: false

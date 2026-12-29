@@ -2,7 +2,7 @@
 # Exercise the deployed renderer without touching the host network.
 set -eu
 sh -n ap/tunnel-setup.sh
-tmp=$(mktemp -d /tmp/opencode/wifictl-transport-test.XXXXXX)
+tmp=$(mktemp -d /tmp/opencode/wavetail-transport-test.XXXXXX)
 trap 'rm -rf "$tmp"' EXIT
 sed -n '/^ipsec_config() {/,/^}/p' ap/tunnel-setup.sh > "$tmp/render"
 sed -n '/^install_ipsec_certs() {/,/^}/p' ap/tunnel-setup.sh >> "$tmp/render"
@@ -39,7 +39,7 @@ mkdir -p "$tmp/pki" "$tmp/swan"
 printf -- 'CERT\n' > "$tmp/pki/ap.crt"
 printf -- 'KEY\n' > "$tmp/pki/ap.key"
 printf -- 'CA\n' > "$tmp/pki/ca.crt"
-export WIFICTL_PKI_DIR="$tmp/pki" WIFICTL_SWANCTL_DIR="$tmp/swan"
+export WAVETAIL_PKI_DIR="$tmp/pki" WAVETAIL_SWANCTL_DIR="$tmp/swan"
 ipsec_config > "$tmp/conf" <<EOF
 2001:db8::2 controller0.synnack.net
 192.0.2.2 controller1.synnack.net

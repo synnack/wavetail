@@ -274,7 +274,7 @@ pub fn run_from_args() -> Result<(), Box<dyn std::error::Error>> {
             "--cpu" => cpu = args.next().ok_or("--cpu requires value")?.parse()?,
             "--fanout-id" => fanout_id = args.next().ok_or("--fanout-id requires value")?.parse()?,
             "--help" | "-h" => {
-                eprintln!("usage: wifictl-dp-worker --shard N --shards M --ctrl PATH --cpu CPU --fanout-id ID");
+                eprintln!("usage: wavetail-dp-worker --shard N --shards M --ctrl PATH --cpu CPU --fanout-id ID");
                 return Ok(());
             }
             other => return Err(format!("unknown argument {other}").into()),
@@ -294,13 +294,13 @@ pub fn run_from_args() -> Result<(), Box<dyn std::error::Error>> {
 
     let tap_name = format!("split{shard}");
     let tap_fd = dataplane::create_tap_named(&tap_name)?;
-    let mut rx_fd = dataplane::open_packet_socket(dataplane::WIFICTL_ETH_P)?;
+    let mut rx_fd = dataplane::open_packet_socket(dataplane::WAVETAIL_ETH_P)?;
     if let Err(e) = attach_packet_fanout_cbpf(rx_fd, fanout_id, shards as u32) {
         eprintln!(
             "dp-worker[{shard}]: PACKET_FANOUT_CBPF failed ({e}); falling back to per-socket accept filter"
         );
         unsafe { libc::close(rx_fd) };
-        rx_fd = dataplane::open_packet_socket(dataplane::WIFICTL_ETH_P)?;
+        rx_fd = dataplane::open_packet_socket(dataplane::WAVETAIL_ETH_P)?;
         attach_accept_filter(rx_fd, shards as u32, shard as u32)?;
     }
     let tx_fd = dataplane::open_packet_socket(0)?;

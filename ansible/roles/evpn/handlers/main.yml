@@ -4,8 +4,8 @@
     name: frr
     state: restarted
 
-- name: Restart wifictl-vxlan
+- name: Restart wavetail-vxlan
   ansible.builtin.systemd_service:
-    name: wifictl-vxlan
+    name: wavetail-vxlan
     daemon_reload: true
     state: restarted

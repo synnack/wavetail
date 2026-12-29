@@ -13,13 +13,13 @@
 # hairpin on it must pass. No lab VMs are required.
 set -eu
 
-if [ "${WIFICTL_HAIRPIN_INNER:-}" != "1" ]; then
+if [ "${WAVETAIL_HAIRPIN_INNER:-}" != "1" ]; then
     if ! unshare -Urn true 2>/dev/null; then
         echo "FAIL: unshare -Urn is required for client-to-client hairpin integration test" >&2
         exit 1
     fi
     for hairpin_case in split0 wifi0; do
-        unshare -Urn env WIFICTL_HAIRPIN_INNER=1 WIFICTL_HAIRPIN_CASE="$hairpin_case" \
+        unshare -Urn env WAVETAIL_HAIRPIN_INNER=1 WAVETAIL_HAIRPIN_CASE="$hairpin_case" \
             sh "$0" "$@"
     done
     echo "client-to-client bridge hairpin ping OK (split0 + wifi0)"
@@ -33,7 +33,7 @@ for tool in ip bridge nsenter python3; do
     fi
 done
 
-hairpin_case="${WIFICTL_HAIRPIN_CASE:-split0}"
+hairpin_case="${WAVETAIL_HAIRPIN_CASE:-split0}"
 case "$hairpin_case" in
     split0) bridge_port="split0" ;;
     wifi0) bridge_port="wifi0" ;;
@@ -43,7 +43,7 @@ case "$hairpin_case" in
         ;;
 esac
 
-tmpdir=$(mktemp -d /tmp/opencode/wifictl-hairpin.XXXXXX)
+tmpdir=$(mktemp -d /tmp/opencode/wavetail-hairpin.XXXXXX)
 client_a_pid=""
 client_b_pid=""
 relay_pid=""
@@ -132,7 +132,7 @@ def main():
     dst = sys.argv[1]
     ident = os.getpid() & 0xffff
     seq = 1
-    payload = b"wifictl-hairpin-ping"
+    payload = b"wavetail-hairpin-ping"
     header = struct.pack("!BBHHH", 8, 0, 0, ident, seq)
     csum = checksum(header + payload)
     header = struct.pack("!BBHHH", 8, 0, csum, ident, seq)

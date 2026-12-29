@@ -490,7 +490,7 @@ mod tests {
         };
         p.add(ATTR_USER_NAME, b"alice".to_vec());
         p.add(ATTR_CALLING_STATION_ID, b"aa:bb:cc:dd:ee:ff".to_vec());
-        p.add(ATTR_CALLED_STATION_ID, b"6e:63:f8:51:d9:51:wifictl-lab".to_vec());
+        p.add(ATTR_CALLED_STATION_ID, b"6e:63:f8:51:d9:51:wavetail-lab".to_vec());
         p.add(ATTR_EAP_MESSAGE, vec![2, 1, 0, 5, 1]);
         set_message_authenticator(&mut p, None, secret);
         p
@@ -608,8 +608,8 @@ mod tests {
         let (upstream, task) = mock_upstream(true, b"upstream-secret", recv.clone(), send.clone()).await;
         let store = Arc::new(StateStore::new("test"));
         let p = proxy(upstream, upstream, store.clone());
-        let req_before = metric_value(&store, "wifictl_radius_access_requests_total");
-        let acc_before = metric_value(&store, "wifictl_radius_access_accepts_total");
+        let req_before = metric_value(&store, "wavetail_radius_access_requests_total");
+        let acc_before = metric_value(&store, "wavetail_radius_access_accepts_total");
         let req = make_request(7, b"ap-secret");
         let resp_bytes = handle_packet(&p, &req.encode()).await.expect("response");
         assert!(store.get(
@@ -624,8 +624,8 @@ mod tests {
             },
             crate::now_ms(),
         ).is_some(), "Access-Accept must record EAP completion");
-        assert!(metric_value(&store, "wifictl_radius_access_requests_total") >= req_before + 1);
-        assert!(metric_value(&store, "wifictl_radius_access_accepts_total") >= acc_before + 1);
+        assert!(metric_value(&store, "wavetail_radius_access_requests_total") >= req_before + 1);
+        assert!(metric_value(&store, "wavetail_radius_access_accepts_total") >= acc_before + 1);
         task.await.unwrap();
         let resp = Packet::parse(&resp_bytes).unwrap();
         assert_eq!(resp.code, ACCESS_ACCEPT);
@@ -639,7 +639,7 @@ mod tests {
         let mut msk = recv.clone();
         msk.extend_from_slice(&send);
         let pmk = recv.clone();
-        let key = crate::StateKey::Pmk { client: "aa:bb:cc:dd:ee:ff".into(), pmkid: "wifictl-lab".into() };
+        let key = crate::StateKey::Pmk { client: "aa:bb:cc:dd:ee:ff".into(), pmkid: "wavetail-lab".into() };
         let stored = store.get(&key, crate::now_ms()).expect("pmk stored");
         let expected_msk: String = msk.iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(stored["pmk"], json!(hex_pmk(&pmk)));
@@ -658,12 +658,12 @@ mod tests {
         store.set_local(
             crate::StateKey::UserField { client: "ap:ap1".into(), field: "profile:w5v102".into() },
             json!({
-                "ifaces": "wifictl_5g_102",
+                "ifaces": "wavetail_5g_102",
                 "ifname": "w5v102",
                 "vlan": 102,
                 "dynamic_vlan": dynamic,
                 "dynamic_vlans": allowed,
-                "ssid": "wifictl-lab",
+                "ssid": "wavetail-lab",
                 "encryption": "wpa2-enterprise",
             }),
             None,
@@ -751,7 +751,7 @@ mod tests {
             assert_eq!(crate::users::radius_vlan_for(&store, mac, crate::now_ms()), None);
             assert!(store
                 .get(
-                    &crate::StateKey::Pmk { client: mac.into(), pmkid: "wifictl-lab".into() },
+                    &crate::StateKey::Pmk { client: mac.into(), pmkid: "wavetail-lab".into() },
                     crate::now_ms(),
                 )
                 .is_none());
@@ -891,7 +891,7 @@ mod tests {
         let (upstream, task) = mock_upstream(true, b"upstream-secret", vec![], vec![]).await;
         let store = Arc::new(StateStore::new("test"));
         let p = proxy(upstream, upstream, store.clone());
-        let acct_before = metric_value(&store, "wifictl_radius_accounting_requests_total");
+        let acct_before = metric_value(&store, "wavetail_radius_accounting_requests_total");
         let mut req = Packet {
             code: ACCOUNTING_REQUEST,
             id: 10,
@@ -901,7 +901,7 @@ mod tests {
         req.add(ATTR_USER_NAME, b"alice".to_vec());
         crate::radius::sign_request_authenticator(&mut req, b"ap-secret");
         let resp_bytes = handle_packet(&p, &req.encode()).await.expect("acct response");
-        assert!(metric_value(&store, "wifictl_radius_accounting_requests_total") >= acct_before + 1);
+        assert!(metric_value(&store, "wavetail_radius_accounting_requests_total") >= acct_before + 1);
         task.await.unwrap();
         let resp = Packet::parse(&resp_bytes).unwrap();
         assert_eq!(resp.code, ACCOUNTING_RESPONSE);

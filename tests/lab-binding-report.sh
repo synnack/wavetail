@@ -16,7 +16,7 @@ ip="192.0.2.120"
 cleanup() { run "$AP" "ip neigh del $ip dev br100 2>/dev/null || true" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 run "$AP" "ip neigh replace $ip lladdr $mac dev br100 nud permanent" >/dev/null
-run "$AP" '/etc/init.d/wifictl-agent restart' >/dev/null 2>&1
+run "$AP" '/etc/init.d/wavetail-agent restart' >/dev/null 2>&1
 ok0=0; ok1=0
 for _ in $(seq 1 20); do
   sleep 1

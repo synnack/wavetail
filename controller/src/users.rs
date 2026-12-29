@@ -1,4 +1,4 @@
-//! Central client table aggregation for `wifictl show clients`.
+//! Central client table aggregation for `wavetail show clients`.
 //!
 //! Combines synced state records into one row per client MAC:
 //! - IP bindings / AP / owner
@@ -1905,7 +1905,7 @@ mod tests {
     fn user_table_aggregates_binding_radius_tk_vlan_and_timings() {
         let store = StateStore::new("controller0");
         let mac = "02:00:00:00:00:11";
-        put(&store, "ap:ap1", "profile:wifictl_5g_102", json!({"ssid": "wifictl-gre-5g", "vlan": 102}));
+        put(&store, "ap:ap1", "profile:wavetail_5g_102", json!({"ssid": "wavetail-gre-5g", "vlan": 102}));
         put(&store, mac, "ap", json!("ap1"));
         put(&store, mac, "owner", json!("controller0"));
         put(&store, mac, "ipv4", json!("10.0.100.10"));
@@ -1916,7 +1916,7 @@ mod tests {
         put(&store, mac, "radius_session", json!({"user": "alice", "status": "Start"}));
         put(&store, mac, "tk", json!({
             "tk": "aabbccddeeff00112233445566778899",
-            "ssid": "wifictl-gre-5g",
+            "ssid": "wavetail-gre-5g",
             "suite": "ccmp",
             "at_ms": 1_000u64,
         }));
@@ -1925,7 +1925,7 @@ mod tests {
         let r = &rows[0];
         assert_eq!(r.mac, mac);
         assert_eq!(r.user.as_deref(), Some("alice"));
-        assert_eq!(r.ssid.as_deref(), Some("wifictl-gre-5g"));
+        assert_eq!(r.ssid.as_deref(), Some("wavetail-gre-5g"));
         assert_eq!(r.vlan, Some(102));
         assert_eq!(r.ipv4.as_deref(), Some("10.0.100.10"));
         assert_eq!(r.ap.as_deref(), Some("ap1"));
@@ -2008,12 +2008,12 @@ mod tests {
         put(&store, "ap:ap1", "pair", json!(["controller0", "controller1"]));
         put(&store, "ap:ap1", "fleet", json!({"groups": ["dev-multimode"]}));
         put(&store, "ap:ap1", "ap_info", json!({"model": "Test AP", "radios": [{"phy": "phy0"}]}));
-        put(&store, "ap:ap1", "profile:wifictl_2g_102", json!({"ssid": "wifictl-gre-2g", "band": "2g", "vlan": 102}));
-        put(&store, "ap:ap1", "profile:wifictl_5g_102", json!({"ssid": "wifictl-gre-5g", "band": "5g", "vlan": 102}));
+        put(&store, "ap:ap1", "profile:wavetail_2g_102", json!({"ssid": "wavetail-gre-2g", "band": "2g", "vlan": 102}));
+        put(&store, "ap:ap1", "profile:wavetail_5g_102", json!({"ssid": "wavetail-gre-5g", "band": "5g", "vlan": 102}));
         let m1 = "02:00:00:00:00:01";
-        put(&store, m1, "tk", json!({"tk": "aa", "ssid": "wifictl-gre-2g", "suite": "ccmp", "at_ms": 1000u64}));
+        put(&store, m1, "tk", json!({"tk": "aa", "ssid": "wavetail-gre-2g", "suite": "ccmp", "at_ms": 1000u64}));
         let m2 = "02:00:00:00:00:02";
-        put(&store, m2, "tk", json!({"tk": "bb", "ssid": "wifictl-gre-5g", "suite": "ccmp", "at_ms": 1000u64}));
+        put(&store, m2, "tk", json!({"tk": "bb", "ssid": "wavetail-gre-5g", "suite": "ccmp", "at_ms": 1000u64}));
         let rows = build_aps(&store, crate::now_ms());
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].name, "ap1");

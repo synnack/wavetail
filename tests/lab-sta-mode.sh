@@ -80,15 +80,15 @@ network={
 EOF
 }
 
-conf_2g="/tmp/wifictl-lab-$if_2g.conf"
-conf_5g="/tmp/wifictl-lab-$if_5g.conf"
+conf_2g="/tmp/wavetail-lab-$if_2g.conf"
+conf_5g="/tmp/wavetail-lab-$if_5g.conf"
 write_wpa_conf "$conf_2g" "$ssid_2g" "$bssid_2g"
 write_wpa_conf "$conf_5g" "$ssid_5g" "$bssid_5g"
 
 ip link set "$if_2g" up 2>/dev/null || true
 ip link set "$if_5g" up 2>/dev/null || true
-wpa_supplicant -Dnl80211 -i "$if_2g" -c "$conf_2g" -B -P "/var/run/wifictl-lab-$if_2g.pid"
-wpa_supplicant -Dnl80211 -i "$if_5g" -c "$conf_5g" -B -P "/var/run/wifictl-lab-$if_5g.pid"
+wpa_supplicant -Dnl80211 -i "$if_2g" -c "$conf_2g" -B -P "/var/run/wavetail-lab-$if_2g.pid"
+wpa_supplicant -Dnl80211 -i "$if_5g" -c "$conf_5g" -B -P "/var/run/wavetail-lab-$if_5g.pid"
 
 wait_assoc() {
     iface="$1"

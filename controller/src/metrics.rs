@@ -96,19 +96,19 @@ fn host_metrics(out: &mut String) {
         }
         let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
         let hz = if hz > 0 { hz as f64 } else { 100.0 };
-        metric(out, "wifictl_host_cpu_count", &[], cpus as f64);
-        metric(out, "wifictl_host_cpu_seconds_total", &[("mode", "user")], user as f64 / hz);
-        metric(out, "wifictl_host_cpu_seconds_total", &[("mode", "system")], system as f64 / hz);
-        metric(out, "wifictl_host_cpu_seconds_total", &[("mode", "idle")], idle as f64 / hz);
-        metric(out, "wifictl_host_cpu_seconds_total", &[("mode", "iowait")], iowait as f64 / hz);
-        metric(out, "wifictl_host_cpu_seconds_total", &[("mode", "steal")], steal as f64 / hz);
+        metric(out, "wavetail_host_cpu_count", &[], cpus as f64);
+        metric(out, "wavetail_host_cpu_seconds_total", &[("mode", "user")], user as f64 / hz);
+        metric(out, "wavetail_host_cpu_seconds_total", &[("mode", "system")], system as f64 / hz);
+        metric(out, "wavetail_host_cpu_seconds_total", &[("mode", "idle")], idle as f64 / hz);
+        metric(out, "wavetail_host_cpu_seconds_total", &[("mode", "iowait")], iowait as f64 / hz);
+        metric(out, "wavetail_host_cpu_seconds_total", &[("mode", "steal")], steal as f64 / hz);
     }
     if let Some(load) = read_trim("/proc/loadavg") {
         let f: Vec<f64> = load.split_whitespace().take(3).filter_map(|v| v.parse().ok()).collect();
         if f.len() == 3 {
-            metric(out, "wifictl_host_load1", &[], f[0]);
-            metric(out, "wifictl_host_load5", &[], f[1]);
-            metric(out, "wifictl_host_load15", &[], f[2]);
+            metric(out, "wavetail_host_load1", &[], f[0]);
+            metric(out, "wavetail_host_load5", &[], f[1]);
+            metric(out, "wavetail_host_load15", &[], f[2]);
         }
     }
     if let Some(mem) = read_trim("/proc/meminfo") {
@@ -128,22 +128,22 @@ fn host_metrics(out: &mut String) {
                 _ => {}
             }
         }
-        metric(out, "wifictl_host_memory_bytes", &[("state", "total")], total);
-        metric(out, "wifictl_host_memory_bytes", &[("state", "available")], avail);
-        metric(out, "wifictl_host_memory_bytes", &[("state", "used")], (total - avail).max(0.0));
-        metric(out, "wifictl_host_swap_bytes", &[("state", "total")], swap_total);
-        metric(out, "wifictl_host_swap_bytes", &[("state", "free")], swap_free);
+        metric(out, "wavetail_host_memory_bytes", &[("state", "total")], total);
+        metric(out, "wavetail_host_memory_bytes", &[("state", "available")], avail);
+        metric(out, "wavetail_host_memory_bytes", &[("state", "used")], (total - avail).max(0.0));
+        metric(out, "wavetail_host_swap_bytes", &[("state", "total")], swap_total);
+        metric(out, "wavetail_host_swap_bytes", &[("state", "free")], swap_free);
     }
     if let Some(up) = read_trim("/proc/uptime") {
         if let Some(v) = up.split_whitespace().next().and_then(|v| v.parse::<f64>().ok()) {
-            metric(out, "wifictl_host_uptime_seconds", &[], v);
+            metric(out, "wavetail_host_uptime_seconds", &[], v);
             if let Some(stat) = read_trim("/proc/self/stat") {
                 let close = stat.rfind(')').map(|i| i + 2).unwrap_or(0);
                 let fields: Vec<&str> = stat[close..].split_whitespace().collect();
                 if let Some(start_ticks) = fields.get(19).and_then(|v| v.parse::<f64>().ok()) {
                     let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
                     let hz = if hz > 0 { hz as f64 } else { 100.0 };
-                    metric(out, "wifictl_process_uptime_seconds", &[], (v - start_ticks / hz).max(0.0));
+                    metric(out, "wavetail_process_uptime_seconds", &[], (v - start_ticks / hz).max(0.0));
                 }
             }
         }
@@ -152,21 +152,21 @@ fn host_metrics(out: &mut String) {
         let vals: Vec<u64> = statm.split_whitespace().filter_map(|v| v.parse().ok()).collect();
         let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as f64;
         if vals.len() >= 2 {
-            metric(out, "wifictl_process_virtual_memory_bytes", &[], vals[0] as f64 * page);
-            metric(out, "wifictl_process_resident_memory_bytes", &[], vals[1] as f64 * page);
+            metric(out, "wavetail_process_virtual_memory_bytes", &[], vals[0] as f64 * page);
+            metric(out, "wavetail_process_resident_memory_bytes", &[], vals[1] as f64 * page);
         }
     }
     if let Some(status) = read_trim("/proc/self/status") {
         for line in status.lines() {
             if let Some(v) = line.strip_prefix("Threads:") {
                 if let Ok(n) = v.trim().parse::<f64>() {
-                    metric(out, "wifictl_process_threads", &[], n);
+                    metric(out, "wavetail_process_threads", &[], n);
                 }
             }
         }
     }
     if let Ok(fds) = std::fs::read_dir("/proc/self/fd") {
-        metric(out, "wifictl_process_open_fds", &[], fds.count() as f64);
+        metric(out, "wavetail_process_open_fds", &[], fds.count() as f64);
     }
     if let Some(sock) = read_trim("/proc/net/sockstat") {
         for line in sock.lines() {
@@ -177,7 +177,7 @@ fn host_metrics(out: &mut String) {
                     let v = pair[1];
                     if matches!(k, "inuse" | "orphan" | "tw" | "alloc") {
                         if let Ok(n) = v.parse::<f64>() {
-                            metric(out, "wifictl_host_tcp_sockets", &[("state", k)], n);
+                            metric(out, "wavetail_host_tcp_sockets", &[("state", k)], n);
                         }
                     }
                 }
@@ -186,7 +186,7 @@ fn host_metrics(out: &mut String) {
     }
     if let Some(ct) = read_trim("/proc/sys/net/netfilter/nf_conntrack_count") {
         if let Ok(n) = ct.parse::<f64>() {
-            metric(out, "wifictl_host_conntrack_entries", &[], n);
+            metric(out, "wavetail_host_conntrack_entries", &[], n);
         }
     }
     if let Some(dev) = read_trim("/proc/net/dev") {
@@ -197,14 +197,14 @@ fn host_metrics(out: &mut String) {
             if f.len() < 16 {
                 continue;
             }
-            metric(out, "wifictl_interface_receive_bytes_total", &[("interface", iface)], f[0]);
-            metric(out, "wifictl_interface_receive_packets_total", &[("interface", iface)], f[1]);
-            metric(out, "wifictl_interface_receive_errors_total", &[("interface", iface)], f[2]);
-            metric(out, "wifictl_interface_receive_dropped_total", &[("interface", iface)], f[3]);
-            metric(out, "wifictl_interface_transmit_bytes_total", &[("interface", iface)], f[8]);
-            metric(out, "wifictl_interface_transmit_packets_total", &[("interface", iface)], f[9]);
-            metric(out, "wifictl_interface_transmit_errors_total", &[("interface", iface)], f[10]);
-            metric(out, "wifictl_interface_transmit_dropped_total", &[("interface", iface)], f[11]);
+            metric(out, "wavetail_interface_receive_bytes_total", &[("interface", iface)], f[0]);
+            metric(out, "wavetail_interface_receive_packets_total", &[("interface", iface)], f[1]);
+            metric(out, "wavetail_interface_receive_errors_total", &[("interface", iface)], f[2]);
+            metric(out, "wavetail_interface_receive_dropped_total", &[("interface", iface)], f[3]);
+            metric(out, "wavetail_interface_transmit_bytes_total", &[("interface", iface)], f[8]);
+            metric(out, "wavetail_interface_transmit_packets_total", &[("interface", iface)], f[9]);
+            metric(out, "wavetail_interface_transmit_errors_total", &[("interface", iface)], f[10]);
+            metric(out, "wavetail_interface_transmit_dropped_total", &[("interface", iface)], f[11]);
         }
     }
 }
@@ -314,52 +314,52 @@ pub fn prometheus(store: &StateStore) -> String {
         if u.tk.is_some() { clients_associated += 1; }
     }
     let mut out = String::new();
-    metric(&mut out, "wifictl_controller_up", &[], 1.0);
-    metric(&mut out, "wifictl_controller_info", &[("controller", store.controller_id())], 1.0);
-    metric(&mut out, "wifictl_controller_now_ms", &[], now as f64);
-    metric(&mut out, "wifictl_state_entries", &[("kind", "user_field")], user_fields as f64);
-    metric(&mut out, "wifictl_state_entries", &[("kind", "pmk")], pmks as f64);
-    metric(&mut out, "wifictl_peer_pending_updates", &[], store.pending_len() as f64);
+    metric(&mut out, "wavetail_controller_up", &[], 1.0);
+    metric(&mut out, "wavetail_controller_info", &[("controller", store.controller_id())], 1.0);
+    metric(&mut out, "wavetail_controller_now_ms", &[], now as f64);
+    metric(&mut out, "wavetail_state_entries", &[("kind", "user_field")], user_fields as f64);
+    metric(&mut out, "wavetail_state_entries", &[("kind", "pmk")], pmks as f64);
+    metric(&mut out, "wavetail_peer_pending_updates", &[], store.pending_len() as f64);
     let (peer_connected, peer_rx, peer_tx, peer_last_rx, peer_last_tx) = crate::transport::peer_metrics();
-    metric(&mut out, "wifictl_peer_connected", &[], if peer_connected { 1.0 } else { 0.0 });
-    metric(&mut out, "wifictl_peer_rx_frames_total", &[], peer_rx as f64);
-    metric(&mut out, "wifictl_peer_tx_frames_total", &[], peer_tx as f64);
-    metric(&mut out, "wifictl_peer_last_rx_timestamp_seconds", &[], peer_last_rx as f64 / 1000.0);
-    metric(&mut out, "wifictl_peer_last_tx_timestamp_seconds", &[], peer_last_tx as f64 / 1000.0);
-    metric(&mut out, "wifictl_telemetry_configured", &[], if crate::telemetry::clickhouse_url().is_some() { 1.0 } else { 0.0 });
-    metric(&mut out, "wifictl_telemetry_scrape_errors_total", &[], TELEMETRY_SCRAPE_ERRORS.load(Ordering::Relaxed) as f64);
-    metric(&mut out, "wifictl_radius_access_requests_total", &[], RADIUS_ACCESS_REQUESTS.load(Ordering::Relaxed) as f64);
-    metric(&mut out, "wifictl_radius_access_accepts_total", &[], RADIUS_ACCESS_ACCEPTS.load(Ordering::Relaxed) as f64);
-    metric(&mut out, "wifictl_radius_access_rejects_total", &[], RADIUS_ACCESS_REJECTS.load(Ordering::Relaxed) as f64);
-    metric(&mut out, "wifictl_radius_access_challenges_total", &[], RADIUS_ACCESS_CHALLENGES.load(Ordering::Relaxed) as f64);
-    metric(&mut out, "wifictl_radius_accounting_requests_total", &[], RADIUS_ACCOUNTING_REQUESTS.load(Ordering::Relaxed) as f64);
-    metric(&mut out, "wifictl_radius_bad_authenticator_total", &[], RADIUS_BAD_AUTH.load(Ordering::Relaxed) as f64);
-    metric(&mut out, "wifictl_radius_upstream_errors_total", &[], RADIUS_UPSTREAM_ERRORS.load(Ordering::Relaxed) as f64);
-    metric(&mut out, "wifictl_radius_sessions", &[], clients_with_radius as f64);
-    metric(&mut out, "wifictl_radius_session_input_octets", &[], radius_input_octets as f64);
-    metric(&mut out, "wifictl_radius_session_output_octets", &[], radius_output_octets as f64);
+    metric(&mut out, "wavetail_peer_connected", &[], if peer_connected { 1.0 } else { 0.0 });
+    metric(&mut out, "wavetail_peer_rx_frames_total", &[], peer_rx as f64);
+    metric(&mut out, "wavetail_peer_tx_frames_total", &[], peer_tx as f64);
+    metric(&mut out, "wavetail_peer_last_rx_timestamp_seconds", &[], peer_last_rx as f64 / 1000.0);
+    metric(&mut out, "wavetail_peer_last_tx_timestamp_seconds", &[], peer_last_tx as f64 / 1000.0);
+    metric(&mut out, "wavetail_telemetry_configured", &[], if crate::telemetry::clickhouse_url().is_some() { 1.0 } else { 0.0 });
+    metric(&mut out, "wavetail_telemetry_scrape_errors_total", &[], TELEMETRY_SCRAPE_ERRORS.load(Ordering::Relaxed) as f64);
+    metric(&mut out, "wavetail_radius_access_requests_total", &[], RADIUS_ACCESS_REQUESTS.load(Ordering::Relaxed) as f64);
+    metric(&mut out, "wavetail_radius_access_accepts_total", &[], RADIUS_ACCESS_ACCEPTS.load(Ordering::Relaxed) as f64);
+    metric(&mut out, "wavetail_radius_access_rejects_total", &[], RADIUS_ACCESS_REJECTS.load(Ordering::Relaxed) as f64);
+    metric(&mut out, "wavetail_radius_access_challenges_total", &[], RADIUS_ACCESS_CHALLENGES.load(Ordering::Relaxed) as f64);
+    metric(&mut out, "wavetail_radius_accounting_requests_total", &[], RADIUS_ACCOUNTING_REQUESTS.load(Ordering::Relaxed) as f64);
+    metric(&mut out, "wavetail_radius_bad_authenticator_total", &[], RADIUS_BAD_AUTH.load(Ordering::Relaxed) as f64);
+    metric(&mut out, "wavetail_radius_upstream_errors_total", &[], RADIUS_UPSTREAM_ERRORS.load(Ordering::Relaxed) as f64);
+    metric(&mut out, "wavetail_radius_sessions", &[], clients_with_radius as f64);
+    metric(&mut out, "wavetail_radius_session_input_octets", &[], radius_input_octets as f64);
+    metric(&mut out, "wavetail_radius_session_output_octets", &[], radius_output_octets as f64);
     for (status, count) in &radius_status {
-        metric(&mut out, "wifictl_radius_sessions_by_status", &[("status", status)], *count as f64);
+        metric(&mut out, "wavetail_radius_sessions_by_status", &[("status", status)], *count as f64);
     }
-    metric(&mut out, "wifictl_proxy_arp_replies_total", &[], PROXY_ARP_REPLIES.load(Ordering::Relaxed) as f64);
-    metric(&mut out, "wifictl_proxy_nd_replies_total", &[], PROXY_ND_REPLIES.load(Ordering::Relaxed) as f64);
-    metric(&mut out, "wifictl_proxy_dhcpv4_relayed_total", &[], PROXY_DHCPV4_RELAYED.load(Ordering::Relaxed) as f64);
-    metric(&mut out, "wifictl_proxy_dhcpv6_relayed_total", &[], PROXY_DHCPV6_RELAYED.load(Ordering::Relaxed) as f64);
-    metric(&mut out, "wifictl_proxy_ra_received_total", &[], PROXY_RA_RECEIVED.load(Ordering::Relaxed) as f64);
-    metric(&mut out, "wifictl_proxy_ra_relayed_total", &[], PROXY_RA_RELAYED.load(Ordering::Relaxed) as f64);
-    metric(&mut out, "wifictl_proxy_mdns_relayed_total", &[], PROXY_MDNS_RELAYED.load(Ordering::Relaxed) as f64);
-    metric(&mut out, "wifictl_proxy_ownership_announcements_total", &[], PROXY_OWNERSHIP_ANNOUNCE.load(Ordering::Relaxed) as f64);
-    metric(&mut out, "wifictl_proxy_ra_cache_entries", &[], ra_entries as f64);
-    metric(&mut out, "wifictl_client_bindings", &[], bindings as f64);
-    metric(&mut out, "wifictl_client_owner_epoch_total", &[], owner_epoch_total as f64);
+    metric(&mut out, "wavetail_proxy_arp_replies_total", &[], PROXY_ARP_REPLIES.load(Ordering::Relaxed) as f64);
+    metric(&mut out, "wavetail_proxy_nd_replies_total", &[], PROXY_ND_REPLIES.load(Ordering::Relaxed) as f64);
+    metric(&mut out, "wavetail_proxy_dhcpv4_relayed_total", &[], PROXY_DHCPV4_RELAYED.load(Ordering::Relaxed) as f64);
+    metric(&mut out, "wavetail_proxy_dhcpv6_relayed_total", &[], PROXY_DHCPV6_RELAYED.load(Ordering::Relaxed) as f64);
+    metric(&mut out, "wavetail_proxy_ra_received_total", &[], PROXY_RA_RECEIVED.load(Ordering::Relaxed) as f64);
+    metric(&mut out, "wavetail_proxy_ra_relayed_total", &[], PROXY_RA_RELAYED.load(Ordering::Relaxed) as f64);
+    metric(&mut out, "wavetail_proxy_mdns_relayed_total", &[], PROXY_MDNS_RELAYED.load(Ordering::Relaxed) as f64);
+    metric(&mut out, "wavetail_proxy_ownership_announcements_total", &[], PROXY_OWNERSHIP_ANNOUNCE.load(Ordering::Relaxed) as f64);
+    metric(&mut out, "wavetail_proxy_ra_cache_entries", &[], ra_entries as f64);
+    metric(&mut out, "wavetail_client_bindings", &[], bindings as f64);
+    metric(&mut out, "wavetail_client_owner_epoch_total", &[], owner_epoch_total as f64);
     for (owner, count) in &client_owner {
-        metric(&mut out, "wifictl_client_owner_count", &[("owner", owner)], *count as f64);
+        metric(&mut out, "wavetail_client_owner_count", &[("owner", owner)], *count as f64);
     }
     for (owner, max_epoch) in &owner_epoch_max {
-        metric(&mut out, "wifictl_client_owner_epoch_max", &[("owner", owner)], *max_epoch as f64);
+        metric(&mut out, "wavetail_client_owner_epoch_max", &[("owner", owner)], *max_epoch as f64);
     }
     for (cid, (ip, healthy)) in &controller_uplink {
-        metric(&mut out, "wifictl_controller_uplink_healthy",
+        metric(&mut out, "wavetail_controller_uplink_healthy",
             &[("controller", cid), ("ip", ip.as_deref().unwrap_or(""))],
             if *healthy { 1.0 } else { 0.0 });
     }
@@ -378,27 +378,27 @@ pub fn prometheus(store: &StateStore) -> String {
             ap_online += 1;
             "online"
         };
-        metric(&mut out, "wifictl_ap_status", &[("ap", &ap.name), ("status", status)], 1.0);
-        metric(&mut out, "wifictl_ap_clients", &[("ap", &ap.name)], ap.total_clients as f64);
-        metric(&mut out, "wifictl_ap_clients_by_band", &[("ap", &ap.name), ("band", "2g")], ap.clients_2g as f64);
-        metric(&mut out, "wifictl_ap_clients_by_band", &[("ap", &ap.name), ("band", "5g")], ap.clients_5g as f64);
-        metric(&mut out, "wifictl_ap_clients_by_band", &[("ap", &ap.name), ("band", "6g")], ap.clients_6g as f64);
-        metric(&mut out, "wifictl_ap_endpoint_present", &[("ap", &ap.name)], if ap.endpoint.is_some() { 1.0 } else { 0.0 });
+        metric(&mut out, "wavetail_ap_status", &[("ap", &ap.name), ("status", status)], 1.0);
+        metric(&mut out, "wavetail_ap_clients", &[("ap", &ap.name)], ap.total_clients as f64);
+        metric(&mut out, "wavetail_ap_clients_by_band", &[("ap", &ap.name), ("band", "2g")], ap.clients_2g as f64);
+        metric(&mut out, "wavetail_ap_clients_by_band", &[("ap", &ap.name), ("band", "5g")], ap.clients_5g as f64);
+        metric(&mut out, "wavetail_ap_clients_by_band", &[("ap", &ap.name), ("band", "6g")], ap.clients_6g as f64);
+        metric(&mut out, "wavetail_ap_endpoint_present", &[("ap", &ap.name)], if ap.endpoint.is_some() { 1.0 } else { 0.0 });
         if let Some(model) = &ap.model {
-            metric(&mut out, "wifictl_ap_info", &[("ap", &ap.name), ("model", model)], 1.0);
+            metric(&mut out, "wavetail_ap_info", &[("ap", &ap.name), ("model", model)], 1.0);
         }
     }
-    metric(&mut out, "wifictl_aps_total", &[], aps.len() as f64);
-    metric(&mut out, "wifictl_aps_online", &[], ap_online as f64);
-    metric(&mut out, "wifictl_aps_warning", &[], ap_warning as f64);
-    metric(&mut out, "wifictl_aps_offline", &[], ap_offline as f64);
+    metric(&mut out, "wavetail_aps_total", &[], aps.len() as f64);
+    metric(&mut out, "wavetail_aps_online", &[], ap_online as f64);
+    metric(&mut out, "wavetail_aps_warning", &[], ap_warning as f64);
+    metric(&mut out, "wavetail_aps_offline", &[], ap_offline as f64);
     for ((ap, ctl), up) in &ap_bfd {
-        metric(&mut out, "wifictl_ap_bfd_up", &[("ap", ap), ("controller", ctl)], if *up { 1.0 } else { 0.0 });
+        metric(&mut out, "wavetail_ap_bfd_up", &[("ap", ap), ("controller", ctl)], if *up { 1.0 } else { 0.0 });
     }
     for (ap, pair) in &ap_pairs {
         for ctl in pair {
             if !ap_bfd.contains_key(&(ap.clone(), ctl.clone())) {
-                metric(&mut out, "wifictl_ap_bfd_missing", &[("ap", ap), ("controller", ctl)], 1.0);
+                metric(&mut out, "wavetail_ap_bfd_missing", &[("ap", ap), ("controller", ctl)], 1.0);
             }
         }
     }
@@ -408,9 +408,9 @@ pub fn prometheus(store: &StateStore) -> String {
             "warning" => 0.5,
             _ => 0.0,
         };
-        metric(&mut out, "wifictl_switch_status", &[("switch", &sw.id), ("name", sw.name.as_deref().unwrap_or("")), ("status", &sw.status)], status);
-        metric(&mut out, "wifictl_switch_aps", &[("switch", &sw.id)], sw.aps.len() as f64);
-        metric(&mut out, "wifictl_switch_aps_down", &[("switch", &sw.id)], sw.down_aps.len() as f64);
+        metric(&mut out, "wavetail_switch_status", &[("switch", &sw.id), ("name", sw.name.as_deref().unwrap_or("")), ("status", &sw.status)], status);
+        metric(&mut out, "wavetail_switch_aps", &[("switch", &sw.id)], sw.aps.len() as f64);
+        metric(&mut out, "wavetail_switch_aps_down", &[("switch", &sw.id)], sw.down_aps.len() as f64);
     }
     for u in store.snapshot(now) {
         let StateKey::UserField { client, field } = &u.key else { continue };
@@ -418,24 +418,24 @@ pub fn prometheus(store: &StateStore) -> String {
             match field.as_str() {
                 "mtu_probe" => {
                     if let Some(v) = u.value.get("path_mtu").and_then(|v| v.as_u64()) {
-                        metric(&mut out, "wifictl_ap_path_mtu", &[("ap", ap)], v as f64);
+                        metric(&mut out, "wavetail_ap_path_mtu", &[("ap", ap)], v as f64);
                     }
                     let deg = u.value.get("degraded").and_then(|v| v.as_bool()).unwrap_or(false);
-                    metric(&mut out, "wifictl_ap_mtu_degraded", &[("ap", ap)], if deg { 1.0 } else { 0.0 });
+                    metric(&mut out, "wavetail_ap_mtu_degraded", &[("ap", ap)], if deg { 1.0 } else { 0.0 });
                 }
                 "link" => {
                     if let Some(v) = u.value.get("speed_mbps").and_then(|v| v.as_u64()) {
-                        metric(&mut out, "wifictl_ap_link_speed_mbps", &[("ap", ap)], v as f64);
+                        metric(&mut out, "wavetail_ap_link_speed_mbps", &[("ap", ap)], v as f64);
                     }
                     let up = u.value.get("carrier").and_then(|v| v.as_bool()).unwrap_or(false);
-                    metric(&mut out, "wifictl_ap_link_carrier", &[("ap", ap)], if up { 1.0 } else { 0.0 });
+                    metric(&mut out, "wavetail_ap_link_carrier", &[("ap", ap)], if up { 1.0 } else { 0.0 });
                 }
                 "lldp" => {
                     if let Some(v) = u.value.get("poe_power_mw").and_then(|v| v.as_u64()) {
-                        metric(&mut out, "wifictl_ap_poe_power_mw", &[("ap", ap)], v as f64);
+                        metric(&mut out, "wavetail_ap_poe_power_mw", &[("ap", ap)], v as f64);
                     }
                     if let Some(v) = u.value.get("poe_class").and_then(|v| v.as_u64()) {
-                        metric(&mut out, "wifictl_ap_poe_class", &[("ap", ap)], v as f64);
+                        metric(&mut out, "wavetail_ap_poe_class", &[("ap", ap)], v as f64);
                     }
                 }
                 _ => {}
@@ -446,37 +446,37 @@ pub fn prometheus(store: &StateStore) -> String {
                     for (k, v) in o {
                         if matches!(k.as_str(), "dhcp" | "dns" | "internet") {
                             let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
-                            metric(&mut out, "wifictl_vlan_probe_ok", &[("vlan", vid), ("probe", k)], if ok { 1.0 } else { 0.0 });
+                            metric(&mut out, "wavetail_vlan_probe_ok", &[("vlan", vid), ("probe", k)], if ok { 1.0 } else { 0.0 });
                         }
                     }
                 }
             }
         }
     }
-    metric(&mut out, "wifictl_clients_total", &[], users.len() as f64);
-    metric(&mut out, "wifictl_clients_associated", &[], clients_associated as f64);
-    metric(&mut out, "wifictl_clients_with_ipv4", &[], clients_ipv4 as f64);
-    metric(&mut out, "wifictl_clients_with_ipv6", &[], clients_ipv6 as f64);
+    metric(&mut out, "wavetail_clients_total", &[], users.len() as f64);
+    metric(&mut out, "wavetail_clients_associated", &[], clients_associated as f64);
+    metric(&mut out, "wavetail_clients_with_ipv4", &[], clients_ipv4 as f64);
+    metric(&mut out, "wavetail_clients_with_ipv6", &[], clients_ipv6 as f64);
     for (band, count) in &clients_by_band {
-        metric(&mut out, "wifictl_clients_by_band", &[("band", band)], *count as f64);
+        metric(&mut out, "wavetail_clients_by_band", &[("band", band)], *count as f64);
     }
     for (ssid, count) in &clients_by_ssid {
-        metric(&mut out, "wifictl_clients_by_ssid", &[("ssid", ssid)], *count as f64);
+        metric(&mut out, "wavetail_clients_by_ssid", &[("ssid", ssid)], *count as f64);
     }
     for (vlan, count) in &clients_by_vlan {
-        metric(&mut out, "wifictl_clients_by_vlan", &[("vlan", vlan)], *count as f64);
+        metric(&mut out, "wavetail_clients_by_vlan", &[("vlan", vlan)], *count as f64);
     }
     for (ap, count) in &clients_by_ap {
-        metric(&mut out, "wifictl_clients_by_ap", &[("ap", ap)], *count as f64);
+        metric(&mut out, "wavetail_clients_by_ap", &[("ap", ap)], *count as f64);
     }
     for (suite, count) in &clients_by_suite {
-        metric(&mut out, "wifictl_clients_by_suite", &[("suite", suite)], *count as f64);
+        metric(&mut out, "wavetail_clients_by_suite", &[("suite", suite)], *count as f64);
     }
     let (evpn_routes, evpn_withdraw, evpn_forward_via, evpn_redirects) = crate::evpn::metrics_snapshot();
-    metric(&mut out, "wifictl_evpn_type2_local_routes", &[], evpn_routes as f64);
-    metric(&mut out, "wifictl_evpn_type2_withdrawals", &[], evpn_withdraw as f64);
-    metric(&mut out, "wifictl_evpn_forward_via_clients", &[], evpn_forward_via as f64);
-    metric(&mut out, "wifictl_evpn_redirected_upstream_macs", &[], evpn_redirects as f64);
+    metric(&mut out, "wavetail_evpn_type2_local_routes", &[], evpn_routes as f64);
+    metric(&mut out, "wavetail_evpn_type2_withdrawals", &[], evpn_withdraw as f64);
+    metric(&mut out, "wavetail_evpn_forward_via_clients", &[], evpn_forward_via as f64);
+    metric(&mut out, "wavetail_evpn_redirected_upstream_macs", &[], evpn_redirects as f64);
     host_metrics(&mut out);
     out
 }
@@ -523,47 +523,47 @@ fn emit_radio_metrics(out: &mut String, text: &str) {
         let txpower = ch_f64(&v, "txpower");
         let stations = ch_f64(&v, "stations").unwrap_or(0.0);
         let dfs = ch_f64(&v, "dfs_cac").unwrap_or(0.0);
-        metric(out, "wifictl_ap_radio_channel", &[("ap", ap), ("device", device), ("band", band), ("channel", &channel_s)], 1.0);
-        metric(out, "wifictl_ap_radio_frequency_mhz", &[("ap", ap), ("device", device), ("band", band), ("channel", &channel_s)], freq);
+        metric(out, "wavetail_ap_radio_channel", &[("ap", ap), ("device", device), ("band", band), ("channel", &channel_s)], 1.0);
+        metric(out, "wavetail_ap_radio_frequency_mhz", &[("ap", ap), ("device", device), ("band", band), ("channel", &channel_s)], freq);
         if let Some(a) = airtime {
-            metric(out, "wifictl_ap_radio_airtime_utilization", &[("ap", ap), ("device", device), ("band", band), ("channel", &channel_s)], a);
+            metric(out, "wavetail_ap_radio_airtime_utilization", &[("ap", ap), ("device", device), ("band", band), ("channel", &channel_s)], a);
             let e = ap_band_airtime.entry((ap.to_string(), band.to_string())).or_insert(0.0);
             *e = e.max(a);
             let e = ch_airtime.entry((band.to_string(), channel_s.clone())).or_insert(0.0);
             *e = e.max(a);
         }
         if let Some(n) = noise {
-            metric(out, "wifictl_ap_radio_noise_dbm", &[("ap", ap), ("device", device), ("band", band), ("channel", &channel_s)], n);
+            metric(out, "wavetail_ap_radio_noise_dbm", &[("ap", ap), ("device", device), ("band", band), ("channel", &channel_s)], n);
             let e = ap_band_noise.entry((ap.to_string(), band.to_string())).or_insert(-130.0);
             *e = e.max(n);
             let e = ch_noise.entry((band.to_string(), channel_s.clone())).or_insert(-130.0);
             *e = e.max(n);
         }
         if let Some(p) = txpower {
-            metric(out, "wifictl_ap_radio_tx_power_dbm", &[("ap", ap), ("device", device), ("band", band)], p);
+            metric(out, "wavetail_ap_radio_tx_power_dbm", &[("ap", ap), ("device", device), ("band", band)], p);
         }
-        metric(out, "wifictl_ap_radio_stations", &[("ap", ap), ("device", device), ("band", band)], stations);
-        metric(out, "wifictl_ap_radio_dfs_cac_active", &[("ap", ap), ("device", device), ("band", band)], dfs);
+        metric(out, "wavetail_ap_radio_stations", &[("ap", ap), ("device", device), ("band", band)], stations);
+        metric(out, "wavetail_ap_radio_dfs_cac_active", &[("ap", ap), ("device", device), ("band", band)], dfs);
         ap_band_devices.entry((ap.to_string(), band.to_string())).or_default().insert(device.to_string());
         ch_aps.entry((band.to_string(), channel_s)).or_default().insert(ap.to_string());
     }
     for ((ap, band), v) in ap_band_airtime {
-        metric(out, "wifictl_ap_band_airtime_utilization", &[("ap", &ap), ("band", &band)], v);
+        metric(out, "wavetail_ap_band_airtime_utilization", &[("ap", &ap), ("band", &band)], v);
     }
     for ((ap, band), v) in ap_band_noise {
-        metric(out, "wifictl_ap_band_noise_dbm", &[("ap", &ap), ("band", &band)], v);
+        metric(out, "wavetail_ap_band_noise_dbm", &[("ap", &ap), ("band", &band)], v);
     }
     for ((ap, band), set) in ap_band_devices {
-        metric(out, "wifictl_ap_band_radio_count", &[("ap", &ap), ("band", &band)], set.len() as f64);
+        metric(out, "wavetail_ap_band_radio_count", &[("ap", &ap), ("band", &band)], set.len() as f64);
     }
     for ((band, channel), v) in ch_airtime {
-        metric(out, "wifictl_channel_airtime_utilization", &[("band", &band), ("channel", &channel)], v);
+        metric(out, "wavetail_channel_airtime_utilization", &[("band", &band), ("channel", &channel)], v);
     }
     for ((band, channel), v) in ch_noise {
-        metric(out, "wifictl_channel_noise_dbm", &[("band", &band), ("channel", &channel)], v);
+        metric(out, "wavetail_channel_noise_dbm", &[("band", &band), ("channel", &channel)], v);
     }
     for ((band, channel), set) in ch_aps {
-        metric(out, "wifictl_channel_ap_count", &[("band", &band), ("channel", &channel)], set.len() as f64);
+        metric(out, "wavetail_channel_ap_count", &[("band", &band), ("channel", &channel)], set.len() as f64);
     }
 }
 
@@ -621,31 +621,31 @@ fn emit_station_metrics(out: &mut String, text: &str) {
     }
     for ((ap, band), a) in by {
         let labels = [("ap", ap.as_str()), ("band", band.as_str())];
-        metric(out, "wifictl_station_count", &labels, a.count as f64);
+        metric(out, "wavetail_station_count", &labels, a.count as f64);
         if a.sig_n > 0 {
-            metric(out, "wifictl_station_signal_dbm_avg", &labels, a.sig_sum / a.sig_n as f64);
-            metric(out, "wifictl_station_signal_dbm_min", &labels, a.sig_min);
-            metric(out, "wifictl_station_signal_dbm_max", &labels, a.sig_max);
+            metric(out, "wavetail_station_signal_dbm_avg", &labels, a.sig_sum / a.sig_n as f64);
+            metric(out, "wavetail_station_signal_dbm_min", &labels, a.sig_min);
+            metric(out, "wavetail_station_signal_dbm_max", &labels, a.sig_max);
             for (i, b) in SIG_BUCKETS.iter().enumerate() {
                 let le = format!("{b:.0}");
-                metric(out, "wifictl_station_signal_dbm_bucket", &[("ap", &ap), ("band", &band), ("le", &le)], a.sig_buckets[i] as f64);
+                metric(out, "wavetail_station_signal_dbm_bucket", &[("ap", &ap), ("band", &band), ("le", &le)], a.sig_buckets[i] as f64);
             }
-            metric(out, "wifictl_station_signal_dbm_bucket", &[("ap", &ap), ("band", &band), ("le", "+Inf")], a.sig_n as f64);
-            metric(out, "wifictl_station_signal_dbm_sum", &labels, a.sig_sum);
-            metric(out, "wifictl_station_signal_dbm_count", &labels, a.sig_n as f64);
+            metric(out, "wavetail_station_signal_dbm_bucket", &[("ap", &ap), ("band", &band), ("le", "+Inf")], a.sig_n as f64);
+            metric(out, "wavetail_station_signal_dbm_sum", &labels, a.sig_sum);
+            metric(out, "wavetail_station_signal_dbm_count", &labels, a.sig_n as f64);
         }
         if a.tp_n > 0 {
-            metric(out, "wifictl_station_expected_throughput_bps_avg", &labels, a.tp_sum / a.tp_n as f64);
+            metric(out, "wavetail_station_expected_throughput_bps_avg", &labels, a.tp_sum / a.tp_n as f64);
             for (i, b) in TP_BUCKETS.iter().enumerate() {
                 let le = format!("{b:.0}");
-                metric(out, "wifictl_station_expected_throughput_bps_bucket", &[("ap", &ap), ("band", &band), ("le", &le)], a.tp_buckets[i] as f64);
+                metric(out, "wavetail_station_expected_throughput_bps_bucket", &[("ap", &ap), ("band", &band), ("le", &le)], a.tp_buckets[i] as f64);
             }
-            metric(out, "wifictl_station_expected_throughput_bps_bucket", &[("ap", &ap), ("band", &band), ("le", "+Inf")], a.tp_n as f64);
-            metric(out, "wifictl_station_expected_throughput_bps_sum", &labels, a.tp_sum);
-            metric(out, "wifictl_station_expected_throughput_bps_count", &labels, a.tp_n as f64);
+            metric(out, "wavetail_station_expected_throughput_bps_bucket", &[("ap", &ap), ("band", &band), ("le", "+Inf")], a.tp_n as f64);
+            metric(out, "wavetail_station_expected_throughput_bps_sum", &labels, a.tp_sum);
+            metric(out, "wavetail_station_expected_throughput_bps_count", &labels, a.tp_n as f64);
         }
-        metric(out, "wifictl_station_tx_retries_sum", &labels, a.retries);
-        metric(out, "wifictl_station_tx_failed_sum", &labels, a.failed);
+        metric(out, "wavetail_station_tx_retries_sum", &labels, a.retries);
+        metric(out, "wavetail_station_tx_failed_sum", &labels, a.failed);
     }
 }
 
@@ -673,16 +673,16 @@ fn emit_bandwidth_metrics(out: &mut String, text: &str) {
         }
     }
     for (ap, (rx, tx)) in by_ap {
-        metric(out, "wifictl_ap_rx_bps", &[("ap", &ap)], rx);
-        metric(out, "wifictl_ap_tx_bps", &[("ap", &ap)], tx);
+        metric(out, "wavetail_ap_rx_bps", &[("ap", &ap)], rx);
+        metric(out, "wavetail_ap_tx_bps", &[("ap", &ap)], tx);
     }
-    metric(out, "wifictl_network_rx_bps", &[], total_rx);
-    metric(out, "wifictl_network_tx_bps", &[], total_tx);
+    metric(out, "wavetail_network_rx_bps", &[], total_rx);
+    metric(out, "wavetail_network_tx_bps", &[], total_tx);
 }
 
 async fn collect_telemetry_metrics() -> String {
     let Some(url) = crate::telemetry::clickhouse_url() else {
-        return "wifictl_telemetry_up 0\n".to_string();
+        return "wavetail_telemetry_up 0\n".to_string();
     };
     let radio_q = "SELECT host AS ap, labels['device'] AS device, \
         argMaxIf(value, ts, metric='wlan_bss_channel') AS channel, \
@@ -693,7 +693,7 @@ async fn collect_telemetry_metrics() -> String {
         argMaxIf(value, ts, metric='wlan_num_stations') AS stations, \
         argMaxIf(value, ts, metric='wlan_bss_enabled') AS bss_enabled, \
         argMaxIf(value, ts, metric='wlan_bss_dfs_cac_active') AS dfs_cac \
-     FROM wifictl.otlp_metrics \
+     FROM wavetail.otlp_metrics \
      WHERE ts > now() - INTERVAL 10 MINUTE \
        AND metric IN ('wlan_bss_channel','wlan_bss_freq_mhz','wlan_bss_airtime_utilization',\
          'wlan_active_channel_noise_dbm','wlan_interface_tx_power_dbm','wlan_num_stations',\
@@ -702,7 +702,7 @@ async fn collect_telemetry_metrics() -> String {
     let bw_q = "SELECT host AS ap, labels['station'] AS station, metric, \
         argMin(value, ts) AS first_v, argMax(value, ts) AS last_v, \
         dateDiff('second', min(ts), max(ts)) AS dt \
-     FROM wifictl.otlp_metrics \
+     FROM wavetail.otlp_metrics \
      WHERE ts > now() - INTERVAL 180 SECOND \
        AND metric IN ('wlan_station_rx_bytes','wlan_station_tx_bytes') \
      GROUP BY host, station, metric HAVING dt > 0 AND last_v >= first_v \
@@ -712,16 +712,16 @@ async fn collect_telemetry_metrics() -> String {
         argMaxIf(value, ts, metric='wlan_station_expected_throughput') AS expected, \
         argMaxIf(value, ts, metric='wlan_station_tx_retries') AS retries, \
         argMaxIf(value, ts, metric='wlan_station_tx_failed') AS failed \
-     FROM wifictl.otlp_metrics \
+     FROM wavetail.otlp_metrics \
      WHERE ts > now() - INTERVAL 5 MINUTE AND labels['station'] != '' \
        AND metric IN ('wlan_station_signal_dbm','wlan_station_expected_throughput',\
          'wlan_station_tx_retries','wlan_station_tx_failed') \
      GROUP BY host, device, station LIMIT 20000 FORMAT JSONEachRow";
     let fresh_q = "SELECT host AS ap, toUnixTimestamp(max(ts)) AS last_ts, count() AS samples \
-     FROM wifictl.otlp_metrics WHERE ts > now() - INTERVAL 10 MINUTE \
+     FROM wavetail.otlp_metrics WHERE ts > now() - INTERVAL 10 MINUTE \
      GROUP BY host LIMIT 1000 FORMAT JSONEachRow";
     let events_q = "SELECT host AS ap, event, count() AS n \
-     FROM wifictl.otlp_logs WHERE ts > now() - INTERVAL 5 MINUTE \
+     FROM wavetail.otlp_logs WHERE ts > now() - INTERVAL 5 MINUTE \
      GROUP BY host, event LIMIT 2000 FORMAT JSONEachRow";
     let timeout = Duration::from_secs(2);
     let (radio, bw, station, fresh, events) = tokio::join!(
@@ -750,9 +750,9 @@ async fn collect_telemetry_metrics() -> String {
             if ap.is_empty() { continue; }
             let last = ch_f64(&v, "last_ts").unwrap_or(0.0);
             let samples = ch_f64(&v, "samples").unwrap_or(0.0);
-            metric(&mut out, "wifictl_ap_telemetry_last_seen_timestamp_seconds", &[("ap", ap)], last);
-            metric(&mut out, "wifictl_ap_telemetry_age_seconds", &[("ap", ap)], (now_s - last).max(0.0));
-            metric(&mut out, "wifictl_ap_telemetry_samples_10m", &[("ap", ap)], samples);
+            metric(&mut out, "wavetail_ap_telemetry_last_seen_timestamp_seconds", &[("ap", ap)], last);
+            metric(&mut out, "wavetail_ap_telemetry_age_seconds", &[("ap", ap)], (now_s - last).max(0.0));
+            metric(&mut out, "wavetail_ap_telemetry_samples_10m", &[("ap", ap)], samples);
         }
     }
     if let Some(text) = handle(events) {
@@ -763,14 +763,14 @@ async fn collect_telemetry_metrics() -> String {
             let event = v.get("event").and_then(|x| x.as_str()).unwrap_or("unknown");
             if ap.is_empty() { continue; }
             let n = ch_f64(&v, "n").unwrap_or(0.0);
-            metric(&mut out, "wifictl_ap_events_5m", &[("ap", ap), ("event", event)], n);
+            metric(&mut out, "wavetail_ap_events_5m", &[("ap", ap), ("event", event)], n);
             *totals.entry(ap.to_string()).or_default() += n;
         }
         for (ap, n) in totals {
-            metric(&mut out, "wifictl_ap_logs_5m", &[("ap", &ap)], n);
+            metric(&mut out, "wavetail_ap_logs_5m", &[("ap", &ap)], n);
         }
     }
-    metric(&mut out, "wifictl_telemetry_up", &[], if ok_any { 1.0 } else { 0.0 });
+    metric(&mut out, "wavetail_telemetry_up", &[], if ok_any { 1.0 } else { 0.0 });
     out
 }
 
@@ -817,11 +817,11 @@ mod tests {
         store.set_local(StateKey::UserField { client: "02:00:00:00:00:01".into(), field: "radius_session".into() }, serde_json::json!({"status":"Start"}), None);
         store.set_local(StateKey::UserField { client: "02:00:00:00:00:01".into(), field: "tk".into() }, serde_json::json!({"tk":"secret"}), None);
         let text = prometheus(&store);
-        for m in ["wifictl_ap_status", "wifictl_ap_bfd_up", "wifictl_ap_bfd_missing",
-                  "wifictl_controller_uplink_healthy", "wifictl_client_owner_count",
-                  "wifictl_radius_sessions", "wifictl_radius_access_requests_total",
-                  "wifictl_state_entries", "wifictl_peer_pending_updates",
-                  "wifictl_evpn_type2_local_routes", "wifictl_evpn_forward_via_clients"] {
+        for m in ["wavetail_ap_status", "wavetail_ap_bfd_up", "wavetail_ap_bfd_missing",
+                  "wavetail_controller_uplink_healthy", "wavetail_client_owner_count",
+                  "wavetail_radius_sessions", "wavetail_radius_access_requests_total",
+                  "wavetail_state_entries", "wavetail_peer_pending_updates",
+                  "wavetail_evpn_type2_local_routes", "wavetail_evpn_forward_via_clients"] {
             assert!(text.contains(m), "missing metric {m}:\n{text}");
         }
         assert!(text.contains("status=\"warning\""));
@@ -846,16 +846,16 @@ mod tests {
         store.set_local(StateKey::UserField { client: "ra".into(), field: "100:fe80".into() }, serde_json::json!({}), None);
         let text = prometheus(&store);
         for m in [
-            "wifictl_controller_info", "wifictl_peer_connected", "wifictl_peer_rx_frames_total",
-            "wifictl_aps_total", "wifictl_ap_clients_by_band", "wifictl_clients_by_band",
-            "wifictl_clients_by_ssid", "wifictl_clients_by_vlan", "wifictl_clients_by_ap",
-            "wifictl_client_owner_epoch_max", "wifictl_proxy_ra_cache_entries",
-            "wifictl_host_cpu_seconds_total", "wifictl_host_memory_bytes",
-            "wifictl_interface_receive_bytes_total", "wifictl_process_resident_memory_bytes",
+            "wavetail_controller_info", "wavetail_peer_connected", "wavetail_peer_rx_frames_total",
+            "wavetail_aps_total", "wavetail_ap_clients_by_band", "wavetail_clients_by_band",
+            "wavetail_clients_by_ssid", "wavetail_clients_by_vlan", "wavetail_clients_by_ap",
+            "wavetail_client_owner_epoch_max", "wavetail_proxy_ra_cache_entries",
+            "wavetail_host_cpu_seconds_total", "wavetail_host_memory_bytes",
+            "wavetail_interface_receive_bytes_total", "wavetail_process_resident_memory_bytes",
         ] {
             assert!(text.contains(m), "missing dashboard metric {m}");
         }
-        assert!(text.contains("wifictl_client_owner_epoch_max{owner=\"controller0\"} 4"));
+        assert!(text.contains("wavetail_client_owner_epoch_max{owner=\"controller0\"} 4"));
         assert!(!text.contains("02:00:00:00:00:01"));
     }
 
@@ -864,15 +864,15 @@ mod tests {
         let radio = r#"{"ap":"ap1","device":"w5v100","channel":36,"freq":5180,"airtime":12.5,"noise":-92,"txpower":20,"stations":3,"dfs_cac":0}"#;
         let mut out = String::new();
         emit_radio_metrics(&mut out, radio);
-        assert!(out.contains("wifictl_ap_radio_airtime_utilization{ap=\"ap1\",device=\"w5v100\",band=\"5g\",channel=\"36\"} 12.5"));
-        assert!(out.contains("wifictl_ap_band_noise_dbm{ap=\"ap1\",band=\"5g\"} -92"));
-        assert!(out.contains("wifictl_channel_airtime_utilization{band=\"5g\",channel=\"36\"} 12.5"));
+        assert!(out.contains("wavetail_ap_radio_airtime_utilization{ap=\"ap1\",device=\"w5v100\",band=\"5g\",channel=\"36\"} 12.5"));
+        assert!(out.contains("wavetail_ap_band_noise_dbm{ap=\"ap1\",band=\"5g\"} -92"));
+        assert!(out.contains("wavetail_channel_airtime_utilization{band=\"5g\",channel=\"36\"} 12.5"));
         let station = r#"{"ap":"ap1","device":"w5v100","station":"02:aa:bb:cc:dd:ee","signal":-67,"expected":120000000,"retries":3,"failed":1}"#;
         let mut out = String::new();
         emit_station_metrics(&mut out, station);
-        assert!(out.contains("wifictl_station_count{ap=\"ap1\",band=\"5g\"} 1"));
-        assert!(out.contains("wifictl_station_signal_dbm_bucket"));
-        assert!(out.contains("wifictl_station_expected_throughput_bps_bucket"));
+        assert!(out.contains("wavetail_station_count{ap=\"ap1\",band=\"5g\"} 1"));
+        assert!(out.contains("wavetail_station_signal_dbm_bucket"));
+        assert!(out.contains("wavetail_station_expected_throughput_bps_bucket"));
         assert!(!out.contains("02:aa:bb:cc:dd:ee"), "station MAC must not become a Prometheus label");
     }
 
@@ -881,7 +881,7 @@ mod tests {
         let radio = r#"{"ap":"ap1","device":"w5v100","channel":36,"freq":5180,"airtime":255,"noise":-92,"txpower":20,"stations":3,"dfs_cac":0}"#;
         let mut out = String::new();
         emit_radio_metrics(&mut out, radio);
-        assert!(out.contains("wifictl_ap_radio_airtime_utilization{ap=\"ap1\",device=\"w5v100\",band=\"5g\",channel=\"36\"} 100"));
+        assert!(out.contains("wavetail_ap_radio_airtime_utilization{ap=\"ap1\",device=\"w5v100\",band=\"5g\",channel=\"36\"} 100"));
     }
 
     #[test]

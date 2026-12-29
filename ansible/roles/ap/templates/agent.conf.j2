@@ -1,13 +1,13 @@
-# wifictl-agent configuration (TOML)
-controllers = [{% for ctl in groups["controllers"] | default([]) %}{% set ip = hostvars[ctl].wifictl_ip6 | default(hostvars[ctl].wifictl_ip) %}"https://{% if ':' in ip %}[{{ ip }}]{% else %}{{ ip }}{% endif %}:7444"{% if not loop.last %}, {% endif %}{% endfor %}]
-cert = "/etc/wifictl/pki/ap.crt"
-key = "/etc/wifictl/pki/ap.key"
-ca = "/etc/wifictl/pki/ca.crt"
+# wavetail-agent configuration (TOML)
+controllers = [{% for ctl in groups["controllers"] | default([]) %}{% set ip = hostvars[ctl].wavetail_ip6 | default(hostvars[ctl].wavetail_ip) %}"https://{% if ':' in ip %}[{{ ip }}]{% else %}{{ ip }}{% endif %}:7444"{% if not loop.last %}, {% endif %}{% endfor %}]
+cert = "/etc/wavetail/pki/ap.crt"
+key = "/etc/wavetail/pki/ap.key"
+ca = "/etc/wavetail/pki/ca.crt"
 bus_port = 7446
 poll_interval_s = 30
 hostname = "{{ inventory_hostname }}"
 binding_iface = "{{ ap_binding_iface | default("br100") }}"
-binding_exclude_ips = "{% for ctl in groups["controllers"] | default([]) %}{{ wifictl_tunnel_prefix }}.{{ hostvars[ctl].wifictl_ip.split(".")[3] }}{% if not loop.last %},{% endif %}{% endfor %}"
+binding_exclude_ips = "{% for ctl in groups["controllers"] | default([]) %}{{ wavetail_tunnel_prefix }}.{{ hostvars[ctl].wavetail_ip.split(".")[3] }}{% if not loop.last %},{% endif %}{% endfor %}"
 report_bindings = true
 apply_profile = true
 bfd_enabled = true

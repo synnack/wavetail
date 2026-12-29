@@ -1,4 +1,4 @@
-//! Small mTLS HTTP client used by the separate `wifictl-ui` process to talk to
+//! Small mTLS HTTP client used by the separate `wavetail-ui` process to talk to
 //! the controller API. Only the endpoints needed by the UI are exposed here.
 
 use serde_json::Value;

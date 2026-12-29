@@ -1,0 +1,31 @@
+---
+- name: Restart wavetail-controller
+  # Never restart two controllers at once: restarting both destroys active
+  # HA state. throttle serializes the handler across hosts; the sleep keeps
+  # at least 35 seconds between controller restarts even for ad-hoc plays.
+  throttle: 1
+  ansible.builtin.shell: |
+    set -eu
+    systemctl daemon-reload
+    systemctl restart wavetail-controller
+    if [ {{ groups['controllers'] | length }} -gt 1 ]; then
+      sleep 35
+    fi
+  changed_when: true
+
+- name: Restart wavetail-ui
+  ansible.builtin.systemd_service:
+    name: wavetail-ui
+    daemon_reload: true
+    state: restarted
+
+- name: Restart wavetail-syslog
+  ansible.builtin.systemd_service:
+    name: wavetail-syslog
+    daemon_reload: true
+    state: restarted
+
+- name: Reload wavetail-ui after cert renewal
+  ansible.builtin.systemd_service:
+    name: wavetail-ui
+    state: restarted

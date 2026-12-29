@@ -1,6 +1,6 @@
 syntax = "proto3";
 
-package wifictl.peer;
+package wavetail.peer;
 
 // Controller-to-controller state replication. Frames are 4-byte big-endian
 // length followed by one encoded PeerMessage.

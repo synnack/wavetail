@@ -23,18 +23,18 @@
     mode: "0640"
   notify: Restart frr
 
-- name: Install wifictl VXLAN service unit
+- name: Install wavetail VXLAN service unit
   ansible.builtin.template:
-    src: wifictl-vxlan.service.j2
-    dest: /etc/systemd/system/wifictl-vxlan.service
+    src: wavetail-vxlan.service.j2
+    dest: /etc/systemd/system/wavetail-vxlan.service
     owner: root
     group: root
     mode: "0644"
-  notify: Restart wifictl-vxlan
+  notify: Restart wavetail-vxlan
 
-- name: Enable and start wifictl VXLAN
+- name: Enable and start wavetail VXLAN
   ansible.builtin.systemd_service:
-    name: wifictl-vxlan
+    name: wavetail-vxlan
     daemon_reload: true
     enabled: true
     state: started

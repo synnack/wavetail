@@ -302,7 +302,7 @@ function staJoinOffset(u, key) {
   return (o != null && o <= STA_CONNECT_WINDOW_MS) ? o : null;
 }
 
-// Same association-relative phases as `wifictl show clients sta`. Late
+// Same association-relative phases as `wavetail show clients sta`. Late
 // observations keep their row and clamp at the right edge of the 1s axis.
 function staTimelineEvents(u) {
   if (staNum(u && u.assoc_ms) == null) return null;
@@ -1390,7 +1390,7 @@ async function renderSta(mac) {
       blBtn.textContent = activeStaBlacklisted ? 'Unblacklist' : 'Blacklist';
       blBtn.classList.toggle('danger', activeStaBlacklisted);
     }
-    // Same human-readable fields as `wifictl show clients sta`; the full
+    // Same human-readable fields as `wavetail show clients sta`; the full
     // timeline is drawn as SVG in its own panel and timings/fingerprints
     // use compact tables.
     renderKeyValueTable($('sta-summary'), staDetailRows(d, u));

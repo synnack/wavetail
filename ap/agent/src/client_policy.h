@@ -1,12 +1,12 @@
 /*
- * wifictl-agent - operator client policy helpers.
+ * wavetail-agent - operator client policy helpers.
  *
  * The controller's desired state carries a persistent MAC blacklist and
  * one-shot kick/reauth actions. This header holds the pure validation and
  * timing helpers; the ubus calls stay in agent.c.
  */
-#ifndef WIFICTL_CLIENT_POLICY_H
-#define WIFICTL_CLIENT_POLICY_H
+#ifndef WAVETAIL_CLIENT_POLICY_H
+#define WAVETAIL_CLIENT_POLICY_H
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -72,4 +72,4 @@ static inline bool client_policy_ban_timing_ok(void)
 	       (long long)CLIENT_POLICY_REBAN_S * 1000 < CLIENT_POLICY_BAN_TIME_MS;
 }
 
-#endif /* WIFICTL_CLIENT_POLICY_H */
+#endif /* WAVETAIL_CLIENT_POLICY_H */

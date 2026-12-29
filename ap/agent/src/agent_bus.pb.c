@@ -7,193 +7,193 @@
 #endif
 
 
-/* The following messages exceed 64kB in size: wifictl_StateSetRequest, wifictl_DesiredProfile, wifictl_DesiredState */
+/* The following messages exceed 64kB in size: wavetail_StateSetRequest, wavetail_DesiredProfile, wavetail_DesiredState */
 
 /* The PB_FIELD_32BIT compilation option must be defined to support messages that exceed 64 kB in size. */
 #ifndef PB_FIELD_32BIT
-#error Enable PB_FIELD_32BIT to support messages exceeding 64kB in size: wifictl_StateSetRequest, wifictl_DesiredProfile, wifictl_DesiredState
+#error Enable PB_FIELD_32BIT to support messages exceeding 64kB in size: wavetail_StateSetRequest, wavetail_DesiredProfile, wavetail_DesiredState
 #endif
-PB_BIND(wifictl_Hello, wifictl_Hello, AUTO)
+PB_BIND(wavetail_Hello, wavetail_Hello, AUTO)
 
 
-PB_BIND(wifictl_Request, wifictl_Request, 2)
+PB_BIND(wavetail_Request, wavetail_Request, 2)
 
 
-PB_BIND(wifictl_Response, wifictl_Response, AUTO)
+PB_BIND(wavetail_Response, wavetail_Response, AUTO)
 
 
-PB_BIND(wifictl_Push, wifictl_Push, 2)
+PB_BIND(wavetail_Push, wavetail_Push, 2)
 
 
-PB_BIND(wifictl_BusPing, wifictl_BusPing, AUTO)
+PB_BIND(wavetail_BusPing, wavetail_BusPing, AUTO)
 
 
-PB_BIND(wifictl_BusPong, wifictl_BusPong, AUTO)
+PB_BIND(wavetail_BusPong, wavetail_BusPong, AUTO)
 
 
-PB_BIND(wifictl_AgentBusMessage, wifictl_AgentBusMessage, 2)
+PB_BIND(wavetail_AgentBusMessage, wavetail_AgentBusMessage, 2)
 
 
-PB_BIND(wifictl_EapolReport, wifictl_EapolReport, 2)
+PB_BIND(wavetail_EapolReport, wavetail_EapolReport, 2)
 
 
-PB_BIND(wifictl_EapReport, wifictl_EapReport, 2)
+PB_BIND(wavetail_EapReport, wavetail_EapReport, 2)
 
 
-PB_BIND(wifictl_ClientAssocReport, wifictl_ClientAssocReport, AUTO)
+PB_BIND(wavetail_ClientAssocReport, wavetail_ClientAssocReport, AUTO)
 
 
-PB_BIND(wifictl_BindingReport, wifictl_BindingReport, AUTO)
+PB_BIND(wavetail_BindingReport, wavetail_BindingReport, AUTO)
 
 
-PB_BIND(wifictl_AuthReport, wifictl_AuthReport, 2)
+PB_BIND(wavetail_AuthReport, wavetail_AuthReport, 2)
 
 
-PB_BIND(wifictl_AuthorizeAction, wifictl_AuthorizeAction, AUTO)
+PB_BIND(wavetail_AuthorizeAction, wavetail_AuthorizeAction, AUTO)
 
 
-PB_BIND(wifictl_EapolResponse, wifictl_EapolResponse, 2)
+PB_BIND(wavetail_EapolResponse, wavetail_EapolResponse, 2)
 
 
-PB_BIND(wifictl_EapResponse, wifictl_EapResponse, 4)
+PB_BIND(wavetail_EapResponse, wavetail_EapResponse, 4)
 
 
-PB_BIND(wifictl_ClientResponse, wifictl_ClientResponse, AUTO)
+PB_BIND(wavetail_ClientResponse, wavetail_ClientResponse, AUTO)
 
 
-PB_BIND(wifictl_BindingResponse, wifictl_BindingResponse, 2)
+PB_BIND(wavetail_BindingResponse, wavetail_BindingResponse, 2)
 
 
-PB_BIND(wifictl_AuthResponse, wifictl_AuthResponse, 2)
+PB_BIND(wavetail_AuthResponse, wavetail_AuthResponse, 2)
 
 
-PB_BIND(wifictl_PmksaGetRequest, wifictl_PmksaGetRequest, AUTO)
+PB_BIND(wavetail_PmksaGetRequest, wavetail_PmksaGetRequest, AUTO)
 
 
-PB_BIND(wifictl_PmksaInfo, wifictl_PmksaInfo, AUTO)
+PB_BIND(wavetail_PmksaInfo, wavetail_PmksaInfo, AUTO)
 
 
-PB_BIND(wifictl_PmksaGetResponse, wifictl_PmksaGetResponse, AUTO)
+PB_BIND(wavetail_PmksaGetResponse, wavetail_PmksaGetResponse, AUTO)
 
 
-PB_BIND(wifictl_TkReport, wifictl_TkReport, AUTO)
+PB_BIND(wavetail_TkReport, wavetail_TkReport, AUTO)
 
 
-PB_BIND(wifictl_XxkeyReport, wifictl_XxkeyReport, AUTO)
+PB_BIND(wavetail_XxkeyReport, wavetail_XxkeyReport, AUTO)
 
 
-PB_BIND(wifictl_DisconnectReport, wifictl_DisconnectReport, AUTO)
+PB_BIND(wavetail_DisconnectReport, wavetail_DisconnectReport, AUTO)
 
 
-PB_BIND(wifictl_BfdReport, wifictl_BfdReport, AUTO)
+PB_BIND(wavetail_BfdReport, wavetail_BfdReport, AUTO)
 
 
-PB_BIND(wifictl_BeaconObs, wifictl_BeaconObs, AUTO)
+PB_BIND(wavetail_BeaconObs, wavetail_BeaconObs, AUTO)
 
 
-PB_BIND(wifictl_BeaconReport, wifictl_BeaconReport, 2)
+PB_BIND(wavetail_BeaconReport, wavetail_BeaconReport, 2)
 
 
-PB_BIND(wifictl_FingerprintEvent, wifictl_FingerprintEvent, 2)
+PB_BIND(wavetail_FingerprintEvent, wavetail_FingerprintEvent, 2)
 
 
-PB_BIND(wifictl_FingerprintReport, wifictl_FingerprintReport, 4)
+PB_BIND(wavetail_FingerprintReport, wavetail_FingerprintReport, 4)
 
 
-PB_BIND(wifictl_KeyedBssEntry, wifictl_KeyedBssEntry, AUTO)
+PB_BIND(wavetail_KeyedBssEntry, wavetail_KeyedBssEntry, AUTO)
 
 
-PB_BIND(wifictl_KeyedBssList, wifictl_KeyedBssList, 2)
+PB_BIND(wavetail_KeyedBssList, wavetail_KeyedBssList, 2)
 
 
-PB_BIND(wifictl_BssList, wifictl_BssList, 2)
+PB_BIND(wavetail_BssList, wavetail_BssList, 2)
 
 
-PB_BIND(wifictl_BssInventoryEntry, wifictl_BssInventoryEntry, AUTO)
+PB_BIND(wavetail_BssInventoryEntry, wavetail_BssInventoryEntry, AUTO)
 
 
-PB_BIND(wifictl_BssInventoryList, wifictl_BssInventoryList, 4)
+PB_BIND(wavetail_BssInventoryList, wavetail_BssInventoryList, 4)
 
 
-PB_BIND(wifictl_AuthorizePush, wifictl_AuthorizePush, 2)
+PB_BIND(wavetail_AuthorizePush, wavetail_AuthorizePush, 2)
 
 
-PB_BIND(wifictl_ClientActionPush, wifictl_ClientActionPush, AUTO)
+PB_BIND(wavetail_ClientActionPush, wavetail_ClientActionPush, AUTO)
 
 
-PB_BIND(wifictl_BlacklistPush, wifictl_BlacklistPush, AUTO)
+PB_BIND(wavetail_BlacklistPush, wavetail_BlacklistPush, AUTO)
 
 
-PB_BIND(wifictl_GenericResponse, wifictl_GenericResponse, AUTO)
+PB_BIND(wavetail_GenericResponse, wavetail_GenericResponse, AUTO)
 
 
-PB_BIND(wifictl_OpsLink, wifictl_OpsLink, AUTO)
+PB_BIND(wavetail_OpsLink, wavetail_OpsLink, AUTO)
 
 
-PB_BIND(wifictl_OpsProbe, wifictl_OpsProbe, 2)
+PB_BIND(wavetail_OpsProbe, wavetail_OpsProbe, 2)
 
 
-PB_BIND(wifictl_OpsReport, wifictl_OpsReport, 4)
+PB_BIND(wavetail_OpsReport, wavetail_OpsReport, 4)
 
 
-PB_BIND(wifictl_ApInfoIface, wifictl_ApInfoIface, AUTO)
+PB_BIND(wavetail_ApInfoIface, wavetail_ApInfoIface, AUTO)
 
 
-PB_BIND(wifictl_ApInfoRadio, wifictl_ApInfoRadio, 2)
+PB_BIND(wavetail_ApInfoRadio, wavetail_ApInfoRadio, 2)
 
 
-PB_BIND(wifictl_ApInfoReport, wifictl_ApInfoReport, 4)
+PB_BIND(wavetail_ApInfoReport, wavetail_ApInfoReport, 4)
 
 
-PB_BIND(wifictl_StateSetRequest, wifictl_StateSetRequest, 4)
+PB_BIND(wavetail_StateSetRequest, wavetail_StateSetRequest, 4)
 
 
-PB_BIND(wifictl_TransportRequest, wifictl_TransportRequest, AUTO)
+PB_BIND(wavetail_TransportRequest, wavetail_TransportRequest, AUTO)
 
 
-PB_BIND(wifictl_TransportResponse, wifictl_TransportResponse, AUTO)
+PB_BIND(wavetail_TransportResponse, wavetail_TransportResponse, AUTO)
 
 
-PB_BIND(wifictl_DesiredPrivatePsk, wifictl_DesiredPrivatePsk, AUTO)
+PB_BIND(wavetail_DesiredPrivatePsk, wavetail_DesiredPrivatePsk, AUTO)
 
 
-PB_BIND(wifictl_DesiredProfile, wifictl_DesiredProfile, 4)
+PB_BIND(wavetail_DesiredProfile, wavetail_DesiredProfile, 4)
 
 
-PB_BIND(wifictl_DesiredVlan, wifictl_DesiredVlan, AUTO)
+PB_BIND(wavetail_DesiredVlan, wavetail_DesiredVlan, AUTO)
 
 
-PB_BIND(wifictl_DesiredVlanEntry, wifictl_DesiredVlanEntry, AUTO)
+PB_BIND(wavetail_DesiredVlanEntry, wavetail_DesiredVlanEntry, AUTO)
 
 
-PB_BIND(wifictl_DesiredNeighbor, wifictl_DesiredNeighbor, 2)
+PB_BIND(wavetail_DesiredNeighbor, wavetail_DesiredNeighbor, 2)
 
 
-PB_BIND(wifictl_DesiredNeighborList, wifictl_DesiredNeighborList, 4)
+PB_BIND(wavetail_DesiredNeighborList, wavetail_DesiredNeighborList, 4)
 
 
-PB_BIND(wifictl_DesiredBtm, wifictl_DesiredBtm, 2)
+PB_BIND(wavetail_DesiredBtm, wavetail_DesiredBtm, 2)
 
 
-PB_BIND(wifictl_DesiredLocReq, wifictl_DesiredLocReq, AUTO)
+PB_BIND(wavetail_DesiredLocReq, wavetail_DesiredLocReq, AUTO)
 
 
-PB_BIND(wifictl_DesiredBlacklist, wifictl_DesiredBlacklist, AUTO)
+PB_BIND(wavetail_DesiredBlacklist, wavetail_DesiredBlacklist, AUTO)
 
 
-PB_BIND(wifictl_DesiredClientAction, wifictl_DesiredClientAction, AUTO)
+PB_BIND(wavetail_DesiredClientAction, wavetail_DesiredClientAction, AUTO)
 
 
-PB_BIND(wifictl_DesiredMdnsDevice, wifictl_DesiredMdnsDevice, 2)
+PB_BIND(wavetail_DesiredMdnsDevice, wavetail_DesiredMdnsDevice, 2)
 
 
-PB_BIND(wifictl_DesiredUciEntry, wifictl_DesiredUciEntry, 2)
+PB_BIND(wavetail_DesiredUciEntry, wavetail_DesiredUciEntry, 2)
 
 
-PB_BIND(wifictl_DesiredBoolEntry, wifictl_DesiredBoolEntry, AUTO)
+PB_BIND(wavetail_DesiredBoolEntry, wavetail_DesiredBoolEntry, AUTO)
 
 
-PB_BIND(wifictl_DesiredState, wifictl_DesiredState, 4)
+PB_BIND(wavetail_DesiredState, wavetail_DesiredState, 4)
 
 
 

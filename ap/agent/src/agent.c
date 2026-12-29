@@ -1,5 +1,5 @@
 /*
- * wifictl-agent: tiny OpenWrt AP control agent.
+ * wavetail-agent: tiny OpenWrt AP control agent.
  * Current scope: 802.11k client beacon-report sampling policy:
  *   - low-SNR clients sampled every interval_s (default 15 min)
  *   - optional all-clients mode (disabled by default for high density)
@@ -88,7 +88,7 @@ static void ondemand_pmksa_forget(const char *iface, const char *mac);
 static void queue_beacon_obs(const char *iface, const char *client,
 			     const char *bssid, int rcpi, int rsni);
 static void post_disconnect(const char *ifname, const char *mac, unsigned reason);
-static void relay_wifictl_auth(const char *ifname, const char *mac, const char *frame_hex);
+static void relay_wavetail_auth(const char *ifname, const char *mac, const char *frame_hex);
 static void policy_on_iface_reconf(void);
 static void ensure_policy_ifaces(void);
 static void apply_client_action_push(const char *body);
@@ -163,7 +163,7 @@ static bool snoop_mac_is_associated(const char *mac)
 			return true;
 	return false;
 }
-/* wifictl controller-keyed BSSes: MAC -> BSS netdev, rebuilt on each
+/* wavetail controller-keyed BSSes: MAC -> BSS netdev, rebuilt on each
  * desired-state apply, used by the authorize path below. The AP holds no
  * group keys: under RSNA the client protects its group-addressed uplink
  * with its PTK (RA = BSSID), so group frames arrive via the station WCID
@@ -399,7 +399,7 @@ static void authorize_client(const char *mac, const char *method)
 		struct blob_buf b = {0};
 		blob_buf_init(&b, 0);
 		blobmsg_add_string(&b, "addr", cmac);
-		int ret = ubus_invoke(g_ubus, id, "wifictl_authorize",
+		int ret = ubus_invoke(g_ubus, id, "wavetail_authorize",
 				      b.head, NULL, NULL, 50);
 		blob_buf_free(&b);
 		if (ret == 0) {
@@ -440,9 +440,9 @@ static void assoc_bus_cb_pb(void *ctx, bool ok, const char *status,
 	(void)ctx; (void)status;
 	if (!ok || !body || !body_len)
 		return;
-	wifictl_EapolResponse msg = wifictl_EapolResponse_init_zero;
+	wavetail_EapolResponse msg = wavetail_EapolResponse_init_zero;
 	pb_istream_t stream = pb_istream_from_buffer((const pb_byte_t *)body, body_len);
-	if (!pb_decode(&stream, wifictl_EapolResponse_fields, &msg))
+	if (!pb_decode(&stream, wavetail_EapolResponse_fields, &msg))
 		return;
 	for (pb_size_t i = 0; i < msg.authorize_count; i++)
 		authorize_client(msg.authorize[i].mac, msg.authorize[i].method);
@@ -456,23 +456,23 @@ static bool agent_push_cb(const char *path, uint32_t body_format,
 	if (body_format == 1) {
 		pb_istream_t stream = pb_istream_from_buffer((const pb_byte_t *)body, body_len);
 		if (!strcmp(path, "/v1/agent/authorize")) {
-			wifictl_AuthorizePush msg = wifictl_AuthorizePush_init_zero;
-			if (!pb_decode(&stream, wifictl_AuthorizePush_fields, &msg))
+			wavetail_AuthorizePush msg = wavetail_AuthorizePush_init_zero;
+			if (!pb_decode(&stream, wavetail_AuthorizePush_fields, &msg))
 				return false;
 			for (pb_size_t i = 0; i < msg.authorize_count; i++)
 				authorize_client(msg.authorize[i].mac, msg.authorize[i].method);
 			return true;
 		}
 		if (!strcmp(path, "/v1/agent/client_action")) {
-			wifictl_ClientActionPush msg = wifictl_ClientActionPush_init_zero;
-			if (!pb_decode(&stream, wifictl_ClientActionPush_fields, &msg))
+			wavetail_ClientActionPush msg = wavetail_ClientActionPush_init_zero;
+			if (!pb_decode(&stream, wavetail_ClientActionPush_fields, &msg))
 				return false;
 			(void)client_action_apply(msg.mac, msg.action, (long long)msg.seq);
 			return true;
 		}
 		if (!strcmp(path, "/v1/agent/blacklist")) {
-			wifictl_BlacklistPush msg = wifictl_BlacklistPush_init_zero;
-			if (!pb_decode(&stream, wifictl_BlacklistPush_fields, &msg))
+			wavetail_BlacklistPush msg = wavetail_BlacklistPush_init_zero;
+			if (!pb_decode(&stream, wavetail_BlacklistPush_fields, &msg))
 				return false;
 			blacklist_apply_now(msg.mac, msg.banned);
 			return true;
@@ -520,7 +520,7 @@ static void pmksa_del(const char *iface, const char *mac)
 		return;
 	char cmd[256];
 	snprintf(cmd, sizeof(cmd),
-		 "ubus call hostapd.%s wifictl_pmksa_del '{\"addr\":\"%s\"}' 2>/dev/null",
+		 "ubus call hostapd.%s wavetail_pmksa_del '{\"addr\":\"%s\"}' 2>/dev/null",
 		 iface, mac);
 	(void)system(cmd);
 }
@@ -964,8 +964,8 @@ static int notify_cb(struct ubus_context *ctx, struct ubus_object *obj,
 			snprintf(addr_buf, sizeof(addr_buf), "%s", addr);
 			addr = addr_buf;
 		}
-		if (ifname && addr && frame_hex && !strcmp(method, "wifictl-auth")) {
-			relay_wifictl_auth(ifname, addr, frame_hex);
+		if (ifname && addr && frame_hex && !strcmp(method, "wavetail-auth")) {
+			relay_wavetail_auth(ifname, addr, frame_hex);
 			return 0;
 		}
 		if (ifname && addr) {
@@ -1944,28 +1944,28 @@ static bool bus_sync_request(int controller_idx, const char *method,
 	size_t flen = 0;
 	unsigned char *rframe = NULL;
 	size_t rlen = 0;
-	wifictl_AgentBusMessage hello = wifictl_AgentBusMessage_init_zero;
-	hello.which_kind = wifictl_AgentBusMessage_hello_tag;
+	wavetail_AgentBusMessage hello = wavetail_AgentBusMessage_init_zero;
+	hello.which_kind = wavetail_AgentBusMessage_hello_tag;
 	snprintf(hello.kind.hello.ap, sizeof(hello.kind.hello.ap), "%s", agent_ap_name());
 	hello.kind.hello.proto = 1;
 	size_t hsize = 0;
-	if (!pb_get_encoded_size(&hsize, wifictl_AgentBusMessage_fields, &hello))
+	if (!pb_get_encoded_size(&hsize, wavetail_AgentBusMessage_fields, &hello))
 		goto out;
 	frame = malloc(hsize + 10);
 	if (!frame)
 		goto out;
 	pb_ostream_t hs = pb_ostream_from_buffer(frame, hsize + 10);
-	if (!pb_encode_delimited(&hs, wifictl_AgentBusMessage_fields, &hello) ||
+	if (!pb_encode_delimited(&hs, wavetail_AgentBusMessage_fields, &hello) ||
 	    !ssl_write_all(ssl, frame, hs.bytes_written))
 		goto out;
 	free(frame); frame = NULL;
 	if (!ssl_read_delimited(ssl, &rframe, &rlen))
 		goto out;
-	wifictl_AgentBusMessage hresp = wifictl_AgentBusMessage_init_zero;
+	wavetail_AgentBusMessage hresp = wavetail_AgentBusMessage_init_zero;
 	pb_istream_t hrs = pb_istream_from_buffer(rframe, rlen);
-	bool hok = pb_decode_delimited(&hrs, wifictl_AgentBusMessage_fields, &hresp) &&
-		   hresp.which_kind == wifictl_AgentBusMessage_hello_tag;
-	pb_release(wifictl_AgentBusMessage_fields, &hresp);
+	bool hok = pb_decode_delimited(&hrs, wavetail_AgentBusMessage_fields, &hresp) &&
+		   hresp.which_kind == wavetail_AgentBusMessage_hello_tag;
+	pb_release(wavetail_AgentBusMessage_fields, &hresp);
 	free(rframe); rframe = NULL;
 	if (!hok)
 		goto out;
@@ -1986,8 +1986,8 @@ static bool bus_sync_request(int controller_idx, const char *method,
 		req_body_len = ros.bytes_written;
 	}
 	static uint64_t sync_id;
-	wifictl_AgentBusMessage req = wifictl_AgentBusMessage_init_zero;
-	req.which_kind = wifictl_AgentBusMessage_request_tag;
+	wavetail_AgentBusMessage req = wavetail_AgentBusMessage_init_zero;
+	req.which_kind = wavetail_AgentBusMessage_request_tag;
 	req.kind.request.id = ++sync_id;
 	snprintf(req.kind.request.method, sizeof(req.kind.request.method), "%s", method);
 	snprintf(req.kind.request.path, sizeof(req.kind.request.path), "%s", path);
@@ -2005,7 +2005,7 @@ static bool bus_sync_request(int controller_idx, const char *method,
 	}
 	free(req_body);
 	size_t rsize = 0;
-	if (!pb_get_encoded_size(&rsize, wifictl_AgentBusMessage_fields, &req)) {
+	if (!pb_get_encoded_size(&rsize, wavetail_AgentBusMessage_fields, &req)) {
 		free(ba);
 		goto out;
 	}
@@ -2015,20 +2015,20 @@ static bool bus_sync_request(int controller_idx, const char *method,
 		goto out;
 	}
 	pb_ostream_t rs = pb_ostream_from_buffer(frame, rsize + 10);
-	bool encoded = pb_encode_delimited(&rs, wifictl_AgentBusMessage_fields, &req);
+	bool encoded = pb_encode_delimited(&rs, wavetail_AgentBusMessage_fields, &req);
 	free(ba);
 	if (!encoded || !ssl_write_all(ssl, frame, rs.bytes_written))
 		goto out;
 	free(frame); frame = NULL;
 	if (!ssl_read_delimited(ssl, &rframe, &rlen))
 		goto out;
-	wifictl_AgentBusMessage resp = wifictl_AgentBusMessage_init_zero;
+	wavetail_AgentBusMessage resp = wavetail_AgentBusMessage_init_zero;
 	pb_istream_t rrs = pb_istream_from_buffer(rframe, rlen);
-	if (!pb_decode_delimited(&rrs, wifictl_AgentBusMessage_fields, &resp)) {
-		pb_release(wifictl_AgentBusMessage_fields, &resp);
+	if (!pb_decode_delimited(&rrs, wavetail_AgentBusMessage_fields, &resp)) {
+		pb_release(wavetail_AgentBusMessage_fields, &resp);
 		goto out;
 	}
-	if (resp.which_kind == wifictl_AgentBusMessage_response_tag &&
+	if (resp.which_kind == wavetail_AgentBusMessage_response_tag &&
 	    !strncmp(resp.kind.response.status, "200", 3)) {
 		if (!resp_fields || !resp_msg) {
 			ok = true;
@@ -2039,7 +2039,7 @@ static bool bus_sync_request(int controller_idx, const char *method,
 			ok = pb_decode(&bstream, resp_fields, resp_msg);
 		}
 	}
-	pb_release(wifictl_AgentBusMessage_fields, &resp);
+	pb_release(wavetail_AgentBusMessage_fields, &resp);
 out:
 	free(frame);
 	free(rframe);
@@ -2122,7 +2122,7 @@ static bool write_private_psk_file(const char *sec, const char *kind,
 				   char *out_path, size_t out_cap)
 {
 	char path[160], tmp[200];
-	if (snprintf(path, sizeof(path), "/etc/wifictl/%s-%s.conf", kind, sec) >= (int)sizeof(path))
+	if (snprintf(path, sizeof(path), "/etc/wavetail/%s-%s.conf", kind, sec) >= (int)sizeof(path))
 		return false;
 	if (snprintf(tmp, sizeof(tmp), "%s.tmp", path) >= (int)sizeof(tmp))
 		return false;
@@ -2198,7 +2198,7 @@ static bool write_private_psk_file(const char *sec, const char *kind,
 			if (!controller_keyed && vlan > 0 &&
 			    fprintf(f, "|vlanid=%d", vlan) < 0)
 				break;
-			if (fprintf(f, "|wifictl_name=%s\n", name) < 0)
+			if (fprintf(f, "|wavetail_name=%s\n", name) < 0)
 				break;
 		} else {
 			if (fprintf(f, "keyid=%s", name) < 0)
@@ -2465,8 +2465,8 @@ static int apply_profile(const char *ifaces, const char *ssid, const char *encry
 		bool have_pp = pf && json_object_object_get_ex(pf, "private_psks", &pp_arr) &&
 			       pp_arr && json_object_get_type(pp_arr) == json_type_array;
 		char psk_path[160], sae_path[160], psk_bak[200], sae_bak[200];
-		snprintf(psk_path, sizeof(psk_path), "/etc/wifictl/psk-%s.conf", old_iface[i]);
-		snprintf(sae_path, sizeof(sae_path), "/etc/wifictl/sae-%s.conf", old_iface[i]);
+		snprintf(psk_path, sizeof(psk_path), "/etc/wavetail/psk-%s.conf", old_iface[i]);
+		snprintf(sae_path, sizeof(sae_path), "/etc/wavetail/sae-%s.conf", old_iface[i]);
 		snprintf(psk_bak, sizeof(psk_bak), "%s.rollback", psk_path);
 		snprintf(sae_bak, sizeof(sae_bak), "%s.rollback", sae_path);
 		unlink(psk_bak);
@@ -2553,9 +2553,9 @@ static int apply_profile(const char *ifaces, const char *ssid, const char *encry
 		goto rollback;
 	for (int i = 0; i < count; i++) {
 		char bak[200];
-		snprintf(bak, sizeof(bak), "/etc/wifictl/psk-%s.conf.rollback", old_iface[i]);
+		snprintf(bak, sizeof(bak), "/etc/wavetail/psk-%s.conf.rollback", old_iface[i]);
 		unlink(bak);
-		snprintf(bak, sizeof(bak), "/etc/wifictl/sae-%s.conf.rollback", old_iface[i]);
+		snprintf(bak, sizeof(bak), "/etc/wavetail/sae-%s.conf.rollback", old_iface[i]);
 		unlink(bak);
 	}
 	policy_on_iface_reconf();
@@ -2591,8 +2591,8 @@ rollback:
 		}
 		(void)system(cmd);
 		char psk_path[160], sae_path[160], psk_bak[200], sae_bak[200];
-		snprintf(psk_path, sizeof(psk_path), "/etc/wifictl/psk-%s.conf", old_iface[i]);
-		snprintf(sae_path, sizeof(sae_path), "/etc/wifictl/sae-%s.conf", old_iface[i]);
+		snprintf(psk_path, sizeof(psk_path), "/etc/wavetail/psk-%s.conf", old_iface[i]);
+		snprintf(sae_path, sizeof(sae_path), "/etc/wavetail/sae-%s.conf", old_iface[i]);
 		snprintf(psk_bak, sizeof(psk_bak), "%s.rollback", psk_path);
 		snprintf(sae_bak, sizeof(sae_bak), "%s.rollback", sae_path);
 		if (old_psk_bak[i]) {
@@ -2670,7 +2670,7 @@ static int ifname_vlan(const char *ifname)
 {
 	if (!ifname || !*ifname)
 		return -1;
-	FILE *f = fopen("/etc/wifictl/bss.runtime", "r");
+	FILE *f = fopen("/etc/wavetail/bss.runtime", "r");
 	if (!f)
 		return -1;
 	char line[512];
@@ -2755,7 +2755,7 @@ static bool pmksa_add_ubus(const char *iface, const char *mac, const char *pmk,
 	blobmsg_add_string(&b, "pmkid", pmkid);
 	blobmsg_add_u32(&b, "akmp", (uint32_t)akmp);
 	blobmsg_add_u32(&b, "expires", (uint32_t)expires);
-	int ret = ubus_invoke(g_ubus, id, "wifictl_pmksa_add", b.head, NULL, NULL, 50);
+	int ret = ubus_invoke(g_ubus, id, "wavetail_pmksa_add", b.head, NULL, NULL, 50);
 	blob_buf_free(&b);
 	return ret == 0;
 }
@@ -2791,13 +2791,13 @@ static void fetch_pmksa_cb(void *vctx, bool ok, const char *status,
 		g_ondemand_pending[--g_ondemand_pending_n];
 	if (!ok || !body || !body_len)
 		return;
-	wifictl_PmksaGetResponse msg = wifictl_PmksaGetResponse_init_zero;
+	wavetail_PmksaGetResponse msg = wavetail_PmksaGetResponse_init_zero;
 	pb_istream_t stream = pb_istream_from_buffer((const pb_byte_t *)body, body_len);
-	if (!pb_decode(&stream, wifictl_PmksaGetResponse_fields, &msg))
+	if (!pb_decode(&stream, wavetail_PmksaGetResponse_fields, &msg))
 		return;
 	if (!msg.ok || !msg.found || !msg.has_pmksa)
 		return;
-	const wifictl_PmksaInfo *pm = &msg.pmksa;
+	const wavetail_PmksaInfo *pm = &msg.pmksa;
 	char pmk[65], pmkid[33];
 	if (pm->pmk.size != 32 || pm->pmkid.size != 16)
 		return;
@@ -2850,7 +2850,7 @@ static void fetch_pmksa_on_demand(const char *ifname, const char *mac)
 	}
 	if (g_ondemand_pmksa_n + g_ondemand_pending_n >= AP_MAX_STAS)
 		return;
-	wifictl_PmksaGetRequest msg = wifictl_PmksaGetRequest_init_zero;
+	wavetail_PmksaGetRequest msg = wavetail_PmksaGetRequest_init_zero;
 	snprintf(msg.mac, sizeof(msg.mac), "%s", cmac);
 	snprintf(msg.iface, sizeof(msg.iface), "%s", ifname);
 	struct pmksa_req_ctx *ctx = calloc(1, sizeof(*ctx));
@@ -2871,7 +2871,7 @@ static void fetch_pmksa_on_demand(const char *ifname, const char *mac)
 	snprintf(pe->mac, sizeof(pe->mac), "%s", cmac);
 	pe->token = ctx->token;
 	if (!agent_bus_request_pb("POST", "/v1/agent/pmksa/get", &msg,
-				  wifictl_PmksaGetRequest_fields,
+				  wavetail_PmksaGetRequest_fields,
 				  fetch_pmksa_cb, ctx)) {
 		/* bus took ownership of ctx; remove pending marker */
 		for (int j = 0; j < g_ondemand_pending_n; j++) {
@@ -2913,7 +2913,7 @@ static bool query_sta_key(const char *iface, const char *mac, char *tk, size_t t
 	char buf[1024];
 	if (!tk || tklen < 33 || !suite || suitelen < 8 || !aa || aalen < 18)
 		return false;
-	if (!ubus_call_json(iface, "wifictl_sta_key", mac, buf, sizeof(buf)))
+	if (!ubus_call_json(iface, "wavetail_sta_key", mac, buf, sizeof(buf)))
 		return false;
 	json_object *root = json_tokener_parse(buf);
 	if (!root)
@@ -2944,7 +2944,7 @@ static void post_keyed_tk(const char *ifname, const char *mac, const char *tk,
 {
 	if (!ifname || !safe_ft_token(ifname) || !mac || !tk || !suite || !aa)
 		return;
-	wifictl_TkReport msg = wifictl_TkReport_init_zero;
+	wavetail_TkReport msg = wavetail_TkReport_init_zero;
 	snprintf(msg.mac, sizeof(msg.mac), "%s", mac);
 	snprintf(msg.iface, sizeof(msg.iface), "%s", ifname);
 	snprintf(msg.suite, sizeof(msg.suite), "%s", suite);
@@ -2955,7 +2955,7 @@ static void post_keyed_tk(const char *ifname, const char *mac, const char *tk,
 		return;
 	msg.tk.size = (pb_size_t)tlen;
 	if (!agent_bus_request_pb("POST", "/v1/agent/tk", &msg,
-				  wifictl_TkReport_fields, NULL, NULL))
+				  wavetail_TkReport_fields, NULL, NULL))
 		fprintf(stderr, "keyed tk bus enqueue failed for %s on %s\n", mac, ifname);
 }
 
@@ -2969,7 +2969,7 @@ static bool sta_key_info(const char *iface, const char *mac, bool *ft, unsigned 
 		*akm = 0;
 	if (psk_name && psk_name_len)
 		psk_name[0] = 0;
-	if (!ubus_call_json(iface, "wifictl_sta_info", mac, buf, sizeof(buf)))
+	if (!ubus_call_json(iface, "wavetail_sta_info", mac, buf, sizeof(buf)))
 		return false;
 	json_object *root = json_tokener_parse(buf);
 	if (!root)
@@ -3001,7 +3001,7 @@ static void report_sta_pmk(const char *iface, const char *mac)
 	char buf[1024];
 	if (!iface || !safe_ft_token(iface) || !mac)
 		return;
-	if (!ubus_call_json(iface, "wifictl_sta_pmk", mac, buf, sizeof(buf)))
+	if (!ubus_call_json(iface, "wavetail_sta_pmk", mac, buf, sizeof(buf)))
 		return;
 	json_object *root = json_tokener_parse(buf);
 	if (!root)
@@ -3012,14 +3012,14 @@ static void report_sta_pmk(const char *iface, const char *mac)
 		for (const char *p = pmk; *p; p++)
 			if (!isxdigit((unsigned char)*p)) ok = false;
 	if (ok) {
-		wifictl_XxkeyReport msg = wifictl_XxkeyReport_init_zero;
+		wavetail_XxkeyReport msg = wavetail_XxkeyReport_init_zero;
 		snprintf(msg.mac, sizeof(msg.mac), "%s", mac);
 		snprintf(msg.iface, sizeof(msg.iface), "%s", iface);
 		int klen = hex_to_bytes(pmk, msg.xxkey.bytes, sizeof(msg.xxkey.bytes));
 		if (klen == 32) {
 			msg.xxkey.size = (pb_size_t)klen;
 			agent_bus_request_pb("POST", "/v1/agent/xxkey", &msg,
-					     wifictl_XxkeyReport_fields, NULL, NULL);
+					     wavetail_XxkeyReport_fields, NULL, NULL);
 		}
 	}
 	json_object_put(root);
@@ -3042,12 +3042,12 @@ static void post_disconnect(const char *ifname, const char *mac, unsigned reason
 		 m[0], m[1], m[2], m[3], m[4], m[5]);
 	seen_client_forget(ifname, cmac);
 	(void)take_pending_assoc(ifname, cmac);
-	wifictl_DisconnectReport msg = wifictl_DisconnectReport_init_zero;
+	wavetail_DisconnectReport msg = wavetail_DisconnectReport_init_zero;
 	snprintf(msg.mac, sizeof(msg.mac), "%s", cmac);
 	snprintf(msg.iface, sizeof(msg.iface), "%s", ifname);
 	msg.reason = reason;
 	agent_bus_request_pb("POST", "/v1/agent/disconnect", &msg,
-			     wifictl_DisconnectReport_fields, NULL, NULL);
+			     wavetail_DisconnectReport_fields, NULL, NULL);
 }
 
 static void assoc_bus_cb(void *ctx, bool ok, const char *status,
@@ -3113,7 +3113,7 @@ static void post_assoc(const char *ifname, const char *mac, bool authorized,
 		return;
 	const char *band = !strncmp(ifname, "w6", 2) ? "6g"
 			: !strncmp(ifname, "w5", 2) ? "5g" : "2g";
-	wifictl_ClientAssocReport msg = wifictl_ClientAssocReport_init_zero;
+	wavetail_ClientAssocReport msg = wavetail_ClientAssocReport_init_zero;
 	snprintf(msg.mac, sizeof(msg.mac), "%s", mac);
 	msg.vlan = vlan;
 	snprintf(msg.band, sizeof(msg.band), "%s", band);
@@ -3141,18 +3141,18 @@ static void post_assoc(const char *ifname, const char *mac, bool authorized,
 	 * generates the M1 matching the L2-hashed raw M2 path. */
 	for (int i = 0; i < g_cfg.controller_count; i++)
 		agent_bus_request_pb_to(i, "POST", "/v1/agent/client",
-					&msg, wifictl_ClientAssocReport_fields,
+					&msg, wavetail_ClientAssocReport_fields,
 					NULL, NULL);
 }
 
 static void post_bfd_state(const char *ip, bool up)
 {
-	wifictl_BfdReport msg = wifictl_BfdReport_init_zero;
+	wavetail_BfdReport msg = wavetail_BfdReport_init_zero;
 	snprintf(msg.peer, sizeof(msg.peer), "%s", ip);
 	msg.up = up;
 	for (int i = 0; i < g_cfg.controller_count; i++)
 		agent_bus_request_pb_to(i, "POST", "/v1/agent/bfd", &msg,
-					wifictl_BfdReport_fields, NULL, NULL);
+					wavetail_BfdReport_fields, NULL, NULL);
 }
 
 /// Extract the controller host from a configured controller URL
@@ -3281,7 +3281,7 @@ static struct {
  * helper on an unlinked descriptor, outside argv, logs and desired state. */
 static int transport_exchange(bool wg, char addresses[2][INET6_ADDRSTRLEN])
 {
-	wifictl_TransportRequest req = wifictl_TransportRequest_init_zero;
+	wavetail_TransportRequest req = wavetail_TransportRequest_init_zero;
 	snprintf(req.mode, sizeof(req.mode), "%s", wg ? "wireguard" : "ipsec");
 	if (wg) {
 		char key[64] = "";
@@ -3292,16 +3292,16 @@ static int transport_exchange(bool wg, char addresses[2][INET6_ADDRSTRLEN])
 		if (pclose(pub) || !ok || strlen(key) != 44) return -1;
 		snprintf(req.public_key, sizeof(req.public_key), "%s", key);
 	}
-	char path[] = "/var/run/wifictl-peer.XXXXXX";
+	char path[] = "/var/run/wavetail-peer.XXXXXX";
 	int fd = mkostemp(path, O_CLOEXEC);
 	if (fd < 0) return -1;
 	if (unlink(path)) { close(fd); return -1; }
 	int n = 0, rc = -1;
 	for (int i = 0; i < g_cfg.controller_count && n < 2; i++) {
-		wifictl_TransportResponse resp = wifictl_TransportResponse_init_zero;
+		wavetail_TransportResponse resp = wavetail_TransportResponse_init_zero;
 		bool ok = bus_sync_request(i, "POST", "/v1/agent/transport",
-					   &req, wifictl_TransportRequest_fields,
-					   &resp, wifictl_TransportResponse_fields);
+					   &req, wavetail_TransportRequest_fields,
+					   &resp, wavetail_TransportResponse_fields);
 		if (ok) {
 			const char *ip = resp.endpoint;
 			const char *key = wg ? resp.public_key : resp.id;
@@ -3529,12 +3529,12 @@ static bool ip_excluded(const char *ip)
 
 static bool post_binding(const char *ip, const char *mac)
 {
-	wifictl_BindingReport msg = wifictl_BindingReport_init_zero;
+	wavetail_BindingReport msg = wavetail_BindingReport_init_zero;
 	snprintf(msg.mac, sizeof(msg.mac), "%s", mac);
 	snprintf(msg.ipv4, sizeof(msg.ipv4), "%s", ip);
 	for (int i = 0; i < g_cfg.controller_count; i++) {
 		if (agent_bus_request_pb_to(i, "POST", "/v1/agent/binding",
-					    &msg, wifictl_BindingReport_fields,
+					    &msg, wavetail_BindingReport_fields,
 					    NULL, NULL))
 			return true;
 	}
@@ -3544,12 +3544,12 @@ static bool post_binding(const char *ip, const char *mac)
 
 static bool post_binding6(const char *ip6, const char *mac)
 {
-	wifictl_BindingReport msg = wifictl_BindingReport_init_zero;
+	wavetail_BindingReport msg = wavetail_BindingReport_init_zero;
 	snprintf(msg.mac, sizeof(msg.mac), "%s", mac);
 	snprintf(msg.ipv6, sizeof(msg.ipv6), "%s", ip6);
 	for (int i = 0; i < g_cfg.controller_count; i++) {
 		if (agent_bus_request_pb_to(i, "POST", "/v1/agent/binding",
-					    &msg, wifictl_BindingReport_fields,
+					    &msg, wavetail_BindingReport_fields,
 					    NULL, NULL))
 			return true;
 	}
@@ -3856,7 +3856,7 @@ static bool hostapd_auth_tx_ubus(const char *ifname, const char *mac, const char
 	blob_buf_init(&b, 0);
 	blobmsg_add_string(&b, "addr", mac);
 	blobmsg_add_string(&b, "frame", frame_hex);
-	int ret = ubus_invoke(g_ubus, id, "wifictl_auth_tx", b.head, NULL, NULL, 50);
+	int ret = ubus_invoke(g_ubus, id, "wavetail_auth_tx", b.head, NULL, NULL, 50);
 	blob_buf_free(&b);
 	return ret == 0;
 }
@@ -3878,9 +3878,9 @@ static void auth_bus_cb_pb(void *vctx, bool ok, const char *status,
 			ctx->mac, ctx->ifname);
 		return;
 	}
-	wifictl_AuthResponse msg = wifictl_AuthResponse_init_zero;
+	wavetail_AuthResponse msg = wavetail_AuthResponse_init_zero;
 	pb_istream_t stream = pb_istream_from_buffer((const pb_byte_t *)body, body_len);
-	if (!pb_decode(&stream, wifictl_AuthResponse_fields, &msg))
+	if (!pb_decode(&stream, wavetail_AuthResponse_fields, &msg))
 		return;
 	char out[1024];
 	if (msg.frame.size > 0 &&
@@ -3900,15 +3900,15 @@ static int hex_nibble(char c)
 	return -1;
 }
 
-static void relay_wifictl_auth(const char *ifname, const char *mac, const char *frame_hex)
+static void relay_wavetail_auth(const char *ifname, const char *mac, const char *frame_hex)
 {
 	if (!ifname || !safe_ft_token(ifname) || !mac || !safe_mac_addr(mac) ||
 	    !auth_hex_ok(frame_hex, 30, 512))
 		return;
 	size_t hlen = strlen(frame_hex);
-	if (hlen % 2 || hlen / 2 > sizeof(((wifictl_AuthReport *)0)->frame.bytes))
+	if (hlen % 2 || hlen / 2 > sizeof(((wavetail_AuthReport *)0)->frame.bytes))
 		return;
-	wifictl_AuthReport msg = wifictl_AuthReport_init_zero;
+	wavetail_AuthReport msg = wavetail_AuthReport_init_zero;
 	snprintf(msg.mac, sizeof(msg.mac), "%s", mac);
 	snprintf(msg.iface, sizeof(msg.iface), "%s", ifname);
 	msg.frame.size = (pb_size_t)(hlen / 2);
@@ -3925,7 +3925,7 @@ static void relay_wifictl_auth(const char *ifname, const char *mac, const char *
 	snprintf(ctx->ifname, sizeof(ctx->ifname), "%s", ifname);
 	snprintf(ctx->mac, sizeof(ctx->mac), "%s", mac);
 	agent_bus_request_pb("POST", "/v1/agent/auth", &msg,
-			     wifictl_AuthReport_fields, auth_bus_cb_pb, ctx);
+			     wavetail_AuthReport_fields, auth_bus_cb_pb, ctx);
 }
 
 /* Report an EAPoL-Key frame found in a raw 802.11 data frame. */
@@ -3968,9 +3968,9 @@ static void eapol_report_80211(const unsigned char *f, int len, const char *ifac
 	 * otherwise a monitor report is attributed to the wrong AP's iface. */
 	if (!bss_iface[0]) return;
 	iface = bss_iface;
-	if (eapol_len > (int)sizeof(((wifictl_EapolReport *)0)->frame.bytes))
+	if (eapol_len > (int)sizeof(((wavetail_EapolReport *)0)->frame.bytes))
 		return;
-	wifictl_EapolReport msg = wifictl_EapolReport_init_zero;
+	wavetail_EapolReport msg = wavetail_EapolReport_init_zero;
 	snprintf(msg.src, sizeof(msg.src), "%s", src);
 	snprintf(msg.dst, sizeof(msg.dst), "%s", dst);
 	if (iface && iface[0])
@@ -3978,7 +3978,7 @@ static void eapol_report_80211(const unsigned char *f, int len, const char *ifac
 	msg.frame.size = (pb_size_t)eapol_len;
 	memcpy(msg.frame.bytes, eapol, (size_t)eapol_len);
 	agent_bus_request_pb("POST", "/v1/agent/eapol", &msg,
-			     wifictl_EapolReport_fields, assoc_bus_cb_pb, NULL);
+			     wavetail_EapolReport_fields, assoc_bus_cb_pb, NULL);
 }
 
 static void eapol_sniff_read(int fd)
@@ -4174,7 +4174,7 @@ static bool eapol_list_has_iface(const char *list, const char *iface)
  * maintaining a static list in agent.conf. */
 static void eapol_append_splitmac_ifaces(char *list, size_t len)
 {
-	FILE *f = fopen("/etc/wifictl/bss.runtime", "r");
+	FILE *f = fopen("/etc/wavetail/bss.runtime", "r");
 	if (!f) return;
 	char line[256];
 	while (fgets(line, sizeof(line), f)) {
@@ -4408,7 +4408,7 @@ static void tsv_sanitize(const char *in, char *out, size_t cap)
 
 static void write_bss_identity(json_object *profiles_arr)
 {
-	const char *tmp = "/etc/wifictl/bss.identity.tmp";
+	const char *tmp = "/etc/wavetail/bss.identity.tmp";
 	FILE *fi = fopen(tmp, "w");
 	if (!fi)
 		return;
@@ -4443,7 +4443,7 @@ static void write_bss_identity(json_object *profiles_arr)
 			bandbuf, bssid, ssidbuf);
 	}
 	bool ok = (fclose(fi) == 0);
-	if (!ok || rename(tmp, "/etc/wifictl/bss.identity") != 0) {
+	if (!ok || rename(tmp, "/etc/wavetail/bss.identity") != 0) {
 		unlink(tmp);
 		fprintf(stderr, "bss.identity write failed\n");
 	}
@@ -4468,7 +4468,7 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 	char dvif_wait[256][IFNAMSIZ];
 	int ndvif_wait = 0;
 
-	FILE *fv = fopen("/etc/wifictl/vlans.runtime", "w");
+	FILE *fv = fopen("/etc/wavetail/vlans.runtime", "w");
 	if (fv) {
 		json_object_object_foreach(vlans_obj, vkey, vval) {
 			const char *tm = json_get_string(vval, "tunnel_mode");
@@ -4485,8 +4485,8 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 		}
 		fclose(fv);
 	}
-	FILE *fb = fopen("/etc/wifictl/bss.runtime", "w");
-	FILE *fs = fopen("/etc/wifictl/bss.sections", "w");
+	FILE *fb = fopen("/etc/wavetail/bss.runtime", "w");
+	FILE *fs = fopen("/etc/wavetail/bss.sections", "w");
 	size_t n = json_object_array_length(profiles_arr);
 	for (size_t i = 0; i < n && ndes < 64; i++) {
 		json_object *pf = json_object_array_get_idx(profiles_arr, i);
@@ -4580,7 +4580,7 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 		(void)system(cmd);
 		if (dynamic_vlan && !controller_keyed && have_dv) {
 			char dvpath[160], dvtmp[200];
-			int np = snprintf(dvpath, sizeof(dvpath), "/etc/wifictl/dvlan-%s.vlan", sec);
+			int np = snprintf(dvpath, sizeof(dvpath), "/etc/wavetail/dvlan-%s.vlan", sec);
 			int nt = np >= 0 && np < (int)sizeof(dvpath)
 				? snprintf(dvtmp, sizeof(dvtmp), "%s.tmp", dvpath) : -1;
 			if (np < 0 || np >= (int)sizeof(dvpath) || nt < 0 || nt >= (int)sizeof(dvtmp)) {
@@ -4707,7 +4707,7 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 		}
 		/* Private PSKs: WPA2-PSK uses hostapd wpa_psk_file, WPA3-SAE
 		 * uses sae_password_file. Files are written atomically and only
-		 * reference paths on the persistent /etc/wifictl mount so a
+		 * reference paths on the persistent /etc/wavetail mount so a
 		 * wifi reconf always reads the same entries. */
 		json_object *pp_arr = NULL;
 		bool have_pp = json_object_object_get_ex(pf, "private_psks", &pp_arr) &&
@@ -4728,11 +4728,11 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 		}
 		char stale_psk[160], stale_sae[160];
 		if (!have_psk_file) {
-			snprintf(stale_psk, sizeof(stale_psk), "/etc/wifictl/psk-%s.conf", sec);
+			snprintf(stale_psk, sizeof(stale_psk), "/etc/wavetail/psk-%s.conf", sec);
 			unlink(stale_psk);
 		}
 		if (!have_sae_file) {
-			snprintf(stale_sae, sizeof(stale_sae), "/etc/wifictl/sae-%s.conf", sec);
+			snprintf(stale_sae, sizeof(stale_sae), "/etc/wavetail/sae-%s.conf", sec);
 			unlink(stale_sae);
 		}
 		snprintf(cmd, sizeof(cmd),
@@ -4819,15 +4819,15 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 		}
 		if (system(cmd) != 0)
 			fprintf(stderr, "multi profile %s pairwise apply failed\n", sec);
-		/* wifictl controller-keyed BSS: the central controller is the
+		/* wavetail controller-keyed BSS: the central controller is the
 		 * authenticator (patched hostapd skips its own 4WH; the agent
 		 * authorizes stations on the controller's behalf). */
 		if (controller_keyed) {
 			snprintf(cmd, sizeof(cmd),
-				"uci set wireless.%s.wifictl_controller_keyed='1'", sec);
+				"uci set wireless.%s.wavetail_controller_keyed='1'", sec);
 		} else {
 			snprintf(cmd, sizeof(cmd),
-				"uci -q delete wireless.%s.wifictl_controller_keyed", sec);
+				"uci -q delete wireless.%s.wavetail_controller_keyed", sec);
 		}
 		(void)system(cmd);
 		/* OKC/FT PMKSA cache: non-keyed OKC uses hostapd's own PMKSA
@@ -4978,7 +4978,7 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 
 	/* Disable any wifi-iface sections that are no longer desired. */
 	(void)system("for sec in $(uci show wireless 2>/dev/null | sed -n 's/^wireless\\.\\([^=]*\\)=wifi-iface$/\\1/p'); do "
-		     "grep -qx \"$sec\" /etc/wifictl/bss.sections || uci -q set wireless.$sec.disabled=1; done");
+		     "grep -qx \"$sec\" /etc/wavetail/bss.sections || uci -q set wireless.$sec.disabled=1; done");
 	/* Apply radio-level htmode/dtim from the first profile per device. */
 	for (size_t i = 0; i < n; i++) {
 		json_object *pf = json_object_array_get_idx(profiles_arr, i);
@@ -5087,39 +5087,39 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 			}
 		}
 	}
-	FILE *fr = fopen("/sys/module/mt76/parameters/wifictl_raw_bssids", "w");
+	FILE *fr = fopen("/sys/module/mt76/parameters/wavetail_raw_bssids", "w");
 	if (fr) {
 		if (fputs(raw, fr) == EOF || fputc('\n', fr) == EOF || fclose(fr) != 0)
-			fprintf(stderr, "ERROR: wifictl_raw_bssids param write rejected (%s) - raw split-MAC path stale\n", raw);
+			fprintf(stderr, "ERROR: wavetail_raw_bssids param write rejected (%s) - raw split-MAC path stale\n", raw);
 	} else {
-		fprintf(stderr, "ERROR: cannot open wifictl_raw_bssids param\n");
+		fprintf(stderr, "ERROR: cannot open wavetail_raw_bssids param\n");
 	}
-	fr = fopen("/sys/module/mt76/parameters/wifictl_keyed_bssids", "w");
+	fr = fopen("/sys/module/mt76/parameters/wavetail_keyed_bssids", "w");
 	if (fr) {
 		if (fputs(keyed, fr) == EOF || fputc('\n', fr) == EOF || fclose(fr) != 0)
-			fprintf(stderr, "ERROR: wifictl_keyed_bssids param write rejected (%s) - keyed BSSes stay shadow-mode\n", keyed);
+			fprintf(stderr, "ERROR: wavetail_keyed_bssids param write rejected (%s) - keyed BSSes stay shadow-mode\n", keyed);
 	} else {
-		fprintf(stderr, "ERROR: cannot open wifictl_keyed_bssids param (keyed hostapd patch/driver missing?)\n");
+		fprintf(stderr, "ERROR: cannot open wavetail_keyed_bssids param (keyed hostapd patch/driver missing?)\n");
 	}
 	/* Tell the controller which BSSes are controller-keyed (ifname -> BSS
 	 * MAC): it triggers M1 on association and builds M3 on verified M2.
 	 * One POST with the full list: the server replaces the whole per-AP
 	 * map, so per-BSS posts would leave only the last BSS registered. */
 	{
-		wifictl_KeyedBssList msg = wifictl_KeyedBssList_init_zero;
+		wavetail_KeyedBssList msg = wavetail_KeyedBssList_init_zero;
 		for (int j = 0; j < nkeyed &&
 		     msg.entries_count < (pb_size_t)(sizeof(msg.entries) / sizeof(msg.entries[0])); j++) {
 			char mac[32];
 			if (read_iface_mac(keyed_ifnames[j], mac, sizeof(mac)) != 0)
 				continue;
-			wifictl_KeyedBssEntry *e = &msg.entries[msg.entries_count++];
+			wavetail_KeyedBssEntry *e = &msg.entries[msg.entries_count++];
 			snprintf(e->ifname, sizeof(e->ifname), "%s", keyed_ifnames[j]);
 			snprintf(e->mac, sizeof(e->mac), "%s", mac);
 		}
 		if (msg.entries_count) {
 			for (int c = 0; c < g_cfg.controller_count; c++) {
 				if (agent_bus_request_pb_to(c, "POST", "/v1/agent/keyed",
-							    &msg, wifictl_KeyedBssList_fields,
+							    &msg, wavetail_KeyedBssList_fields,
 							    NULL, NULL))
 					break;
 			}
@@ -5128,7 +5128,7 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 	/* Report every BSS netdev MAC to the controller so 802.11r can build
 	 * hostapd R0KH/R1KH peer lists for floorplan neighbors. */
 	{
-		wifictl_BssList msg = wifictl_BssList_init_zero;
+		wavetail_BssList msg = wavetail_BssList_init_zero;
 		for (int j = 0; j < nwait &&
 		     msg.entries_count < (pb_size_t)(sizeof(msg.entries) / sizeof(msg.entries[0])); j++) {
 			char mac[32];
@@ -5139,7 +5139,7 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 			if (sscanf(mac, "%2x:%2x:%2x:%2x:%2x:%2x%1s",
 				   &m[0], &m[1], &m[2], &m[3], &m[4], &m[5], extra) != 6)
 				continue;
-			wifictl_KeyedBssEntry *e = &msg.entries[msg.entries_count++];
+			wavetail_KeyedBssEntry *e = &msg.entries[msg.entries_count++];
 			snprintf(e->ifname, sizeof(e->ifname), "%s", wait_ifnames[j]);
 			snprintf(e->mac, sizeof(e->mac), "%02x:%02x:%02x:%02x:%02x:%02x",
 				 m[0], m[1], m[2], m[3], m[4], m[5]);
@@ -5147,7 +5147,7 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 		if (msg.entries_count) {
 			for (int c = 0; c < g_cfg.controller_count; c++) {
 				if (agent_bus_request_pb_to(c, "POST", "/v1/agent/bss",
-							    &msg, wifictl_BssList_fields,
+							    &msg, wavetail_BssList_fields,
 							    NULL, NULL))
 					break;
 			}
@@ -5332,7 +5332,7 @@ static void maybe_report_bss_inventory(void)
 {
 	if (!g_cfg.controller_count || !g_iface_count)
 		return;
-	wifictl_BssInventoryList msg = wifictl_BssInventoryList_init_zero;
+	wavetail_BssInventoryList msg = wavetail_BssInventoryList_init_zero;
 	uint64_t h = 1469598103934665603ULL;
 	for (int i = 0; i < g_iface_count &&
 	     msg.entries_count < (pb_size_t)(sizeof(msg.entries) / sizeof(msg.entries[0])); i++) {
@@ -5346,7 +5346,7 @@ static void maybe_report_bss_inventory(void)
 			continue;
 		if (!safe_ft_token(e->name) || !ssid_ubus_safe(e->ssid))
 			continue;
-		wifictl_BssInventoryEntry *out = &msg.entries[msg.entries_count++];
+		wavetail_BssInventoryEntry *out = &msg.entries[msg.entries_count++];
 		snprintf(out->ifname, sizeof(out->ifname), "%s", e->name);
 		snprintf(out->bssid, sizeof(out->bssid),
 			 "%02x:%02x:%02x:%02x:%02x:%02x",
@@ -5370,7 +5370,7 @@ static void maybe_report_bss_inventory(void)
 		return;
 	for (int c = 0; c < g_cfg.controller_count; c++) {
 		if (!agent_bus_request_pb_to(c, "POST", "/v1/agent/bss-inventory",
-					     &msg, wifictl_BssInventoryList_fields,
+					     &msg, wavetail_BssInventoryList_fields,
 					     NULL, NULL))
 			continue;
 		last_sent_hash = h;
@@ -5399,7 +5399,7 @@ static void flush_beacon_obs(void)
 	if (!g_bcn_q_n || !g_cfg.controller_count)
 		return;
 	while (g_bcn_q_n > 0) {
-		wifictl_BeaconReport msg = wifictl_BeaconReport_init_zero;
+		wavetail_BeaconReport msg = wavetail_BeaconReport_init_zero;
 		snprintf(msg.iface, sizeof(msg.iface), "%s", g_bcn_q[0].iface);
 		snprintf(msg.client, sizeof(msg.client), "%s", g_bcn_q[0].client);
 		int w = 0;
@@ -5410,7 +5410,7 @@ static void flush_beacon_obs(void)
 				continue;
 			}
 			if (msg.reports_count < (pb_size_t)(sizeof(msg.reports) / sizeof(msg.reports[0]))) {
-				wifictl_BeaconObs *o = &msg.reports[msg.reports_count++];
+				wavetail_BeaconObs *o = &msg.reports[msg.reports_count++];
 				snprintf(o->bssid, sizeof(o->bssid), "%s", g_bcn_q[i].bssid);
 				o->rcpi = (uint32_t)g_bcn_q[i].rcpi;
 				o->rsni = (uint32_t)g_bcn_q[i].rsni;
@@ -5421,7 +5421,7 @@ static void flush_beacon_obs(void)
 			continue;
 		for (int c = 0; c < g_cfg.controller_count; c++)
 			agent_bus_request_pb_to(c, "POST", "/v1/agent/beacon-report",
-						&msg, wifictl_BeaconReport_fields,
+						&msg, wavetail_BeaconReport_fields,
 						NULL, NULL);
 	}
 }
@@ -5816,7 +5816,7 @@ static void pmksa_del_ubus(uint32_t iface_id, const char *mac)
 	struct blob_buf b = {0};
 	blob_buf_init(&b, 0);
 	blobmsg_add_string(&b, "addr", mac);
-	ubus_invoke(g_ubus, iface_id, "wifictl_pmksa_del", b.head, NULL, NULL, 50);
+	ubus_invoke(g_ubus, iface_id, "wavetail_pmksa_del", b.head, NULL, NULL, 50);
 	blob_buf_free(&b);
 }
 
@@ -6145,12 +6145,12 @@ static void flush_fp_events(void)
 	g_fp_last_flush = now;
 	while (g_fp_event_n > 0) {
 		int take = g_fp_event_n > 16 ? 16 : g_fp_event_n;
-		wifictl_FingerprintReport msg = wifictl_FingerprintReport_init_zero;
+		wavetail_FingerprintReport msg = wavetail_FingerprintReport_init_zero;
 		for (int i = 0; i < take; i++) {
 			json_object *ev = json_tokener_parse(g_fp_events[i]);
 			if (!ev)
 				continue;
-			wifictl_FingerprintEvent *out = &msg.events[msg.events_count];
+			wavetail_FingerprintEvent *out = &msg.events[msg.events_count];
 			const char *ty = json_get_string(ev, "type");
 			if (ty)
 				snprintf(out->type, sizeof(out->type), "%s", ty);
@@ -6173,7 +6173,7 @@ static void flush_fp_events(void)
 		if (msg.events_count) {
 			for (int c = 0; c < g_cfg.controller_count; c++)
 				agent_bus_request_pb_to(c, "POST", "/v1/agent/fingerprint",
-							&msg, wifictl_FingerprintReport_fields,
+							&msg, wavetail_FingerprintReport_fields,
 							NULL, NULL);
 		}
 		for (int i = 0; i < take; i++)
@@ -6206,7 +6206,7 @@ static bool safe_mdns_service(const char *s)
 static void apply_desired_mdns_policy(json_object *root)
 {
 	bool active = json_get_bool_or(root, "mdns_whitelist_active", false);
-	const char *tmp = "/etc/wifictl/mdns.policy.tmp";
+	const char *tmp = "/etc/wavetail/mdns.policy.tmp";
 	FILE *f = fopen(tmp, "w");
 	if (!f) return;
 	fprintf(f, "active %d\n", active ? 1 : 0);
@@ -6232,7 +6232,7 @@ static void apply_desired_mdns_policy(json_object *root)
 			fprintf(f, "\n");
 		}
 	}
-	if (fclose(f) != 0 || rename(tmp, "/etc/wifictl/mdns.policy") != 0) {
+	if (fclose(f) != 0 || rename(tmp, "/etc/wavetail/mdns.policy") != 0) {
 		unlink(tmp);
 		fprintf(stderr, "mdns.policy write failed\n");
 	}
@@ -6253,9 +6253,9 @@ static void apply_desired_acl_nft(json_object *root)
 	uint64_t h = has ? fnv1a(txt) : 0;
 	if (applied && h == last_hash)
 		return;
-	const char *path = "/etc/wifictl/acl.nft";
+	const char *path = "/etc/wavetail/acl.nft";
 	if (!has) {
-		(void)system("nft delete table bridge wifictl_acl 2>/dev/null");
+		(void)system("nft delete table bridge wavetail_acl 2>/dev/null");
 		unlink(path);
 		last_hash = h;
 		applied = true;
@@ -6275,7 +6275,7 @@ static void apply_desired_acl_nft(json_object *root)
 		fprintf(stderr, "acl.nft fdopen failed\n");
 		return;
 	}
-	bool ok = fputs("table bridge wifictl_acl\ndelete table bridge wifictl_acl\n", f) >= 0 &&
+	bool ok = fputs("table bridge wavetail_acl\ndelete table bridge wavetail_acl\n", f) >= 0 &&
 		fputs(txt, f) >= 0;
 	if (fflush(f) != 0)
 		ok = false;
@@ -6288,7 +6288,7 @@ static void apply_desired_acl_nft(json_object *root)
 		fprintf(stderr, "acl.nft write/rename failed\n");
 		return;
 	}
-	if (system("nft -f /etc/wifictl/acl.nft") != 0) {
+	if (system("nft -f /etc/wavetail/acl.nft") != 0) {
 		fprintf(stderr, "acl.nft apply failed\n");
 		return;
 	}
@@ -6328,7 +6328,7 @@ static void pb_obj_add_str(json_object *o, const char *k, const char *v, bool al
 		json_object_object_add(o, k, json_object_new_string(v ? v : ""));
 }
 
-static json_object *desired_profile_to_json(const wifictl_DesiredProfile *p)
+static json_object *desired_profile_to_json(const wavetail_DesiredProfile *p)
 {
 	json_object *o = json_object_new_object();
 	if (!o) return NULL;
@@ -6391,7 +6391,7 @@ static json_object *desired_profile_to_json(const wifictl_DesiredProfile *p)
 	if (p->private_psks_count) {
 		json_object *a = json_object_new_array();
 		for (pb_size_t i = 0; i < p->private_psks_count; i++) {
-			const wifictl_DesiredPrivatePsk *ps = &p->private_psks[i];
+			const wavetail_DesiredPrivatePsk *ps = &p->private_psks[i];
 			json_object *e = json_object_new_object();
 			pb_obj_add_str(e, "name", ps->name, false);
 			pb_obj_add_str(e, "mac", ps->mac, false);
@@ -6406,7 +6406,7 @@ static json_object *desired_profile_to_json(const wifictl_DesiredProfile *p)
 	return o;
 }
 
-static json_object *desired_pb_to_json(const wifictl_DesiredState *m)
+static json_object *desired_pb_to_json(const wavetail_DesiredState *m)
 {
 	json_object *root = json_object_new_object();
 	if (!root) return NULL;
@@ -6434,7 +6434,7 @@ static json_object *desired_pb_to_json(const wifictl_DesiredState *m)
 	}
 	json_object *vlans = json_object_new_object();
 	for (pb_size_t i = 0; i < m->vlans_count; i++) {
-		const wifictl_DesiredVlanEntry *ve = &m->vlans[i];
+		const wavetail_DesiredVlanEntry *ve = &m->vlans[i];
 		json_object *v = json_object_new_object();
 		pb_obj_add_str(v, "tunnel_mode", ve->value.tunnel_mode, false);
 		pb_obj_add_str(v, "subnet", ve->value.subnet, false);
@@ -6465,7 +6465,7 @@ static json_object *desired_pb_to_json(const wifictl_DesiredState *m)
 	json_object *neighbors = json_object_new_object();
 	for (pb_size_t i = 0; i < m->neighbors_count; i++) {
 		json_object *a = json_object_new_array();
-		const wifictl_DesiredNeighborList *nl = &m->neighbors[i];
+		const wavetail_DesiredNeighborList *nl = &m->neighbors[i];
 		for (pb_size_t j = 0; j < nl->entries_count; j++) {
 			json_object *e = json_object_new_object();
 			pb_obj_add_str(e, "bssid", nl->entries[j].bssid, true);
@@ -6518,7 +6518,7 @@ static json_object *desired_pb_to_json(const wifictl_DesiredState *m)
 	json_object_object_add(root, "authorize", arr);
 	arr = json_object_new_array();
 	for (pb_size_t i = 0; i < m->pmksa_count; i++) {
-		const wifictl_PmksaInfo *pm = &m->pmksa[i];
+		const wavetail_PmksaInfo *pm = &m->pmksa[i];
 		json_object *e = json_object_new_object();
 		pb_obj_add_str(e, "iface", pm->iface, true);
 		pb_obj_add_str(e, "mac", pm->mac, true);
@@ -6540,16 +6540,16 @@ static void poll_desired(void)
 	if (!g_cfg.controller_count)
 		return;
 	for (int i = 0; i < g_cfg.controller_count; i++) {
-		wifictl_DesiredState *req = calloc(1, sizeof(*req));
-		wifictl_DesiredState *resp = calloc(1, sizeof(*resp));
+		wavetail_DesiredState *req = calloc(1, sizeof(*req));
+		wavetail_DesiredState *resp = calloc(1, sizeof(*resp));
 		if (!req || !resp) {
 			free(req);
 			free(resp);
 			continue;
 		}
 		bool got = bus_sync_request(i, "GET", "/v1/agent/desired",
-					    req, wifictl_DesiredState_fields,
-					    resp, wifictl_DesiredState_fields);
+					    req, wavetail_DesiredState_fields,
+					    resp, wavetail_DesiredState_fields);
 		free(req);
 		if (!got) {
 			free(resp);
@@ -6875,7 +6875,7 @@ static void bindings_fast_cb(struct uloop_timeout *timer)
 static void report_ap_info(void)
 {
 	if (!g_cfg.controller_count) return;
-	FILE *p = popen("/usr/sbin/wifictl-ap-info 2>/dev/null", "r");
+	FILE *p = popen("/usr/sbin/wavetail-ap-info 2>/dev/null", "r");
 	if (!p) return;
 	static char buf[131072];
 	size_t n = fread(buf, 1, sizeof(buf) - 1, p);
@@ -6887,7 +6887,7 @@ static void report_ap_info(void)
 	json_object *root = json_tokener_parse(buf);
 	if (!root)
 		return;
-	wifictl_ApInfoReport *msg = calloc(1, sizeof(*msg));
+	wavetail_ApInfoReport *msg = calloc(1, sizeof(*msg));
 	if (!msg) {
 		json_object_put(root);
 		return;
@@ -6914,7 +6914,7 @@ static void report_ap_info(void)
 			json_object *r = json_object_array_get_idx(radios, i);
 			if (!r || json_object_get_type(r) != json_type_object)
 				continue;
-			wifictl_ApInfoRadio *out = &msg->radios[msg->radios_count++];
+			wavetail_ApInfoRadio *out = &msg->radios[msg->radios_count++];
 			if ((v = json_get_string(r, "phy"))) snprintf(out->phy, sizeof(out->phy), "%s", v);
 			if ((v = json_get_string(r, "driver"))) snprintf(out->driver, sizeof(out->driver), "%s", v);
 			if ((v = json_get_string(r, "device"))) snprintf(out->device, sizeof(out->device), "%s", v);
@@ -6931,7 +6931,7 @@ static void report_ap_info(void)
 					json_object *it = json_object_array_get_idx(ifaces, j);
 					if (!it || json_object_get_type(it) != json_type_object)
 						continue;
-					wifictl_ApInfoIface *io = &out->ifaces[out->ifaces_count++];
+					wavetail_ApInfoIface *io = &out->ifaces[out->ifaces_count++];
 					if ((v = json_get_string(it, "iface"))) snprintf(io->iface, sizeof(io->iface), "%s", v);
 					if ((v = json_get_string(it, "ssid"))) snprintf(io->ssid, sizeof(io->ssid), "%s", v);
 					if ((v = json_get_string(it, "encryption"))) snprintf(io->encryption, sizeof(io->encryption), "%s", v);
@@ -6943,7 +6943,7 @@ static void report_ap_info(void)
 	json_object_put(root);
 	for (int i = 0; i < g_cfg.controller_count; i++)
 		agent_bus_request_pb_to(i, "POST", "/v1/agent/ap-info", msg,
-					wifictl_ApInfoReport_fields, NULL, NULL);
+					wavetail_ApInfoReport_fields, NULL, NULL);
 	free(msg);
 }
 
@@ -6968,7 +6968,7 @@ static void upload_pstore(void)
 		fclose(f);
 		if (n == 0) continue;
 		raw[n] = 0;
-		wifictl_StateSetRequest *msg = calloc(1, sizeof(*msg));
+		wavetail_StateSetRequest *msg = calloc(1, sizeof(*msg));
 		if (!msg) continue;
 		snprintf(msg->client, sizeof(msg->client), "ap:%s",
 			 g_cfg.hostname ? g_cfg.hostname : agent_ap_name());
@@ -6977,7 +6977,7 @@ static void upload_pstore(void)
 		msg->ttl_ms = 604800000ULL;
 		for (int i = 0; i < g_cfg.controller_count; i++) {
 			if (bus_sync_request(i, "POST", "/v1/state/set",
-					     msg, wifictl_StateSetRequest_fields,
+					     msg, wavetail_StateSetRequest_fields,
 					     NULL, NULL)) {
 				fprintf(stderr, "pstore uploaded %s (%zu bytes)\n", e->d_name, n);
 				char del[320];
@@ -7082,7 +7082,7 @@ static void ops_post_cb(struct uloop_timeout *timer)
 	if (json) {
 		json_object *root = json_tokener_parse(json);
 		if (root) {
-			wifictl_OpsReport *msg = calloc(1, sizeof(*msg));
+			wavetail_OpsReport *msg = calloc(1, sizeof(*msg));
 			if (msg) {
 				const char *v = json_get_string(root, "lldp_frame");
 				if (v) {
@@ -7119,7 +7119,7 @@ static void ops_post_cb(struct uloop_timeout *timer)
 						json_object *p = json_object_array_get_idx(probes, i);
 						if (!p || json_object_get_type(p) != json_type_object)
 							continue;
-						wifictl_OpsProbe *out = &msg->probes[msg->probes_count++];
+						wavetail_OpsProbe *out = &msg->probes[msg->probes_count++];
 						json_object *n = NULL;
 						if (json_object_object_get_ex(p, "vlan", &n) && n)
 							out->vlan = (uint32_t)json_object_get_int64(n);
@@ -7152,7 +7152,7 @@ static void ops_post_cb(struct uloop_timeout *timer)
 				}
 				for (int i = 0; i < g_cfg.controller_count; i++)
 					agent_bus_request_pb_to(i, "POST", "/v1/agent/ops", msg,
-								wifictl_OpsReport_fields, NULL, NULL);
+								wavetail_OpsReport_fields, NULL, NULL);
 				free(msg);
 			}
 			json_object_put(root);
@@ -7166,7 +7166,7 @@ int main(int argc, char **argv)
 {
 	const bool bench = argc >= 5 && !strcmp(argv[1], "--pmksa-bench");
 	const char *config_path = bench ? argv[2] :
-		((argc > 1) ? argv[1] : "/etc/wifictl/agent.conf");
+		((argc > 1) ? argv[1] : "/etc/wavetail/agent.conf");
 	if (load_config(config_path, &g_cfg) < 0) {
 		fprintf(stderr, "cannot read config %s\n", config_path);
 		return 1;
@@ -7189,7 +7189,7 @@ int main(int argc, char **argv)
 		const char *mac = argv[4];
 		int iters = (argc > 5) ? atoi(argv[5]) : 10;
 		if (!safe_ft_token(iface) || iters <= 0 || iters > 100) {
-			fprintf(stderr, "usage: wifictl-agent --pmksa-bench <config> <iface> <mac> [iters]\n");
+			fprintf(stderr, "usage: wavetail-agent --pmksa-bench <config> <iface> <mac> [iters]\n");
 			return 2;
 		}
 		g_pmksa_n = 0;
@@ -7219,7 +7219,7 @@ int main(int argc, char **argv)
 	memset(&g_sub, 0, sizeof(g_sub));
 	g_sub.cb = notify_cb;
 	g_sub.new_obj_cb = new_obj_cb;
-	g_sub.obj.name = "wifictl-agent";
+	g_sub.obj.name = "wavetail-agent";
 	if (ubus_register_subscriber(g_ubus, &g_sub) < 0)
 		fprintf(stderr, "failed to register ubus subscriber\n");
 

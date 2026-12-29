@@ -2824,11 +2824,11 @@ mod state_tests {
         );
         s.set_pmk_record(
             mac,
-            "wifictl-eap",
+            "wavetail-eap",
             PmkRecord { pmk: [0x11; 32], msk: vec![0x22; 32], pmkid: [0x33; 16] },
             Some(now + 60_000),
         );
-        let pmk = s.get(&StateKey::Pmk { client: mac.into(), pmkid: "wifictl-eap".into() }, now).unwrap();
+        let pmk = s.get(&StateKey::Pmk { client: mac.into(), pmkid: "wavetail-eap".into() }, now).unwrap();
         assert_eq!(pmk["pmk"], json!("11".repeat(32)));
         assert_eq!(pmk["msk"], json!("22".repeat(32)));
         assert_eq!(pmk["pmkid"], json!("33".repeat(16)));
@@ -2896,7 +2896,7 @@ mod state_tests {
         batch.set_eap_auth_at(mac, now, Some(now + 60_000));
         batch.set_pmk_record(
             mac,
-            "wifictl-eap",
+            "wavetail-eap",
             PmkRecord { pmk: [1u8; 32], msk: vec![2, 3], pmkid: [4u8; 16] },
             Some(now + 60_000),
         );
@@ -2942,7 +2942,7 @@ mod state_tests {
             s.get(&StateKey::UserField { client: mac.into(), field: "eap_auth_at".into() }, now),
             Some(json!(now))
         );
-        assert!(s.hot_pmk_key(mac, "wifictl-eap").is_some());
+        assert!(s.hot_pmk_key(mac, "wavetail-eap").is_some());
         assert!(s.hot_pmksa_key("ap1", mac, "w2v5").is_some());
 
         // Dropping a staged batch leaves the store untouched.
@@ -2965,14 +2965,14 @@ mod state_tests {
         );
 
         // Repeated PMK/PMKSA writes reuse canonical key Arcs (no new key alloc).
-        let pmk_key_1 = s.hot_pmk_key(mac, "wifictl-eap").unwrap();
+        let pmk_key_1 = s.hot_pmk_key(mac, "wavetail-eap").unwrap();
         s.set_pmk_record(
             mac,
-            "wifictl-eap",
+            "wavetail-eap",
             PmkRecord { pmk: [9u8; 32], msk: vec![8], pmkid: [7u8; 16] },
             None,
         );
-        let pmk_key_2 = s.hot_pmk_key(mac, "wifictl-eap").unwrap();
+        let pmk_key_2 = s.hot_pmk_key(mac, "wavetail-eap").unwrap();
         assert!(Arc::ptr_eq(&pmk_key_1, &pmk_key_2));
         let pmksa_key_1 = s.hot_pmksa_key("ap1", mac, "w2v5").unwrap();
         s.set_pmksa_record(

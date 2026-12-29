@@ -1,5 +1,5 @@
 /*
- * wifictl-agent - client beacon observation queue (11k visibility data).
+ * wavetail-agent - client beacon observation queue (11k visibility data).
  *
  * beacon-report notifications carry the MEASURED bssid + RCPI: one report
  * per BSS the client heard. Queue them per (iface, client) group and flush
@@ -7,8 +7,8 @@
  * dedup and JSON assembly are host-testable (tests/beacon_obs_test.c).
  * The HTTP POST itself stays in agent.c.
  */
-#ifndef WIFICTL_BEACON_OBS_H
-#define WIFICTL_BEACON_OBS_H
+#ifndef WAVETAIL_BEACON_OBS_H
+#define WAVETAIL_BEACON_OBS_H
 
 #include <ctype.h>
 #include <stdbool.h>
@@ -129,4 +129,4 @@ static inline size_t bss_obs_take_group(char *body, size_t len,
 	return off < len ? off : 0;
 }
 
-#endif /* WIFICTL_BEACON_OBS_H */
+#endif /* WAVETAIL_BEACON_OBS_H */

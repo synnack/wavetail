@@ -1,16 +1,16 @@
-# wifictl controller
+# wavetail controller
 
 Rust controller core. Configuration is a TOML file (default
-`/etc/wifictl/controller.toml`); use `--config <path>` to override.
+`/etc/wavetail/controller.toml`); use `--config <path>` to override.
 
 ```toml
 controller_id = "controller-a"
 listen = "<controller-a-address>:7443"
 peer = "<controller-b-address>:7443"
 peer_name = "controller-b.example"
-cert = "/etc/wifictl/pki/controller.crt"
-key = "/etc/wifictl/pki/controller.key"
-ca = "/etc/wifictl/pki/ca.crt"
+cert = "/etc/wavetail/pki/controller.crt"
+key = "/etc/wavetail/pki/controller.key"
+ca = "/etc/wavetail/pki/ca.crt"
 ```
 
 `cargo test` covers the DashMap LWW/expiry core and peer protocol. The mTLS

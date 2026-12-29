@@ -54,7 +54,7 @@ mod tests {
         let store = Arc::new(StateStore::new("controller0"));
         store.set_local(
             crate::StateKey::UserField { client: format!("ap:{CN}"), field: "profile".into() },
-            serde_json::json!({"ssid": "wifictl-lab", "encryption": "psk2", "key": "secret"}),
+            serde_json::json!({"ssid": "wavetail-lab", "encryption": "psk2", "key": "secret"}),
             None,
         );
         tokio::spawn(serve_session(server, store, CN.into(), false));
@@ -78,7 +78,7 @@ mod tests {
                 assert_eq!(id, 42, "correlation id preserved");
                 assert_eq!(status, "200 OK");
                 let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
-                assert_eq!(v["profile"]["ssid"], "wifictl-lab", "route() body passed through");
+                assert_eq!(v["profile"]["ssid"], "wavetail-lab", "route() body passed through");
             }
             other => panic!("expected Response, got {other:?}"),
         }
@@ -212,7 +212,7 @@ mod tests {
             crate::StateKey::UserField { client: format!("ap:{CN}"), field: "profile:default_radio0".into() },
             serde_json::json!({
                 "ifaces": "default_radio0", "ifname": "w2v5",
-                "ssid": "wifictl-eap", "encryption": "wpa2", "key": "",
+                "ssid": "wavetail-eap", "encryption": "wpa2", "key": "",
                 "controller_keyed": true, "ft": true, "okc": true,
             }),
             None,
@@ -227,7 +227,7 @@ mod tests {
         let desired = pb::DesiredState::decode(&body[..]).unwrap();
         assert_eq!(desired.ap_ipsec, Some(false));
         assert_eq!(desired.ap_wireguard, Some(false));
-        assert!(desired.profiles.iter().any(|p| p.ssid == "wifictl-eap" && p.controller_keyed == Some(true)));
+        assert!(desired.profiles.iter().any(|p| p.ssid == "wavetail-eap" && p.controller_keyed == Some(true)));
         let (st, _) = send_pb(&mut c, 204, "POST", "/v1/state/set",
             pb::StateSetRequest { client: format!("ap:{CN}"), field: "pstore".into(), value: "crash".into(), ttl_ms: 1000 }.encode_to_vec()).await;
         assert_eq!(st, "200 OK");
@@ -476,7 +476,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
     store.set_local(
         crate::StateKey::UserField { client: format!("ap:{CN}"), field: "profile:default_radio0".into() },
         serde_json::json!({"ifaces": "default_radio0", "ifname": "w2v5",
-                           "ssid": "wifictl-eap", "encryption": "wpa2", "key": ""}),
+                           "ssid": "wavetail-eap", "encryption": "wpa2", "key": ""}),
         None,
     );
     tokio::spawn(serve_session(server, store, CN.into(), false));
@@ -600,7 +600,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
     }
 
     fn find_sdk_host() -> Option<std::path::PathBuf> {
-        if let Ok(p) = std::env::var("WIFICTL_SDK_HOST") {
+        if let Ok(p) = std::env::var("WAVETAIL_SDK_HOST") {
             let p = std::path::PathBuf::from(p);
             if p.join("include/libubox/uloop.h").exists() { return Some(p); }
         }
@@ -619,14 +619,14 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
     fn agent_bus_harness() -> Option<std::path::PathBuf> {
         static HARNESS: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
         HARNESS.get_or_init(|| {
-            if let Ok(p) = std::env::var("WIFICTL_AGENT_BUS_HARNESS") {
+            if let Ok(p) = std::env::var("WAVETAIL_AGENT_BUS_HARNESS") {
                 let p = std::path::PathBuf::from(p);
                 if p.exists() { return Some(p); }
             }
             let host = find_sdk_host()?;
             let root = repo_root();
             let out = std::path::Path::new("/tmp/opencode")
-                .join(format!("wifictl-agent-bus-harness-{}", std::process::id()));
+                .join(format!("wavetail-agent-bus-harness-{}", std::process::id()));
             let cc = std::env::var("CC").unwrap_or_else(|_| "cc".into());
             let st = std::process::Command::new(cc)
                 .args([
@@ -664,7 +664,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
             .unwrap()
             .as_nanos();
         let d = std::path::Path::new("/tmp/opencode")
-            .join(format!("wifictl-bus-e2e-{}-{}-{}", std::process::id(), n, nanos));
+            .join(format!("wavetail-bus-e2e-{}-{}-{}", std::process::id(), n, nanos));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
@@ -840,7 +840,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
         store.set_local(
             crate::StateKey::UserField { client: "ap:ap1".into(), field: "profile:default_radio0".into() },
             serde_json::json!({"ifaces": "default_radio0", "ifname": "w2v5",
-                               "ssid": "wifictl-eap", "encryption": "wpa2", "key": ""}),
+                               "ssid": "wavetail-eap", "encryption": "wpa2", "key": ""}),
             None,
         );
     }
@@ -864,7 +864,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
                 serde_json::json!({
                     "ifaces": format!("default_radio{idx}"),
                     "ifname": iface,
-                    "ssid": "wifictl-eap",
+                    "ssid": "wavetail-eap",
                     "encryption": "wpa2",
                     "key": "",
                 }),
@@ -931,7 +931,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
         assert_eq!(v2["frames"].as_array().unwrap().len(), 2, "{v2}");
         mock.join().unwrap();
         assert!(store.get(
-            &crate::StateKey::Pmk { client: "02:aa:bb:00:00:01".into(), pmkid: "wifictl-eap".into() },
+            &crate::StateKey::Pmk { client: "02:aa:bb:00:00:01".into(), pmkid: "wavetail-eap".into() },
             crate::now_ms(),
         ).is_some(), "PMK captured via C agent -> bus -> controller -> RADIUS");
         crate::eap_relay::test_reset();
@@ -1032,7 +1032,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
         for i in 0..CLIENTS {
             let mac = format!("02:02:bb:00:{:02x}:{:02x}", (i >> 8) & 0xff, i & 0xff);
             assert!(store.get(
-                &crate::StateKey::Pmk { client: mac.clone(), pmkid: "wifictl-eap".into() },
+                &crate::StateKey::Pmk { client: mac.clone(), pmkid: "wavetail-eap".into() },
                 crate::now_ms(),
             ).is_some(), "missing PMK for {mac}");
             let want_iface = ifaces[i % 3];
@@ -1128,7 +1128,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
         for i in 0..CLIENTS {
             let mac = format!("02:02:bb:00:{:02x}:{:02x}", (i >> 8) & 0xff, i & 0xff);
             assert!(store.get(
-                &crate::StateKey::Pmk { client: mac, pmkid: "wifictl-eap".into() },
+                &crate::StateKey::Pmk { client: mac, pmkid: "wavetail-eap".into() },
                 crate::now_ms(),
             ).is_some(), "missing PMK");
         }
@@ -1855,7 +1855,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
         let pmk = store.get(
             &crate::StateKey::Pmk {
                 client: "02:aa:bb:00:00:01".into(),
-                pmkid: "wifictl-eap".into(),
+                pmkid: "wavetail-eap".into(),
             },
             crate::now_ms(),
         );
@@ -2065,7 +2065,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
         let store = Arc::new(StateStore::new("controller0"));
         let client = [0x02u8, 0, 0, 0, 0, 1];
         let bssid = [0x02u8, 0, 0, 0, 0, 2];
-        let ssid = "wifictl-keyed";
+        let ssid = "wavetail-keyed";
         let pass = "hunter2";
         store.set_local(
             crate::StateKey::UserField { client: "ap:ap1".into(), field: "keyed_bss".into() },
@@ -2687,7 +2687,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
                 let mac = format!("02:02:bb:{tag:02x}:{:02x}:{:02x}",
                                   (i >> 8) & 0xff, i & 0xff);
                 assert!(store.get(
-                    &crate::StateKey::Pmk { client: mac, pmkid: "wifictl-eap".into() },
+                    &crate::StateKey::Pmk { client: mac, pmkid: "wavetail-eap".into() },
                     crate::now_ms(),
                 ).is_some(), "missing PMK on controller{tag} for client {i}");
             }
@@ -2815,7 +2815,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
         for tag in 1..=clients as u8 {
             let mac = format!("02:aa:bb:00:00:{tag:02x}");
             assert!(store.get(
-                &crate::StateKey::Pmk { client: mac, pmkid: "wifictl-eap".into() },
+                &crate::StateKey::Pmk { client: mac, pmkid: "wavetail-eap".into() },
                 crate::now_ms(),
             ).is_some(), "{method:?} client {tag}: PMK not captured");
         }
@@ -2851,7 +2851,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
         let store = Arc::new(StateStore::new("controller0"));
         let client = [0x02u8, 0, 0, 0, 0, 0x31];
         let bssid = [0x02u8, 0, 0, 0, 0, 0x32];
-        let ssid = "wifictl-eapol-route";
+        let ssid = "wavetail-eapol-route";
         let pass = "hunter2";
         store.set_local(
             crate::StateKey::UserField { client: "ap:ap1".into(), field: "keyed_bss".into() },

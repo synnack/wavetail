@@ -5,14 +5,14 @@ root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 cd "$root"
 echo "== Protected AP tunnel peer and configuration tests =="
 (
-  tmp=$(mktemp /tmp/opencode/wifictl-transport.XXXXXX)
+  tmp=$(mktemp /tmp/opencode/wavetail-transport.XXXXXX)
   trap 'rm -f "$tmp"' EXIT
   cc -Wall -Wextra -Werror -Iap/agent/src -o "$tmp" ap/agent/tests/transport_peer_test.c
   "$tmp"
   sh tests/ap-transport.sh
 )
 echo "== Agent local breakout proxy packet tests =="
-lb_tmp="/tmp/opencode/wifictl-lb-proxy-test.$$"
+lb_tmp="/tmp/opencode/wavetail-lb-proxy-test.$$"
 trap 'rm -f "$lb_tmp"' EXIT
 cc -Wall -Wextra -Werror -Iap/agent/src -o "$lb_tmp" \
   ap/agent/tests/lb_proxy_test.c ap/agent/src/lb_proxy_pkt.c
@@ -27,29 +27,29 @@ if ! grep -q 'configure_local_breakout_ports' ap/tunnel-setup.sh; then
   echo "FAIL: local-breakout bridge flood configuration missing" >&2
   exit 1
 fi
-arp_tmp="/tmp/opencode/wifictl-arp-snoop-test.$$"
+arp_tmp="/tmp/opencode/wavetail-arp-snoop-test.$$"
 trap 'rm -f "$lb_tmp" "$arp_tmp"' EXIT
 cc -Wall -Wextra -Werror -Iap/agent/src -o "$arp_tmp" \
   ap/agent/tests/arp_snoop_test.c ap/agent/src/arp_snoop_pkt.c
 "$arp_tmp"
-poll_tmp="/tmp/opencode/wifictl-poll-sched-test.$$"
+poll_tmp="/tmp/opencode/wavetail-poll-sched-test.$$"
 trap 'rm -f "$lb_tmp" "$arp_tmp" "$poll_tmp"' EXIT
 cc -Wall -Wextra -Werror -Iap/agent/src -o "$poll_tmp" \
   ap/agent/tests/poll_sched_test.c
 "$poll_tmp"
-probe_tmp="/tmp/opencode/wifictl-probe-pkt-test.$$"
+probe_tmp="/tmp/opencode/wavetail-probe-pkt-test.$$"
 cc -Wall -Wextra -Werror -Iap/agent/src -o "$probe_tmp" \
   ap/agent/tests/probe_test.c ap/agent/src/probe_pkt.c
 "$probe_tmp"
 rm -f "$probe_tmp"
 echo "== Agent BFD packet/state tests =="
-bfd_tmp="/tmp/opencode/wifictl-bfd-test.$$"
+bfd_tmp="/tmp/opencode/wavetail-bfd-test.$$"
 trap 'rm -f "$lb_tmp" "$arp_tmp" "$poll_tmp" "$bfd_tmp"' EXIT
 cc -Wall -Wextra -Werror -Iap/agent/src -o "$bfd_tmp" \
   ap/agent/tests/bfd_test.c ap/agent/src/bfd_pkt.c
 "$bfd_tmp"
 echo "== Standalone STA simulator tests =="
-sta_tmp=$(mktemp /tmp/opencode/wifictl-sta-sim-test.XXXXXX)
+sta_tmp=$(mktemp /tmp/opencode/wavetail-sta-sim-test.XXXXXX)
 trap 'rm -f "$lb_tmp" "$arp_tmp" "$poll_tmp" "$sta_tmp"' EXIT
 cc -Wall -Wextra -Werror -Iap/sta-sim/src -o "$sta_tmp" \
   ap/sta-sim/tests/sta_sim_test.c ap/sta-sim/src/sta_sim_core.c -lcrypto
@@ -58,7 +58,7 @@ cc -Wall -Wextra -Werror -o "$sta_tmp" \
   ap/sta-sim/src/sta_sim_main.c ap/sta-sim/src/sta_sim_core.c -lcrypto
 "$sta_tmp" -h
 echo "== Agent beacon policy desired-state overrides =="
-bp_tmp="/tmp/opencode/wifictl-beacon-policy-test.$$"
+bp_tmp="/tmp/opencode/wavetail-beacon-policy-test.$$"
 trap 'rm -f "$lb_tmp" "$arp_tmp" "$poll_tmp" "$sta_tmp" "$bp_tmp"' EXIT
 sdkhost="$(cd tests/.. && ls -d /tmp/opencode/openwrt-sdk-*/staging_dir/host 2>/dev/null | head -1)"
 bp_flags=""
@@ -71,31 +71,31 @@ cc -Wall -Wextra -Werror -Iap/agent/src $bp_flags -o "$bp_tmp" \
   ap/agent/tests/beacon_policy_test.c $bp_libs
 "$bp_tmp"
 echo "== Agent beacon observation queue / BTM args =="
-bo_tmp="/tmp/opencode/wifictl-beacon-obs-test.$$"
+bo_tmp="/tmp/opencode/wavetail-beacon-obs-test.$$"
 trap 'rm -f "$lb_tmp" "$arp_tmp" "$bp_tmp" "$bo_tmp"' EXIT
 cc -Wall -Wextra -Werror -Iap/agent/src $bp_flags -o "$bo_tmp" \
   ap/agent/tests/beacon_obs_test.c $bp_libs
 "$bo_tmp"
 echo "== Agent locate request mode fallback =="
-lr_tmp="/tmp/opencode/wifictl-locate-req-test.$$"
+lr_tmp="/tmp/opencode/wavetail-locate-req-test.$$"
 trap 'rm -f "$lb_tmp" "$arp_tmp" "$bp_tmp" "$bo_tmp" "$lr_tmp"' EXIT
 cc -Wall -Wextra -Werror -Iap/agent/src -o "$lr_tmp" \
   ap/agent/tests/locate_req_test.c
 "$lr_tmp"
 echo "== Agent iface cache identity merge =="
-ic_tmp="/tmp/opencode/wifictl-iface-cache-test.$$"
+ic_tmp="/tmp/opencode/wavetail-iface-cache-test.$$"
 trap 'rm -f "$lb_tmp" "$arp_tmp" "$bp_tmp" "$bo_tmp" "$ic_tmp"' EXIT
 cc -Wall -Wextra -Werror -Iap/agent/src -o "$ic_tmp" \
   ap/agent/tests/iface_cache_test.c
 "$ic_tmp"
 echo "== Agent client policy MAC validation =="
-cp_tmp="/tmp/opencode/wifictl-client-policy-test.$$"
+cp_tmp="/tmp/opencode/wavetail-client-policy-test.$$"
 trap 'rm -f "$lb_tmp" "$arp_tmp" "$bp_tmp" "$bo_tmp" "$ic_tmp" "$cp_tmp"' EXIT
 cc -Wall -Wextra -Werror -Iap/agent/src -o "$cp_tmp" \
   ap/agent/tests/client_policy_test.c
 "$cp_tmp"
 echo "== Agent bus C client e2e harness =="
-bus_tmp="/tmp/opencode/wifictl-agent-bus-e2e-test.$$"
+bus_tmp="/tmp/opencode/wavetail-agent-bus-e2e-test.$$"
 trap 'rm -f "$lb_tmp" "$arp_tmp" "$bp_tmp" "$bo_tmp" "$ic_tmp" "$cp_tmp" "$bus_tmp"' EXIT
 if [ -n "$sdkhost" ]; then
   cc -O2 -Wall -Wextra -Werror -Iap/agent/src -I"$sdkhost/include" -o "$bus_tmp" \
@@ -104,7 +104,7 @@ if [ -n "$sdkhost" ]; then
     ap/agent/src/pb_encode.c \
     "$sdkhost/lib/libjson-c.a" "$sdkhost/lib/libubox.a" \
     "$sdkhost/lib/libssl.a" "$sdkhost/lib/libcrypto.a" -ldl -lpthread -lm
-  export WIFICTL_AGENT_BUS_HARNESS="$bus_tmp"
+  export WAVETAIL_AGENT_BUS_HARNESS="$bus_tmp"
 else
   echo "WARN: no OpenWrt SDK host libs; C agent bus e2e tests will try on-demand build"
 fi
@@ -124,7 +124,7 @@ eq(fmtBandChan(null,5,80), "? - Ch 5 @ 80 MHz");
 eq(fmtBandChan(null,null,null), "-");
 eq(fmtBandChan("6g",null,160), "6g @ 160 MHz");
 '
-echo "== UI STA timeline/timings/detail parity with wifictl =="
+echo "== UI STA timeline/timings/detail parity with wavetail =="
 node <<'NODEEOF'
 const src = require("fs").readFileSync("controller/src/ui/ui.js","utf8");
 function fn(name) {
@@ -146,7 +146,7 @@ for (const f of [
 const eq = (a, b, msg) => { if (a !== b) throw new Error((msg || "") + " " + JSON.stringify(a) + " != " + JSON.stringify(b)); };
 const has = (hay, needle, msg) => { if (!hay.includes(needle)) throw new Error((msg || "missing") + " " + needle + " in " + JSON.stringify(hay)); };
 
-// Timeline phases, ordering and late clamping match wifictl sta.
+// Timeline phases, ordering and late clamping match wavetail sta.
 const tl = staTimelineEvents({
   assoc_ms: 1000, auth_at_ms: 1010, authorized_at_ms: 1025,
   dhcpv4_start_ms: 1100, dhcpv4_ack_ms: 2001,
@@ -213,12 +213,12 @@ has(staTimelineRows({
   dhcpv4_start_ms: assoc + 911285, dhcpv4_ack_ms: assoc + 911384,
 }).map(r => r.when + r.late), "4800-4899ms (99ms) (>=1s)");
 
-// Summary rows mirror wifictl sta, including band/channel formatting.
+// Summary rows mirror wavetail sta, including band/channel formatting.
 const now = 10000;
 const detail = staDetailRows({ now_ms: now, blacklisted: false }, {
   mac: "02:00:00:00:00:11", user: "alice", outer_identity: "alice@corp",
   owner: "controller0", vendor: "Apple, Inc.", device_vendor: "Apple, Inc.",
-  ssid: "wifictl-gre-5g", ap: "ap1", band: "2g", channel: 1, channel_width_mhz: 40,
+  ssid: "wavetail-gre-5g", ap: "ap1", band: "2g", channel: 1, channel_width_mhz: 40,
   vlan: 102, ipv4: "10.0.100.10", ipv6: "2001:db8::10", suite: "GCMP-256",
   auth_method: "sae", auth_failures: 1, assoc_ms: now - 1250,
   auth_at_ms: now - 1205, disconnect_count: 3, last_disconnect_reason: 15,
@@ -238,7 +238,7 @@ eq(map["outer identity"], "alice@corp");
 eq(map.vendor, "Apple, Inc.");
 eq(map.band, "2g - Ch 1 @ 40 MHz");
 eq(map.device, "phone (iPhone 14 Pro)");
-eq(map.session, "ssid=wifictl-gre-5g ap=ap1 vlan=102");
+eq(map.session, "ssid=wavetail-gre-5g ap=ap1 vlan=102");
 eq(map.addresses, "10.0.100.10 · 2001:db8::10");
 eq(map.auth, "sae, 45ms to auth");
 eq(map.associated, "1.25s ago");
@@ -332,8 +332,8 @@ if (count(pathWithGaps(mixed, X, Y)) !== 1) throw new Error("mixed");
 console.log("chart gap tests OK");
 '
 echo "== Floorplan import worker tests =="
-if [ -x /opt/wifictl-floorplan-venv/bin/python ]; then
-  /opt/wifictl-floorplan-venv/bin/python controller/worker/test_worker.py
+if [ -x /opt/wavetail-floorplan-venv/bin/python ]; then
+  /opt/wavetail-floorplan-venv/bin/python controller/worker/test_worker.py
 else
   python3 controller/worker/test_worker.py
 fi
@@ -354,7 +354,7 @@ cargo test --release --manifest-path controller/Cargo.toml --lib \
 if [ "${1:-}" = "--with-clickhouse" ]; then
   ch="${2:?usage: $0 --with-clickhouse http://host:port}"
   echo "== ClickHouse persist roundtrip =="
-  WIFICTL_TEST_CLICKHOUSE="$ch" cargo test --manifest-path controller/Cargo.toml persist::roundtrip
+  WAVETAIL_TEST_CLICKHOUSE="$ch" cargo test --manifest-path controller/Cargo.toml persist::roundtrip
 fi
 if [ "${1:-}" = "--with-sdk" ]; then
   sdk="${2:?usage: $0 --with-sdk /path/to/openwrt-sdk}"

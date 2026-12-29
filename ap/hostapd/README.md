@@ -1,4 +1,4 @@
-# hostapd controller-keyed BSS patch (wifictl)
+# hostapd controller-keyed BSS patch (wavetail)
 
 Per-BSS mode where the **central controller is the authenticator**: the AP
 process holds no MSK, no PMK, no PTK, no GTK.
@@ -7,9 +7,9 @@ process holds no MSK, no PMK, no PTK, no GTK.
 
 | Hunk | File | Effect |
 |---|---|---|
-| config | `ap_config.h` + `config_file.c` | per-BSS `wifictl_controller_keyed=1` |
+| config | `ap_config.h` + `config_file.c` | per-BSS `wavetail_controller_keyed=1` |
 | suppress | `hostapd.c` `hostapd_notif_assoc` | `if (hapd->conf->wpa && !keyed)` — the whole wpa/EAP/4WH block is skipped; no wpa_auth state machine is created, so no EAPoL timers, no rekey, no deauth-on-timeout, no PMKSA expiry for these STAs |
-| authorize | `hostapd_ubus.c` | new `wifictl_authorize` method → `ap_sta_set_authorized(hapd, sta, 1)` (the exact call wpa_auth uses on handshake completion) |
+| authorize | `hostapd_ubus.c` | new `wavetail_authorize` method → `ap_sta_set_authorized(hapd, sta, 1)` (the exact call wpa_auth uses on handshake completion) |
 
 Beacons/probe/auth/assoc keep working: they are mac80211 MLME, untouched.
 PMF beacons are plaintext (protected beacons are the optional BIGTK), so
@@ -17,15 +17,15 @@ no IGTK is needed on the AP unless BIGTK is configured.
 
 ## The uci layer (agent)
 
-`apply_profiles_multi` writes `option wifictl_controller_keyed '1'` for
+`apply_profiles_multi` writes `option wavetail_controller_keyed '1'` for
 profiles whose desired-state JSON carries `"controller_keyed": true`,
 collects the BSS netdev MACs after `wifi reconf`, and writes them to
-`/sys/module/mt76/parameters/wifictl_keyed_bssids` (and into the raw-BSSID
+`/sys/module/mt76/parameters/wavetail_keyed_bssids` (and into the raw-BSSID
 list, keyed ⊆ raw). The authorize command travels from the controller in
 the desired-state response (`authorize: [mac,...]`) and via
 `/v1/agent/client` and `/v1/agent/eapol` response bodies
 (`{"authorize":[{"mac":"…"}]}`); the agent maps MAC→BSS ifname and calls
-`ubus call hostapd.<ifname> wifictl_authorize`.
+`ubus call hostapd.<ifname> wavetail_authorize`.
 
 ## Wire formats (verified against wpa_supplicant 2.11 sources)
 
@@ -49,7 +49,7 @@ the desired-state response (`authorize: [mac,...]`) and via
 - **Wired end-to-end (enterprise included):**
   1. **Keyed-BSS registry**: agent POSTs `/v1/agent/keyed`
      `[{"ifname","mac"}]` after each apply (writes
-     `wifictl_keyed_bssids` + enforces keyed ⊆ raw first). Controller
+     `wavetail_keyed_bssids` + enforces keyed ⊆ raw first). Controller
      stores per-AP (`ap:<cn>` / `keyed_bss`).
   2. **M1 trigger**: `/v1/agent/client` assoc reports now carry
      `"iface"`; a keyed BSS match makes the controller build M1
@@ -79,7 +79,7 @@ the desired-state response (`authorize: [mac,...]`) and via
      authenticate, Interim every ≥5 min with session time and per-session
      octet deltas (dataplane counts plaintext uplink/downlink octets per
      client), Stop with Idle Timeout when the TK dies. Sessions mirror
-     into `radius_session` state so `wifictl show users` and ClickHouse
+     into `radius_session` state so `wavetail show users` and ClickHouse
      see keyed sessions exactly like proxied ones.
 - Remaining:
   - **Protected deauth for PMF clients** — the one real gap. The AP
@@ -92,4 +92,4 @@ the desired-state response (`authorize: [mac,...]`) and via
   - GTK rotation / group 2-way shadow: **not needed** — the GTK is
     never used on air in this architecture (no downlink group frames,
     uplink group frames are PTK-protected), so there is nothing to
-    rotate. `wifictl_group_key` stays dormant for exotic contexts.
+    rotate. `wavetail_group_key` stays dormant for exotic contexts.

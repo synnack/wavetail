@@ -207,7 +207,7 @@ the AP model (6 GHz AP mode, RNR in Beacon + Probe Response, ~600 Mbps dual-band
   Use an OpenWrt-native tiny collector/agent with local aggregation/batching.
   **C telemetry base:** `EventInfra/ap_node_exporter` is reference code, not a
   drop-in dependency. Copy the C nl80211 collector and rewrite it as a separate
-  OpenWrt apk (`wifictl-telemetry`) that **pushes OTLP over mTLS** (no Prometheus
+  OpenWrt apk (`wavetail-telemetry`) that **pushes OTLP over mTLS** (no Prometheus
   scrape, no inbound HTTP, single-process event loop, no fork-per-connection).
   Audit it for completeness first: the code is ~10 years old and its
   `nl80211.h`/metrics predate HE/EHT, per-link MLO stats, airtime weight/metrics,
@@ -321,7 +321,7 @@ Low-end AP-specific risks to validate early:
                      | Controller VM        |
                      | 4 GiB RAM / 40 GiB   |
                      |                      |
-                     | wifictl glue/UI      |
+                     | wavetail glue/UI      |
                      | DashMap (live state/ |
                      |  keys) + ClickHouse  |
                      | FreeRADIUS/RadSec    |
@@ -603,7 +603,7 @@ controller or that it pushes keys to APs by itself.
 - Reuse **Vector on controllers only** for OTLP/log/file ingest into ClickHouse.
   **Never run Vector, Beats/Filebeat, Logstash, or a full OTel Collector on
   APs.** AP side uses the smallest OpenWrt-native collector/agent that fits
-  (C `wifictl-telemetry` apk) and sends small batches over mTLS. On 16 MB APs,
+  (C `wavetail-telemetry` apk) and sends small batches over mTLS. On 16 MB APs,
   test image size and RAM; no heavyweight agent stack.
 - AP agents aggregate locally before sending; at 400 APs/80k clients, do not
   ship raw 30s per-client telemetry unchanged. Send 5-minute (or coarser)
@@ -642,11 +642,11 @@ controller or that it pushes keys to APs by itself.
   (`rrm_beacon_req`, BTM, `del_client`, `update_airtime`, `switch_chan`, etc.)
   belong to the control agent, not the telemetry daemon.
 - **Split daemons:** keep telemetry read-only and separate from policy/control.
-  - `wifictl-telemetry` (C apk): libnl metrics + ubus read/subscriptions
+  - `wavetail-telemetry` (C apk): libnl metrics + ubus read/subscriptions
     (`get_clients`/`get_status`, beacon-report/auth/assoc notifications),
     aggregation, OTLP/mTLS push. No config changes, no BTM, no beacon-request
     scheduling, no network/steering actions.
-  - `wifictl-agent` (separate apk): enrollment, desired-state/UCI/hostapd apply,
+  - `wavetail-agent` (separate apk): enrollment, desired-state/UCI/hostapd apply,
     beacon-report request policy (low-SNR every 15 min, 3-strike blacklist,
     optional all-clients mode disabled for high density), BTM, BFD, EVPN
     binding registration, upgrades, and other control/policy actions.
@@ -1144,7 +1144,7 @@ roles:
   integration.
 - `vector`: OTLP/file -> ClickHouse on controllers only; buffer limits; never
   deployed to APs.
-- `wifictl`: thin control plane/UI, ClickHouse state/key/config tables, systemd
+- `wavetail`: thin control plane/UI, ClickHouse state/key/config tables, systemd
   units, migrations.
 - `evpn`: FRR EVPN/VXLAN controller routing.
 - `ipsec`: strongSwan IPsec configuration for controller/AP transport.

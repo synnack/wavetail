@@ -30,7 +30,7 @@
 
 - name: Deploy renewal deployment hook
   ansible.builtin.copy:
-    dest: /etc/letsencrypt/renewal-hooks/deploy/wifictl-ui
+    dest: /etc/letsencrypt/renewal-hooks/deploy/wavetail-ui
     owner: root
     group: root
     mode: "0755"
@@ -38,7 +38,7 @@
       #!/bin/sh
       # Renewal succeeded: point the UI at the new pair (it reads the same
       # live/ paths, so this is mostly belt-and-braces) and restart it.
-      systemctl restart wifictl-ui
+      systemctl restart wavetail-ui
 
 - name: Enable and start certbot renewal timer
   ansible.builtin.systemd_service:

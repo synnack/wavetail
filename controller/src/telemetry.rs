@@ -2,8 +2,8 @@
 //!
 //! Live identity/association state comes from the in-memory state store.
 //! Time-series telemetry and event logs come from ClickHouse when configured
-//! (the APs push OTLP to Vector which writes `wifictl.otlp_metrics` and
-//! `wifictl.otlp_logs`). No raw key material is returned to the dashboard.
+//! (the APs push OTLP to Vector which writes `wavetail.otlp_metrics` and
+//! `wavetail.otlp_logs`). No raw key material is returned to the dashboard.
 
 use crate::{now_ms, StateKey, StateStore};
 use serde::{Deserialize, Serialize};
@@ -417,7 +417,7 @@ fn interfaces_query() -> String {
         argMaxIf(value, ts, metric='wlan_bss_freq_mhz') AS freq, \
         maxIf(value, metric='wlan_bss_airtime_utilization') AS airtime, \
         maxIf(value, metric='wlan_active_channel_noise_dbm') AS noise \
-     FROM wifictl.otlp_metrics \
+     FROM wavetail.otlp_metrics \
      WHERE ts > now() - INTERVAL 10 MINUTE \
        AND metric IN ('wlan_bss_channel','wlan_bss_freq_mhz','wlan_bss_airtime_utilization','wlan_active_channel_noise_dbm') \
      GROUP BY host, device LIMIT 2000 FORMAT JSONEachRow".to_string()
@@ -426,7 +426,7 @@ fn interfaces_query() -> String {
 fn series_query(metric: &str, range_s: u64) -> String {
     format!(
         "SELECT toUnixTimestamp(toStartOfInterval(ts, INTERVAL 1 MINUTE)) * 1000 AS t_ms, avg(value) AS v \
-         FROM wifictl.otlp_metrics \
+         FROM wavetail.otlp_metrics \
          WHERE ts > now() - INTERVAL {range_s} SECOND AND metric = '{metric}' \
          GROUP BY t_ms ORDER BY t_ms ASC LIMIT 1440 FORMAT JSONEachRow"
     )
@@ -445,7 +445,7 @@ fn bandwidth_query() -> String {
     "SELECT host, labels['station'] AS station, metric, \
         argMin(value, ts) AS first_v, argMax(value, ts) AS last_v, \
         dateDiff('second', min(ts), max(ts)) AS dt \
-     FROM wifictl.otlp_metrics \
+     FROM wavetail.otlp_metrics \
      WHERE ts > now() - INTERVAL 180 SECOND \
        AND metric IN ('wlan_station_rx_bytes','wlan_station_tx_bytes') \
      GROUP BY host, station, metric \
@@ -492,7 +492,7 @@ fn bandwidth_series_query(range_s: u64) -> String {
     format!(
         "SELECT toUnixTimestamp(toStartOfInterval(ts, INTERVAL 1 MINUTE)) * 1000 AS t_ms, \
             host, labels['station'] AS station, metric, max(value) AS v \
-         FROM wifictl.otlp_metrics \
+         FROM wavetail.otlp_metrics \
          WHERE ts > now() - INTERVAL {range_s} SECOND \
            AND metric IN ('wlan_station_rx_bytes','wlan_station_tx_bytes') \
          GROUP BY t_ms, host, station, metric \
@@ -543,7 +543,7 @@ fn associations_by_ssid_query(range_s: u64) -> String {
             host, labels['device'] AS device, \
             uniqExactIf(labels['station'], metric = 'wlan_station_associated' AND value > 0) AS n, \
             argMaxIf(labels['ssid'], ts, metric = 'wlan_bss_ssid_info') AS ssid \
-         FROM wifictl.otlp_metrics \
+         FROM wavetail.otlp_metrics \
          WHERE ts > now() - INTERVAL {range_s} SECOND \
            AND metric IN ('wlan_station_associated','wlan_bss_ssid_info') \
            AND labels['device'] != '' \
@@ -700,7 +700,7 @@ fn ap_interfaces_query(ap: &str) -> String {
             argMaxIf(value, ts, metric='wlan_bss_freq_mhz') AS freq, \
             maxIf(value, metric='wlan_bss_airtime_utilization') AS airtime, \
             maxIf(value, metric='wlan_active_channel_noise_dbm') AS noise \
-         FROM wifictl.otlp_metrics \
+         FROM wavetail.otlp_metrics \
          WHERE ts > now() - INTERVAL 10 MINUTE AND host = '{a}' \
            AND metric IN ('wlan_bss_channel','wlan_bss_freq_mhz','wlan_bss_airtime_utilization','wlan_active_channel_noise_dbm') \
          GROUP BY host, device LIMIT 500 FORMAT JSONEachRow"
@@ -718,7 +718,7 @@ fn ap_station_query(ap: &str) -> String {
             argMaxIf(value, ts, metric='wlan_station_tx_retries') AS tx_retries, \
             argMaxIf(value, ts, metric='wlan_station_tx_failed') AS tx_failed, \
             argMaxIf(value, ts, metric='wlan_station_connected_time_s') AS connected_s \
-         FROM wifictl.otlp_metrics \
+         FROM wavetail.otlp_metrics \
          WHERE ts > now() - INTERVAL 10 MINUTE AND host = '{a}' \
            AND metric IN ('wlan_station_signal_dbm','wlan_station_expected_throughput',\
              'wlan_station_tx_bitrate','wlan_station_rx_bitrate','wlan_station_tx_retries',\
@@ -752,7 +752,7 @@ fn ap_logs_query(ap: &str, range_s: u64) -> String {
     let a = ch_escape(ap);
     format!(
         "SELECT toUnixTimestamp64Milli(ts) AS t, host, event, ifname, message, attributes \
-         FROM wifictl.otlp_logs \
+         FROM wavetail.otlp_logs \
          WHERE ts > now() - INTERVAL {range_s} SECOND AND host = '{a}' \
          ORDER BY ts DESC LIMIT 100 FORMAT JSONEachRow"
     )
@@ -763,7 +763,7 @@ fn ap_radio_series_query(ap: &str, metric: &str, range_s: u64) -> String {
     format!(
         "SELECT toUnixTimestamp(toStartOfInterval(ts, INTERVAL 1 MINUTE)) * 1000 AS t_ms, \
             labels['device'] AS device, avg(value) AS v \
-         FROM wifictl.otlp_metrics \
+         FROM wavetail.otlp_metrics \
          WHERE ts > now() - INTERVAL {range_s} SECOND AND host = '{a}' AND metric = '{metric}' \
          GROUP BY t_ms, device ORDER BY t_ms ASC LIMIT 30000 FORMAT JSONEachRow"
     )
@@ -827,7 +827,7 @@ fn ap_clients_series_query(ap: &str, range_s: u64) -> String {
     format!(
         "SELECT toUnixTimestamp(toStartOfInterval(ts, INTERVAL 1 MINUTE)) * 1000 AS t_ms, \
             uniqExact(labels['station']) AS v \
-         FROM wifictl.otlp_metrics \
+         FROM wavetail.otlp_metrics \
          WHERE ts > now() - INTERVAL {range_s} SECOND AND host = '{a}' \
            AND metric IN ('wlan_station_signal_dbm','wlan_station_connected_time_s') \
            AND labels['station'] != '' \
@@ -1097,7 +1097,7 @@ fn station_goodput_query(range_s: u64) -> String {
             argMaxIf(value, ts, metric='wlan_station_rx_bitrate') AS rx_rate, \
             argMaxIf(value, ts, metric='wlan_station_expected_throughput') AS expected, \
             argMaxIf(value, ts, metric='wlan_station_signal_dbm') AS signal \
-         FROM wifictl.otlp_metrics \
+         FROM wavetail.otlp_metrics \
          WHERE ts > now() - INTERVAL {range_s} SECOND \
            AND metric IN ('wlan_station_tx_bitrate','wlan_station_rx_bitrate',\
              'wlan_station_expected_throughput','wlan_station_signal_dbm') \
@@ -1130,7 +1130,7 @@ fn parse_station_estimate_rows(text: &str) -> Result<Vec<StationEstimateRow>, St
 fn latest_bss_airtime_query(range_s: u64) -> String {
     format!(
         "SELECT host, labels['device'] AS device, argMax(value, ts) AS airtime \
-         FROM wifictl.otlp_metrics \
+         FROM wavetail.otlp_metrics \
          WHERE ts > now() - INTERVAL {range_s} SECOND \
            AND metric = 'wlan_bss_airtime_utilization' \
          GROUP BY host, device LIMIT 5000 FORMAT JSONEachRow"
@@ -1614,7 +1614,7 @@ fn metrics_query(mac: &str, range_s: u64, limit: u64) -> String {
     let m = ch_escape(mac);
     format!(
         "SELECT toUnixTimestamp64Milli(ts) AS t, metric, value, labels \
-         FROM wifictl.otlp_metrics \
+         FROM wavetail.otlp_metrics \
          WHERE ts >= now() - INTERVAL {range_s} SECOND \
            AND (labels['station'] = '{m}' OR labels['mac'] = '{m}') \
            AND metric IN ('wlan_station_rx_bytes','wlan_station_tx_bytes',\
@@ -1636,7 +1636,7 @@ fn logs_query(mac: &str, range_s: u64, limit: u64) -> String {
     let m = ch_escape(mac);
     format!(
         "SELECT toUnixTimestamp64Milli(ts) AS t, host, event, ifname, message, attributes \
-         FROM wifictl.otlp_logs \
+         FROM wavetail.otlp_logs \
          WHERE ts >= now() - INTERVAL {range_s} SECOND \
            AND (attributes['station'] = '{m}' OR attributes['mac'] = '{m}' \
                 OR attributes['addr'] = '{m}' OR attributes['address'] = '{m}' \
@@ -1665,7 +1665,7 @@ fn station_history_query(range_s: u64, q: &str) -> String {
     }
     format!(
         "SELECT labels['station'] AS mac, toUnixTimestamp64Milli(max(ts)) AS last \
-         FROM wifictl.otlp_metrics \
+         FROM wavetail.otlp_metrics \
          WHERE ts > now() - INTERVAL {range_s} SECOND \
            AND metric LIKE 'wlan_station_%' AND labels['station'] != ''{filter} \
          GROUP BY mac ORDER BY last DESC LIMIT {STATION_HISTORY_LIMIT} FORMAT JSONEachRow"
@@ -1924,7 +1924,7 @@ fn station_device_query(mac: &str, range_s: u64) -> String {
     let m = ch_escape(mac);
     format!(
         "SELECT host, labels['device'] AS device, max(ts) AS last_ts \
-         FROM wifictl.otlp_metrics \
+         FROM wavetail.otlp_metrics \
          WHERE labels['station'] = '{m}' AND metric = 'wlan_station_signal_dbm' \
            AND ts > now() - INTERVAL {range_s} SECOND \
          GROUP BY host, device ORDER BY last_ts DESC LIMIT 1 FORMAT JSONEachRow"
@@ -1949,7 +1949,7 @@ fn active_clients_query(host: &str, device: &str, range_s: u64) -> String {
     let d = ch_escape(device);
     format!(
         "SELECT toUnixTimestamp64Milli(ts) AS t_ms, uniqExact(labels['station']) AS n \
-         FROM wifictl.otlp_metrics \
+         FROM wavetail.otlp_metrics \
          WHERE host = '{h}' AND labels['device'] = '{d}' \
            AND metric = 'wlan_station_signal_dbm' \
            AND ts > now() - INTERVAL {range_s} SECOND \
@@ -2065,7 +2065,7 @@ pub async fn latest_station_signal(mac: &str) -> Option<f64> {
     let url = clickhouse_url()?;
     let m = ch_escape(mac);
     let query = format!(
-        "SELECT metric, value FROM wifictl.otlp_metrics \
+        "SELECT metric, value FROM wavetail.otlp_metrics \
          WHERE ts >= now() - INTERVAL 300 SECOND \
            AND labels['station'] = '{m}' \
            AND metric IN ('wlan_station_signal_avg_dbm','wlan_station_signal_dbm') \
@@ -2325,7 +2325,7 @@ fn channel_history_queries(days: u32) -> (String, String) {
                   sumIf(value_sum, metric='wlan_bss_freq_mhz') / nullIf(sumIf(value_count, metric='wlan_bss_freq_mhz'), 0) AS freq, \
                   sumIf(value_sum, metric='wlan_active_channel_noise_dbm') AS noise_sum, \
                   sumIf(value_count, metric='wlan_active_channel_noise_dbm') AS noise_count \
-           FROM wifictl.channel_live_5m \
+           FROM wavetail.channel_live_5m \
            WHERE bucket > now() - INTERVAL {days} DAY \
              AND metric IN ('wlan_active_channel_noise_dbm','wlan_bss_freq_mhz') \
            GROUP BY host, device, bucket \
@@ -2351,7 +2351,7 @@ fn channel_history_queries(days: u32) -> (String, String) {
                     maxIf(value_max, metric='wlan_active_channel_busy_ms') - minIf(value_min, metric='wlan_active_channel_busy_ms') AS busy_d, \
                     maxIf(value_max, metric='wlan_active_channel_rx_time_ms') - minIf(value_min, metric='wlan_active_channel_rx_time_ms') AS rx_d, \
                     maxIf(value_max, metric='wlan_active_channel_tx_time_ms') - minIf(value_min, metric='wlan_active_channel_tx_time_ms') AS tx_d \
-             FROM wifictl.channel_live_5m \
+             FROM wavetail.channel_live_5m \
              WHERE bucket > now() - INTERVAL {days} DAY \
                AND metric IN ('wlan_active_channel_noise_dbm','wlan_active_channel_active_ms','wlan_active_channel_busy_ms','wlan_active_channel_rx_time_ms','wlan_active_channel_tx_time_ms','wlan_bss_freq_mhz') \
              GROUP BY host, device, bucket \

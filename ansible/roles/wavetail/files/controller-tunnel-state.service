@@ -1,0 +1,12 @@
+[Unit]
+Description=wavetail controller tunnel state machine
+After=network-online.target wavetail-controller.service
+Wants=wavetail-controller.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/controller-tunnel-state.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

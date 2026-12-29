@@ -1,16 +1,16 @@
 //! Split-MAC data plane: raw encrypted 802.11 frames between the AP's
-//! `wifictl` netdev and the controller, with the controller owning CCMP/GCMP.
+//! `wavetail` netdev and the controller, with the controller owning CCMP/GCMP.
 //!
 //! Wire format on the GRE tunnel: an Ethernet frame with EtherType
-//! `WIFICTL_ETH_P` whose payload is a complete 802.11 MPDU (header +
+//! `WAVETAIL_ETH_P` whose payload is a complete 802.11 MPDU (header +
 //! CCMP/GCMP header + ciphertext + MIC). The AP does no pairwise crypto.
 
 use crate::ptk;
 use crate::{StateKey, StateStore};
 
 /// Locally-administered EtherType for raw 802.11 frames (must match the
-/// AP mt76 `WIFICTL_ETH_P` and `ap/tunnel-setup.sh`).
-pub const WIFICTL_ETH_P: u16 = 0x88B5;
+/// AP mt76 `WAVETAIL_ETH_P` and `ap/tunnel-setup.sh`).
+pub const WAVETAIL_ETH_P: u16 = 0x88B5;
 
 /// Large raw frames (A-MSDU) are chunked by the AP RX hook with this
 /// 8-byte header so each tunnel packet fits the AP underlay MTU.
@@ -505,20 +505,20 @@ pub fn list_open(store: &StateStore, at_ms: u64) -> Vec<(String, OpenEntry)> {
 }
 
 /// Wrap a raw 802.11 frame in the split-MAC Ethernet frame. Destination is
-/// broadcast so the AP bridge floods it to the wifictl netdev (and never
+/// broadcast so the AP bridge floods it to the wavetail netdev (and never
 /// loops back to the GRE ingress port).
 pub fn wrap_raw_80211(frame: &[u8], src: &[u8; 6]) -> Vec<u8> {
     let mut out = Vec::with_capacity(14 + frame.len());
     out.extend_from_slice(&[0xff; 6]);
     out.extend_from_slice(src);
-    out.extend_from_slice(&WIFICTL_ETH_P.to_be_bytes());
+    out.extend_from_slice(&WAVETAIL_ETH_P.to_be_bytes());
     out.extend_from_slice(frame);
     out
 }
 
 /// Strip the split-MAC Ethernet header; returns the raw 802.11 frame.
 pub fn unwrap_raw_80211(eth: &[u8]) -> Option<&[u8]> {
-    if eth.len() < 14 || u16::from_be_bytes([eth[12], eth[13]]) != WIFICTL_ETH_P {
+    if eth.len() < 14 || u16::from_be_bytes([eth[12], eth[13]]) != WAVETAIL_ETH_P {
         return None;
     }
     Some(&eth[14..])
@@ -1048,7 +1048,7 @@ mod tests {
 
     fn setup(tk: &[u8; 16], client: &str, aa: &str) -> StateStore {
         let store = StateStore::new("test");
-        ptk::store_tk(&store, client, aa, "wifictl-lab-5g", true, tk, &[0x22u8; 16], "ccmp");
+        ptk::store_tk(&store, client, aa, "wavetail-lab-5g", true, tk, &[0x22u8; 16], "ccmp");
         store
     }
 
@@ -1323,7 +1323,7 @@ mod tests {
             &store,
             "02:00:00:00:00:15",
             &mac_str(&bssid),
-            "wifictl-lab-5g",
+            "wavetail-lab-5g",
             false,
             &[0x37u8; 16],
             &[0x27u8; 16],

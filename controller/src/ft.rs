@@ -33,7 +33,7 @@ fn hex_encode(b: &[u8]) -> String {
 /// same SSID.
 pub fn mobility_domain(ssid: &str) -> [u8; 2] {
     let mut ctx = digest::Context::new(&digest::SHA256);
-    ctx.update(b"wifictl-ft-mdid:");
+    ctx.update(b"wavetail-ft-mdid:");
     ctx.update(ssid.as_bytes());
     let d = ctx.finish();
     [d.as_ref()[0], d.as_ref()[1]]
@@ -50,12 +50,12 @@ pub fn mobility_domain_hex(ssid: &str) -> String {
 /// derives PMK-R0 from the XXKey and this ID on each target BSS, so no
 /// neighbor AP key preprovisioning or RRB exchange is needed.
 pub fn keyed_r0kh_id(ssid: &str) -> String {
-    format!("wifictl-{}", mobility_domain_hex(ssid))
+    format!("wavetail-{}", mobility_domain_hex(ssid))
 }
 
 pub fn rrb_key_hex(ssid: &str) -> String {
     let mut ctx = digest::Context::new(&digest::SHA256);
-    ctx.update(b"wifictl-ft-rrb-key:");
+    ctx.update(b"wavetail-ft-rrb-key:");
     ctx.update(ssid.as_bytes());
     hex_encode(ctx.finish().as_ref())
 }
@@ -564,7 +564,7 @@ pub fn ft_peer_config(
         let shared_r0 = if profile.md_hex == mobility_domain_hex(&profile.ssid) {
             keyed_r0kh_id(&profile.ssid)
         } else {
-            format!("wifictl-{}", profile.md_hex)
+            format!("wavetail-{}", profile.md_hex)
         };
         let ft_iface = if profile.tunnel_mode == "local-breakout" {
             "br-lan"

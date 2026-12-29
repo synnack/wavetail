@@ -10,7 +10,7 @@
     - radius
     - clickhouse
     - certbot
-    - wifictl
+    - wavetail
     - vector
     - evpn
     - ipsec

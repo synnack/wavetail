@@ -1,5 +1,5 @@
-#ifndef WIFICTL_POLL_SCHED_H
-#define WIFICTL_POLL_SCHED_H
+#ifndef WAVETAIL_POLL_SCHED_H
+#define WAVETAIL_POLL_SCHED_H
 
 #include <stdbool.h>
 #include <stdint.h>

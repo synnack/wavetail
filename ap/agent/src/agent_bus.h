@@ -1,5 +1,5 @@
-#ifndef WIFICTL_AGENT_BUS_H
-#define WIFICTL_AGENT_BUS_H
+#ifndef WAVETAIL_AGENT_BUS_H
+#define WAVETAIL_AGENT_BUS_H
 
 #include <stdbool.h>
 #include <stddef.h>

@@ -699,7 +699,7 @@ def import_dwg(path, options, warnings):
             if r.returncode != 0 or not os.path.exists(out_dxf):
                 fail('dwg2dxf conversion failed')
             return import_dxf(out_dxf, options, warnings)
-        oda = os.environ.get('WIFICTL_ODA_CONVERTER') or shutil.which('ODAFileConverter')
+        oda = os.environ.get('WAVETAIL_ODA_CONVERTER') or shutil.which('ODAFileConverter')
         if oda:
             outdir = os.path.join(tmp, 'oda')
             os.makedirs(outdir, exist_ok=True)
@@ -882,7 +882,7 @@ def main():
             'schema_version': 1,
             'source': {
                 'format': fmt, 'filename': os.path.basename(name), 'sha256': sha256_file(args.input),
-                'parser': f'wifictl-floorplan-worker:{fmt}', 'warnings': warnings,
+                'parser': f'wavetail-floorplan-worker:{fmt}', 'warnings': warnings,
             },
             'floors': floors,
         }

@@ -47,8 +47,8 @@ $IP netns exec ns-5g $IP link set sta-5g up
 $IP netns exec ns-5g $IP addr flush dev sta-5g
 $IP netns exec ns-5g $IP addr add "$IP_5G/24" dev sta-5g
 
-printf 'ctrl_interface=/var/run/wpa_supplicant\nnetwork={\n  ssid="wifictl-lab"\n  psk="wifictl-lab-test-key"\n  key_mgmt=WPA-PSK\n}\n' > /tmp/wpa-2g.conf
-printf 'ctrl_interface=/var/run/wpa_supplicant\nnetwork={\n  ssid="wifictl-lab-5g"\n  psk="wifictl-lab-test-key"\n  key_mgmt=WPA-PSK\n}\n' > /tmp/wpa-5g.conf
+printf 'ctrl_interface=/var/run/wpa_supplicant\nnetwork={\n  ssid="wavetail-lab"\n  psk="wavetail-lab-test-key"\n  key_mgmt=WPA-PSK\n}\n' > /tmp/wpa-2g.conf
+printf 'ctrl_interface=/var/run/wpa_supplicant\nnetwork={\n  ssid="wavetail-lab-5g"\n  psk="wavetail-lab-test-key"\n  key_mgmt=WPA-PSK\n}\n' > /tmp/wpa-5g.conf
 
 $IP netns exec ns-2g wpa_supplicant -Dnl80211 -i sta-2g -c /tmp/wpa-2g.conf -B -P /var/run/wpa-sta-2g.pid
 $IP netns exec ns-5g wpa_supplicant -Dnl80211 -i sta-5g -c /tmp/wpa-5g.conf -B -P /var/run/wpa-sta-5g.pid

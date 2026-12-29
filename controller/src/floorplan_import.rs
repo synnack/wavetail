@@ -2,7 +2,7 @@
 //!
 //! The controller never parses untrusted PDF/DXF/DWG/IFC files in-process.
 //! It writes the upload to a private temp directory, runs the separate
-//! `wifictl-floorplan-worker` process with resource limits/no-new-privs (and
+//! `wavetail-floorplan-worker` process with resource limits/no-new-privs (and
 //! drops to nobody when running as root), then validates the worker's
 //! canonical model and sanitized SVG before returning it.
 
@@ -137,13 +137,13 @@ fn default_schema_version() -> u32 {
 static IMPORT_SEM: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
 
 fn worker_command() -> Result<(String, Vec<String>), String> {
-    if let Ok(script) = std::env::var("WIFICTL_FLOORPLAN_WORKER") {
+    if let Ok(script) = std::env::var("WAVETAIL_FLOORPLAN_WORKER") {
         if script.ends_with(".py") {
-            let py = std::env::var("WIFICTL_FLOORPLAN_PYTHON")
+            let py = std::env::var("WAVETAIL_FLOORPLAN_PYTHON")
                 .ok()
                 .filter(|p| Path::new(p).exists())
                 .or_else(|| {
-                    let p = "/opt/wifictl-floorplan-venv/bin/python";
+                    let p = "/opt/wavetail-floorplan-venv/bin/python";
                     Path::new(p).exists().then(|| p.to_string())
                 })
                 .unwrap_or_else(|| "python3".to_string());
@@ -151,9 +151,9 @@ fn worker_command() -> Result<(String, Vec<String>), String> {
         }
         return Ok((script, Vec::new()));
     }
-    let installed = "/usr/local/bin/wifictl-floorplan-worker";
+    let installed = "/usr/local/bin/wavetail-floorplan-worker";
     if Path::new(installed).exists() {
-        let py = "/opt/wifictl-floorplan-venv/bin/python";
+        let py = "/opt/wavetail-floorplan-venv/bin/python";
         if Path::new(py).exists() {
             return Ok((py.to_string(), vec![installed.to_string()]));
         }
@@ -161,7 +161,7 @@ fn worker_command() -> Result<(String, Vec<String>), String> {
     }
     let dev = Path::new(env!("CARGO_MANIFEST_DIR")).join("worker/floorplan_worker.py");
     if dev.exists() {
-        let py = "/opt/wifictl-floorplan-venv/bin/python";
+        let py = "/opt/wavetail-floorplan-venv/bin/python";
         let py = if Path::new(py).exists() { py.to_string() } else { "python3".to_string() };
         return Ok((py, vec![dev.to_string_lossy().to_string()]));
     }
@@ -192,14 +192,14 @@ fn secure_dir(path: &Path, mode: u32) -> Result<(), String> {
 }
 
 fn asset_dir() -> Result<PathBuf, String> {
-    let preferred = std::env::var("WIFICTL_FLOORPLAN_ASSET_DIR")
+    let preferred = std::env::var("WAVETAIL_FLOORPLAN_ASSET_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("/var/lib/wifictl/floorplans"));
+        .unwrap_or_else(|_| PathBuf::from("/var/lib/wavetail/floorplans"));
     if secure_dir(&preferred, 0o750).is_ok() {
         return Ok(preferred);
     }
     let uid = unsafe { libc::geteuid() };
-    let fallback = std::env::temp_dir().join(format!("wifictl-floorplans-{uid}"));
+    let fallback = std::env::temp_dir().join(format!("wavetail-floorplans-{uid}"));
     secure_dir(&fallback, 0o700)?;
     Ok(fallback)
 }
@@ -210,7 +210,7 @@ fn make_temp_base() -> Result<PathBuf, String> {
     let mut bytes = [0u8; 8];
     rng.fill(&mut bytes).map_err(|_| "rng failed".to_string())?;
     let suffix = u64::from_le_bytes(bytes);
-    let path = std::env::temp_dir().join(format!("wifictl-fp-{}-{:016x}", std::process::id(), suffix));
+    let path = std::env::temp_dir().join(format!("wavetail-fp-{}-{:016x}", std::process::id(), suffix));
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;

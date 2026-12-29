@@ -2452,13 +2452,13 @@ pub fn test_access_request(
     secret: &[u8],
     id: u8,
 ) -> Packet {
-    build_access_request(client, bssid, ssid, user_name, eap, state, "wifictl-test", secret, id)
+    build_access_request(client, bssid, ssid, user_name, eap, state, "wavetail-test", secret, id)
 }
 
 // --- Accounting (controller is the session owner for keyed BSSes) ----------
 
 /// Timing telemetry: per-session octets/duration live in state under the
-/// `acct` field, and are mirrored into `radius_session` so `wifictl show
+/// `acct` field, and are mirrored into `radius_session` so `wavetail show
 /// users` and ClickHouse see keyed sessions exactly like proxied ones.
 #[derive(Clone)]
 struct AcctSession {
@@ -3135,21 +3135,21 @@ pub(crate) mod eap_relay_tests {
     fn access_request_is_well_formed_and_verified() {
         let eap = eap_identity_resp(2, "walter");
         let p = test_access_request(
-            &CLIENT, &BSSID, "wifictl-eap", "walter", &eap, Some(&[9, 9]), SECRET, 5,
+            &CLIENT, &BSSID, "wavetail-eap", "walter", &eap, Some(&[9, 9]), SECRET, 5,
         );
         let bytes = p.encode();
         let parsed = Packet::parse(&bytes).unwrap();
         assert_eq!(parsed.code, crate::radius::ACCESS_REQUEST);
         assert_eq!(parsed.id, 5);
         assert_eq!(parsed.get_string(ATTR_USER_NAME).unwrap(), "walter");
-        assert_eq!(parsed.get_string(ATTR_NAS_IDENTIFIER).unwrap(), "wifictl-test");
+        assert_eq!(parsed.get_string(ATTR_NAS_IDENTIFIER).unwrap(), "wavetail-test");
         assert_eq!(
             parsed.get_string(ATTR_CALLING_STATION_ID).unwrap(),
             crate::splitmac::mac_str(&CLIENT)
         );
         let called = parsed.get_string(ATTR_CALLED_STATION_ID).unwrap();
         assert!(called.starts_with(&crate::splitmac::mac_str(&BSSID)));
-        assert!(called.ends_with(":wifictl-eap"));
+        assert!(called.ends_with(":wavetail-eap"));
         assert_eq!(parsed.get_all(ATTR_EAP_MESSAGE), vec![eap.as_slice()]);
         assert_eq!(parsed.get(ATTR_STATE).unwrap(), &[9, 9]);
         // RFC 3579: Message-Authenticator mandatory in Access-Requests w/ EAP
@@ -3320,7 +3320,7 @@ pub(crate) mod eap_relay_tests {
                 field: "profile:default_radio0".into(),
             },
             serde_json::json!({"ifaces": "default_radio0", "ifname": "w2v5",
-                               "ssid": "wifictl-eap", "encryption": "wpa2", "key": ""}),
+                               "ssid": "wavetail-eap", "encryption": "wpa2", "key": ""}),
             None,
         );
         // Round 1 succeeds against a mock: session created with State.
@@ -3379,7 +3379,7 @@ pub(crate) mod eap_relay_tests {
             .get(
                 &crate::StateKey::Pmk {
                     client: crate::splitmac::mac_str(&CLIENT),
-                    pmkid: "wifictl-eap".into(),
+                    pmkid: "wavetail-eap".into(),
                 },
                 crate::now_ms(),
             )
@@ -3565,7 +3565,7 @@ pub(crate) mod eap_relay_tests {
                 field: "profile:default_radio0".into(),
             },
             serde_json::json!({"ifaces": "default_radio0", "ifname": "w2v5",
-                               "ssid": "wifictl-eap", "encryption": "wpa2", "key": ""}),
+                               "ssid": "wavetail-eap", "encryption": "wpa2", "key": ""}),
             None,
         );
 
@@ -3598,7 +3598,7 @@ pub(crate) mod eap_relay_tests {
         let pmk = store.get(
             &crate::StateKey::Pmk {
                 client: crate::splitmac::mac_str(&CLIENT),
-                pmkid: "wifictl-eap".into(),
+                pmkid: "wavetail-eap".into(),
             },
             crate::now_ms(),
         );
@@ -3630,7 +3630,7 @@ pub(crate) mod eap_relay_tests {
                 field: "profile:default_radio0".into(),
             },
             serde_json::json!({"ifaces": "default_radio0", "ifname": "w2v5",
-                               "ssid": "wifictl-eap", "encryption": "wpa2", "key": ""}),
+                               "ssid": "wavetail-eap", "encryption": "wpa2", "key": ""}),
             None,
         );
         let out = submit_owned(
@@ -3659,7 +3659,7 @@ pub(crate) mod eap_relay_tests {
             .get(
                 &crate::StateKey::Pmk {
                     client: crate::splitmac::mac_str(&CLIENT),
-                    pmkid: "wifictl-eap".into(),
+                    pmkid: "wavetail-eap".into(),
                 },
                 crate::now_ms(),
             )
@@ -3759,7 +3759,7 @@ pub(crate) mod eap_relay_tests {
             },
             serde_json::json!({
                 "ifaces": "default_radio0", "ifname": "w2v5",
-                "ssid": "wifictl-eap", "encryption": "wpa2-enterprise", "key": "",
+                "ssid": "wavetail-eap", "encryption": "wpa2-enterprise", "key": "",
                 "vlan": 102, "dynamic_vlan": dynamic, "dynamic_vlans": allowed,
             }),
             None,
@@ -3813,7 +3813,7 @@ pub(crate) mod eap_relay_tests {
             .get(
                 &crate::StateKey::Pmk {
                     client: crate::splitmac::mac_str(&CLIENT),
-                    pmkid: "wifictl-eap".into(),
+                    pmkid: "wavetail-eap".into(),
                 },
                 crate::now_ms(),
             )
@@ -4364,7 +4364,7 @@ pub(crate) mod eap_relay_tests {
                 field: "profile:default_radio0".into(),
             },
             serde_json::json!({"ifaces": "default_radio0", "ifname": "w2v5",
-                               "ssid": "wifictl-eap", "encryption": "wpa2", "key": ""}),
+                               "ssid": "wavetail-eap", "encryption": "wpa2", "key": ""}),
             None,
         );
         // Fresh session/relay state: the client-MAC space is shared between
@@ -4400,7 +4400,7 @@ pub(crate) mod eap_relay_tests {
                 }
                 let key = crate::StateKey::Pmk {
                     client: crate::splitmac::mac_str(&client),
-                    pmkid: "wifictl-eap".into(),
+                    pmkid: "wavetail-eap".into(),
                 };
                 if store.get(&key, crate::now_ms()).is_none() {
                     return Err(format!("client {}: pmk not captured", i));
@@ -4567,7 +4567,7 @@ pub(crate) mod eap_relay_tests {
         store.set_local(
             crate::StateKey::UserField { client: "ap:ap2".into(), field: "profile:default_radio0".into() },
             serde_json::json!({"ifaces": "default_radio0", "ifname": "w2v5",
-                               "ssid": "wifictl-eap", "encryption": "wpa2", "key": ""}),
+                               "ssid": "wavetail-eap", "encryption": "wpa2", "key": ""}),
             None,
         );
         let now = crate::now_ms();

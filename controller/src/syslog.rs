@@ -101,11 +101,11 @@ pub fn journal_to_syslog(line: &str, default_host: &str, facility: &str) -> Stri
         let ts = j.ts_us.and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
         let sev = j.priority.and_then(|s| s.parse::<u8>().ok()).unwrap_or(6);
         let host = j.hostname.unwrap_or_else(|| default_host.to_string());
-        let app = j.identifier.unwrap_or_else(|| "wifictl".into());
+        let app = j.identifier.unwrap_or_else(|| "wavetail".into());
         let msg = j.message.unwrap_or_default();
         format_rfc5424(ts, &host, &app, facility, sev, &msg)
     } else {
-        format_rfc5424(0, default_host, "wifictl", facility, 6, line)
+        format_rfc5424(0, default_host, "wavetail", facility, 6, line)
     }
 }
 
@@ -115,8 +115,8 @@ mod tests {
 
     #[test]
     fn formats_rfc5424_with_priority_and_sanitized_message() {
-        let s = format_rfc5424(1_700_000_000_123456, "controller0", "wifictl", "local0", 4, "line1\nline2");
-        assert!(s.starts_with("<132>1 1700000000.123456Z controller0 wifictl - - - "));
+        let s = format_rfc5424(1_700_000_000_123456, "controller0", "wavetail", "local0", 4, "line1\nline2");
+        assert!(s.starts_with("<132>1 1700000000.123456Z controller0 wavetail - - - "));
         assert!(s.ends_with("line1 line2"));
     }
 
@@ -140,15 +140,15 @@ mod tests {
 
     #[test]
     fn parses_journal_json() {
-        let line = r#"{"__REALTIME_TIMESTAMP":"1700000000123456","_HOSTNAME":"ctl0","SYSLOG_IDENTIFIER":"wifictl-controller","PRIORITY":"3","MESSAGE":"BFD down"}"#;
+        let line = r#"{"__REALTIME_TIMESTAMP":"1700000000123456","_HOSTNAME":"ctl0","SYSLOG_IDENTIFIER":"wavetail-controller","PRIORITY":"3","MESSAGE":"BFD down"}"#;
         let s = journal_to_syslog(line, "fallback", "local0");
-        assert!(s.starts_with("<131>1 1700000000.123456Z ctl0 wifictl-controller - - - BFD down"));
+        assert!(s.starts_with("<131>1 1700000000.123456Z ctl0 wavetail-controller - - - BFD down"));
         assert!(journal_to_syslog("plain text", "ctl0", "local0").contains("plain text"));
     }
 
     #[tokio::test]
     async fn tls_forwarder_rejects_wrong_hostname() {
-        let dir = std::env::temp_dir().join(format!("wifictl-syslog-wronghost-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("wavetail-syslog-wronghost-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let ca = dir.join("ca.crt");
@@ -161,7 +161,7 @@ mod tests {
         let s = |p: &std::path::Path| p.to_string_lossy().to_string();
         for cmd in [
             format!("openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1 -out {}", s(&ca_key)),
-            format!("openssl req -x509 -new -key {} -subj /CN=wifictl-test-ca -days 1 -out {} -addext basicConstraints=critical,CA:TRUE", s(&ca_key), s(&ca)),
+            format!("openssl req -x509 -new -key {} -subj /CN=wavetail-test-ca -days 1 -out {} -addext basicConstraints=critical,CA:TRUE", s(&ca_key), s(&ca)),
             format!("openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1 -out {}", s(&key)),
             format!("openssl req -new -key {} -subj /CN=localhost -out {}", s(&key), s(&csr)),
             format!("openssl x509 -req -in {} -CA {} -CAkey {} -set_serial 0x42 -days 1 -sha256 -extfile {} -out {}", s(&csr), s(&ca), s(&ca_key), s(&ext), s(&cert)),
@@ -189,7 +189,7 @@ mod tests {
     #[tokio::test]
     async fn tls_forwarder_connects_verifies_and_writes() {
         use tokio::io::AsyncReadExt;
-        let dir = std::env::temp_dir().join(format!("wifictl-syslog-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("wavetail-syslog-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let ca = dir.join("ca.crt");
@@ -210,7 +210,7 @@ mod tests {
         };
         run(&["req", "-x509", "-newkey", "rsa:2048", "-nodes",
               "-keyout", ca_key.to_str().unwrap(), "-out", ca.to_str().unwrap(),
-              "-days", "1", "-subj", "/CN=wifictl-test-ca",
+              "-days", "1", "-subj", "/CN=wavetail-test-ca",
               "-addext", "basicConstraints=critical,CA:TRUE"]);
         run(&["req", "-newkey", "rsa:2048", "-nodes",
               "-keyout", key.to_str().unwrap(), "-out", csr.to_str().unwrap(),
@@ -231,7 +231,7 @@ mod tests {
             String::from_utf8_lossy(&buf[..n]).to_string()
         });
         let mut stream = connect_tls("localhost", port, Some(&ca), None, None).await.unwrap();
-        let line = format_rfc5424(1_700_000_000_000_000, "ctl0", "wifictl", "local0", 6, "hello");
+        let line = format_rfc5424(1_700_000_000_000_000, "ctl0", "wavetail", "local0", 6, "hello");
         write_line(&mut stream, &line).await.unwrap();
         let got = server.await.unwrap();
         assert_eq!(got.trim_end(), line);

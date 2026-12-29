@@ -1,0 +1,2 @@
+config wavetail-agent 'main'
+	option enabled '1'

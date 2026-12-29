@@ -132,13 +132,13 @@ fn load_oui_db() -> &'static OuiDb {
     OUI_DB.get_or_init(|| {
         let mut db = OuiDb::default();
         let mut paths: Vec<String> = Vec::new();
-        if let Ok(p) = std::env::var("WIFICTL_OUI_DB") {
+        if let Ok(p) = std::env::var("WAVETAIL_OUI_DB") {
             if !p.is_empty() { paths.push(p); }
         }
         for p in [
             "/usr/share/ieee-data",
             "/usr/share/misc",
-            "/var/lib/wifictl/oui",
+            "/var/lib/wavetail/oui",
         ] {
             paths.push(p.to_string());
         }
@@ -741,10 +741,10 @@ impl HuginnDb {
 }
 
 fn huginn_dir() -> String {
-    std::env::var("WIFICTL_HUGINN_DIR")
+    std::env::var("WAVETAIL_HUGINN_DIR")
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "/var/lib/wifictl/huginn-muninn".to_string())
+        .unwrap_or_else(|| "/var/lib/wavetail/huginn-muninn".to_string())
 }
 
 impl HuginnDb {
@@ -1894,7 +1894,7 @@ mod tests {
 
     #[test]
     fn huginn_datasets_match_mdns_dhcpv4_dhcpv6_and_combinations() {
-        let dir = std::env::temp_dir().join(format!("wifictl-huginn-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("wavetail-huginn-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let write = |rel: &str, body: &str| {
             let p = dir.join(rel);
@@ -1963,7 +1963,7 @@ mod tests {
 
     #[test]
     fn udhcp_vendor_code_prefers_generic_linux_over_kindle_option55() {
-        let dir = std::env::temp_dir().join(format!("wifictl-huginn-udhcp-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("wavetail-huginn-udhcp-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let write = |rel: &str, body: &str| {
             let p = dir.join(rel);

@@ -494,8 +494,8 @@ static bool dual_push_cb(const char *path, uint32_t body_format, const char *bod
 	if (body_format == 1 && path && body) {
 		pb_istream_t stream = pb_istream_from_buffer((const pb_byte_t *)body, len);
 		if (!strcmp(path, "/v1/agent/authorize")) {
-			wifictl_AuthorizePush msg = wifictl_AuthorizePush_init_zero;
-			if (pb_decode(&stream, wifictl_AuthorizePush_fields, &msg)) {
+			wavetail_AuthorizePush msg = wavetail_AuthorizePush_init_zero;
+			if (pb_decode(&stream, wavetail_AuthorizePush_fields, &msg)) {
 				printf("PUSH %s {\"authorize\":[", path);
 				for (pb_size_t i = 0; i < msg.authorize_count; i++)
 					printf("%s{\"mac\":\"%s\",\"method\":\"%s\"}",
@@ -506,16 +506,16 @@ static bool dual_push_cb(const char *path, uint32_t body_format, const char *bod
 				return true;
 			}
 		} else if (!strcmp(path, "/v1/agent/blacklist")) {
-			wifictl_BlacklistPush msg = wifictl_BlacklistPush_init_zero;
-			if (pb_decode(&stream, wifictl_BlacklistPush_fields, &msg)) {
+			wavetail_BlacklistPush msg = wavetail_BlacklistPush_init_zero;
+			if (pb_decode(&stream, wavetail_BlacklistPush_fields, &msg)) {
 				printf("PUSH %s {\"mac\":\"%s\",\"banned\":%s}\n",
 				       path, msg.mac, msg.banned ? "true" : "false");
 				fflush(stdout);
 				return true;
 			}
 		} else if (!strcmp(path, "/v1/agent/client_action")) {
-			wifictl_ClientActionPush msg = wifictl_ClientActionPush_init_zero;
-			if (pb_decode(&stream, wifictl_ClientActionPush_fields, &msg)) {
+			wavetail_ClientActionPush msg = wavetail_ClientActionPush_init_zero;
+			if (pb_decode(&stream, wavetail_ClientActionPush_fields, &msg)) {
 				printf("PUSH %s {\"mac\":\"%s\",\"action\":\"%s\",\"seq\":%llu}\n",
 				       path, msg.mac, msg.action, (unsigned long long)msg.seq);
 				fflush(stdout);
@@ -763,11 +763,11 @@ int main(int argc, char **argv)
 		g_timeout.cb = timeout_cb;
 		uloop_timeout_set(&g_timeout, (int)g_timeout_ms);
 		agent_bus_init(0, "127.0.0.1", port, cert, key, ca, "ap1");
-		wifictl_BindingReport msg = wifictl_BindingReport_init_zero;
+		wavetail_BindingReport msg = wavetail_BindingReport_init_zero;
 		snprintf(msg.mac, sizeof(msg.mac), "%s", mac);
 		snprintf(msg.ipv4, sizeof(msg.ipv4), "%s", ip);
 		if (!agent_bus_request_pb("POST", "/v1/agent/binding", &msg,
-					  wifictl_BindingReport_fields,
+					  wavetail_BindingReport_fields,
 					  single_cb, NULL)) {
 			fprintf(stderr, "pb enqueue failed\n");
 			return 3;

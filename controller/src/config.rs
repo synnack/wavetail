@@ -3042,7 +3042,7 @@ impl ConfigManager {
 
     pub fn check_candidate(&self) -> Result<FleetConfig, String> {
         let candidate = self.candidate_text().ok_or_else(|| {
-            "nothing to commit: no candidate configuration (start one with 'wifictl configure', then make changes)".to_string()
+            "nothing to commit: no candidate configuration (start one with 'wavetail configure', then make changes)".to_string()
         })?;
         parse_fleet_text(&candidate)
     }
@@ -3098,8 +3098,8 @@ impl ConfigManager {
         if !dir.join(".git").exists() {
             run_git(dir, &["init", "-q"])?;
             run_git(dir, &["symbolic-ref", "HEAD", &format!("refs/heads/{}", self.git.branch)])?;
-            run_git(dir, &["config", "user.name", "wifictl"])?;
-            run_git(dir, &["config", "user.email", "wifictl@localhost"])?;
+            run_git(dir, &["config", "user.name", "wavetail"])?;
+            run_git(dir, &["config", "user.email", "wavetail@localhost"])?;
         }
         Ok(())
     }
@@ -3211,7 +3211,7 @@ impl ConfigManager {
         confirmed_minutes: Option<u64>,
     ) -> Result<CommitOutcome, String> {
         let candidate = self.candidate_text().ok_or_else(|| {
-            "nothing to commit: no candidate configuration (start one with 'wifictl configure', then make changes)".to_string()
+            "nothing to commit: no candidate configuration (start one with 'wavetail configure', then make changes)".to_string()
         })?;
         let deadline = confirmed_minutes.map(|m| now_ms().saturating_add(m.saturating_mul(60_000)));
         self.commit_with_deadline(&candidate, actor, comment, deadline)
@@ -3763,7 +3763,7 @@ ap "ap1" {
 
     fn tempdir(tag: &str) -> PathBuf {
         let n = NEXT.fetch_add(1, Ordering::SeqCst);
-        let d = std::env::temp_dir().join(format!("wifictl-config-{tag}-{}-{n}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("wavetail-config-{tag}-{}-{n}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d

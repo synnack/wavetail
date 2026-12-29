@@ -16,7 +16,7 @@ STA0_2G_IF="${STA0_2G_IF:-sta-2g}"
 STA0_5G_IF="${STA0_5G_IF:-sta-5g}"
 STA1_2G_IF="${STA1_2G_IF:-sta-2g}"
 STA1_5G_IF="${STA1_5G_IF:-sta-5g}"
-WIFI_PSK="${WIFI_PSK:-wifictl-lab-test-key}"
+WIFI_PSK="${WIFI_PSK:-wavetail-lab-test-key}"
 MODES="${MODES:-local vxlan greplain splitmac}"
 IPERF_PORT="${IPERF_PORT:-5299}"
 SSH_KNOWN_HOSTS="${SSH_KNOWN_HOSTS:-/tmp/opencode/known_hosts}"
@@ -35,14 +35,14 @@ mode_ssid() {
         return 0
     fi
     case "$mode:$band" in
-        local:2g) printf 'wifictl-local-2g\n' ;;
-        local:5g) printf 'wifictl-local-5g\n' ;;
-        vxlan:2g) printf 'wifictl-vxlan-2g\n' ;;
-        vxlan:5g) printf 'wifictl-vxlan-5g\n' ;;
-        greplain:2g) printf 'wifictl-greplain-2g\n' ;;
-        greplain:5g) printf 'wifictl-greplain-5g\n' ;;
-        splitmac:2g) printf 'wifictl-gre-2g\n' ;;
-        splitmac:5g) printf 'wifictl-gre-5g\n' ;;
+        local:2g) printf 'wavetail-local-2g\n' ;;
+        local:5g) printf 'wavetail-local-5g\n' ;;
+        vxlan:2g) printf 'wavetail-vxlan-2g\n' ;;
+        vxlan:5g) printf 'wavetail-vxlan-5g\n' ;;
+        greplain:2g) printf 'wavetail-greplain-2g\n' ;;
+        greplain:5g) printf 'wavetail-greplain-5g\n' ;;
+        splitmac:2g) printf 'wavetail-gre-2g\n' ;;
+        splitmac:5g) printf 'wavetail-gre-5g\n' ;;
         *) return 1 ;;
     esac
 }
@@ -63,7 +63,7 @@ ap_bssid_for() {
 copy_sta_helper() {
     local host="$1"
     ssh "${SSH_OPTS[@]}" "root@$host" \
-        'cat > /tmp/wifictl-lab-sta-mode.sh && chmod 755 /tmp/wifictl-lab-sta-mode.sh' \
+        'cat > /tmp/wavetail-lab-sta-mode.sh && chmod 755 /tmp/wavetail-lab-sta-mode.sh' \
         < "$root/tests/lab-sta-mode.sh"
 }
 copy_sta_helper "$STA0"
@@ -87,8 +87,8 @@ for mode in $MODES; do
         fail "$mode: AP SSIDs missing ($ssid_2g=$bssid_2g, $ssid_5g=$bssid_5g)"
         continue
     fi
-    sta0_out="$(run "$STA0" "/tmp/wifictl-lab-sta-mode.sh '$STA0_2G_IF' '$ssid_2g' '$bssid_2g' '$STA0_5G_IF' '$ssid_5g' '$bssid_5g' '$WIFI_PSK'" 2>&1 || true)"
-    sta1_out="$(run "$STA1" "/tmp/wifictl-lab-sta-mode.sh '$STA1_2G_IF' '$ssid_2g' '$bssid_2g' '$STA1_5G_IF' '$ssid_5g' '$bssid_5g' '$WIFI_PSK'" 2>&1 || true)"
+    sta0_out="$(run "$STA0" "/tmp/wavetail-lab-sta-mode.sh '$STA0_2G_IF' '$ssid_2g' '$bssid_2g' '$STA0_5G_IF' '$ssid_5g' '$bssid_5g' '$WIFI_PSK'" 2>&1 || true)"
+    sta1_out="$(run "$STA1" "/tmp/wavetail-lab-sta-mode.sh '$STA1_2G_IF' '$ssid_2g' '$bssid_2g' '$STA1_5G_IF' '$ssid_5g' '$bssid_5g' '$WIFI_PSK'" 2>&1 || true)"
     sta0_2g_ip="$(printf '%s\n' "$sta0_out" | awk -v i="$STA0_2G_IF" '$1=="RESULT" && $2==i {print $3}')"
     sta0_5g_ip="$(printf '%s\n' "$sta0_out" | awk -v i="$STA0_5G_IF" '$1=="RESULT" && $2==i {print $3}')"
     sta0_5g_gw="$(printf '%s\n' "$sta0_out" | awk -v i="$STA0_5G_IF" '$1=="RESULT" && $2==i {print $4}')"

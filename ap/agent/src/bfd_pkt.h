@@ -1,5 +1,5 @@
-#ifndef WIFICTL_BFD_PKT_H
-#define WIFICTL_BFD_PKT_H
+#ifndef WAVETAIL_BFD_PKT_H
+#define WAVETAIL_BFD_PKT_H
 
 #include <stdbool.h>
 #include <stddef.h>

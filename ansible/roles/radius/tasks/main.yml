@@ -19,26 +19,26 @@
   ansible.builtin.replace:
     path: /etc/freeradius/3.0/clients.conf
     regexp: '(?m)^(\s*secret\s*=\s*)testing123\s*$'
-    replace: '\g<1>wifictl-upstream-secret'
+    replace: '\g<1>wavetail-upstream-secret'
   notify: Restart freeradius
 
 - name: Remove legacy unkeyed test user line
   ansible.builtin.replace:
     path: /etc/freeradius/3.0/mods-config/files/authorize
-    regexp: '(?m)^wifictl-test Cleartext-Password := "wifictl-test-pass"\n(?=# BEGIN wifictl test user)'
+    regexp: '(?m)^wavetail-test Cleartext-Password := "wavetail-test-pass"\n(?=# BEGIN wavetail test user)'
     replace: ''
   notify: Restart freeradius
 
 - name: Add local test user to FreeRADIUS files module
   ansible.builtin.blockinfile:
     path: /etc/freeradius/3.0/mods-config/files/authorize
-    marker: "# {mark} wifictl test user"
+    marker: "# {mark} wavetail test user"
     create: true
     owner: freerad
     group: freerad
     mode: "0640"
     block: |
-      wifictl-test Cleartext-Password := "wifictl-test-pass"
+      wavetail-test Cleartext-Password := "wavetail-test-pass"
           MS-MPPE-Recv-Key := 0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa,
           MS-MPPE-Send-Key := 0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
   notify: Restart freeradius
@@ -58,8 +58,8 @@
 
 - name: Install FreeRADIUS server certificate
   ansible.builtin.copy:
-    src: /etc/wifictl/pki/controller.crt
-    dest: /etc/freeradius/3.0/certs/wifictl-server.pem
+    src: /etc/wavetail/pki/controller.crt
+    dest: /etc/freeradius/3.0/certs/wavetail-server.pem
     remote_src: true
     owner: freerad
     group: freerad
@@ -68,8 +68,8 @@
 
 - name: Install FreeRADIUS server private key
   ansible.builtin.copy:
-    src: /etc/wifictl/pki/controller.key
-    dest: /etc/freeradius/3.0/certs/wifictl-server.key
+    src: /etc/wavetail/pki/controller.key
+    dest: /etc/freeradius/3.0/certs/wavetail-server.key
     remote_src: true
     owner: freerad
     group: freerad
@@ -78,8 +78,8 @@
 
 - name: Install FreeRADIUS CA certificate
   ansible.builtin.copy:
-    src: /etc/wifictl/pki/ca.crt
-    dest: /etc/freeradius/3.0/certs/wifictl-ca.pem
+    src: /etc/wavetail/pki/ca.crt
+    dest: /etc/freeradius/3.0/certs/wavetail-ca.pem
     remote_src: true
     owner: freerad
     group: freerad
@@ -92,22 +92,22 @@
     regexp: '{{ item.regexp }}'
     replace: '{{ item.replace }}'
   loop:
-    - { regexp: 'private_key_file\s*=\s*/etc/ssl/private/ssl-cert-snakeoil\.key', replace: 'private_key_file = /etc/freeradius/3.0/certs/wifictl-server.key' }
-    - { regexp: 'certificate_file\s*=\s*/etc/ssl/certs/ssl-cert-snakeoil\.pem', replace: 'certificate_file = /etc/freeradius/3.0/certs/wifictl-server.pem' }
-    - { regexp: 'ca_file\s*=\s*/etc/ssl/certs/ca-certificates\.crt', replace: 'ca_file = /etc/freeradius/3.0/certs/wifictl-ca.pem' }
+    - { regexp: 'private_key_file\s*=\s*/etc/ssl/private/ssl-cert-snakeoil\.key', replace: 'private_key_file = /etc/freeradius/3.0/certs/wavetail-server.key' }
+    - { regexp: 'certificate_file\s*=\s*/etc/ssl/certs/ssl-cert-snakeoil\.pem', replace: 'certificate_file = /etc/freeradius/3.0/certs/wavetail-server.pem' }
+    - { regexp: 'ca_file\s*=\s*/etc/ssl/certs/ca-certificates\.crt', replace: 'ca_file = /etc/freeradius/3.0/certs/wavetail-ca.pem' }
     - { regexp: '(?m)^(\s*default_eap_type\s*=\s*)md5\s*$', replace: '\g<1>tls' }
   notify: Restart freeradius
 
 - name: Add EAP-TLS test user to FreeRADIUS files module
   ansible.builtin.blockinfile:
     path: /etc/freeradius/3.0/mods-config/files/authorize
-    marker: "# {mark} wifictl eap test user"
+    marker: "# {mark} wavetail eap test user"
     create: true
     owner: freerad
     group: freerad
     mode: "0640"
     block: |
-      wifictl-eap-client Cleartext-Password := "unused"
+      wavetail-eap-client Cleartext-Password := "unused"
   notify: Restart freeradius
 
 - name: Create FreeRADIUS accounting detail directory
@@ -122,7 +122,7 @@
   ansible.builtin.replace:
     path: /etc/freeradius/3.0/mods-enabled/detail
     regexp: '^\s*filename\s*=.*$'
-    replace: '\tfilename = ${radacctdir}/wifictl-detail'
+    replace: '\tfilename = ${radacctdir}/wavetail-detail'
   notify: Restart freeradius
 
 - name: Allow Vector to read FreeRADIUS detail file

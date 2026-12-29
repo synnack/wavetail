@@ -4,9 +4,9 @@
     path: "{{ item }}"
     state: absent
   loop:
-    - /etc/wifictl/pki/controller.key
-    - /etc/wifictl/pki/controller.csr
-    - /etc/wifictl/pki/controller.crt
+    - /etc/wavetail/pki/controller.key
+    - /etc/wavetail/pki/controller.csr
+    - /etc/wavetail/pki/controller.crt
   when: (pki_regen | default(false) | bool) or (pki_regen_leaf | default(false) | bool)
 
 - name: Optionally remove CA material on the CA host
@@ -14,15 +14,15 @@
     path: "{{ item }}"
     state: absent
   loop:
-    - /etc/wifictl/pki/ca.key
-    - /etc/wifictl/pki/ca.crt
+    - /etc/wavetail/pki/ca.key
+    - /etc/wavetail/pki/ca.crt
   when:
     - pki_regen | default(false) | bool
     - inventory_hostname == (groups['controllers'][0])
 
 - name: Create PKI directory
   ansible.builtin.file:
-    path: /etc/wifictl/pki
+    path: /etc/wavetail/pki
     state: directory
     owner: root
     group: root
@@ -30,31 +30,31 @@
 
 - name: Generate CA key
   ansible.builtin.command:
-    cmd: openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1 -out /etc/wifictl/pki/ca.key
-    creates: /etc/wifictl/pki/ca.key
+    cmd: openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1 -out /etc/wavetail/pki/ca.key
+    creates: /etc/wavetail/pki/ca.key
   when: inventory_hostname == (groups['controllers'][0])
 
 - name: Generate CA certificate
   ansible.builtin.command:
     cmd: >-
-      openssl req -x509 -new -key /etc/wifictl/pki/ca.key -sha256
+      openssl req -x509 -new -key /etc/wavetail/pki/ca.key -sha256
       -days {{ pki_ca_days | default(10950) }}
-      -subj /CN=wifictl-ca -out /etc/wifictl/pki/ca.crt
+      -subj /CN=wavetail-ca -out /etc/wavetail/pki/ca.crt
       -addext basicConstraints=critical,CA:TRUE
       -addext keyUsage=critical,keyCertSign,cRLSign
-    creates: /etc/wifictl/pki/ca.crt
+    creates: /etc/wavetail/pki/ca.crt
   when: inventory_hostname == (groups['controllers'][0])
 
 - name: Read CA key from CA origin controller
   ansible.builtin.slurp:
-    src: /etc/wifictl/pki/ca.key
+    src: /etc/wavetail/pki/ca.key
   delegate_to: "{{ groups['controllers'][0] }}"
   register: pki_ca_key
   when: inventory_hostname != (groups['controllers'][0])
 
 - name: Read CA certificate from CA origin controller
   ansible.builtin.slurp:
-    src: /etc/wifictl/pki/ca.crt
+    src: /etc/wavetail/pki/ca.crt
   delegate_to: "{{ groups['controllers'][0] }}"
   register: pki_ca_cert
   when: inventory_hostname != (groups['controllers'][0])
@@ -62,7 +62,7 @@
 - name: Install CA key on peer controller
   ansible.builtin.copy:
     content: "{{ pki_ca_key.content | b64decode }}"
-    dest: /etc/wifictl/pki/ca.key
+    dest: /etc/wavetail/pki/ca.key
     owner: root
     group: root
     mode: "0600"
@@ -71,7 +71,7 @@
 - name: Install CA certificate on peer controller
   ansible.builtin.copy:
     content: "{{ pki_ca_cert.content | b64decode }}"
-    dest: /etc/wifictl/pki/ca.crt
+    dest: /etc/wavetail/pki/ca.crt
     owner: root
     group: root
     mode: "0644"
@@ -79,12 +79,12 @@
 
 - name: Generate controller private key
   ansible.builtin.command:
-    cmd: openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1 -out /etc/wifictl/pki/controller.key
-    creates: /etc/wifictl/pki/controller.key
+    cmd: openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1 -out /etc/wavetail/pki/controller.key
+    creates: /etc/wavetail/pki/controller.key
 
 - name: Write certificate extensions
   ansible.builtin.copy:
-    dest: /etc/wifictl/pki/controller.ext
+    dest: /etc/wavetail/pki/controller.ext
     mode: "0644"
     content: |
       basicConstraints=CA:FALSE
@@ -95,10 +95,10 @@
 - name: Generate controller CSR
   ansible.builtin.command:
     cmd: >-
-      openssl req -new -key /etc/wifictl/pki/controller.key
+      openssl req -new -key /etc/wavetail/pki/controller.key
       -subj /CN={{ pki_dns_name | default(inventory_hostname) }}
-      -out /etc/wifictl/pki/controller.csr
-    creates: /etc/wifictl/pki/controller.csr
+      -out /etc/wavetail/pki/controller.csr
+    creates: /etc/wavetail/pki/controller.csr
 
 - name: Generate random serial for controller certificate
   ansible.builtin.command:
@@ -110,28 +110,28 @@
 - name: Sign controller certificate
   ansible.builtin.command:
     cmd: >-
-      openssl x509 -req -in /etc/wifictl/pki/controller.csr
-      -CA /etc/wifictl/pki/ca.crt -CAkey /etc/wifictl/pki/ca.key
+      openssl x509 -req -in /etc/wavetail/pki/controller.csr
+      -CA /etc/wavetail/pki/ca.crt -CAkey /etc/wavetail/pki/ca.key
       -set_serial 0x{{ pki_controller_serial.stdout }}
-      -out /etc/wifictl/pki/controller.crt
+      -out /etc/wavetail/pki/controller.crt
       -days {{ pki_cert_days | default(7300) }} -sha256
-      -extfile /etc/wifictl/pki/controller.ext
-    creates: /etc/wifictl/pki/controller.crt
-  notify: Restart wifictl-controller
+      -extfile /etc/wavetail/pki/controller.ext
+    creates: /etc/wavetail/pki/controller.crt
+  notify: Restart wavetail-controller
 
 - name: Set PKI file permissions
   ansible.builtin.file:
     path: "{{ item.path }}"
     mode: "{{ item.mode }}"
   loop:
-    - { path: /etc/wifictl/pki/ca.key, mode: "0600" }
-    - { path: /etc/wifictl/pki/ca.crt, mode: "0644" }
-    - { path: /etc/wifictl/pki/controller.key, mode: "0600" }
-    - { path: /etc/wifictl/pki/controller.crt, mode: "0644" }
+    - { path: /etc/wavetail/pki/ca.key, mode: "0600" }
+    - { path: /etc/wavetail/pki/ca.crt, mode: "0644" }
+    - { path: /etc/wavetail/pki/controller.key, mode: "0600" }
+    - { path: /etc/wavetail/pki/controller.crt, mode: "0644" }
 
 - name: Create AP certificate directory on CA host
   ansible.builtin.file:
-    path: /etc/wifictl/pki/aps
+    path: /etc/wavetail/pki/aps
     state: directory
     owner: root
     group: root
@@ -140,14 +140,14 @@
 
 - name: Generate AP private keys on CA host
   ansible.builtin.command:
-    cmd: openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1 -out /etc/wifictl/pki/aps/{{ item }}.key
-    creates: /etc/wifictl/pki/aps/{{ item }}.key
+    cmd: openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1 -out /etc/wavetail/pki/aps/{{ item }}.key
+    creates: /etc/wavetail/pki/aps/{{ item }}.key
   loop: "{{ groups['aps'] | default([]) }}"
   when: inventory_hostname == (groups['controllers'][0])
 
 - name: Write AP certificate extensions on CA host
   ansible.builtin.copy:
-    dest: /etc/wifictl/pki/aps/{{ item }}.ext
+    dest: /etc/wavetail/pki/aps/{{ item }}.ext
     mode: "0644"
     content: |
       basicConstraints=CA:FALSE
@@ -160,10 +160,10 @@
 - name: Generate AP certificate CSRs on CA host
   ansible.builtin.command:
     cmd: >-
-      openssl req -new -key /etc/wifictl/pki/aps/{{ item }}.key
+      openssl req -new -key /etc/wavetail/pki/aps/{{ item }}.key
       -subj /CN={{ hostvars[item].pki_dns_name | default(item) }}
-      -out /etc/wifictl/pki/aps/{{ item }}.csr
-    creates: /etc/wifictl/pki/aps/{{ item }}.csr
+      -out /etc/wavetail/pki/aps/{{ item }}.csr
+    creates: /etc/wavetail/pki/aps/{{ item }}.csr
   loop: "{{ groups['aps'] | default([]) }}"
   when: inventory_hostname == (groups['controllers'][0])
 
@@ -179,19 +179,19 @@
 - name: Sign AP certificates on CA host
   ansible.builtin.command:
     cmd: >-
-      openssl x509 -req -in /etc/wifictl/pki/aps/{{ item.item }}.csr
-      -CA /etc/wifictl/pki/ca.crt -CAkey /etc/wifictl/pki/ca.key
+      openssl x509 -req -in /etc/wavetail/pki/aps/{{ item.item }}.csr
+      -CA /etc/wavetail/pki/ca.crt -CAkey /etc/wavetail/pki/ca.key
       -set_serial 0x{{ item.stdout }}
-      -out /etc/wifictl/pki/aps/{{ item.item }}.crt
+      -out /etc/wavetail/pki/aps/{{ item.item }}.crt
       -days {{ pki_ap_cert_days | default(7300) }} -sha256
-      -extfile /etc/wifictl/pki/aps/{{ item.item }}.ext
-    creates: /etc/wifictl/pki/aps/{{ item.item }}.crt
+      -extfile /etc/wavetail/pki/aps/{{ item.item }}.ext
+    creates: /etc/wavetail/pki/aps/{{ item.item }}.crt
   loop: "{{ pki_ap_serial.results | default([]) }}"
   when: inventory_hostname == (groups['controllers'][0])
 
 - name: Restrict AP key material permissions on CA host
   ansible.builtin.file:
-    path: "/etc/wifictl/pki/aps/{{ item }}.key"
+    path: "/etc/wavetail/pki/aps/{{ item }}.key"
     owner: root
     group: root
     mode: "0600"
@@ -200,28 +200,28 @@
 
 - name: Generate EAP test client private key on CA host
   ansible.builtin.command:
-    cmd: openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1 -out /etc/wifictl/pki/eap-client.key
-    creates: /etc/wifictl/pki/eap-client.key
+    cmd: openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1 -out /etc/wavetail/pki/eap-client.key
+    creates: /etc/wavetail/pki/eap-client.key
   when: inventory_hostname == (groups['controllers'][0])
 
 - name: Write EAP test client certificate extensions on CA host
   ansible.builtin.copy:
-    dest: /etc/wifictl/pki/eap-client.ext
+    dest: /etc/wavetail/pki/eap-client.ext
     mode: "0644"
     content: |
       basicConstraints=CA:FALSE
       keyUsage=critical,digitalSignature
       extendedKeyUsage=clientAuth
-      subjectAltName=DNS:wifictl-eap-client
+      subjectAltName=DNS:wavetail-eap-client
   when: inventory_hostname == (groups['controllers'][0])
 
 - name: Generate EAP test client CSR on CA host
   ansible.builtin.command:
     cmd: >-
-      openssl req -new -key /etc/wifictl/pki/eap-client.key
-      -subj /CN=wifictl-eap-client
-      -out /etc/wifictl/pki/eap-client.csr
-    creates: /etc/wifictl/pki/eap-client.csr
+      openssl req -new -key /etc/wavetail/pki/eap-client.key
+      -subj /CN=wavetail-eap-client
+      -out /etc/wavetail/pki/eap-client.csr
+    creates: /etc/wavetail/pki/eap-client.csr
   when: inventory_hostname == (groups['controllers'][0])
 
 - name: Generate random serial for EAP test client certificate
@@ -235,18 +235,18 @@
 - name: Sign EAP test client certificate on CA host
   ansible.builtin.command:
     cmd: >-
-      openssl x509 -req -in /etc/wifictl/pki/eap-client.csr
-      -CA /etc/wifictl/pki/ca.crt -CAkey /etc/wifictl/pki/ca.key
+      openssl x509 -req -in /etc/wavetail/pki/eap-client.csr
+      -CA /etc/wavetail/pki/ca.crt -CAkey /etc/wavetail/pki/ca.key
       -set_serial 0x{{ pki_eap_client_serial.stdout }}
-      -out /etc/wifictl/pki/eap-client.crt
+      -out /etc/wavetail/pki/eap-client.crt
       -days 3650 -sha256
-      -extfile /etc/wifictl/pki/eap-client.ext
-    creates: /etc/wifictl/pki/eap-client.crt
+      -extfile /etc/wavetail/pki/eap-client.ext
+    creates: /etc/wavetail/pki/eap-client.crt
   when: inventory_hostname == (groups['controllers'][0])
 
 - name: Restrict EAP test client key permissions on CA host
   ansible.builtin.file:
-    path: /etc/wifictl/pki/eap-client.key
+    path: /etc/wavetail/pki/eap-client.key
     owner: root
     group: root
     mode: "0600"

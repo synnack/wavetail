@@ -7,8 +7,8 @@
  * then passive mode (0), on the serving channel so those clients still report
  * neighboring BSSes.
  */
-#ifndef WIFICTL_LOCATE_REQ_H
-#define WIFICTL_LOCATE_REQ_H
+#ifndef WAVETAIL_LOCATE_REQ_H
+#define WAVETAIL_LOCATE_REQ_H
 
 #include <stdbool.h>
 #include <string.h>
