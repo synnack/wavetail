@@ -31,6 +31,12 @@ whose netdev/params still use the `wifictl_*` names. To upgrade:
    procedure): the module must be rebuilt with the renamed patch so its
    netdev is `wavetail0` and its params `wavetail_*`. `tunnel-setup`
    tolerates either module generation in the meantime.
+   `ap/kmod-swap.sh <ap-host>` performs the whole swap with no reboot.
+   It clears any `l2tun*/inject` pointers first — they hold a netdev
+   reference that would otherwise hang `rmmod mt7915e` in D-state
+   forever — then follows the rule-9 order (agent stop, wifi down,
+   unload verified, insmod with `wavetail_nokey=Y`, wifi up, agent
+   start) and enables the init links the apk does not create.
 3. Controllers: the `base` role runs `migrate-from-wifictl.sh` before the
    `pki` role, preserving the CA, AP certificates and `fleet.kdl`, and
    removing the old `wifictl-*` services and binaries.
