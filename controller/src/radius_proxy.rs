@@ -1,8 +1,11 @@
 use crate::radius::{
-    capture_pmk_from_accept, extract_msk, replace_mppe_keys, sign_request_authenticator,
+    capture_pmk_from_accept_with_msk, extract_msk, replace_mppe_keys, sign_request_authenticator,
     sign_response_authenticator, verify_message_authenticator, verify_request_authenticator,
     verify_response_authenticator, Packet, ACCESS_ACCEPT, ACCESS_CHALLENGE, ACCESS_REJECT,
     ACCESS_REQUEST, ACCOUNTING_REQUEST, ACCOUNTING_RESPONSE, ATTR_CALLING_STATION_ID,
+    ATTR_PROXY_STATE, ATTR_USER_PASSWORD, EAP_FAILURE_CODE, EAP_HEADER_LEN,
+    RADIUS_AUTHENTICATOR_LEN, RADIUS_FIXED_HEADER_LEN, RADIUS_HEADER_LEN,
+    RADIUS_MAX_PACKET_LEN, TUNNEL_MEDIUM_TYPE_IEEE_802, TUNNEL_TYPE_VLAN,
 };
 use crate::StateStore;
 use std::net::SocketAddr;
@@ -41,7 +44,7 @@ async fn upstream_exchange(
     sock.send(request)
         .await
         .map_err(|e| format!("upstream send: {e}"))?;
-    let mut buf = vec![0u8; 4096];
+    let mut buf = vec![0u8; RADIUS_MAX_PACKET_LEN];
     let n = tokio::time::timeout(proxy.timeout, sock.recv(&mut buf))
         .await
         .map_err(|_| "upstream timeout".to_string())?
@@ -55,31 +58,73 @@ fn eap_failure_from_request(request: &Packet) -> Option<Vec<u8>> {
     for chunk in request.get_all(crate::radius::ATTR_EAP_MESSAGE) {
         eap.extend_from_slice(chunk);
     }
-    if eap.len() < 4 {
+    if eap.len() < EAP_HEADER_LEN {
         return None;
     }
-    Some(vec![4, eap[1], 0, 4])
+    Some(vec![EAP_FAILURE_CODE, eap[1], 0, EAP_HEADER_LEN as u8])
 }
 
 fn make_accept_reject(resp: &Packet, request: &Packet) -> Packet {
     let mut p = Packet {
         code: ACCESS_REJECT,
         id: resp.id,
-        authenticator: [0u8; 16],
+        authenticator: [0u8; RADIUS_AUTHENTICATOR_LEN],
         attrs: Vec::new(),
     };
     for a in &resp.attrs {
-        if a.typ == 33 {
-            p.add(33, a.value.clone());
+        if a.typ == ATTR_PROXY_STATE {
+            p.add(ATTR_PROXY_STATE, a.value.clone());
         }
     }
     if let Some(eap) = eap_failure_from_request(request) {
         p.add(crate::radius::ATTR_EAP_MESSAGE, eap);
     }
     if resp.message_authenticator_attr().is_some() {
-        p.add(crate::radius::ATTR_MESSAGE_AUTHENTICATOR, vec![0u8; 16]);
+        p.add(crate::radius::ATTR_MESSAGE_AUTHENTICATOR, vec![0u8; RADIUS_AUTHENTICATOR_LEN]);
     }
     p
+}
+
+fn reencrypt_user_password(
+    packet: &Packet,
+    upstream_pkt: &mut Packet,
+    from_secret: &[u8],
+    to_secret: &[u8],
+    req_auth: &[u8; 16],
+) {
+    if let Some(enc) = packet.get(ATTR_USER_PASSWORD) {
+        if let Ok(plain) = crate::radius::decrypt_user_password(enc, from_secret, req_auth) {
+            let reenc = crate::radius::encrypt_user_password(&plain, to_secret, req_auth);
+            for attr in &mut upstream_pkt.attrs {
+                if attr.typ == ATTR_USER_PASSWORD {
+                    attr.value = reenc;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn invalidate_stale_sessions(
+    store: &StateStore,
+    calling: Option<&str>,
+    calling_mac: Option<[u8; 6]>,
+    gen_before: u64,
+    now: u64,
+) -> bool {
+    let blacklisted = calling
+        .map(|client| crate::users::is_client_blacklisted(store, client, now))
+        .unwrap_or(false);
+    let gen_changed = calling_mac
+        .map(|m| crate::eap_relay::session_generation(&m) != gen_before)
+        .unwrap_or(false);
+    if !blacklisted && !gen_changed {
+        return false;
+    }
+    if let Some(client) = calling {
+        crate::users::invalidate_client_sessions(store, client, now);
+    }
+    true
 }
 
 pub async fn handle_packet(proxy: &RadiusProxy, data: &[u8]) -> Option<Vec<u8>> {
@@ -125,17 +170,7 @@ pub async fn handle_packet(proxy: &RadiusProxy, data: &[u8]) -> Option<Vec<u8>> 
             }
             let req_auth = packet.authenticator;
             let mut upstream_pkt = packet.clone();
-            if let Some(enc) = packet.get(2) {
-                if let Ok(plain) = crate::radius::decrypt_user_password(enc, &proxy.ap_secret, &req_auth) {
-                    let reenc = crate::radius::encrypt_user_password(&plain, &proxy.upstream_secret, &req_auth);
-                    for attr in &mut upstream_pkt.attrs {
-                        if attr.typ == 2 {
-                            attr.value = reenc.clone();
-                            break;
-                        }
-                    }
-                }
-            }
+            reencrypt_user_password(&packet, &mut upstream_pkt, &proxy.ap_secret, &proxy.upstream_secret, &req_auth);
             if upstream_pkt.message_authenticator_attr().is_some() {
                 crate::radius::set_message_authenticator(&mut upstream_pkt, None, &proxy.upstream_secret);
             }
@@ -154,18 +189,14 @@ pub async fn handle_packet(proxy: &RadiusProxy, data: &[u8]) -> Option<Vec<u8>> 
                 eprintln!("radius: bad upstream Message-Authenticator");
                 return None;
             }
-            let gen_changed = calling_mac
-                .map(|m| crate::eap_relay::session_generation(&m) != gen_before)
-                .unwrap_or(false);
             let now_after = crate::now_ms();
-            let blacklisted = calling
-                .as_deref()
-                .map(|client| crate::users::is_client_blacklisted(&proxy.store, client, now_after))
-                .unwrap_or(false);
-            if gen_changed || blacklisted {
-                if let Some(client) = calling.as_deref() {
-                    crate::users::invalidate_client_sessions(&proxy.store, client, now_after);
-                }
+            if invalidate_stale_sessions(
+                &proxy.store,
+                calling.as_deref(),
+                calling_mac,
+                gen_before,
+                now_after,
+            ) {
                 return None;
             }
             let mut accept_vlan: Option<(Option<crate::fleet::DynamicVlanPolicy>, Option<u16>)> = None;
@@ -244,19 +275,38 @@ pub async fn handle_packet(proxy: &RadiusProxy, data: &[u8]) -> Option<Vec<u8>> 
             }
             if resp.code == ACCESS_ACCEPT {
                 if let Ok(Some((recv, send))) = extract_msk(&resp, &proxy.upstream_secret, &req_auth) {
-                    if let Err(e) = capture_pmk_from_accept(&resp, &packet, &proxy.upstream_secret, &req_auth, &proxy.store) {
+                    if let Err(e) = capture_pmk_from_accept_with_msk(
+                        &resp,
+                        &packet,
+                        &recv,
+                        &send,
+                        &proxy.store,
+                    ) {
                         eprintln!("radius: key capture error: {e}");
                     }
                     if let Some(client) = calling.as_deref() {
-                        if crate::users::is_client_blacklisted(&proxy.store, client, crate::now_ms()) ||
-                            calling_mac.map(|m| crate::eap_relay::session_generation(&m) != gen_before).unwrap_or(false)
-                        {
-                            crate::users::invalidate_client_sessions(&proxy.store, client, crate::now_ms());
+                        let now = crate::now_ms();
+                        if invalidate_stale_sessions(
+                            &proxy.store,
+                            Some(client),
+                            calling_mac,
+                            gen_before,
+                            now,
+                        ) {
                             return None;
                         }
-                        crate::okc::on_pmk_available(&proxy.store, client, crate::now_ms());
+                        crate::okc::on_pmk_available(&proxy.store, client, now);
                     }
-                    replace_mppe_keys(&mut resp, &proxy.ap_secret, &req_auth, &recv, &send);
+                    if let Err(e) = replace_mppe_keys(
+                        &mut resp,
+                        &proxy.ap_secret,
+                        &req_auth,
+                        &recv,
+                        &send,
+                    ) {
+                        eprintln!("radius: {e}");
+                        return None;
+                    }
                 }
             }
             if resp.code == ACCESS_ACCEPT || resp.code == ACCESS_REJECT || resp.code == ACCESS_CHALLENGE {
@@ -265,10 +315,13 @@ pub async fn handle_packet(proxy: &RadiusProxy, data: &[u8]) -> Option<Vec<u8>> 
                         if let Some(mac) = calling_mac {
                             let client = crate::splitmac::mac_str(&mac);
                             let now_vlan = crate::now_ms();
-                            if crate::users::is_client_blacklisted(&proxy.store, &client, now_vlan)
-                                || crate::eap_relay::session_generation(&mac) != gen_before
-                            {
-                                crate::users::invalidate_client_sessions(&proxy.store, &client, now_vlan);
+                            if invalidate_stale_sessions(
+                                &proxy.store,
+                                Some(&client),
+                                Some(mac),
+                                gen_before,
+                                now_vlan,
+                            ) {
                                 return None;
                             }
                             crate::users::apply_radius_vlan(
@@ -290,16 +343,19 @@ pub async fn handle_packet(proxy: &RadiusProxy, data: &[u8]) -> Option<Vec<u8>> 
                                         crate::radius::ATTR_TUNNEL_TYPE
                                         | crate::radius::ATTR_TUNNEL_MEDIUM_TYPE
                                         | crate::radius::ATTR_TUNNEL_PRIVATE_GROUP_ID));
-                                    resp.add(crate::radius::ATTR_TUNNEL_TYPE, vec![0, 0, 0, 13]);
-                                    resp.add(crate::radius::ATTR_TUNNEL_MEDIUM_TYPE, vec![0, 0, 0, 6]);
+                                    resp.add(crate::radius::ATTR_TUNNEL_TYPE, TUNNEL_TYPE_VLAN.to_be_bytes().to_vec());
+                                    resp.add(crate::radius::ATTR_TUNNEL_MEDIUM_TYPE, TUNNEL_MEDIUM_TYPE_IEEE_802.to_be_bytes().to_vec());
                                     resp.add(crate::radius::ATTR_TUNNEL_PRIVATE_GROUP_ID, vid.to_string().into_bytes());
                                 }
                             }
                             let recheck_now = crate::now_ms();
-                            if crate::users::is_client_blacklisted(&proxy.store, &client, recheck_now)
-                                || crate::eap_relay::session_generation(&mac) != gen_before
-                            {
-                                crate::users::invalidate_client_sessions(&proxy.store, &client, recheck_now);
+                            if invalidate_stale_sessions(
+                                &proxy.store,
+                                Some(&client),
+                                Some(mac),
+                                gen_before,
+                                recheck_now,
+                            ) {
                                 return None;
                             }
                         }
@@ -353,21 +409,9 @@ pub async fn handle_packet(proxy: &RadiusProxy, data: &[u8]) -> Option<Vec<u8>> 
                 return None;
             }
             let req_auth = packet.authenticator;
-            if let Ok(Some(status)) = crate::radius::accounting_presence(&packet, &proxy.store) {
-                let _ = status;
-            }
+            let _ = crate::radius::accounting_presence(&packet, &proxy.store);
             let mut upstream_pkt = packet.clone();
-            if let Some(enc) = packet.get(2) {
-                if let Ok(plain) = crate::radius::decrypt_user_password(enc, &proxy.ap_secret, &req_auth) {
-                    let reenc = crate::radius::encrypt_user_password(&plain, &proxy.upstream_secret, &req_auth);
-                    for attr in &mut upstream_pkt.attrs {
-                        if attr.typ == 2 {
-                            attr.value = reenc.clone();
-                            break;
-                        }
-                    }
-                }
-            }
+            reencrypt_user_password(&packet, &mut upstream_pkt, &proxy.ap_secret, &proxy.upstream_secret, &req_auth);
             if upstream_pkt.message_authenticator_attr().is_some() {
                 crate::radius::set_message_authenticator(&mut upstream_pkt, None, &proxy.upstream_secret);
             }
@@ -401,7 +445,7 @@ pub async fn run_udp_proxy(
     proxy: RadiusProxy,
 ) -> std::io::Result<()> {
     let sock = Arc::new(UdpSocket::bind(listen).await?);
-    let mut buf = vec![0u8; 4096];
+    let mut buf = vec![0u8; RADIUS_MAX_PACKET_LEN];
     loop {
         let (n, src) = sock.recv_from(&mut buf).await?;
         let data = buf[..n].to_vec();
@@ -424,17 +468,17 @@ async fn handle_radsec_conn(
         return;
     };
     loop {
-        let mut hdr = [0u8; 4];
+        let mut hdr = [0u8; RADIUS_FIXED_HEADER_LEN];
         if tls.read_exact(&mut hdr).await.is_err() {
             return;
         }
         let len = u16::from_be_bytes([hdr[2], hdr[3]]) as usize;
-        if !(20..=4096).contains(&len) {
+        if !(RADIUS_HEADER_LEN..=RADIUS_MAX_PACKET_LEN).contains(&len) {
             return;
         }
         let mut pkt = vec![0u8; len];
-        pkt[..4].copy_from_slice(&hdr);
-        if tls.read_exact(&mut pkt[4..]).await.is_err() {
+        pkt[..RADIUS_FIXED_HEADER_LEN].copy_from_slice(&hdr);
+        if tls.read_exact(&mut pkt[RADIUS_FIXED_HEADER_LEN..]).await.is_err() {
             return;
         }
         let Some(resp) = handle_packet(&proxy, &pkt).await else {
@@ -531,7 +575,7 @@ mod tests {
             resp.add(33, b"proxy-state".to_vec());
             if accept {
                 resp.add(ATTR_EAP_MESSAGE, vec![3, 1, 0, 4]);
-                replace_mppe_keys(&mut resp, upstream_secret, &req.authenticator, &recv, &send);
+                replace_mppe_keys(&mut resp, upstream_secret, &req.authenticator, &recv, &send).unwrap();
             } else {
                 resp.add(ATTR_EAP_MESSAGE, vec![1, 1, 0, 6, 1, 2]);
             }
@@ -694,11 +738,11 @@ mod tests {
             };
             resp.add(ATTR_EAP_MESSAGE, vec![3, 1, 0, 4]);
             if let Some(g) = group {
-                resp.add(crate::radius::ATTR_TUNNEL_TYPE, vec![0, 0, 0, 13]);
-                resp.add(crate::radius::ATTR_TUNNEL_MEDIUM_TYPE, vec![0, 0, 0, 6]);
+                resp.add(crate::radius::ATTR_TUNNEL_TYPE, TUNNEL_TYPE_VLAN.to_be_bytes().to_vec());
+                resp.add(crate::radius::ATTR_TUNNEL_MEDIUM_TYPE, TUNNEL_MEDIUM_TYPE_IEEE_802.to_be_bytes().to_vec());
                 resp.add(crate::radius::ATTR_TUNNEL_PRIVATE_GROUP_ID, g);
             }
-            replace_mppe_keys(&mut resp, b"upstream-secret", &req.authenticator, &[0x11; 32], &[0x22; 32]);
+            replace_mppe_keys(&mut resp, b"upstream-secret", &req.authenticator, &[0x11; 32], &[0x22; 32]).unwrap();
             set_message_authenticator(&mut resp, Some(&req.authenticator), b"upstream-secret");
             sign_response_authenticator(&mut resp, &req.authenticator, b"upstream-secret");
             sock.send_to(&resp.encode(), src).await.unwrap();
@@ -795,14 +839,14 @@ mod tests {
             let mut resp = Packet { code: ACCESS_ACCEPT, id: req.id, authenticator: [0; 16], attrs: Vec::new() };
             resp.add(ATTR_EAP_MESSAGE, vec![3, 1, 0, 4]);
             if let Some(g) = group {
-                resp.add(crate::radius::ATTR_TUNNEL_TYPE, vec![0, 0, 0, 13]);
-                resp.add(crate::radius::ATTR_TUNNEL_MEDIUM_TYPE, vec![0, 0, 0, 6]);
+                resp.add(crate::radius::ATTR_TUNNEL_TYPE, TUNNEL_TYPE_VLAN.to_be_bytes().to_vec());
+                resp.add(crate::radius::ATTR_TUNNEL_MEDIUM_TYPE, TUNNEL_MEDIUM_TYPE_IEEE_802.to_be_bytes().to_vec());
                 resp.add(crate::radius::ATTR_TUNNEL_PRIVATE_GROUP_ID, g);
             }
             if let Some(f) = filter_id {
                 resp.add(crate::radius::ATTR_FILTER_ID, f);
             }
-            replace_mppe_keys(&mut resp, b"upstream-secret", &req.authenticator, &[0x11; 32], &[0x22; 32]);
+            replace_mppe_keys(&mut resp, b"upstream-secret", &req.authenticator, &[0x11; 32], &[0x22; 32]).unwrap();
             set_message_authenticator(&mut resp, Some(&req.authenticator), b"upstream-secret");
             sign_response_authenticator(&mut resp, &req.authenticator, b"upstream-secret");
             sock.send_to(&resp.encode(), src).await.unwrap();
@@ -941,7 +985,7 @@ mod tests {
 mod radsec_tests {
     use super::*;
     use crate::radius::{
-        set_message_authenticator, sign_response_authenticator, verify_response_authenticator,
+        set_message_authenticator, sign_response_authenticator,
         Packet, ACCESS_ACCEPT, ACCESS_REQUEST, ATTR_USER_NAME,
     };
     use std::sync::Arc;
@@ -1003,7 +1047,7 @@ mod radsec_tests {
                 attrs: Vec::new(),
             };
             resp.add(ATTR_USER_NAME, b"alice".to_vec());
-            crate::radius::replace_mppe_keys(&mut resp, &us, &req.authenticator, &r, &snd);
+            crate::radius::replace_mppe_keys(&mut resp, &us, &req.authenticator, &r, &snd).unwrap();
             set_message_authenticator(&mut resp, Some(&req.authenticator), &us);
             sign_response_authenticator(&mut resp, &req.authenticator, &us);
             mock.send_to(&resp.encode(), src).await.unwrap();

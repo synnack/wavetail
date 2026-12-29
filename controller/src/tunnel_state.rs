@@ -157,7 +157,7 @@ pub async fn known_ap_endpoints(store: &StateStore) -> Vec<String> {
     let snapshot = store.snapshot(now_ms());
     let mut out = Vec::new();
     for u in snapshot {
-        if let crate::StateKey::UserField { client, field } = &u.key {
+        if let crate::StateKey::UserField { field, .. } = &u.key {
             if field == "endpoint" {
                 if let Some(ip) = u.value.as_str() {
                     if !ip.is_empty() && !out.iter().any(|x| x == ip) {
@@ -403,7 +403,7 @@ fn ensure_vxlan_fdb(ap_ips: &[String]) {
     for ap in ap_ips {
         if ap.is_empty() { continue; }
         let _ = Command::new("bridge")
-            .args(["fdb", "append", "00:00:00:00:00:00", "dev", "vxlan100", "dst", ap, "self", "permanent"])
+            .args(["fdb", "append", "00:00:00:00:00:00", "dev", VXLAN_DEV, "dst", ap, "self", "permanent"])
             .status();
     }
 }
@@ -438,7 +438,7 @@ fn safe_controller_port(port: &str) -> bool {
     !port.is_empty()
         && port.len() < 16
         && port.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-        && !matches!(port, "lo" | "eth0" | "br100" | "br-lan")
+        && port != "lo" && port != "eth0" && port != BRIDGE_DEV && port != "br-lan"
         && !port.starts_with("vxlan")
         && !port.starts_with("gre")
         && !port.starts_with("l2tun")
@@ -451,13 +451,12 @@ struct ApVlans {
     name: String,
     endpoint: String,
     local_endpoint: String,
-    ipsec: bool,
     vlans: Vec<VlanDesired>,
 }
 
 fn desired_state_vlans(store: &StateStore) -> Vec<ApVlans> {
     let snap = store.snapshot(0);
-    let mut aps: std::collections::HashMap<String, (bool, std::collections::HashMap<u16, TunnelMode>)> =
+    let mut aps: std::collections::HashMap<String, std::collections::HashMap<u16, TunnelMode>> =
         std::collections::HashMap::new();
     let mut endpoints: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let mut own_local_endpoints: std::collections::HashMap<String, String> = std::collections::HashMap::new();
@@ -486,10 +485,6 @@ fn desired_state_vlans(store: &StateStore) -> Vec<ApVlans> {
                 if let Some(ip) = update.value.as_str() {
                     legacy_local_endpoints.insert(client.clone(), ip.to_string());
                 }
-            } else if field == "fleet" {
-                let ipsec = update.value.get("ap_ipsec").and_then(|v| v.as_bool()).unwrap_or(false);
-                let ent = aps.entry(client.clone()).or_insert_with(|| (false, std::collections::HashMap::new()));
-                ent.0 = ipsec;
             } else if field.starts_with("profile:") {
                 let mode = update.value.get("tunnel_mode")
                     .and_then(|v| v.as_str())
@@ -505,16 +500,16 @@ fn desired_state_vlans(store: &StateStore) -> Vec<ApVlans> {
                     }
                 }
                 if !vids.is_empty() {
-                    let ent = aps.entry(client.clone()).or_insert_with(|| (false, std::collections::HashMap::new()));
+                    let ent = aps.entry(client.clone()).or_default();
                     for vid in vids {
-                        ent.1.entry(vid).or_insert(mode.clone());
+                        ent.entry(vid).or_insert(mode.clone());
                     }
                 }
             }
         }
     }
     let mut out = Vec::new();
-    for (client, (ipsec, vids)) in aps {
+    for (client, vids) in aps {
         let endpoint = endpoints.get(&client).cloned().unwrap_or_default();
         if vids.is_empty() || endpoint.is_empty() { continue; }
         let local_endpoint = own_local_endpoints
@@ -528,7 +523,7 @@ fn desired_state_vlans(store: &StateStore) -> Vec<ApVlans> {
         }).collect();
         list.sort_by_key(|v| v.id);
         if !list.is_empty() {
-            out.push(ApVlans { name: client, endpoint, local_endpoint, ipsec, vlans: list });
+            out.push(ApVlans { name: client, endpoint, local_endpoint, vlans: list });
         }
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
@@ -667,8 +662,20 @@ fn controller_index_and_count(store: &StateStore) -> (usize, usize) {
     (idx, n)
 }
 
+const CONTROLLER_INTERNAL_OFFSET_BASE: u32 = 2;
+const OVERLAY_OCTET_BASE: u8 = 44;
+const ANYCAST_GATEWAY_MAC_HEAD: [u8; 2] = [0x7a, 0x5e];
+const ANYCAST_GATEWAY_MAC_TAIL: [u8; 2] = [0x1e, 0x5a];
+const RADVD_RDNSS_LIFETIME_S: u32 = 3600;
+const VXLAN_DEV: &str = "vxlan100";
+const BRIDGE_DEV: &str = "br100";
+
+const ENDPOINT_TAG_MASK: u32 = 0x0fff;
+const MIN_ROUTED_PREFIX_LEN: u8 = 22;
+const MAX_IPV4_PREFIX_LEN: u8 = 32;
+
 fn controller_internal_offset(index: usize) -> u32 {
-    (index as u32).saturating_add(2)
+    (index as u32).saturating_add(CONTROLLER_INTERNAL_OFFSET_BASE)
 }
 
 /// Shared locally-administered anycast gateway MAC for a routed VLAN.
@@ -686,7 +693,14 @@ fn controller_internal_offset(index: usize) -> u32 {
 /// locally administered (bit 1 set).
 pub(crate) fn anycast_gateway_mac(vlan: u16) -> [u8; 6] {
     let [hi, lo] = vlan.to_be_bytes();
-    [0x7a, 0x5e, hi, lo, 0x1e, 0x5a]
+    [
+        ANYCAST_GATEWAY_MAC_HEAD[0],
+        ANYCAST_GATEWAY_MAC_HEAD[1],
+        hi,
+        lo,
+        ANYCAST_GATEWAY_MAC_TAIL[0],
+        ANYCAST_GATEWAY_MAC_TAIL[1],
+    ]
 }
 
 fn format_mac(mac: [u8; 6]) -> String {
@@ -725,7 +739,10 @@ fn write_file_atomic_if_changed(path: &str, content: &str) -> bool {
     if std::fs::read_to_string(path).ok().as_deref() == Some(content) {
         return false;
     }
-    write_file_atomic(path, content);
+    if let Err(e) = write_file_atomic(path, content) {
+        eprintln!("tunnel_state: write {path} failed: {e}");
+        return false;
+    }
     true
 }
 
@@ -758,10 +775,11 @@ fn render_radvd_conf(interfaces: &[RoutedInterfaceDesired]) -> String {
             .cloned().collect();
         if ns.is_empty() { continue; }
         out.push_str(&format!(
-            "interface br100.{vid}\n{{\n  AdvSendAdvert on;\n  AdvRASolicitedUnicast on;\n  AdvManagedFlag off;\n  AdvOtherConfigFlag off;\n  prefix {}/{} {{\n    AdvOnLink on;\n    AdvAutonomous on;\n  }};\n  RDNSS {} {{\n    AdvRDNSSLifetime 3600;\n  }};\n}};\n",
+            "interface br100.{vid}\n{{\n  AdvSendAdvert on;\n  AdvRASolicitedUnicast on;\n  AdvManagedFlag off;\n  AdvOtherConfigFlag off;\n  prefix {}/{} {{\n    AdvOnLink on;\n    AdvAutonomous on;\n  }};\n  RDNSS {} {{\n    AdvRDNSSLifetime {};\n  }};\n}};\n",
             Ipv6Addr::from(network),
             prefix,
             ns.join(" "),
+            RADVD_RDNSS_LIFETIME_S,
             vid = ri.vid,
         ));
     }
@@ -774,7 +792,7 @@ fn vlan_host_ip(subnet: &str, last_octet: u8) -> Option<(String, u8)> {
     let prefix: u8 = prefix_s.parse().ok()?;
     // Support VLAN subnets up to /22 (enough for >1000 clients per VLAN)
     // while rejecting unaligned or malformed bases.
-    if !(22..=32).contains(&prefix) { return None; }
+    if !(MIN_ROUTED_PREFIX_LEN..=MAX_IPV4_PREFIX_LEN).contains(&prefix) { return None; }
     let host_bits = 32 - prefix as u32;
     let base_u32 = u32::from(base);
     let host_mask = (1u32 << host_bits) - 1;
@@ -791,12 +809,12 @@ pub(crate) fn endpoint_tag(endpoint: &str) -> String {
     if let Ok(v6) = endpoint.parse::<Ipv6Addr>() {
         return format!("{:04x}", v6.segments()[7]);
     }
-    let mut h: u32 = 2166136261;
+    let mut h = crate::wire::FNV1A_OFFSET_BASIS;
     for b in endpoint.bytes() {
         h ^= b as u32;
-        h = h.wrapping_mul(16777619);
+        h = h.wrapping_mul(crate::wire::FNV1A_PRIME);
     }
-    format!("h{:03x}", h & 0x0fff)
+    format!("h{:03x}", h & ENDPOINT_TAG_MASK)
 }
 
 fn remote_present(out: &str, endpoint: &str) -> bool {
@@ -828,9 +846,9 @@ pub fn overlay_octet(my_lan_ip: &str, controller_id: &str) -> u8 {
         .take_while(|c| c.is_ascii_digit())
         .collect();
     if let Ok(n) = digits.parse::<u8>() {
-        return 44u8.saturating_add(n);
+        return OVERLAY_OCTET_BASE.saturating_add(n);
     }
-    44
+    OVERLAY_OCTET_BASE
 }
 
 /// Disable unknown-unicast flooding on all controller br100 ports. Known
@@ -857,7 +875,7 @@ fn bridge_port_vlan(port: &str, vid: u16) {
     run_cmd(&format!("bridge vlan add dev {port} vid {vid} pvid untagged 2>/dev/null"));
 }
 
-fn write_file_atomic(path: &str, content: &str) {
+fn write_file_atomic(path: &str, content: &str) -> std::io::Result<()> {
     use std::io::Write;
     let tmp = format!("{path}.tmp");
     let result = (|| -> std::io::Result<()> {
@@ -871,8 +889,9 @@ fn write_file_atomic(path: &str, content: &str) {
         let _ = std::fs::remove_file(&tmp);
         // ProtectSystem=strict may make the parent directory read-only while
         // an existing target file is explicitly in ReadWritePaths.
-        let _ = std::fs::write(path, content.as_bytes());
+        std::fs::write(path, content.as_bytes())?;
     }
+    Ok(())
 }
 
 fn parse_port_vlan_flags(
@@ -990,7 +1009,9 @@ fn reconcile_controller_ports(ports: &[ControllerPortDesired]) {
             content.push_str(&format!("{port} {vid} {}\n", if *tagged { 1 } else { 0 }));
         }
     }
-    write_file_atomic(runtime, &content);
+    if let Err(e) = write_file_atomic(runtime, &content) {
+        eprintln!("tunnel_state: write {runtime} failed: {e}");
+    }
 }
 
 fn reconcile_routed_interfaces(
@@ -1038,11 +1059,6 @@ fn reconcile_routed_interfaces(
             run_cmd(&format!(
                 "ip -6 addr flush dev {vif} scope global dynamic 2>/dev/null || true"
             ));
-        }
-        let line = routed_runtime_line(ri);
-        if old_lines.get(&ri.vid).map(|old| old != &line).unwrap_or(true) {
-            run_cmd(&format!("ip addr flush dev {vif}"));
-            run_cmd(&format!("ip -6 addr flush dev {vif}"));
         }
         if let Some(subnet) = &ri.subnet_ipv4 {
             if let Some((network, prefix)) = parse_ipv4_cidr(subnet) {
@@ -1092,8 +1108,8 @@ fn reconcile_routed_interfaces(
     if runtime_changed {
         if new_runtime.is_empty() {
             let _ = std::fs::remove_file(runtime);
-        } else {
-            write_file_atomic(runtime, &new_runtime);
+        } else if let Err(e) = write_file_atomic(runtime, &new_runtime) {
+            eprintln!("tunnel_state: write {runtime} failed: {e}");
         }
     }
     let ra_changed = runtime_changed || radvd_changed;
@@ -1255,7 +1271,9 @@ fn reconcile_vlans(
         for other in split_trunk.iter().copied().filter(|v| *v != vid) {
             content.push_str(&format!("{other}\n"));
         }
-        write_file_atomic("/etc/wavetail/split0.vlan", &content);
+        if let Err(e) = write_file_atomic("/etc/wavetail/split0.vlan", &content) {
+            eprintln!("tunnel_state: write split0.vlan failed: {e}");
+        }
         if std::path::Path::new("/sys/class/net/split0").exists() {
             run_cmd("ip link set split0 master br100 2>/dev/null");
             run_cmd("ip link set split0 up 2>/dev/null");
@@ -1378,8 +1396,8 @@ fn reconcile_blocking(store: &Arc<StateStore>, my_lan_ip: &str) -> Result<(), St
 
     for mode in &modes {
         let current = discover_devices();
-        let has_bridge = current.iter().any(|d| d.name == "br100");
-        let has_vxlan = current.iter().any(|d| d.name == "vxlan100");
+        let has_bridge = current.iter().any(|d| d.name == BRIDGE_DEV);
+        let has_vxlan = current.iter().any(|d| d.name == VXLAN_DEV);
 
         // Phase 1: bring up missing devices, preserving identities
         if mode.uses_bridge() && !has_bridge {

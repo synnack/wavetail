@@ -412,7 +412,7 @@ pub fn prometheus(store: &StateStore) -> String {
         metric(&mut out, "wavetail_switch_aps", &[("switch", &sw.id)], sw.aps.len() as f64);
         metric(&mut out, "wavetail_switch_aps_down", &[("switch", &sw.id)], sw.down_aps.len() as f64);
     }
-    for u in store.snapshot(now) {
+    for u in &snap {
         let StateKey::UserField { client, field } = &u.key else { continue };
         if let Some(ap) = client.strip_prefix("ap:") {
             match field.as_str() {

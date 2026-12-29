@@ -10,7 +10,6 @@
 //! distributor.
 
 use crate::{StateKey, StateStore};
-use std::collections::HashSet;
 
 const PMKSA_PREFIX: &str = "pmksa:";
 const PMKSA_TTL_MS: u64 = crate::DAY_MS;
@@ -354,7 +353,7 @@ fn write_keyed_pmksa_targets(
     batch: &mut crate::StateBatch<'_>,
     client_s: &str,
     client_mac: &[u8; 6],
-    ap: &str,
+    _ap: &str,
     xxkey: &[u8],
     encryption: &str,
     targets: &crate::ft::ProfileTargets,
@@ -475,38 +474,6 @@ pub(crate) fn on_pmk_available_staged(
         update_neighbors_inner(store, batch, &ap, &iface, client_s, at, None);
     }
     update_keyed_pmksa_inner(store, batch, client_s, at, None, None);
-}
-
-/// Like `on_pmk_available`, but with the PMK/XXKey captured from the
-/// Access-Accept already in hand: avoids two store PMK reads + hex decodes
-/// on the accept hot path.
-pub fn on_pmk_available_with_keys(
-    store: &StateStore,
-    client_s: &str,
-    ap_cn: &str,
-    iface: &str,
-    at: u64,
-    pmk: &[u8; 32],
-    xxkey: Option<&[u8; 32]>,
-    known_profile: Option<&std::sync::Arc<crate::ft::ProfileInfo>>,
-    known_targets: Option<&crate::ft::ProfileTargetResult>,
-    client_mac: &[u8; 6],
-) {
-    let mut batch = store.batch();
-    on_pmk_available_with_keys_staged(
-        store,
-        &mut batch,
-        client_s,
-        ap_cn,
-        iface,
-        at,
-        pmk,
-        xxkey,
-        known_profile,
-        known_targets,
-        client_mac,
-    );
-    batch.commit();
 }
 
 #[allow(clippy::too_many_arguments)]

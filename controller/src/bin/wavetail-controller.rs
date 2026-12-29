@@ -278,6 +278,7 @@ async fn async_main() -> Result<(), Box<dyn Error>> {
     });
     let expire_store = store.clone();
     let expire_interval = std::time::Duration::from_secs(cfg.expire_interval_s.unwrap_or(30).max(1));
+    let binding_ttl_ms = cfg.binding_max_age_s.unwrap_or(1800).saturating_mul(1000);
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(expire_interval);
         loop {
@@ -291,7 +292,7 @@ async fn async_main() -> Result<(), Box<dyn Error>> {
             // table: the controller is the L3 endpoint that sees client ARP
             // through the tunnels, so its neigh table is the authoritative
             // source. Runs with the expire cadence.
-            wavetail_core::bindings::sync_neigh_bindings(&expire_store).await;
+            wavetail_core::bindings::sync_neigh_bindings_with_ttl(&expire_store, binding_ttl_ms).await;
         }
     });
     {
@@ -645,7 +646,6 @@ br100.100\t0064FF0A\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0
 #[cfg(test)]
 mod shutdown_tests {
     use super::*;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[tokio::test]
     async fn shutdown_sequence_is_flip_wait_admindown_wait_flush() {
@@ -661,7 +661,7 @@ mod shutdown_tests {
             serde_json::json!("10.0.0.44"), None, // our own lan ip: skipped
         );
 
-        let mut downed: Vec<String> = Vec::new();
+        let downed: Vec<String>;
         let trace = {
             // can't borrow `downed` in the closure and use it after; use a
             // shared vec via clone of an Arc

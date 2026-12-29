@@ -53,15 +53,14 @@ async fn main() {
     let mut line = String::new();
     loop {
         line.clear();
-        let n = match std::io::stdin().read_line(&mut line) {
+        match stdin.read_line(&mut line) {
             Ok(0) => break,
-            Ok(n) => n,
+            Ok(_) => {}
             Err(e) => {
                 eprintln!("wavetail-mcp: stdin read failed: {e}");
                 break;
             }
-        };
-        let _ = n;
+        }
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;

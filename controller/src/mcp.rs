@@ -169,13 +169,7 @@ pub fn verify_api_key(store: &crate::StateStore, secret: &str) -> Option<(String
         .as_str()?
         .to_string();
     let fleet = crate::fleet::parse_kdl(&text).ok()?;
-    for (name, k) in &fleet.api_keys {
-        if crate::auth::verify_api_key_secret(secret, k) {
-            let role = crate::auth::Role::parse(&k.role).ok()?;
-            return Some((name.clone(), role));
-        }
-    }
-    None
+    crate::auth::verify_api_key_in_fleet(secret, &fleet)
 }
 
 /// Extract a bearer secret from HTTP headers (`Authorization: Bearer` or

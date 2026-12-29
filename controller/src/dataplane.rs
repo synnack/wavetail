@@ -15,6 +15,7 @@
 
 pub(crate) use crate::splitmac::WAVETAIL_ETH_P;
 use crate::splitmac;
+use crate::wire::*;
 use crate::StateStore;
 
 /// Socket receive buffer for the AF_PACKET TAP sockets: bursty join storms
@@ -37,6 +38,10 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 const TAP_NAME: &str = "split0";
+const TUN_DEVICE_PATH: &str = "/dev/net/tun";
+const IFNAMSIZ: usize = 16;
+const IFREQ_SIZE: usize = 40;
+const IFREQ_PAD_LEN: usize = IFREQ_SIZE - IFNAMSIZ - std::mem::size_of::<libc::c_short>();
 const TUNSETIFF: libc::c_ulong = 0x4004_54ca;
 const IFF_TAP: libc::c_short = 0x0002;
 const IFF_NO_PI: libc::c_short = 0x1000;
@@ -44,6 +49,26 @@ pub(crate) const PACKET_OUTGOING: u8 = 4;
 const SOL_PACKET: libc::c_int = 263;
 const PACKET_IGNORE_OUTGOING: libc::c_int = 23;
 const PACKET_QDISC_BYPASS: libc::c_int = 20;
+const GOLDEN_RATIO_64: u64 = 0x9e37_79b9_7f4a_7c15;
+const FRAG_ID_SEED_MUL: u16 = 0x9e37;
+const OCTET_CACHE_SLOTS: usize = 8;
+const OCTET_CACHE_MASK: usize = OCTET_CACHE_SLOTS - 1;
+const DOT11_SEQ_MASK: u16 = 0x0fff;
+const DOT11_SEQ_SHIFT: u16 = 4;
+const DOT11_PN_MASK: u64 = 0x0000_ffff_ffff_ffff;
+const DOT11_PN_TIME_SHIFT: u64 = 8;
+const LOG_FIRST_N: u64 = 50;
+const LOG_EVERY_N: u64 = 1000;
+const REASM_EXPIRE_INTERVAL_MS: u64 = 250;
+const TARGET_CACHE_SLOTS: usize = 4;
+const TARGET_CACHE_MASK: usize = TARGET_CACHE_SLOTS - 1;
+const UPLINK_RESERVE_OVERHEAD: usize = 64;
+const MAX_VLAN_TAGS_STRIPPED: usize = 4;
+const IO_BUF_SIZE: usize = 4096;
+const TAP_ATTACH_RETRY_MS: u64 = 500;
+const IFACE_SCAN_MS: u64 = 200;
+const DOWNLINK_AGG_WINDOW_US: u64 = 300;
+const DOWNLINK_AGG_MAX_FRAMES: usize = 64;
 
 /// Small non-cryptographic hasher for MAC-keyed hot-path maps. The default
 /// SipHash in std is unnecessarily expensive per packet; these keys are
@@ -59,11 +84,11 @@ impl Hasher for FastHasher {
 
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
-        let mut h = self.0 ^ (bytes.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut h = self.0 ^ (bytes.len() as u64).wrapping_mul(GOLDEN_RATIO_64);
         let mut chunks = bytes.chunks_exact(8);
         for c in &mut chunks {
             let v = u64::from_ne_bytes(c.try_into().unwrap());
-            h = (h ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            h = (h ^ v).wrapping_mul(GOLDEN_RATIO_64);
         }
         let rem = chunks.remainder();
         if !rem.is_empty() {
@@ -71,7 +96,7 @@ impl Hasher for FastHasher {
             for (i, b) in rem.iter().enumerate() {
                 v |= (*b as u64) << (i * 8);
             }
-            h = (h ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            h = (h ^ v).wrapping_mul(GOLDEN_RATIO_64);
         }
         self.0 = h;
     }
@@ -81,9 +106,9 @@ pub(crate) type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
 
 #[repr(C)]
 struct IfReq {
-    ifr_name: [libc::c_char; 16],
+    ifr_name: [libc::c_char; IFNAMSIZ],
     ifr_flags: libc::c_short,
-    _pad: [u8; 22],
+    _pad: [u8; IFREQ_PAD_LEN],
 }
 
 pub(crate) struct Shared {
@@ -106,7 +131,7 @@ pub(crate) fn read_split_default_vlan_opt() -> Option<u16> {
     std::fs::read_to_string("/etc/wavetail/split0.vlan")
         .ok()
         .and_then(|s| s.lines().next().and_then(|l| l.trim().parse::<u16>().ok()))
-        .filter(|v| (1..=4094).contains(v))
+        .filter(|v| (1..=crate::VLAN_ID_MAX).contains(v))
 }
 
 pub(crate) fn read_split_default_vlan() -> u16 {
@@ -173,12 +198,12 @@ pub fn octets_for(client: &[u8; 6]) -> (u64, u64) {
 type OctetPair = Arc<(AtomicU64, AtomicU64)>;
 
 thread_local! {
-    static OCTET_CACHE: std::cell::RefCell<[Option<([u8; 6], OctetPair)>; 8]> =
+    static OCTET_CACHE: std::cell::RefCell<[Option<([u8; 6], OctetPair)>; OCTET_CACHE_SLOTS]> =
         const { std::cell::RefCell::new([None, None, None, None, None, None, None, None]) };
 }
 
 fn octets_add(client: &[u8; 6], inbound: bool, bytes: usize) {
-    let slot = (client[5] as usize) & 7;
+    let slot = (client[5] as usize) & OCTET_CACHE_MASK;
     OCTET_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
         if let Some((mac, pair)) = &cache[slot] {
@@ -254,12 +279,12 @@ impl ClientTx {
         if self.kind != Some(kind) || self.tk != *tk {
             self.kind = Some(kind);
             self.tk = *tk;
-            self.seq = (now_ms & 0x0fff) as u16;
-            self.pn = (now_ms << 8) & 0x0000_ffff_ffff_ffff;
+            self.seq = (now_ms as u16) & DOT11_SEQ_MASK;
+            self.pn = (now_ms << DOT11_PN_TIME_SHIFT) & DOT11_PN_MASK;
         }
-        self.seq = (self.seq + 1) & 0x0fff;
-        self.pn = (self.pn + 1) & 0x0000_ffff_ffff_ffff;
-        (self.seq << 4, self.pn)
+        self.seq = (self.seq + 1) & DOT11_SEQ_MASK;
+        self.pn = (self.pn + 1) & DOT11_PN_MASK;
+        (self.seq << DOT11_SEQ_SHIFT, self.pn)
     }
 }
 
@@ -272,7 +297,7 @@ pub(crate) fn downlink_recipients(
     dst: &[u8; 6],
     at_ms: u64,
 ) -> Vec<([u8; 6], splitmac::ClientCrypto)> {
-    if dst[0] & 0x01 != 0 {
+    if dst[0] & MAC_MULTICAST_BIT != 0 {
         splitmac::list_clients_crypto(store, at_ms)
             .into_iter()
             .filter(|(mac, _)| {
@@ -310,18 +335,18 @@ pub(crate) fn target_ifindices<S1: BuildHasher, S2: BuildHasher>(
 }
 
 pub(crate) fn create_tap_named(name: &str) -> std::io::Result<RawFd> {
-    let path = CString::new("/dev/net/tun").unwrap();
+    let path = CString::new(TUN_DEVICE_PATH).expect("static TUN device path");
     let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
     if fd < 0 {
         return Err(std::io::Error::last_os_error());
     }
     let mut req = IfReq {
-        ifr_name: [0; 16],
+        ifr_name: [0; IFNAMSIZ],
         ifr_flags: IFF_TAP | IFF_NO_PI,
-        _pad: [0; 22],
+        _pad: [0; IFREQ_PAD_LEN],
     };
     for (i, b) in name.as_bytes().iter().enumerate() {
-        if i >= 16 {
+        if i >= IFNAMSIZ {
             break;
         }
         req.ifr_name[i] = *b as libc::c_char;
@@ -339,7 +364,7 @@ fn create_tap() -> std::io::Result<RawFd> {
 }
 
 pub(crate) fn open_packet_socket(proto: u16) -> std::io::Result<RawFd> {
-    let proto = (proto.to_be() as i32) & 0xffff;
+    let proto = (proto.to_be() as i32) & u16::MAX as i32;
     let fd = unsafe { libc::socket(libc::AF_PACKET, libc::SOCK_RAW, proto) };
     if fd < 0 {
         return Err(std::io::Error::last_os_error());
@@ -347,29 +372,26 @@ pub(crate) fn open_packet_socket(proto: u16) -> std::io::Result<RawFd> {
     let rcvbuf: libc::c_int = TAP_RCVBUF_BYTES;
     let one: libc::c_int = 1;
     unsafe {
-        libc::setsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_RCVBUF,
-            &rcvbuf as *const _ as *const libc::c_void,
-            std::mem::size_of_val(&rcvbuf) as libc::socklen_t,
-        );
+        let set = |level: libc::c_int, name: libc::c_int, val: *const libc::c_int| {
+            if libc::setsockopt(
+                fd,
+                level,
+                name,
+                val as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            ) < 0
+            {
+                eprintln!(
+                    "dataplane: setsockopt level={level} opt={name} failed: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
+        };
+        set(libc::SOL_SOCKET, libc::SO_RCVBUF, &rcvbuf);
         // Do not clone outgoing frames back into this socket; downlink
         // transmits 0x88B5 frames on the same gre-* interfaces.
-        libc::setsockopt(
-            fd,
-            SOL_PACKET,
-            PACKET_IGNORE_OUTGOING,
-            &one as *const _ as *const libc::c_void,
-            std::mem::size_of_val(&one) as libc::socklen_t,
-        );
-        libc::setsockopt(
-            fd,
-            SOL_PACKET,
-            PACKET_QDISC_BYPASS,
-            &one as *const _ as *const libc::c_void,
-            std::mem::size_of_val(&one) as libc::socklen_t,
-        );
+        set(SOL_PACKET, PACKET_IGNORE_OUTGOING, &one);
+        set(SOL_PACKET, PACKET_QDISC_BYPASS, &one);
     }
     Ok(fd)
 }
@@ -399,8 +421,8 @@ pub(crate) fn send_wire(fd: RawFd, ifindex: i32, wire: &[u8]) {
     sll.sll_family = libc::AF_PACKET as u16;
     sll.sll_protocol = WAVETAIL_ETH_P.to_be();
     sll.sll_ifindex = ifindex;
-    sll.sll_halen = 6;
-    sll.sll_addr[..6].copy_from_slice(&[0xff; 6]);
+    sll.sll_halen = ETH_ALEN as u8;
+    sll.sll_addr[..ETH_ALEN].copy_from_slice(&BROADCAST_MAC);
     let r = unsafe {
         libc::sendto(
             fd,
@@ -418,7 +440,7 @@ pub(crate) fn send_wire(fd: RawFd, ifindex: i32, wire: &[u8]) {
 
 pub(crate) fn log_err(shared: &Shared, msg: std::fmt::Arguments<'_>) {
     let n = shared.log_count.fetch_add(1, Ordering::Relaxed);
-    if n < 50 || n % 1000 == 0 {
+    if n < LOG_FIRST_N || n % LOG_EVERY_N == 0 {
         eprintln!("dataplane: {msg}");
     }
 }
@@ -430,7 +452,7 @@ pub(crate) const MAX_AMSDU_PLAIN: usize = 1800;
 static RAW_FRAG_ID: std::sync::OnceLock<AtomicU16> = std::sync::OnceLock::new();
 
 fn next_raw_frag_id() -> u16 {
-    let seed = (std::process::id() as u16).wrapping_mul(0x9e37);
+    let seed = (std::process::id() as u16).wrapping_mul(FRAG_ID_SEED_MUL);
     RAW_FRAG_ID.get_or_init(|| AtomicU16::new(seed)).fetch_add(1, Ordering::Relaxed)
 }
 
@@ -443,21 +465,24 @@ fn raw_frag_flow() -> u8 {
 }
 
 pub(crate) fn amsdu_subframe_plain_len(eth: &[u8]) -> usize {
-    if eth.len() < 14 {
+    const AMSDU_SUBFRAME_HDR_LEN: usize = 14;
+    const LLC_SNAP_LEN: usize = 8;
+    const AMSDU_ALIGN: usize = 4;
+    if eth.len() < ETH_HDR_LEN {
         return 0;
     }
     // A-MSDU subframe: 14-byte header + LLC/SNAP (6) + body (eth[12..]),
     // padded to a 4-byte boundary (the last subframe's padding is optional;
     // over-estimating here is harmless).
-    let raw = 14 + 6 + (eth.len() - 12);
-    (raw + 3) & !3
+    let raw = AMSDU_SUBFRAME_HDR_LEN + (LLC_SNAP_LEN - 2) + (eth.len() - ETH_ETHERTYPE_OFFSET);
+    (raw + AMSDU_ALIGN - 1) & !(AMSDU_ALIGN - 1)
 }
 
 thread_local! {
     static WIRE_SCRATCH: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(Vec::new());
     static UPLINK_SCRATCH: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(Vec::new());
-    static TARGET_CACHE: std::cell::RefCell<[Option<(u64, [u8; 6], i32)>; 4]> =
-        const { std::cell::RefCell::new([None; 4]) };
+    static TARGET_CACHE: std::cell::RefCell<[Option<(u64, [u8; 6], i32)>; TARGET_CACHE_SLOTS]> =
+        const { std::cell::RefCell::new([None; TARGET_CACHE_SLOTS]) };
 }
 
 fn uplink_emit_with_vlan_slow<F: FnMut(&[u8])>(
@@ -467,29 +492,27 @@ fn uplink_emit_with_vlan_slow<F: FnMut(&[u8])>(
     client_tagged: bool,
     sink: &mut F,
 ) {
-    let controller_tag = vlan != 0 && vlan != default_vlan && eth.len() >= 14;
+    let controller_tag = vlan != 0 && vlan != default_vlan && eth.len() >= ETH_HDR_LEN;
     UPLINK_SCRATCH.with(|cell| {
         let mut out = cell.borrow_mut();
         out.clear();
-        out.reserve(eth.len() + 4);
-        if eth.len() >= 12 {
-            out.extend_from_slice(&eth[0..12]);
+        out.reserve(eth.len() + VLAN_TAG_LEN);
+        if eth.len() >= ETH_ETHERTYPE_OFFSET {
+            out.extend_from_slice(&eth[0..ETH_ETHERTYPE_OFFSET]);
         }
         if controller_tag {
-            out.push(0x81);
-            out.push(0x00);
-            out.push(((vlan >> 8) as u8) & 0x0f);
-            out.push(vlan as u8);
+            out.extend_from_slice(&ETH_P_8021Q.to_be_bytes());
+            out.extend_from_slice(&(vlan & VLAN_VID_MASK).to_be_bytes());
         }
         // Strip any client-supplied outer 802.1Q/802.1ad tag(s) so a client
         // cannot choose a different bridge VLAN than the controller assigned.
-        let mut off = 12usize;
+        let mut off = ETH_ETHERTYPE_OFFSET;
         let mut stripped = 0usize;
         if client_tagged {
-            while off + 4 <= eth.len() && stripped < 4 {
+            while off + VLAN_TAG_LEN <= eth.len() && stripped < MAX_VLAN_TAGS_STRIPPED {
                 let et = u16::from_be_bytes([eth[off], eth[off + 1]]);
                 if is_vlan_ethertype(et) {
-                    off += 4;
+                    off += VLAN_TAG_LEN;
                     stripped += 1;
                 } else {
                     break;
@@ -512,7 +535,8 @@ fn uplink_emit_with_vlan<F: FnMut(&[u8])>(
 ) {
     let default_vlan = shared.split_default_vlan.load(Ordering::Relaxed);
     let vlan = effective_client_vlan(client_vlan, default_vlan);
-    let client_tagged = eth.len() >= 18 && is_vlan_ethertype(u16::from_be_bytes([eth[12], eth[13]]));
+    let client_tagged = eth.len() >= ETH_TAGGED_HDR_LEN
+        && is_vlan_ethertype(u16::from_be_bytes([eth[12], eth[13]]));
     if !client_tagged && (vlan == 0 || vlan == default_vlan) {
         sink(eth);
         return;
@@ -529,7 +553,7 @@ fn send_prepared_wire_for_client_with<F: FnMut(i32, &[u8])>(
     let gen = shared.iface_gen.load(Ordering::Acquire);
     let cached = TARGET_CACHE.with(|cell| {
         let cache = cell.borrow();
-        cache[(client[5] as usize) & 3].and_then(|(g, mac, idx)| {
+        cache[(client[5] as usize) & TARGET_CACHE_MASK].and_then(|(g, mac, idx)| {
             if g == gen && mac == *client {
                 Some(idx)
             } else {
@@ -558,7 +582,7 @@ fn send_prepared_wire_for_client_with<F: FnMut(i32, &[u8])>(
         .copied();
     if let Some(idx) = learned {
         TARGET_CACHE.with(|cell| {
-            cell.borrow_mut()[(client[5] as usize) & 3] = Some((gen, *client, idx));
+            cell.borrow_mut()[(client[5] as usize) & TARGET_CACHE_MASK] = Some((gen, *client, idx));
         });
         send(idx, wire);
     } else {
@@ -578,8 +602,8 @@ fn send_wire_for_client_with<F: FnMut(i32, &[u8])>(
     WIRE_SCRATCH.with(|cell| {
         let mut wire = cell.borrow_mut();
         wire.clear();
-        wire.reserve(14 + raw.len());
-        wire.extend_from_slice(&[0xff; 6]);
+        wire.reserve(ETH_HDR_LEN + raw.len());
+        wire.extend_from_slice(&BROADCAST_MAC);
         wire.extend_from_slice(aa);
         wire.extend_from_slice(&WAVETAIL_ETH_P.to_be_bytes());
         wire.extend_from_slice(raw);
@@ -608,8 +632,8 @@ fn send_raw_chunks_for_client_with<F: FnMut(i32, &[u8])>(
     while pos < raw.len() {
         let end = (pos + chunk_size).min(raw.len());
         let chunk = &raw[pos..end];
-        let mut wire = Vec::with_capacity(14 + splitmac::FRAG_HDR_LEN + chunk.len());
-        wire.extend_from_slice(&[0xff; 6]);
+        let mut wire = Vec::with_capacity(ETH_HDR_LEN + splitmac::FRAG_HDR_LEN + chunk.len());
+        wire.extend_from_slice(&BROADCAST_MAC);
         wire.extend_from_slice(aa);
         wire.extend_from_slice(&WAVETAIL_ETH_P.to_be_bytes());
         wire.extend_from_slice(&splitmac::FRAG_MAGIC);
@@ -653,8 +677,8 @@ pub(crate) fn send_downlink_single_with<F: FnMut(i32, &[u8])>(
     WIRE_SCRATCH.with(|cell| {
         let mut wire = cell.borrow_mut();
         wire.clear();
-        wire.reserve(14 + eth.len() + 64);
-        wire.extend_from_slice(&[0xff; 6]);
+        wire.reserve(ETH_HDR_LEN + eth.len() + UPLINK_RESERVE_OVERHEAD);
+        wire.extend_from_slice(&BROADCAST_MAC);
         wire.extend_from_slice(&crypto.aa);
         wire.extend_from_slice(&WAVETAIL_ETH_P.to_be_bytes());
         match splitmac::append_downlink_for_crypto_into(
@@ -662,7 +686,7 @@ pub(crate) fn send_downlink_single_with<F: FnMut(i32, &[u8])>(
         ) {
             Ok(()) => {
                 octets_add(client, false, eth.len());
-                let raw = &wire[14..];
+                let raw = &wire[ETH_HDR_LEN..];
                 if raw.len() <= crypto.raw_chunk_size as usize
                     || raw.len() > splitmac::MAX_RAW_FRAME
                 {
@@ -732,14 +756,14 @@ fn send_downlink_amsdu(
 }
 
 pub(crate) fn is_amsdu_candidate(eth: &[u8]) -> bool {
-    if eth.len() < 14 || eth.len() > AMSDU_CANDIDATE_MAX_LEN {
+    if eth.len() < ETH_HDR_LEN || eth.len() > AMSDU_CANDIDATE_MAX_LEN {
         return false;
     }
-    if eth[0] & 0x01 != 0 {
+    if eth[0] & MAC_MULTICAST_BIT != 0 {
         return false; // multicast/broadcast
     }
     let et = u16::from_be_bytes([eth[12], eth[13]]);
-    matches!(et, 0x0800 | 0x86dd)
+    matches!(et, ETH_P_IPV4 | ETH_P_IPV6)
 }
 
 struct DownlinkAgg {
@@ -808,11 +832,11 @@ pub(crate) fn prepare_downlink_frame(
     frame: &[u8],
     now: u64,
 ) -> Option<([u8; 6], splitmac::ClientCrypto)> {
-    if frame.len() < 14 {
+    if frame.len() < ETH_HDR_LEN {
         return None;
     }
     let mut dst = [0u8; 6];
-    dst.copy_from_slice(&frame[0..6]);
+    dst.copy_from_slice(&frame[0..ETH_ALEN]);
     let seq = shared.store.crypto_mutation_seq();
     if seq != *crypto_seq {
         sync_crypto_cache(&shared.store, crypto_cache, now);
@@ -846,15 +870,15 @@ pub(crate) fn process_uplink_frame<F: FnMut(&[u8]), E: FnMut(&[u8]) -> Result<bo
     let Some(raw) = splitmac::unwrap_raw_80211(frame) else {
         return;
     };
-    if now.saturating_sub(*last_expire) >= 250 {
-        reasm.expire(now, 2000);
+    if now.saturating_sub(*last_expire) >= REASM_EXPIRE_INTERVAL_MS {
+        reasm.expire(now, splitmac::REASM_TTL_MS);
         *last_expire = now;
     }
     let was_chunked = splitmac::is_chunked(raw);
-    let reasm_scope = ifname.as_bytes().iter()
-        .fold(2166136261u32, |h, b| (h ^ *b as u32).wrapping_mul(16777619));
     let full_buf;
     let full: &[u8] = if was_chunked {
+        let reasm_scope = ifname.as_bytes().iter()
+            .fold(FNV1A_OFFSET_BASIS, |h, b| (h ^ *b as u32).wrapping_mul(FNV1A_PRIME));
         match reasm.push_scoped(reasm_scope, raw, now) {
             Ok(Some(v)) => {
                 full_buf = v;
@@ -871,7 +895,9 @@ pub(crate) fn process_uplink_frame<F: FnMut(&[u8]), E: FnMut(&[u8]) -> Result<bo
     };
     // Controller-keyed BSSes: only unprotected EAPoL (EAP frames and
     // EAPOL-Key M2) needs the relay path; protected data skips this.
-    if full.len() >= 2 && (u16::from_le_bytes([full[0], full[1]]) & 0x4000) == 0 {
+    if full.len() >= 2
+        && (u16::from_le_bytes([full[0], full[1]]) & splitmac::IEEE80211_FC_PROTECTED) == 0
+    {
         match eapol(full) {
             Ok(true) => return,
             Ok(false) => {}
@@ -1003,8 +1029,8 @@ pub(crate) fn spawn_eapol_tx_thread(active_ifaces: Arc<RwLock<FastMap<String, i3
 pub static EAPOL_TX: std::sync::OnceLock<std::sync::mpsc::Sender<Vec<u8>>> =
     std::sync::OnceLock::new();
 
-/// Hand a raw 802.11 MPDU (M1/M3 for a controller-keyed BSS) to the
-/// dataplane for injection. No-op until spawn() has run (and in tests).
+// Hand a raw 802.11 MPDU (M1/M3 for a controller-keyed BSS) to the
+// dataplane for injection. No-op until spawn() has run (and in tests).
 #[cfg(test)]
 thread_local! {
     static TEST_RAW_FRAMES: std::cell::RefCell<Vec<Vec<u8>>> =
@@ -1230,7 +1256,7 @@ pub fn spawn(store: Arc<StateStore>) {
                     }
                     crate::tunnel_state::ensure_bridge_hairpin(&tap_name);
                 }
-                std::thread::sleep(Duration::from_millis(500));
+                std::thread::sleep(Duration::from_millis(TAP_ATTACH_RETRY_MS));
             })
             .expect("spawn tap attach thread");
     }
@@ -1260,7 +1286,7 @@ pub fn spawn(store: Arc<StateStore>) {
                     *active = found;
                     shared.iface_gen.fetch_add(1, Ordering::Release);
                 }
-                std::thread::sleep(Duration::from_millis(200));
+                std::thread::sleep(Duration::from_millis(IFACE_SCAN_MS));
             })
             .expect("spawn iface watcher");
     }
@@ -1275,7 +1301,7 @@ pub fn spawn(store: Arc<StateStore>) {
         std::thread::Builder::new()
             .name("split-uplink".into())
             .spawn(move || {
-                let mut buf = vec![0u8; 4096];
+                let mut buf = vec![0u8; IO_BUF_SIZE];
                 let mut last_pn: FastMap<([u8; 6], u8, [u8; 16]), u64> = FastMap::default();
                 let mut reasm = splitmac::ChunkReassembler::new();
                 let mut ifnames: HashMap<i32, Arc<str>> = HashMap::new();
@@ -1369,7 +1395,7 @@ pub fn spawn(store: Arc<StateStore>) {
         std::thread::Builder::new()
             .name("split-downlink".into())
             .spawn(move || {
-                let mut buf = vec![0u8; 4096];
+                let mut buf = vec![0u8; IO_BUF_SIZE];
                 let mut tx_state: FastMap<[u8; 6], ClientTx> = FastMap::default();
                 let mut batch: Vec<(u16, Vec<u8>)> = Vec::with_capacity(64);
                 let mut crypto_cache: FastMap<[u8; 6], splitmac::ClientCrypto> = FastMap::default();
@@ -1396,10 +1422,11 @@ pub fn spawn(store: Arc<StateStore>) {
                     // the downlink does not encrypt/transmit one tiny frame at
                     // a time; large data frames are sent immediately.
                     if is_amsdu_candidate(&batch[0].1) {
-                        let deadline = std::time::Instant::now() + Duration::from_micros(300);
+                        let deadline = std::time::Instant::now()
+                            + Duration::from_micros(DOWNLINK_AGG_WINDOW_US);
                         loop {
                             let rem = deadline.saturating_duration_since(std::time::Instant::now());
-                            if rem.is_zero() || batch.len() >= 64 {
+                            if rem.is_zero() || batch.len() >= DOWNLINK_AGG_MAX_FRAMES {
                                 break;
                             }
                             let ts = libc::timespec {
@@ -1445,7 +1472,7 @@ pub fn spawn(store: Arc<StateStore>) {
                             sync_crypto_cache(&shared.store, &mut crypto_cache, now);
                             crypto_seq = seq;
                         }
-                        if dst[0] & 0x01 != 0 {
+                        if dst[0] & MAC_MULTICAST_BIT != 0 {
                             flush_downlink_agg(&shared, tx_fd, &mut tx_state, &mut agg, now);
                             for (client, crypto) in crypto_cache.iter() {
                                 if now < crypto.expires_at_ms

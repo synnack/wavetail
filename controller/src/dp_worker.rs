@@ -197,37 +197,37 @@ fn handle_ctrl_msg(w: &mut Worker, msg: CtrlMsg) -> bool {
 }
 
 fn handle_downlink_frame(w: &mut Worker, frame: &[u8], vid: u16, now: u64) {
-    if frame.len() < 14 {
+    use crate::wire::*;
+    if frame.len() < ETH_HDR_LEN {
         return;
     }
     let default_vlan = w.shared.split_default_vlan.load(Ordering::Relaxed);
-    let mut dst = [0u8; 6];
-    dst.copy_from_slice(&frame[0..6]);
+    let mut dst = [0u8; ETH_ALEN];
+    dst.copy_from_slice(&frame[0..ETH_ALEN]);
     let seq = w.shared.store.crypto_mutation_seq();
     if seq != w.crypto_seq {
         dataplane::sync_crypto_cache(&w.shared.store, &mut w.crypto_cache, now);
         w.crypto_seq = seq;
     }
     let tx_fd = w.tx_fd;
-    if dst[0] & 0x01 != 0 {
-        let clients: Vec<([u8; 6], crate::splitmac::ClientCrypto)> = w
-            .crypto_cache
-            .iter()
-            .filter(|(_, c)| {
-                now < c.expires_at_ms
-                    && dataplane::effective_client_vlan(c.vlan, default_vlan) == vid
-            })
-            .map(|(m, c)| (*m, *c))
-            .collect();
-        for (client, crypto) in clients {
-            if !w.acl_cache.allows_local(&client, frame, true) {
+    if dst[0] & MAC_MULTICAST_BIT != 0 {
+        let shared = &w.shared;
+        let tx_state = &mut w.tx_state;
+        let acl_cache = &w.acl_cache;
+        for (client, crypto) in w.crypto_cache.iter() {
+            if now >= crypto.expires_at_ms
+                || dataplane::effective_client_vlan(crypto.vlan, default_vlan) != vid
+            {
+                continue;
+            }
+            if !acl_cache.allows_local(client, frame, true) {
                 continue;
             }
             dataplane::send_downlink_single_with(
-                &w.shared,
-                &mut w.tx_state,
-                &client,
-                &crypto,
+                shared,
+                tx_state,
+                client,
+                crypto,
                 frame,
                 now,
                 &mut |idx, wire| dataplane::send_wire(tx_fd, idx, wire),
@@ -467,20 +467,26 @@ pub fn run_from_args() -> Result<(), Box<dyn std::error::Error>> {
                         &ifname,
                         &mut eapol,
                         &mut |eth| {
-                            if eth.len() >= 12 {
-                                let mut src = [0u8; 6];
-                                src.copy_from_slice(&eth[6..12]);
+                            if eth.len() >= crate::wire::ETH_HDR_LEN {
+                                let mut src = [0u8; crate::wire::ETH_ALEN];
+                                src.copy_from_slice(&eth[6..6 + crate::wire::ETH_ALEN]);
                                 if !acl_cache.allows_local(&src, eth, false) {
                                     return;
                                 }
                             }
-                            let _ = unsafe {
+                            let w = unsafe {
                                 libc::write(
                                     tap_fd,
                                     eth.as_ptr() as *const libc::c_void,
                                     eth.len(),
                                 )
                             };
+                            if w < 0 {
+                                dataplane::log_err(
+                                    shared,
+                                    format_args!("tap write failed: {}", std::io::Error::last_os_error()),
+                                );
+                            }
                         },
                     );
                 }

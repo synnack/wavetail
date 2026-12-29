@@ -1029,18 +1029,6 @@ mod tests {
         server.abort();
     }
 
-    pub(crate) fn test_root_store(ca: &std::path::Path) -> Result<tokio_rustls::rustls::RootCertStore, String> {
-        load_roots(ca)
-    }
-
-    pub(crate) fn test_load_certs(path: &std::path::Path) -> Result<Vec<tokio_rustls::rustls::pki_types::CertificateDer<'static>>, String> {
-        load_certs(path)
-    }
-
-    pub(crate) fn test_load_key(path: &std::path::Path) -> Result<tokio_rustls::rustls::pki_types::PrivateKeyDer<'static>, String> {
-        load_key(path)
-    }
-
     fn tempfile_dir() -> std::path::PathBuf {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = NEXT.fetch_add(1, Ordering::SeqCst);

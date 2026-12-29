@@ -2,7 +2,6 @@
 //! WireGuard public key is replicated. Route GRE and VXLAN by protocol, so
 //! IKE, BFD, management and the WireGuard socket keep the original underlay.
 use crate::{now_ms, StateKey, StateStore};
-use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};

@@ -394,22 +394,40 @@ fn run_batch(prog: &str, extra: &[&str], lines: &[String]) {
     cmd.stdin(std::process::Stdio::piped());
     cmd.stdout(std::process::Stdio::null());
     cmd.stderr(std::process::Stdio::null());
-    let Ok(mut child) = cmd.spawn() else { return };
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("evpn: spawn {prog} failed: {e}");
+            return;
+        }
+    };
     if let Some(mut stdin) = child.stdin.take() {
         for line in lines {
-            let _ = writeln!(stdin, "{line}");
+            if let Err(e) = writeln!(stdin, "{line}") {
+                eprintln!("evpn: {prog} stdin write failed: {e}");
+                break;
+            }
         }
     }
-    let _ = child.wait();
+    match child.wait() {
+        Ok(status) if status.success() => {}
+        Ok(status) => eprintln!("evpn: {prog} batch failed: {status}"),
+        Err(e) => eprintln!("evpn: {prog} wait failed: {e}"),
+    }
 }
 
 fn output(args: &[&str]) -> String {
-    Command::new(args[0])
-        .args(&args[1..])
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-        .unwrap_or_default()
+    match Command::new(args[0]).args(&args[1..]).output() {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).to_string(),
+        Ok(o) => {
+            eprintln!("evpn: {} failed: {}", args.join(" "), o.status);
+            String::new()
+        }
+        Err(e) => {
+            eprintln!("evpn: {} spawn failed: {e}", args.join(" "));
+            String::new()
+        }
+    }
 }
 
 fn is_valid_mac(s: &str) -> bool {
@@ -427,7 +445,7 @@ pub fn parse_wired_macs(fdb: &str) -> Vec<(String, Option<u16>)> {
         if toks.len() < 3 || !is_valid_mac(toks[0]) {
             continue;
         }
-        if u8::from_str_radix(&toks[0][0..2], 16).unwrap_or(0) & 1 != 0 {
+        if u8::from_str_radix(&toks[0][0..2], 16).unwrap_or(0) & crate::wire::MAC_MULTICAST_BIT != 0 {
             continue;
         }
         if toks.iter().any(|t| matches!(*t, "permanent" | "self" | "extern_learn")) {
@@ -447,7 +465,7 @@ pub fn parse_wired_macs(fdb: &str) -> Vec<(String, Option<u16>)> {
             .position(|t| *t == "vlan")
             .and_then(|i| toks.get(i + 1))
             .and_then(|v| v.parse::<u16>().ok())
-            .map(|v| v & 0x0fff);
+            .map(|v| v & crate::wire::VLAN_VID_MASK);
         out.push((toks[0].to_ascii_lowercase(), vlan));
     }
     out.sort();

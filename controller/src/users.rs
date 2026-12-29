@@ -846,10 +846,6 @@ fn blacklist_key(mac: &str) -> StateKey {
 
 /// State key for an already-canonical lowercase MAC (hot-path callers can
 /// build it once and reuse it without re-normalizing).
-pub(crate) fn blacklist_key_for_canonical(mac: &str) -> StateKey {
-    blacklist_key(mac)
-}
-
 fn is_lower_canonical_mac(s: &str) -> bool {
     let b = s.as_bytes();
     if b.len() != 17 {
@@ -1501,11 +1497,9 @@ pub fn build_controllers(store: &StateStore, at_ms: u64) -> Vec<ControllerRow> {
                     let (addr, prefix) = s.split_once('/')?;
                     let net: std::net::Ipv6Addr = addr.parse().ok()?;
                     let prefix: u8 = prefix.parse().ok()?;
-                    let seg = net.octets();
-                    let mut gw = seg;
-                    let mut int = seg;
-                    gw[15] = gw[15].saturating_add(1);
-                    int[15] = int[15].saturating_add(internal_off as u8);
+                    let base = u128::from(net);
+                    let gw = base.saturating_add(1);
+                    let int = base.saturating_add(internal_off as u128);
                     Some((
                         std::net::Ipv6Addr::from(gw).to_string() + &format!("/{prefix}"),
                         std::net::Ipv6Addr::from(int).to_string() + &format!("/{prefix}"),

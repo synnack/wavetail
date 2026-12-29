@@ -18,6 +18,27 @@ pub const WPA_KEY_MGMT_PSK_SHA256: u32 = 1 << 8;
 pub const WPA_KEY_MGMT_SAE: u32 = 1 << 10;
 pub const WPA_KEY_MGMT_FT_SAE: u32 = 1 << 11;
 pub const WPA_KEY_MGMT_OWE: u32 = 1 << 22;
+const WPA_KEY_MGMT_SHA256_EXTRA: u32 =
+    (1 << 16) | (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20) | (1 << 21);
+const WPA_KEY_MGMT_SAE_EXT: u32 = (1 << 26) | (1 << 27);
+
+const EID_RSN: u8 = 48;
+const EID_MDIE: u8 = 54;
+const EID_FTIE: u8 = 55;
+const EID_TIE: u8 = 56;
+const RSN_OUI: [u8; 3] = [0x00, 0x0f, 0xac];
+const MDIE_BODY_LEN: u8 = 3;
+const FTIE_BODY_LEN: usize = 82;
+const FTIE_ANONCE_OFFSET: usize = 18;
+const FTIE_SNONCE_OFFSET: usize = 50;
+const FTIE_R1KH_ID_SUBELEM: u8 = 1;
+const FTIE_R0KH_ID_SUBELEM: u8 = 3;
+const R1KH_ID_LEN: usize = 6;
+const TIE_BODY_LEN: u8 = 5;
+const PMKID_LEN: usize = 16;
+const KEY_DESC_VER_AKM_DEFINED: u8 = 0;
+const KEY_DESC_VER_HMAC_SHA1: u8 = 2;
+const KEY_DESC_VER_AES_CMAC: u8 = 3;
 
 pub const AKM_8021X: u8 = 1;
 pub const AKM_PSK: u8 = 2;
@@ -68,12 +89,7 @@ pub fn akmp_uses_sha256(akmp: u32) -> bool {
         | WPA_KEY_MGMT_PSK_SHA256
         | WPA_KEY_MGMT_SAE
         | WPA_KEY_MGMT_FT_SAE
-        | (1 << 16)
-        | (1 << 17)
-        | (1 << 18)
-        | (1 << 19)
-        | (1 << 20)
-        | (1 << 21))
+        | WPA_KEY_MGMT_SHA256_EXTRA)
         != 0
 }
 
@@ -180,7 +196,7 @@ pub fn derive_ft_ptk(
 
 /// MDIE with FT-over-DS capability clear (matches agent ft_over_ds=0).
 pub fn mdie(md: &[u8; 2]) -> Vec<u8> {
-    vec![54, 3, md[0], md[1], 0]
+    vec![EID_MDIE, MDIE_BODY_LEN, md[0], md[1], 0]
 }
 
 /// FTIE matching hostapd's `wpa_write_ftie` for the 16-byte MIC hierarchy.
@@ -192,24 +208,24 @@ pub fn ftie(
     anonce: Option<&[u8; 32]>,
     snonce: Option<&[u8; 32]>,
 ) -> Vec<u8> {
-    let mut body = vec![0u8; 82];
+    let mut body = vec![0u8; FTIE_BODY_LEN];
     if let Some(a) = anonce {
-        body[18..50].copy_from_slice(a);
+        body[FTIE_ANONCE_OFFSET..FTIE_ANONCE_OFFSET + 32].copy_from_slice(a);
     }
     if let Some(s) = snonce {
-        body[50..82].copy_from_slice(s);
+        body[FTIE_SNONCE_OFFSET..FTIE_SNONCE_OFFSET + 32].copy_from_slice(s);
     }
-    body.extend_from_slice(&[1, 6]);
+    body.extend_from_slice(&[FTIE_R1KH_ID_SUBELEM, R1KH_ID_LEN as u8]);
     body.extend_from_slice(r1kh_id);
-    body.extend_from_slice(&[3, r0kh_id.len() as u8]);
+    body.extend_from_slice(&[FTIE_R0KH_ID_SUBELEM, r0kh_id.len() as u8]);
     body.extend_from_slice(r0kh_id);
-    let mut out = vec![55, body.len() as u8];
+    let mut out = vec![EID_FTIE, body.len() as u8];
     out.extend_from_slice(&body);
     out
 }
 
 pub fn tie(kind: u8, value: u32) -> Vec<u8> {
-    let mut out = vec![56, 5, kind];
+    let mut out = vec![EID_TIE, TIE_BODY_LEN, kind];
     out.extend_from_slice(&value.to_le_bytes());
     out
 }
@@ -223,7 +239,7 @@ pub struct RsnIeInfo {
 /// Parse an RSN element (including tag and length) and extract AKM selectors
 /// and PMKIDs. Returns None on malformed/truncated input.
 pub fn parse_rsn_ie(elem: &[u8]) -> Option<RsnIeInfo> {
-    if elem.len() < 2 + 2 + 4 + 2 || elem[0] != 48 {
+    if elem.len() < 2 + 2 + 4 + 2 || elem[0] != EID_RSN {
         return None;
     }
     let len = elem[1] as usize;
@@ -252,7 +268,7 @@ pub fn parse_rsn_ie(elem: &[u8]) -> Option<RsnIeInfo> {
     let mut akms = Vec::with_capacity(acount);
     for i in 0..acount {
         let s = &p[off + i * 4..off + i * 4 + 4];
-        if s[..3] == [0x00, 0x0f, 0xac] {
+        if s[..3] == RSN_OUI {
             akms.push(s[3]);
         }
     }
@@ -265,10 +281,10 @@ pub fn parse_rsn_ie(elem: &[u8]) -> Option<RsnIeInfo> {
     if off + 2 <= p.len() {
         let n = u16::from_le_bytes([p[off], p[off + 1]]) as usize;
         off += 2;
-        if n > 0 && off + n * 16 <= p.len() {
+        if n > 0 && off + n * PMKID_LEN <= p.len() {
             for i in 0..n {
-                let mut pm = [0u8; 16];
-                pm.copy_from_slice(&p[off + i * 16..off + i * 16 + 16]);
+                let mut pm = [0u8; PMKID_LEN];
+                pm.copy_from_slice(&p[off + i * PMKID_LEN..off + i * PMKID_LEN + PMKID_LEN]);
                 pmkids.push(pm);
             }
         }
@@ -304,19 +320,19 @@ pub fn key_descriptor_version(enc: &str, ft: bool, ft_akm: Option<u8>) -> u8 {
     if ft {
         if let Some(sel) = ft_akm {
             if sel == AKM_FT_SAE {
-                return 0;
+                return KEY_DESC_VER_AKM_DEFINED;
             }
         } else if crate::encryption::is_sae(enc) {
-            return 0;
+            return KEY_DESC_VER_AKM_DEFINED;
         }
-        return 3;
+        return KEY_DESC_VER_AES_CMAC;
     }
     if crate::encryption::is_sae(enc) || crate::encryption::is_owe(enc) {
-        0
+        KEY_DESC_VER_AKM_DEFINED
     } else if crate::encryption::is_wpa3(enc) {
-        3
+        KEY_DESC_VER_AES_CMAC
     } else {
-        2
+        KEY_DESC_VER_HMAC_SHA1
     }
 }
 
@@ -324,17 +340,18 @@ pub fn key_descriptor_version(enc: &str, ft: bool, ft_akm: Option<u8>) -> u8 {
 /// (authoritative for mixed WPA2/WPA3 profiles), falling back to the profile.
 pub fn key_descriptor_version_for_akm(enc: &str, ft: bool, akm: u32) -> u8 {
     if akm != 0 {
-        if akm & (WPA_KEY_MGMT_SAE | WPA_KEY_MGMT_FT_SAE | WPA_KEY_MGMT_OWE | (1 << 26) | (1 << 27)) != 0 {
-            return 0;
+        if akm & (WPA_KEY_MGMT_SAE | WPA_KEY_MGMT_FT_SAE | WPA_KEY_MGMT_OWE | WPA_KEY_MGMT_SAE_EXT) != 0 {
+            return KEY_DESC_VER_AKM_DEFINED;
         }
-        if akm & (WPA_KEY_MGMT_FT_IEEE8021X | WPA_KEY_MGMT_FT_PSK) != 0 {
-            return 3;
-        }
-        if akm & (WPA_KEY_MGMT_IEEE8021X_SHA256 | WPA_KEY_MGMT_PSK_SHA256) != 0 {
-            return 3;
+        if akm & (WPA_KEY_MGMT_FT_IEEE8021X
+            | WPA_KEY_MGMT_FT_PSK
+            | WPA_KEY_MGMT_IEEE8021X_SHA256
+            | WPA_KEY_MGMT_PSK_SHA256) != 0
+        {
+            return KEY_DESC_VER_AES_CMAC;
         }
         if akm & (WPA_KEY_MGMT_IEEE8021X | WPA_KEY_MGMT_PSK) != 0 {
-            return 2;
+            return KEY_DESC_VER_HMAC_SHA1;
         }
     }
     key_descriptor_version(enc, ft, None)

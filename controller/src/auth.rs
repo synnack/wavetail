@@ -101,35 +101,32 @@ fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
+const SALT_LEN: usize = 16;
+const SESSION_NONCE_LEN: usize = 16;
+const API_KEY_BYTES: usize = 16;
+const MIN_SESSION_SECRET_LEN: usize = 32;
+const SESSION_VERSION: &str = "v1";
+
 fn hex_encode(bytes: &[u8]) -> String {
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes { s.push_str(&format!("{:02x}", b)); }
-    s
+    crate::dp_protocol::hex_encode(bytes)
 }
 
 fn hex_decode(s: &str) -> Result<Vec<u8>, String> {
-    if s.len() % 2 != 0 { return Err("odd hex length".into()); }
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.chunks_exact(2) {
-        let hi = (pair[0] as char).to_digit(16).ok_or("bad hex")?;
-        let lo = (pair[1] as char).to_digit(16).ok_or("bad hex")?;
-        out.push(((hi << 4) | lo) as u8);
-    }
-    Ok(out)
+    crate::dp_protocol::hex_decode(s).ok_or_else(|| "bad hex".to_string())
 }
 
 fn valid_hex(s: &str) -> bool {
     !s.is_empty() && s.len() % 2 == 0 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+#[cfg(test)]
 const PBKDF2_ITERATIONS: u32 = 100_000;
 const MAX_PBKDF2_ITERATIONS: u32 = 10_000_000;
 
 /// Hash a password with Argon2id (PHC string format).
 pub fn hash_password(password: &str) -> Result<String, String> {
     let rng = SystemRandom::new();
-    let mut salt = [0u8; 16];
+    let mut salt = [0u8; SALT_LEN];
     rng.fill(&mut salt).map_err(|_| "rng failed")?;
     let salt = SaltString::encode_b64(&salt).map_err(|e| format!("salt: {e}"))?;
     Argon2::default()
@@ -138,14 +135,22 @@ pub fn hash_password(password: &str) -> Result<String, String> {
         .map_err(|e| format!("password hash: {e}"))
 }
 
+fn parse_pbkdf2(encoded: &str) -> Option<(u32, &str, &str)> {
+    let mut parts = encoded.split('$');
+    if parts.next()? != "pbkdf2-sha256" { return None; }
+    let iters = parts.next()?;
+    let salt = parts.next()?;
+    let hash = parts.next()?;
+    if parts.next().is_some() { return None; }
+    Some((iters.parse().ok()?, salt, hash))
+}
+
 fn verify_pbkdf2(password: &str, encoded: &str) -> bool {
-    let parts: Vec<&str> = encoded.split('$').collect();
-    if parts.len() != 4 || parts[0] != "pbkdf2-sha256" { return false; }
-    let Ok(iters) = parts[1].parse::<u32>() else { return false };
+    let Some((iters, salt, expected)) = parse_pbkdf2(encoded) else { return false; };
     if iters > MAX_PBKDF2_ITERATIONS { return false; }
     let Some(iters) = NonZeroU32::new(iters) else { return false };
-    let Ok(salt) = hex_decode(parts[2]) else { return false };
-    let Ok(expected) = hex_decode(parts[3]) else { return false };
+    let Ok(salt) = hex_decode(salt) else { return false };
+    let Ok(expected) = hex_decode(expected) else { return false };
     let mut got = vec![0u8; expected.len()];
     pbkdf2::derive(pbkdf2::PBKDF2_HMAC_SHA256, iters, &salt, password.as_bytes(), &mut got);
     verify_slices_are_equal(&got, &expected).is_ok()
@@ -168,13 +173,11 @@ pub fn valid_password_hash(encoded: &str) -> bool {
     if encoded.starts_with("$argon2") {
         PasswordHash::new(encoded).is_ok()
     } else if encoded.starts_with("pbkdf2-sha256$") {
-        let parts: Vec<&str> = encoded.split('$').collect();
-        if parts.len() != 4 || parts[0] != "pbkdf2-sha256" { return false; }
-        let Ok(iters) = parts[1].parse::<u32>() else { return false };
+        let Some((iters, salt, hash)) = parse_pbkdf2(encoded) else { return false; };
         iters > 0
             && iters <= MAX_PBKDF2_ITERATIONS
-            && valid_hex(parts[2])
-            && valid_hex(parts[3])
+            && valid_hex(salt)
+            && valid_hex(hash)
     } else {
         false
     }
@@ -185,11 +188,11 @@ pub fn valid_password_hash(encoded: &str) -> bool {
 /// Generate a fresh random API key token (128-bit hex). Returned to the
 /// operator once by the CLI; stored plaintext in fleet.kdl by design.
 pub fn generate_api_key() -> Result<String, String> {
-    let mut bytes = [0u8; 16];
+    let mut bytes = [0u8; API_KEY_BYTES];
     SystemRandom::new()
         .fill(&mut bytes)
         .map_err(|_| "API key RNG failure".to_string())?;
-    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+    Ok(hex_encode(&bytes))
 }
 
 pub fn verify_api_key_secret(secret: &str, key: &crate::fleet::ApiKeyConfig) -> bool {
@@ -202,17 +205,37 @@ pub fn verify_api_key_secret(secret: &str, key: &crate::fleet::ApiKeyConfig) -> 
     }
 }
 
+fn validate_user(u: &User) -> Result<(), String> {
+    if u.username.trim().is_empty() || !u.username.chars().all(|c| c.is_ascii_alphanumeric() || "._@-".contains(c)) {
+        return Err(format!("invalid username '{}'", u.username));
+    }
+    Role::parse(&u.role)?;
+    if !valid_password_hash(&u.password_hash) {
+        return Err(format!("user '{}': password_hash must be argon2id or legacy pbkdf2-sha256", u.username));
+    }
+    Ok(())
+}
+
+/// Authenticate a bearer API key against a parsed fleet config.
+pub fn verify_api_key_in_fleet(
+    secret: &str,
+    fleet: &crate::fleet::FleetConfig,
+) -> Option<(String, Role)> {
+    for (name, k) in &fleet.api_keys {
+        if verify_api_key_secret(secret, k) {
+            if let Ok(role) = Role::parse(&k.role) {
+                return Some((name.clone(), role));
+            }
+        }
+    }
+    None
+}
+
 pub fn load_users_file(path: &std::path::Path) -> Result<Vec<User>, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("users file {}: {e}", path.display()))?;
     let parsed: UsersFile = toml::from_str(&text).map_err(|e| format!("users file parse: {e}"))?;
     for u in &parsed.users {
-        if u.username.trim().is_empty() || !u.username.chars().all(|c| c.is_ascii_alphanumeric() || "._@-".contains(c)) {
-            return Err(format!("invalid username '{}'", u.username));
-        }
-        Role::parse(&u.role)?;
-        if !valid_password_hash(&u.password_hash) {
-            return Err(format!("user '{}': password_hash must be argon2id or legacy pbkdf2-sha256", u.username));
-        }
+        validate_user(u)?;
     }
     Ok(parsed.users)
 }
@@ -250,8 +273,8 @@ fn decode_session_component(s: &str) -> Option<String> {
 
 impl AuthState {
     pub fn new(users: Vec<User>, secret: Vec<u8>, session_ttl_ms: u64) -> Result<Self, String> {
-        if secret.len() < 32 {
-            return Err("session_secret must be at least 32 bytes".into());
+        if secret.len() < MIN_SESSION_SECRET_LEN {
+            return Err(format!("session_secret must be at least {MIN_SESSION_SECRET_LEN} bytes"));
         }
         let map = Self::build_user_map(users)?;
         Ok(Self { users: RwLock::new(Arc::new(map)), secret, session_ttl_ms })
@@ -260,13 +283,7 @@ impl AuthState {
     fn build_user_map(users: Vec<User>) -> Result<HashMap<String, User>, String> {
         let mut map = HashMap::new();
         for u in users {
-            if u.username.trim().is_empty() || !u.username.chars().all(|c| c.is_ascii_alphanumeric() || "._@-".contains(c)) {
-                return Err(format!("invalid username '{}'", u.username));
-            }
-            Role::parse(&u.role)?;
-            if !valid_password_hash(&u.password_hash) {
-                return Err(format!("user '{}': password_hash must be argon2id or legacy pbkdf2-sha256", u.username));
-            }
+            validate_user(&u)?;
             if map.insert(u.username.clone(), u).is_some() {
                 return Err("duplicate UI username".into());
             }
@@ -296,12 +313,9 @@ impl AuthState {
         let users = self.users.read().unwrap_or_else(|e| e.into_inner()).clone();
         let user = users.get(username)?;
         if user.disabled { return None; }
-        let hash = user.password_hash.clone();
-        let role_s = user.role.clone();
-        let username = user.username.clone();
-        if !verify_password(password, &hash) { return None; }
-        let role = Role::parse(&role_s).ok()?;
-        Some(AuthUser { username, role })
+        if !verify_password(password, &user.password_hash) { return None; }
+        let role = Role::parse(&user.role).ok()?;
+        Some(AuthUser { username: user.username.clone(), role })
     }
 
     fn sign(&self, data: &str) -> String {
@@ -312,7 +326,7 @@ impl AuthState {
 
     pub fn create_session(&self, user: &AuthUser) -> Result<Session, String> {
         let rng = SystemRandom::new();
-        let mut nonce = [0u8; 16];
+        let mut nonce = [0u8; SESSION_NONCE_LEN];
         rng.fill(&mut nonce).map_err(|_| "rng failed")?;
         let expires_ms = now_ms().saturating_add(self.session_ttl_ms);
         let csrf = hex_encode(&nonce);
@@ -321,7 +335,7 @@ impl AuthState {
 
     pub fn encode_session(&self, s: &Session) -> String {
         let payload = format!(
-            "v1.{}.{}.{}.{}",
+            "{SESSION_VERSION}.{}.{}.{}.{}",
             encode_session_component(&s.username),
             s.role.as_str(),
             s.expires_ms,
@@ -332,21 +346,21 @@ impl AuthState {
     }
 
     pub fn decode_session(&self, token: &str) -> Option<Session> {
-        let parts: Vec<&str> = token.split('.').collect();
-        if parts.len() != 6 || parts[0] != "v1" { return None; }
-        let payload = parts[..5].join(".");
-        let expected = self.sign(&payload);
-        if verify_slices_are_equal(expected.as_bytes(), parts[5].as_bytes()).is_err() { return None; }
-        let expires_ms: u64 = parts[3].parse().ok()?;
+        let (payload, sig) = token.rsplit_once('.')?;
+        let expected = self.sign(payload);
+        if verify_slices_are_equal(expected.as_bytes(), sig.as_bytes()).is_err() { return None; }
+        let mut fields = payload.splitn(5, '.');
+        if fields.next()? != SESSION_VERSION { return None; }
+        let username = decode_session_component(fields.next()?)?;
+        let role = Role::parse(fields.next()?).ok()?;
+        let expires_ms: u64 = fields.next()?.parse().ok()?;
         if expires_ms <= now_ms() { return None; }
-        let role = Role::parse(parts[2]).ok()?;
-        let username = decode_session_component(parts[1])?;
         if username.is_empty() { return None; }
         Some(Session {
             username,
             role,
             expires_ms,
-            csrf: parts[4].to_string(),
+            csrf: fields.next()?.to_string(),
         })
     }
 
@@ -381,7 +395,7 @@ mod tests {
         let mut out = [0u8; 32];
         pbkdf2::derive(
             pbkdf2::PBKDF2_HMAC_SHA256,
-            NonZeroU32::new(100_000).unwrap(),
+            NonZeroU32::new(PBKDF2_ITERATIONS).unwrap(),
             &salt,
             b"legacy",
             &mut out,
@@ -455,6 +469,14 @@ mod tests {
             assert_eq!(token.split('.').count(), 6, "encoded token must have 6 parts: {token}");
             let decoded = auth.decode_session(&token).expect("session decodes");
             assert_eq!(decoded.username, name);
+        }
+    }
+
+    #[test]
+    fn decode_session_rejects_malformed_tokens_without_panicking() {
+        let auth = state();
+        for token in ["", ".", "v1", "v1.a.b.c.d", "v1.a.b.c.d.e", "....", "v1....."] {
+            assert!(auth.decode_session(token).is_none(), "{token:?}");
         }
     }
 

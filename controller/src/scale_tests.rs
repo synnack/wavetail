@@ -25,27 +25,6 @@ fn mac_str(mac: &[u8; 6]) -> String {
     )
 }
 
-fn eap_frame(client: [u8; 6], eap: &[u8]) -> String {
-    let mut raw = vec![0u8; 24 + 8 + 4 + eap.len()];
-    raw[0] = 0x08;
-    raw[1] = 0x01;
-    raw[4..10].copy_from_slice(&BSSID);
-    raw[10..16].copy_from_slice(&client);
-    raw[16..22].copy_from_slice(&BSSID);
-    raw[24..32].copy_from_slice(&[0xaa, 0xaa, 0x03, 0, 0, 0, 0x88, 0x8e]);
-    raw[32] = 2;
-    raw[33] = 0;
-    raw[34] = (eap.len() >> 8) as u8;
-    raw[35] = (eap.len() & 0xff) as u8;
-    raw[36..].copy_from_slice(eap);
-    let hex = crate::dp_protocol::hex_encode(&raw);
-    format!(
-        r#"{{"src":"{}","dst":"{}","iface":"{IFACE}","frame":"{hex}"}}"#,
-        mac_str(&client),
-        mac_str(&BSSID),
-    )
-}
-
 fn eap_identity(id: u8) -> Vec<u8> {
     let mut e = vec![2, id, 0, 0, 1];
     e.extend_from_slice(b"walter");
@@ -202,14 +181,6 @@ async fn route_raw(
         String::from_utf8_lossy(&resp)
     );
     resp
-}
-
-fn http_body(resp: &[u8]) -> &[u8] {
-    let split = resp
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .expect("http body separator");
-    &resp[split + 4..]
 }
 
 fn env_flag(name: &str) -> bool {

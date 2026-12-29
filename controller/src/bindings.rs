@@ -11,6 +11,7 @@ use std::net::IpAddr;
 /// (sizing rule: >= 8 IPv4, >= 32 IPv6, even at 768 clients per AP).
 pub const MAX_V4_PER_CLIENT: usize = 8;
 pub const MAX_V6_PER_CLIENT: usize = 32;
+const NEIGH_BINDING_TTL_MS: u64 = 3_600_000;
 
 /// Store a client address under `field` ("ipv4"/"ipv6") as a JSON array:
 /// append + dedupe, evicting the oldest entry beyond the per-family cap.
@@ -42,7 +43,7 @@ pub fn record_client_addr(
         changed = true;
     }
     if changed {
-        store.set_local(key, serde_json::to_value(list).unwrap_or_default(), expires);
+        store.set_local(key, serde_json::json!(list), expires);
     }
 }
 
@@ -60,11 +61,20 @@ pub fn first_client_addr(v: Option<&serde_json::Value>) -> Option<String> {
 /// upsert them into the user table (client = MAC). Entries get a TTL
 /// (1h) so stale clients age out naturally.
 pub async fn sync_neigh_bindings(store: &std::sync::Arc<crate::StateStore>) {
-    let store = store.clone();
-    let _ = tokio::task::spawn_blocking(move || sync_neigh_bindings_blocking(&store)).await;
+    sync_neigh_bindings_with_ttl(store, NEIGH_BINDING_TTL_MS).await;
 }
 
-fn sync_neigh_bindings_blocking(store: &crate::StateStore) {
+pub async fn sync_neigh_bindings_with_ttl(
+    store: &std::sync::Arc<crate::StateStore>,
+    ttl_ms: u64,
+) {
+    let store = store.clone();
+    if let Err(e) = tokio::task::spawn_blocking(move || sync_neigh_bindings_blocking(&store, ttl_ms)).await {
+        eprintln!("bindings: neighbor sync task failed: {e}");
+    }
+}
+
+fn sync_neigh_bindings_blocking(store: &crate::StateStore, ttl_ms: u64) {
     let out = match std::process::Command::new("ip")
         .args(["-4", "neigh", "show", "dev", "vxlan100"])
         .output()
@@ -79,24 +89,21 @@ fn sync_neigh_bindings_blocking(store: &crate::StateStore) {
             Some(ip) if ip.parse::<IpAddr>().is_ok() => ip.to_string(),
             _ => continue,
         };
-        let mac = {
-            let toks: Vec<&str> = it.collect();
-            let mut found = None;
-            for w in toks {
-                let parts: Vec<&str> = w.split(':').collect();
-                if parts.len() == 6 && parts.iter().all(|p| p.len() == 2 && p.chars().all(|c| c.is_ascii_hexdigit())) {
-                    found = Some(w.to_string());
-                }
+        let mut failed = false;
+        let mut mac = None;
+        for w in it {
+            if w == "FAILED" || w == "INCOMPLETE" {
+                failed = true;
             }
-            match found {
-                Some(m) => m,
-                None => continue,
+            if mac.is_none() && crate::splitmac::parse_mac(w).is_some() {
+                mac = Some(w.to_string());
             }
-        };
-        if line.contains(" FAILED") || line.contains(" INCOMPLETE") {
+        }
+        if failed {
             continue;
         }
-        let expires = Some(now + 3_600_000);
+        let Some(mac) = mac else { continue };
+        let expires = Some(now + ttl_ms);
         record_client_addr(store, &mac, "ipv4", &ip, expires);
     }
 }
@@ -1069,7 +1076,7 @@ fn radio_profiles_floorplan_and_admin_ui_are_wired() {
         assert!(telemetry.contains(marker), "telemetry missing: {marker}");
     }
     let rf = include_str!("../src/rf.rs");
-    for marker in ["wall_response", "trace_svg", "plan_channels_and_power", "low_e_glazing", "solve_helmholtz_2d", "helmholtz_2d"] {
+    for marker in ["wall_response", "trace_svg", "plan_channels_and_power", "low_e_glazing", "build_wave_grid", "simulate"] {
         assert!(rf.contains(marker), "RF floorplan/planning primitive missing: {marker}");
     }
     let imp = include_str!("../src/floorplan_import.rs");

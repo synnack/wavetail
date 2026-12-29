@@ -1,8 +1,13 @@
-use crate::{now_ms, StateKey, StateStore, StateUpdate, Version};
+use crate::{StateKey, StateStore, StateUpdate, Version};
 use serde_json::Value;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+
+const CLICKHOUSE_DEFAULT_PORT: u16 = 8123;
+const CHUNK_CRLF_LEN: usize = 2;
+const PERSIST_BATCH_SIZE: usize = 4096;
+const MIN_PERSIST_INTERVAL_MS: u64 = 100;
 
 fn parse_url(url: &str) -> Result<(String, u16), String> {
     let rest = url
@@ -16,7 +21,8 @@ fn parse_url(url: &str) -> Result<(String, u16), String> {
             let port_str = &stripped[close + 1..];
             let port = port_str
                 .strip_prefix(':')
-                .unwrap_or("8123")
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| CLICKHOUSE_DEFAULT_PORT.to_string())
                 .parse()
                 .map_err(|_| "bad port")?;
             return Ok((host.to_string(), port));
@@ -24,7 +30,7 @@ fn parse_url(url: &str) -> Result<(String, u16), String> {
     }
     match hostport.rsplit_once(':') {
         Some((h, p)) => Ok((h.to_string(), p.parse().map_err(|_| "bad port")?)),
-        None => Ok((hostport.to_string(), 8123)),
+        None => Ok((hostport.to_string(), CLICKHOUSE_DEFAULT_PORT)),
     }
 }
 
@@ -38,15 +44,19 @@ fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>, String> {
         let line = std::str::from_utf8(&data[..line_end]).map_err(|_| "bad chunk header")?;
         let size = usize::from_str_radix(line.split(';').next().unwrap_or("").trim(), 16)
             .map_err(|_| "bad chunk size")?;
-        data = &data[line_end + 2..];
+        data = &data[line_end + CHUNK_CRLF_LEN..];
         if size == 0 {
             break;
         }
-        if data.len() < size + 2 {
+        let body_end = size.checked_add(CHUNK_CRLF_LEN).ok_or("chunk size overflow")?;
+        if data.len() < body_end {
             return Err("truncated chunk body".into());
         }
+        if &data[size..body_end] != b"\r\n" {
+            return Err("missing chunk terminator".into());
+        }
         out.extend_from_slice(&data[..size]);
-        data = &data[size + 2..];
+        data = &data[body_end..];
     }
     Ok(out)
 }
@@ -187,7 +197,7 @@ pub async fn flush_state(url: &str, store: &StateStore) -> Result<usize, String>
     const MAX_BATCHES: usize = 64;
     let mut total = 0usize;
     for _ in 0..MAX_BATCHES {
-        let updates = store.drain_persist_dirty(4096);
+        let updates = store.drain_persist_dirty(PERSIST_BATCH_SIZE);
         if updates.is_empty() {
             return Ok(total);
         }
@@ -201,7 +211,7 @@ pub async fn flush_state(url: &str, store: &StateStore) -> Result<usize, String>
 }
 
 pub async fn persistence_loop(url: String, store: std::sync::Arc<StateStore>, interval_ms: u64) {
-    let mut tick = tokio::time::interval(Duration::from_millis(interval_ms.max(100)));
+    let mut tick = tokio::time::interval(Duration::from_millis(interval_ms.max(MIN_PERSIST_INTERVAL_MS)));
     loop {
         tick.tick().await;
         if store.has_persist_dirty() {
@@ -220,6 +230,13 @@ mod tests {
     fn decodes_chunked_http_body() {
         let raw = b"4\r\n{\"a\"\r\n3\r\n:1}\r\n0\r\n\r\n";
         assert_eq!(decode_chunked(raw).unwrap(), b"{\"a\":1}");
+    }
+
+    #[test]
+    fn decode_chunked_rejects_truncated_or_unterminated_chunks() {
+        assert!(decode_chunked(b"4\r\n{\"a\"").is_err());
+        assert!(decode_chunked(b"4\r\n{\"a\"XY").is_err());
+        assert!(decode_chunked(b"ffffffffffffffff\r\n").is_err());
     }
 
     #[test]

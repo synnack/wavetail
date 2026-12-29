@@ -9,6 +9,8 @@ use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::TlsConnector;
 
 const MAX_CONTROLLER_HEADER: usize = 64 * 1024;
+const DEFAULT_HTTPS_PORT: u16 = 443;
+const DEFAULT_HTTP_PORT: u16 = 80;
 const MAX_CONTROLLER_BODY: usize = 64 * 1024 * 1024;
 const CONTROLLER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -23,22 +25,34 @@ pub struct RemoteController {
 }
 
 fn parse_https_url(url: &str) -> Result<(String, u16, String, String), String> {
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("URL contains whitespace or control characters".into());
+    }
     let rest = url.strip_prefix("https://").ok_or("controller_url must start with https://")?;
-    let hostport = rest.split('/').next().unwrap_or(rest);
+    let end = rest.find(|c| c == '/' || c == '?' || c == '#').unwrap_or(rest.len());
+    let hostport = &rest[..end];
+    if hostport.is_empty() {
+        return Err("URL missing host".into());
+    }
     if let Some(stripped) = hostport.strip_prefix('[') {
         let (host, tail) = stripped.split_once(']').ok_or("bad IPv6 controller_url")?;
+        if host.is_empty() {
+            return Err("URL missing host".into());
+        }
         let port = match tail.strip_prefix(':') {
             Some(p) => p.parse::<u16>().map_err(|_| "bad port")?,
-            None => 443,
+            None if tail.is_empty() => DEFAULT_HTTPS_PORT,
+            None => return Err("bad IPv6 controller_url".into()),
         };
         return Ok((host.to_string(), port, format!("[{host}]:{port}"), host.to_string()));
     }
     match hostport.rsplit_once(':') {
-        Some((h, p)) => {
+        Some((h, p)) if !h.is_empty() => {
             let port = p.parse::<u16>().map_err(|_| "bad port")?;
             Ok((h.to_string(), port, format!("{h}:{port}"), h.to_string()))
         }
-        None => Ok((hostport.to_string(), 443, format!("{hostport}:443"), hostport.to_string())),
+        Some(_) => Err("URL missing host".into()),
+        None => Ok((hostport.to_string(), DEFAULT_HTTPS_PORT, format!("{hostport}:{DEFAULT_HTTPS_PORT}"), hostport.to_string())),
     }
 }
 
@@ -207,6 +221,9 @@ impl RemoteController {
                 }
                 body_buf.extend_from_slice(&chunk[..n]);
             }
+            if body_buf.len() < content_length {
+                return Err("controller response body truncated".into());
+            }
             body_buf.truncate(content_length);
         } else {
             loop {
@@ -285,7 +302,7 @@ fn parse_http_url(url: &str) -> Result<(bool, String, u16, String, String), Stri
         }
         let port = match tail.strip_prefix(':') {
             Some(p) => p.parse::<u16>().map_err(|_| "bad port")?,
-            None if tail.is_empty() => if tls { 443 } else { 80 },
+            None if tail.is_empty() => if tls { DEFAULT_HTTPS_PORT } else { DEFAULT_HTTP_PORT },
             None => return Err("bad IPv6 URL".into()),
         };
         Ok((tls, host.to_string(), port, format!("[{host}]:{port}"), path))

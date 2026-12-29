@@ -1075,7 +1075,8 @@ fn option_description(tokens: &[&str], opt: &str) -> &'static str {
             "enabled" => "Enable/disable this feature",
             "host" => "Remote host",
             "port" => "TCP port",
-            "ca" | "cert" | "key" => "TLS CA/client certificate/key path",
+            "ca" | "cert" => "TLS CA/client certificate path",
+            "key" if tokens.iter().any(|t| *t == "syslog") => "TLS client key path",
             "facility" => "Syslog facility (e.g. local0)",
             "reason" => "Reason for a blacklist entry",
             "private-psk" => "Named private PSK entry (optional MAC, VLAN, client-role)",
@@ -1224,7 +1225,7 @@ fn render_users_table(users: &[serde_json::Value]) -> String {
     for u in users {
         let s = |k: &str| u.get(k).and_then(|v| v.as_str()).map(String::from);
         let n = |k: &str| u.get(k).and_then(|v| v.as_u64()).map(|v| v.to_string());
-        let mut row = vec![
+        let row = vec![
             s("mac").unwrap_or_default(),
             s("user").unwrap_or_else(|| "-".into()),
             {
@@ -2137,7 +2138,7 @@ fn render_user_detail(u: &serde_json::Value, now_ms: u64) -> String {
         n(key).map(|t| fmt_ago(now, t))
     };
     let mut out = format!("STA {}\n", s("mac").unwrap_or_else(|| dash.clone()));
-    let mut line = |label: &str, value: String, out: &mut String| detail_line(out, label, value);
+    let line = |label: &str, value: String, out: &mut String| detail_line(out, label, value);
 
     let blacklisted = u.get("blacklisted").and_then(|b| b.as_bool()).unwrap_or(false);
     line("user", s("user").unwrap_or_else(|| dash.clone()), &mut out);

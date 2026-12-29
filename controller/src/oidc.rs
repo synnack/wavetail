@@ -18,6 +18,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+const MAX_USERNAME_LEN: usize = 128;
 const CLOCK_SKEW_S: u64 = 60;
 const MAX_TOKEN_LEN: usize = 32 * 1024;
 const MAX_JWKS_KEYS: usize = 64;
@@ -150,7 +151,7 @@ pub struct OidcIdentity {
 pub struct OidcClient {
     cfg: OidcConfig,
     http: HttpClient,
-    discovery: Mutex<Option<Discovery>>,
+    discovery: Mutex<Option<std::sync::Arc<Discovery>>>,
     discovery_fetch: tokio::sync::Mutex<()>,
 }
 
@@ -689,7 +690,7 @@ fn sanitize_username(s: &str) -> Result<String, String> {
     if s.is_empty() {
         return Err("OIDC username is empty".into());
     }
-    if s.len() > 128 {
+    if s.len() > MAX_USERNAME_LEN {
         return Err("OIDC username too long".into());
     }
     if s.chars().any(|c| c.is_control()) {
@@ -719,7 +720,7 @@ impl OidcClient {
         Ok(Self { cfg, http, discovery: Mutex::new(None), discovery_fetch: tokio::sync::Mutex::new(()) })
     }
 
-    async fn discovery(&self) -> Result<Discovery, String> {
+    async fn discovery(&self) -> Result<std::sync::Arc<Discovery>, String> {
         if let Some(d) = self.discovery.lock().unwrap_or_else(|e| e.into_inner()).clone() {
             return Ok(d);
         }
@@ -732,6 +733,7 @@ impl OidcClient {
         if status != 200 { return Err(format!("OIDC discovery HTTP {status}")); }
         let d: Discovery = serde_json::from_str(&body).map_err(|e| format!("OIDC discovery JSON: {e}"))?;
         validate_discovery(&d, &self.cfg.issuer)?;
+        let d = std::sync::Arc::new(d);
         *self.discovery.lock().unwrap_or_else(|e| e.into_inner()) = Some(d.clone());
         Ok(d)
     }
@@ -848,7 +850,7 @@ impl OidcClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ring::rand::{SecureRandom, SystemRandom};
+    use ring::rand::SystemRandom;
     use ring::signature::{EcdsaKeyPair, KeyPair, RsaKeyPair};
     use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1115,8 +1117,6 @@ mod tests {
         assert!(verify_id_token(&token, &cfg, &jwks, "nonce-e", "access-e").is_ok());
         assert!(verify_id_token(&token, &cfg, &jwks, "wrong", "access-e").is_err());
     }
-
-    type MockHandler = dyn Fn(&str, &str, &HashMap<String, String>, &str) -> (u16, String) + Send + Sync;
 
     fn serve_listener<F>(listener: TcpListener, handler: F) -> tokio::task::JoinHandle<()>
     where

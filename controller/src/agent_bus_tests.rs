@@ -1256,7 +1256,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
         add_eap_attrs(&mut resp, &[3, 1, 0, 4]);
         let recv = vec![0x11u8; 32];
         let send = vec![0x22u8; 32];
-        crate::radius::replace_mppe_keys(&mut resp, METHOD_SECRET, &req.authenticator, &recv, &send);
+        crate::radius::replace_mppe_keys(&mut resp, METHOD_SECRET, &req.authenticator, &recv, &send).unwrap();
         resp
     }
 
@@ -1330,7 +1330,6 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
     #[derive(Default)]
     struct MethodServerSession {
         tls: Option<ServerConnection>,
-        inner_started: bool,
     }
 
     fn spawn_method_radius(

@@ -14,26 +14,15 @@ pub const MAX_CONTROLLERS: usize = 10;
 
 /// FNV-1a 32-bit hash over a 6-byte source MAC, matching `l2tun_select_peer()`.
 pub fn mac_hash_index(mac: &[u8; 6]) -> usize {
-    let mut h: u32 = 2166136261;
+    let mut h = crate::wire::FNV1A_OFFSET_BASIS;
     for b in mac {
-        h = (h ^ (*b as u32)).wrapping_mul(16777619);
+        h = (h ^ (*b as u32)).wrapping_mul(crate::wire::FNV1A_PRIME);
     }
     (h & 1) as usize
 }
 
 pub fn parse_mac(mac: &str) -> Result<[u8; 6], String> {
-    let parts: Vec<&str> = mac.split(':').collect();
-    if parts.len() != 6 {
-        return Err(format!("invalid MAC '{mac}'"));
-    }
-    let mut out = [0u8; 6];
-    for (i, p) in parts.iter().enumerate() {
-        if p.len() != 2 {
-            return Err(format!("invalid MAC '{mac}'"));
-        }
-        out[i] = u8::from_str_radix(p, 16).map_err(|_| format!("invalid MAC '{mac}'"))?;
-    }
-    Ok(out)
+    crate::splitmac::parse_mac(mac).ok_or_else(|| format!("invalid MAC '{mac}'"))
 }
 
 /// Select the active owner for a client source MAC from an AP's controller pair.
@@ -123,7 +112,7 @@ pub enum L2DstClass {
 pub fn classify_l2_dst(mac: [u8; 6]) -> L2DstClass {
     if mac == [0xff; 6] {
         L2DstClass::Broadcast
-    } else if mac[0] & 1 != 0 {
+    } else if mac[0] & crate::wire::MAC_MULTICAST_BIT != 0 {
         L2DstClass::Multicast
     } else {
         L2DstClass::Unicast
@@ -406,28 +395,7 @@ pub fn build_arp_reply(req: &ArpRequest, reply_mac: [u8; 6]) -> Vec<u8> {
 }
 
 pub(crate) fn icmpv6_checksum(src: &[u8; 16], dst: &[u8; 16], payload: &[u8]) -> u16 {
-    let mut sum: u32 = 0;
-    for chunk in [src.as_slice(), dst.as_slice()].iter() {
-        for w in chunk.chunks_exact(2) {
-            sum += u16::from_be_bytes([w[0], w[1]]) as u32;
-        }
-    }
-    let len = payload.len() as u32;
-    sum += (len >> 16) & 0xffff;
-    sum += len & 0xffff;
-    sum += 58; // next header ICMPv6
-    let mut i = 0;
-    while i + 1 < payload.len() {
-        sum += u16::from_be_bytes([payload[i], payload[i + 1]]) as u32;
-        i += 2;
-    }
-    if i < payload.len() {
-        sum += (payload[i] as u32) << 8;
-    }
-    while (sum >> 16) != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    !(sum as u16)
+    crate::wire::icmpv6_checksum(src, dst, payload)
 }
 
 fn nd_options_valid(payload: &[u8], start: usize) -> bool {
@@ -813,17 +781,16 @@ impl RaRelayScheduler {
     /// Return due (client_mac, vlan, exact unicast RA frame) triples and reschedule.
     pub fn poll(&mut self, now_ms: u64, cache: &RaCache) -> Vec<([u8; 6], u16, Vec<u8>)> {
         let mut due = Vec::new();
-        let mut next = Vec::new();
-        for (mac, (vlan, next_due)) in self.clients.iter() {
+        let interval = self.interval_ms;
+        for (mac, (vlan, next_due)) in self.clients.iter_mut() {
             if *next_due <= now_ms {
-                for entry in cache.for_vlan(*vlan, now_ms) {
-                    due.push((*mac, *vlan, entry.unicast_frame_for(*mac)));
+                if let Some(entries) = cache.by_vlan.get(vlan) {
+                    for entry in entries.iter().filter(|e| !e.is_expired(now_ms)) {
+                        due.push((*mac, *vlan, entry.unicast_frame_for(*mac)));
+                    }
                 }
-                next.push((*mac, (*vlan, now_ms.saturating_add(self.interval_ms))));
+                *next_due = now_ms.saturating_add(interval);
             }
-        }
-        for (mac, v) in next {
-            self.clients.insert(mac, v);
         }
         due
     }
@@ -898,15 +865,12 @@ pub fn choose_upstream_proxy(
     if upstream_healthy.get(owner).copied().unwrap_or(true) {
         return UpstreamDecision::Local;
     }
-    let mut candidates: Vec<&String> = controllers
+    controllers
         .iter()
         .filter(|c| c.as_str() != owner && upstream_healthy.get(*c).copied().unwrap_or(false))
-        .collect();
-    candidates.sort();
-    match candidates.first() {
-        Some(c) => UpstreamDecision::ForwardVia((*c).clone()),
-        None => UpstreamDecision::Unavailable,
-    }
+        .min()
+        .map(|c| UpstreamDecision::ForwardVia(c.clone()))
+        .unwrap_or(UpstreamDecision::Unavailable)
 }
 
 #[cfg(test)]

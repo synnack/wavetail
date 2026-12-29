@@ -286,42 +286,6 @@ fn parse_request(frame: &[u8]) -> Option<DhcpRequest> {
     })
 }
 
-fn checksum16(mut sum: u32) -> u16 {
-    while (sum >> 16) != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    !(sum as u16)
-}
-
-fn ipv4_checksum(header: &[u8]) -> u16 {
-    let mut sum = 0u32;
-    let mut i = 0usize;
-    while i + 1 < header.len() {
-        sum += u16::from_be_bytes([header[i], header[i + 1]]) as u32;
-        i += 2;
-    }
-    if i < header.len() { sum += (header[i] as u32) << 8; }
-    checksum16(sum)
-}
-
-fn udp_checksum(src: [u8; 4], dst: [u8; 4], udp: &[u8]) -> u16 {
-    let mut sum = 0u32;
-    sum += u16::from_be_bytes([src[0], src[1]]) as u32;
-    sum += u16::from_be_bytes([src[2], src[3]]) as u32;
-    sum += u16::from_be_bytes([dst[0], dst[1]]) as u32;
-    sum += u16::from_be_bytes([dst[2], dst[3]]) as u32;
-    sum += 17;
-    sum += udp.len() as u32;
-    let mut i = 0usize;
-    while i + 1 < udp.len() {
-        sum += u16::from_be_bytes([udp[i], udp[i + 1]]) as u32;
-        i += 2;
-    }
-    if i < udp.len() { sum += (udp[i] as u32) << 8; }
-    let c = checksum16(sum);
-    if c == 0 { 0xffff } else { c }
-}
-
 fn push_option(opts: &mut Vec<u8>, code: u8, val: &[u8]) {
     opts.push(code);
     opts.push(val.len() as u8);
@@ -393,7 +357,7 @@ fn build_reply(
     udp[8..].copy_from_slice(&bootp);
     let src = server_id.octets();
     let dst = [255u8, 255, 255, 255];
-    let csum = udp_checksum(src, dst, &udp);
+    let csum = crate::wire::udp_checksum_v4(src, dst, &udp);
     udp[6..8].copy_from_slice(&csum.to_be_bytes());
 
     let total_len = 20 + udp.len();
@@ -405,7 +369,7 @@ fn build_reply(
     ip[9] = 17;
     ip[12..16].copy_from_slice(&src);
     ip[16..20].copy_from_slice(&dst);
-    let ipc = ipv4_checksum(&ip);
+    let ipc = crate::wire::ipv4_header_checksum(&ip);
     ip[10..12].copy_from_slice(&ipc.to_be_bytes());
     ip.extend_from_slice(&udp);
 
@@ -450,7 +414,7 @@ fn build_bootp_frame(
     udp[8..].copy_from_slice(bootp);
     let src = src_ip.octets();
     let dst = dst_ip.octets();
-    let csum = udp_checksum(src, dst, &udp);
+    let csum = crate::wire::udp_checksum_v4(src, dst, &udp);
     udp[6..8].copy_from_slice(&csum.to_be_bytes());
     let total_len = 20 + udp.len();
     let mut ip = vec![0u8; 20];
@@ -461,7 +425,7 @@ fn build_bootp_frame(
     ip[9] = 17;
     ip[12..16].copy_from_slice(&src);
     ip[16..20].copy_from_slice(&dst);
-    let ipc = ipv4_checksum(&ip);
+    let ipc = crate::wire::ipv4_header_checksum(&ip);
     ip[10..12].copy_from_slice(&ipc.to_be_bytes());
     ip.extend_from_slice(&udp);
     let mut out = Vec::with_capacity(14 + ip.len());
@@ -488,7 +452,9 @@ impl ManagedDhcp {
             let lease = Lease {
                 ip: u32::from(ip),
                 mac,
-                client_id: u.value.get("client_id").and_then(|v| v.as_str()).map(|s| s.as_bytes().to_vec()),
+                client_id: u.value.get("client_id").and_then(|v| v.as_str()).and_then(|s| {
+                    if s.is_empty() { None } else { crate::dp_protocol::hex_decode(s) }
+                }),
                 hostname: u.value.get("hostname").and_then(|v| v.as_str()).map(String::from),
                 expires_at_ms: expires,
                 owner: u.value.get("owner").and_then(|v| v.as_str()).unwrap_or("").to_string(),
@@ -600,6 +566,7 @@ impl ManagedDhcp {
         let ip = lease.ip;
         let mac = lease.mac;
         let part = lease.partition;
+        self.store_lease(store, vlan, &lease);
         let st = self.vlans.entry(vlan).or_default();
         if let Some(old_ip) = st.by_mac.get(&mac).copied() {
             if old_ip != ip {
@@ -610,14 +577,31 @@ impl ManagedDhcp {
                 }
             }
         }
-        if let Some(old) = st.by_ip.insert(ip, lease.clone()) {
+        if let Some(old) = st.by_ip.insert(ip, lease) {
             if let Some(n) = st.used_by_partition.get_mut(&old.partition) {
                 *n = n.saturating_sub(1);
+            }
+            if old.mac != mac && st.by_mac.get(&old.mac) == Some(&ip) {
+                st.by_mac.remove(&old.mac);
             }
         }
         *st.used_by_partition.entry(part).or_insert(0) += 1;
         st.by_mac.insert(mac, ip);
-        self.store_lease(store, vlan, &lease);
+    }
+
+    fn ip_is_free(&mut self, store: &StateStore, vlan: u16, ip: u32, now: u64) -> bool {
+        if self.vlans.entry(vlan).or_default().by_ip.contains_key(&ip) {
+            return false;
+        }
+        store
+            .get(
+                &StateKey::UserField {
+                    client: format!("dhcp4:{vlan}"),
+                    field: Ipv4Addr::from(ip).to_string(),
+                },
+                now,
+            )
+            .is_none()
     }
 
     fn drop_lease(&mut self, store: &StateStore, vlan: u16, ip: u32, now: u64) {
@@ -836,13 +820,7 @@ impl ManagedDhcp {
                 if let Some(mut lease) = existing {
                     if let Some(want) = wanted {
                         if want != lease.ip {
-                            let st = self.vlans.entry(vlan).or_default();
-                            let free = in_pool(want)
-                                && !st.by_ip.contains_key(&want)
-                                && store.get(&StateKey::UserField {
-                                    client: format!("dhcp4:{vlan}"),
-                                    field: Ipv4Addr::from(want).to_string(),
-                                }, now).is_none();
+                            let free = in_pool(want) && self.ip_is_free(store, vlan, want, now);
                             if free {
                                 lease.ip = want;
                                 lease.partition = partition_index_for_ip(start, end, want, controller_count)
@@ -864,10 +842,7 @@ impl ManagedDhcp {
                         Some(DEFAULT_LEASE_SECONDS), None,
                     ))
                 } else if let Some(ip) = wanted.filter(|ip| {
-                    in_pool(*ip) && {
-                        let st = self.vlans.entry(vlan).or_default();
-                        !st.by_ip.contains_key(ip)
-                    }
+                    in_pool(*ip) && self.ip_is_free(store, vlan, *ip, now)
                 }) {
                     let partition = partition_index_for_ip(start, end, ip, controller_count).unwrap_or(controller_index);
                     let lease = Lease {
@@ -1036,6 +1011,66 @@ mod tests {
         assert_eq!(msg.msg_type, Some(5));
         assert_eq!(msg.yiaddr, [10, 0, 100, 5]);
         assert_eq!(&frame[14 + 12..14 + 16], &[10, 0, 0, 10], "reply source is DHCP server");
+    }
+
+    #[test]
+    fn sync_from_store_decodes_hex_client_id_and_keeps_none() {
+        let store = StateStore::new("controller0");
+        let now = 10_000u64;
+        let mac = [0x02, 0, 0, 0, 0, 0x11];
+        store.set_local(
+            StateKey::UserField { client: "dhcp4:100".into(), field: "10.0.100.5".into() },
+            json!({"mac": "02:00:00:00:00:11", "client_id": "0102ab", "expires_at_ms": now + 60_000}),
+            Some(now + 60_000),
+        );
+        store.set_local(
+            StateKey::UserField { client: "dhcp4:100".into(), field: "10.0.100.6".into() },
+            json!({"mac": "02:00:00:00:00:12", "client_id": "", "expires_at_ms": now + 60_000}),
+            Some(now + 60_000),
+        );
+        let mut managed = ManagedDhcp::new();
+        managed.sync_from_store(&store, now);
+        let st = managed.vlans.get(&100).expect("vlan synced");
+        let l5 = st.by_ip.get(&u32::from(Ipv4Addr::new(10, 0, 100, 5))).unwrap();
+        assert_eq!(l5.client_id.as_deref(), Some(&[1u8, 2, 0xab][..]));
+        let l6 = st.by_ip.get(&u32::from(Ipv4Addr::new(10, 0, 100, 6))).unwrap();
+        assert_eq!(l6.client_id, None);
+        let _ = mac;
+    }
+
+    #[test]
+    fn put_lease_replaces_previous_mac_mapping_and_ip_is_free_checks_store() {
+        let store = StateStore::new("controller0");
+        let now = 10_000u64;
+        let mut managed = ManagedDhcp::new();
+        let a = [0x02, 0, 0, 0, 0, 0x21];
+        let b = [0x02, 0, 0, 0, 0, 0x22];
+        let ip = u32::from(Ipv4Addr::new(10, 0, 100, 7));
+        let lease = |mac, owner: &str| Lease {
+            ip,
+            mac,
+            client_id: None,
+            hostname: None,
+            expires_at_ms: now + 60_000,
+            owner: owner.into(),
+            partition: 0,
+        };
+        managed.put_lease(&store, 100, lease(a, "controller0"));
+        managed.put_lease(&store, 100, lease(b, "controller0"));
+        let st = managed.vlans.get(&100).unwrap();
+        assert_eq!(st.by_ip.get(&ip).unwrap().mac, b);
+        assert_eq!(st.by_mac.get(&a), None);
+        assert_eq!(st.by_mac.get(&b), Some(&ip));
+        assert_eq!(st.used_by_partition.get(&0).copied(), Some(1));
+
+        let remote = u32::from(Ipv4Addr::new(10, 0, 100, 8));
+        store.set_local(
+            StateKey::UserField { client: "dhcp4:100".into(), field: "10.0.100.8".into() },
+            json!({"mac": "02:00:00:00:00:23"}),
+            Some(now + 60_000),
+        );
+        assert!(!managed.ip_is_free(&store, 100, remote, now));
+        assert!(managed.ip_is_free(&store, 100, u32::from(Ipv4Addr::new(10, 0, 100, 9)), now));
     }
 
     #[test]

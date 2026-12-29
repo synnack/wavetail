@@ -5,7 +5,7 @@
 //! derives the PWE/PMK and verifies Confirm. No SAE password or PMK is placed
 //! on the AP.
 
-use crate::{StateKey, StateStore};
+use crate::StateStore;
 use num_bigint::BigUint;
 use num_traits::{One, Zero};
 use std::collections::{HashMap, HashSet};
@@ -16,6 +16,17 @@ const WLAN_STATUS_SUCCESS: u16 = 0;
 const WLAN_STATUS_UNSPECIFIED_FAILURE: u16 = 1;
 const WLAN_STATUS_SAE_HASH_TO_ELEMENT: u16 = 126;
 const WLAN_AUTH_SAE: u16 = 3;
+const IEEE80211_AUTH_FRAME_LEN: usize = 30;
+const IEEE80211_FC_TYPE_MASK: u16 = 0x000c;
+const IEEE80211_FC_TYPE_AUTH: u16 = 11;
+const IEEE80211_FC_SUBTYPE_SHIFT: u16 = 4;
+const IEEE80211_FC_SUBTYPE_MASK: u16 = 0x000f;
+const SAE_HUNT_MAX_ITER: u8 = 200;
+const SAE_H2E_VAL_LEN: usize = 48;
+const SAE_MAX_RAND_RETRIES: usize = 10;
+const SAE_COMMIT_LEN: usize = 2 + 32 + 64;
+const SAE_CONFIRM_LEN: usize = 2 + 32;
+const P256_COORD_LEN: usize = 32;
 
 fn p() -> &'static BigUint {
     static P: OnceLock<BigUint> = OnceLock::new();
@@ -335,7 +346,6 @@ fn sswu(u: &BigUint) -> Option<Point> {
     let b = b_coeff();
     let z = mod_sub(p, &BigUint::from(10u32), p);
     let one = BigUint::one();
-    let two = BigUint::from(2u32);
     let three = BigUint::from(3u32);
     let u2 = mod_sq(u, p);
     let t1 = mod_mul(&z, &u2, p);
@@ -371,7 +381,7 @@ fn derive_pwe_hunt(ap: &[u8; 6], sta: &[u8; 6], password: &[u8]) -> Result<Point
     let p = p();
     let key = max_min_addrs(ap, sta);
     let p_bytes = big_to_32(p);
-    for counter in 1u8..=200 {
+    for counter in 1u8..=SAE_HUNT_MAX_ITER {
         let seed = hmac_sha256(&key, &[password, &[counter]]);
         let pwd_value = sha256_prf_bits(&seed, b"SAE Hunting and Pecking", &p_bytes, 256);
         let x = big_from_32(&pwd_value);
@@ -408,7 +418,7 @@ fn derive_pwe_hunt(ap: &[u8; 6], sta: &[u8; 6], password: &[u8]) -> Result<Point
 fn derive_pt_h2e(ssid: &str, password: &[u8]) -> Result<Point, String> {
     let p = p();
     let seed = hkdf_extract(ssid.as_bytes(), &[password]);
-    let val_len = 48usize;
+    let val_len = SAE_H2E_VAL_LEN;
     let v1 = hkdf_expand(&seed, b"SAE Hash to Element u1 P1", val_len);
     let u1 = big_from_32(&v1) % p;
     let p1 = sswu(&u1).ok_or("SAE: SSWU P1 failed")?;
@@ -428,23 +438,23 @@ fn derive_pwe_h2e(ap: &[u8; 6], sta: &[u8; 6], ssid: &str, password: &[u8]) -> R
     point_mul(&val, &pt).ok_or_else(|| "SAE: PWE is infinity".into())
 }
 
-fn rand_below(limit: &BigUint) -> BigUint {
+fn rand_below(limit: &BigUint) -> Result<BigUint, String> {
     use ring::rand::SecureRandom;
     let rng = ring::rand::SystemRandom::new();
     loop {
-        let mut b = [0u8; 32];
-        rng.fill(&mut b).unwrap();
+        let mut b = [0u8; P256_COORD_LEN];
+        rng.fill(&mut b).map_err(|_| "SAE: RNG failure".to_string())?;
         let v = BigUint::from_bytes_be(&b);
         if &v < limit {
-            return v;
+            return Ok(v);
         }
     }
 }
 
-fn rand_scalar() -> BigUint {
+fn rand_scalar() -> Result<BigUint, String> {
     let n = n();
     // 2..=n-1
-    rand_below(&(n - BigUint::from(2u32))) + BigUint::from(2u32)
+    Ok(rand_below(&(n - BigUint::from(2u32)))? + BigUint::from(2u32))
 }
 
 #[derive(Clone)]
@@ -453,10 +463,10 @@ struct Candidate {
     psk: Option<crate::fleet::PrivatePskConfig>,
 }
 impl Candidate {
-    fn id(&self) -> String {
+    fn id(&self) -> &str {
         match &self.psk {
-            Some(p) => p.name.clone(),
-            None => "\0fallback".to_string(),
+            Some(p) => p.name.as_str(),
+            None => "\0fallback",
         }
     }
 }
@@ -464,7 +474,6 @@ impl Candidate {
 struct SaeSession {
     ap_cn: String,
     iface: String,
-    ssid: String,
     failed: HashSet<String>,
     candidate: Option<Candidate>,
     peer_scalar: BigUint,
@@ -473,7 +482,6 @@ struct SaeSession {
     own_elem: Point,
     kck: [u8; 32],
     pmk: [u8; 32],
-    h2e: bool,
     send_confirm: u16,
     last_peer_commit: Vec<u8>,
     last_commit_resp: Vec<u8>,
@@ -601,11 +609,13 @@ pub fn handle_auth_frame(
     iface: &str,
     frame: &[u8],
 ) -> Result<SaeAuthReply, String> {
-    if frame.len() < 30 {
+    if frame.len() < IEEE80211_AUTH_FRAME_LEN {
         return Err("SAE: short auth frame".into());
     }
     let fc = u16::from_le_bytes([frame[0], frame[1]]);
-    if (fc & 0x000c) != 0 || ((fc >> 4) & 0x0f) != 11 {
+    if (fc & IEEE80211_FC_TYPE_MASK) != 0
+        || ((fc >> IEEE80211_FC_SUBTYPE_SHIFT) & IEEE80211_FC_SUBTYPE_MASK) != IEEE80211_FC_TYPE_AUTH
+    {
         return Err("SAE: not an authentication frame".into());
     }
     let mut client = [0u8; 6];
@@ -621,7 +631,7 @@ pub fn handle_auth_frame(
     if tx != 1 && tx != 2 {
         return Err("SAE: unexpected transaction".into());
     }
-    let variable = &frame[30..];
+    let variable = &frame[IEEE80211_AUTH_FRAME_LEN..];
     let now = crate::now_ms();
     let (ssid, _unused, keyed, _ft, candidates) = candidates_for(store, ap_cn, iface, &client, now)?;
     if !keyed {
@@ -632,7 +642,7 @@ pub fn handle_auth_frame(
     }
     let sk = (client, bssid);
     if tx == 1 {
-        if variable.len() < 2 + 32 + 64 {
+        if variable.len() < SAE_COMMIT_LEN {
             return Ok(SaeAuthReply { client, bssid, response_frame: failure_frame(&client, &bssid, tx), matched: None });
         }
         let group = u16::from_le_bytes([variable[0], variable[1]]);
@@ -652,31 +662,33 @@ pub fn handle_auth_frame(
             WLAN_STATUS_SAE_HASH_TO_ELEMENT => true,
             _ => return Ok(SaeAuthReply { client, bssid, response_frame: failure_frame(&client, &bssid, tx), matched: None }),
         };
-        let mut map = sessions().lock().map_err(|_| "SAE: session lock".to_string())?;
-        prune_sessions(&mut map, now);
-        if let Some(existing) = map.get_mut(&sk) {
-            existing.last_ms = now;
-            if existing.ap_cn == ap_cn && existing.iface == iface &&
-                existing.last_peer_commit == variable && !existing.last_commit_resp.is_empty() {
-                return Ok(SaeAuthReply {
-                    client,
-                    bssid,
-                    response_frame: existing.last_commit_resp.clone(),
-                    matched: None,
-                });
+        let (mut failed, mut selected) = {
+            let mut map = sessions().lock().map_err(|_| "SAE: session lock".to_string())?;
+            prune_sessions(&mut map, now);
+            if let Some(existing) = map.get_mut(&sk) {
+                existing.last_ms = now;
+                if existing.ap_cn == ap_cn && existing.iface == iface &&
+                    existing.last_peer_commit == variable && !existing.last_commit_resp.is_empty() {
+                    return Ok(SaeAuthReply {
+                        client,
+                        bssid,
+                        response_frame: existing.last_commit_resp.clone(),
+                        matched: None,
+                    });
+                }
             }
-        }
-        let failed = map.get(&sk).map(|s| s.failed.clone()).unwrap_or_default();
-        let mut selected = map.get(&sk).and_then(|s| s.candidate.clone());
-        if let Some(c) = &selected {
-            if failed.contains(&c.id()) || map.get(&sk).map(|s| s.accepted).unwrap_or(false) {
-                selected = None;
+            let failed = map.get(&sk).map(|s| s.failed.clone()).unwrap_or_default();
+            let mut selected = map.get(&sk).and_then(|s| s.candidate.clone());
+            if let Some(c) = &selected {
+                if failed.contains(c.id()) || map.get(&sk).map(|s| s.accepted).unwrap_or(false) {
+                    selected = None;
+                }
             }
-        }
-        if selected.is_none() {
-            selected = candidates.iter().find(|c| !failed.contains(&c.id())).cloned();
-        }
-        let mut failed = failed;
+            if selected.is_none() {
+                selected = candidates.iter().find(|c| !failed.contains(c.id())).cloned();
+            }
+            (failed, selected)
+        };
         if selected.is_none() {
             failed.clear();
             selected = candidates.first().cloned();
@@ -689,13 +701,13 @@ pub fn handle_auth_frame(
         } else {
             derive_pwe_hunt(&bssid, &client, cand.key.as_bytes())?
         };
-        let mut rand = rand_scalar();
-        let mut mask = rand_scalar();
+        let mut rand = rand_scalar()?;
+        let mut mask = rand_scalar()?;
         let mut own_scalar = mod_add(&rand, &mask, n);
         let mut tries = 0;
-        while own_scalar <= BigUint::one() && tries < 10 {
-            rand = rand_scalar();
-            mask = rand_scalar();
+        while own_scalar <= BigUint::one() && tries < SAE_MAX_RAND_RETRIES {
+            rand = rand_scalar()?;
+            mask = rand_scalar()?;
             own_scalar = mod_add(&rand, &mask, n);
             tries += 1;
         }
@@ -713,10 +725,23 @@ pub fn handle_auth_frame(
             if h2e { WLAN_STATUS_SAE_HASH_TO_ELEMENT } else { WLAN_STATUS_SUCCESS },
             &var,
         );
+        let mut map = sessions().lock().map_err(|_| "SAE: session lock".to_string())?;
+        prune_sessions(&mut map, now);
+        if let Some(existing) = map.get_mut(&sk) {
+            existing.last_ms = now;
+            if existing.ap_cn == ap_cn && existing.iface == iface &&
+                existing.last_peer_commit == variable && !existing.last_commit_resp.is_empty() {
+                return Ok(SaeAuthReply {
+                    client,
+                    bssid,
+                    response_frame: existing.last_commit_resp.clone(),
+                    matched: None,
+                });
+            }
+        }
         map.insert(sk, SaeSession {
             ap_cn: ap_cn.to_string(),
             iface: iface.to_string(),
-            ssid,
             failed,
             candidate: Some(cand),
             peer_scalar,
@@ -725,7 +750,6 @@ pub fn handle_auth_frame(
             own_elem,
             kck,
             pmk,
-            h2e,
             send_confirm: 0,
             last_peer_commit: variable.to_vec(),
             last_commit_resp: resp.clone(),
@@ -736,7 +760,7 @@ pub fn handle_auth_frame(
         return Ok(SaeAuthReply { client, bssid, response_frame: resp, matched: None });
     }
     // tx == 2: confirm
-    if status != WLAN_STATUS_SUCCESS || variable.len() < 34 {
+    if status != WLAN_STATUS_SUCCESS || variable.len() < SAE_CONFIRM_LEN {
         return Ok(SaeAuthReply { client, bssid, response_frame: failure_frame(&client, &bssid, tx), matched: None });
     }
     let sc: [u8; 2] = [variable[0], variable[1]];
@@ -765,7 +789,7 @@ pub fn handle_auth_frame(
     };
     let expect = confirm_hmac(&sess.kck, &sc, &sess.peer_scalar, &sess.peer_elem, &sess.own_scalar, &sess.own_elem);
     if ring::constant_time::verify_slices_are_equal(&expect, recv).is_err() {
-        sess.failed.insert(cand.id());
+        sess.failed.insert(cand.id().to_string());
         sess.candidate = None;
         sess.last_peer_commit.clear();
         sess.last_commit_resp.clear();

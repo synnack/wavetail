@@ -16,20 +16,30 @@
 //! radios) on every association and whenever an AP reports its BSS MAC map.
 //! Controller-keyed BSSes are handled centrally and need no AP-side FT keys.
 
+use crate::splitmac::{mac_str, parse_mac};
 use crate::{StateKey, StateStore};
 use ring::digest;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+const FLOOR_HEIGHT_M: f64 = 3.6;
+const SAME_FLOOR_MAX_Z_DELTA_M: f64 = 1.0;
+const ADJACENT_FLOOR_MAX_Z_DELTA_M: f64 = 4.5;
+const SAME_FLOOR_MAX_XY_M: f64 = 20.0;
+const ADJACENT_FLOOR_MAX_XY_M: f64 = 10.0;
+const FT_PEER_CACHE_TTL_MS: u64 = 23 * 3600 * 1000;
+const R0KH_ID_MAX_LEN: usize = 48;
+const FT_R0KH_PREFIX: &str = "wavetail-";
+const FT_IFACE_LOCAL: &str = "br-lan";
+const FT_IFACE_OVERLAY: &str = "br100";
+const FT_PEER_FIELDS: [&str; 6] =
+    ["mobility_domain", "r0kh_id", "rrb_key", "ft_iface", "r0kh", "r1kh"];
+
 fn hex_encode(b: &[u8]) -> String {
-    let mut s = String::with_capacity(b.len() * 2);
-    for x in b {
-        s.push_str(&format!("{x:02x}"));
-    }
-    s
+    crate::dp_protocol::hex_encode(b)
 }
 
-/// Mobility domain: deterministic 4-byte ID shared by every AP serving the
+/// Mobility domain: deterministic 2-byte ID shared by every AP serving the
 /// same SSID.
 pub fn mobility_domain(ssid: &str) -> [u8; 2] {
     let mut ctx = digest::Context::new(&digest::SHA256);
@@ -50,7 +60,7 @@ pub fn mobility_domain_hex(ssid: &str) -> String {
 /// derives PMK-R0 from the XXKey and this ID on each target BSS, so no
 /// neighbor AP key preprovisioning or RRB exchange is needed.
 pub fn keyed_r0kh_id(ssid: &str) -> String {
-    format!("wavetail-{}", mobility_domain_hex(ssid))
+    format!("{FT_R0KH_PREFIX}{}", mobility_domain_hex(ssid))
 }
 
 pub fn rrb_key_hex(ssid: &str) -> String {
@@ -64,30 +74,18 @@ pub fn rrb_key_hex(ssid: &str) -> String {
 /// per BSS (hostapd's recommendation).
 pub fn r0kh_id(ap_cn: &str, iface: &str) -> String {
     let mut s = format!("{ap_cn}-{iface}");
-    if s.len() > 48 {
-        s.truncate(48);
+    if s.len() > R0KH_ID_MAX_LEN {
+        s.truncate(R0KH_ID_MAX_LEN);
     }
     s
 }
 
-fn parse_mac(s: &str) -> Option<[u8; 6]> {
-    let mut out = [0u8; 6];
-    let mut n = 0;
-    for p in s.split(':') {
-        if n >= 6 || p.len() != 2 {
-            return None;
-        }
-        out[n] = u8::from_str_radix(p, 16).ok()?;
-        n += 1;
+fn ft_iface_for_tunnel_mode(tunnel_mode: &str) -> &'static str {
+    if tunnel_mode == "local-breakout" {
+        FT_IFACE_LOCAL
+    } else {
+        FT_IFACE_OVERLAY
     }
-    (n == 6).then_some(out)
-}
-
-fn mac_str(m: &[u8; 6]) -> String {
-    format!(
-        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
-        m[0], m[1], m[2], m[3], m[4], m[5]
-    )
 }
 
 pub(crate) type ProfileTargets = Vec<(String, String, [u8; 6], ProfileInfo)>;
@@ -282,7 +280,7 @@ fn ap_positions(store: &StateStore, at: u64) -> HashMap<String, (String, f64, f6
         .map(|f| {
             (
                 f.floor.clone(),
-                f.z_m.unwrap_or_else(|| floor_number(f) * 3.6),
+                f.z_m.unwrap_or_else(|| floor_number(f) * FLOOR_HEIGHT_M),
             )
         })
         .collect();
@@ -324,7 +322,7 @@ fn ap_positions(store: &StateStore, at: u64) -> HashMap<String, (String, f64, f6
         let z = floor_z
             .get(floor)
             .copied()
-            .unwrap_or_else(|| floor.parse::<f64>().unwrap_or(0.0) * 3.6);
+            .unwrap_or_else(|| floor.parse::<f64>().unwrap_or(0.0) * FLOOR_HEIGHT_M);
         out.insert(ap, (floor.to_string(), x, y, z));
     }
     out
@@ -335,10 +333,10 @@ fn are_neighbors(a: &(String, f64, f64, f64), b: &(String, f64, f64, f64)) -> bo
     let dy = a.2 - b.2;
     let dxy = (dx * dx + dy * dy).sqrt();
     let dz = (a.3 - b.3).abs();
-    if dz < 1.0 {
-        dxy <= 20.0
-    } else if dz <= 4.5 {
-        dxy <= 10.0
+    if dz < SAME_FLOOR_MAX_Z_DELTA_M {
+        dxy <= SAME_FLOOR_MAX_XY_M
+    } else if dz <= ADJACENT_FLOOR_MAX_Z_DELTA_M {
+        dxy <= ADJACENT_FLOOR_MAX_XY_M
     } else {
         false
     }
@@ -399,19 +397,6 @@ pub fn neighbor_aps(store: &StateStore, ap_cn: &str, at: u64) -> Vec<String> {
         }
     }
     out
-}
-
-fn set_if_changed(
-    store: &StateStore,
-    key: StateKey,
-    value: serde_json::Value,
-    expires: Option<u64>,
-    at: u64,
-) {
-    if store.get(&key, at).as_ref() == Some(&value) {
-        return;
-    }
-    store.set_local(key, value, expires);
 }
 
 type TargetCache = Option<(
@@ -564,13 +549,9 @@ pub fn ft_peer_config(
         let shared_r0 = if profile.md_hex == mobility_domain_hex(&profile.ssid) {
             keyed_r0kh_id(&profile.ssid)
         } else {
-            format!("wavetail-{}", profile.md_hex)
+            format!("{FT_R0KH_PREFIX}{}", profile.md_hex)
         };
-        let ft_iface = if profile.tunnel_mode == "local-breakout" {
-            "br-lan"
-        } else {
-            "br100"
-        };
+        let ft_iface = ft_iface_for_tunnel_mode(&profile.tunnel_mode);
         return Some(serde_json::json!({
             "mobility_domain": md,
             "r0kh_id": shared_r0,
@@ -625,11 +606,7 @@ pub fn ft_peer_config(
     }
     r0kh.sort();
     r1kh.sort();
-    let ft_iface = if profile.tunnel_mode == "local-breakout" {
-        "br-lan"
-    } else {
-        "br100"
-    };
+    let ft_iface = ft_iface_for_tunnel_mode(&profile.tunnel_mode);
     Some(serde_json::json!({
         "mobility_domain": md,
         "r0kh_id": self_r0,
@@ -659,14 +636,14 @@ pub fn apply_profile_peers(
     };
     match cfg {
         Some(cfg) => {
-            for field in ["mobility_domain", "r0kh_id", "rrb_key", "ft_iface", "r0kh", "r1kh"] {
+            for field in FT_PEER_FIELDS {
                 if let Some(v) = cfg.get(field) {
                     obj.insert(field.to_string(), v.clone());
                 }
             }
         }
         None => {
-            for field in ["mobility_domain", "r0kh_id", "rrb_key", "ft_iface", "r0kh", "r1kh"] {
+            for field in FT_PEER_FIELDS {
                 obj.remove(field);
             }
         }
@@ -735,7 +712,7 @@ pub fn on_client_assoc(
         let fresh = aps.iter().all(|ap| {
             cache
                 .get(ap)
-                .map(|(s, t)| *s == seq && at < t.saturating_add(23 * 3600 * 1000))
+                .map(|(s, t)| *s == seq && at < t.saturating_add(FT_PEER_CACHE_TTL_MS))
                 .unwrap_or(false)
         });
         if fresh {

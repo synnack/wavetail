@@ -1,4 +1,3 @@
-use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -61,6 +60,7 @@ mod ap_transport;
 pub mod ui;
 pub mod ui_server;
 pub mod users;
+pub mod wire;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Version {
@@ -604,6 +604,7 @@ pub const CLIENT_STALE_MS: u64 = 15 * 60 * 1000;
 /// One day in milliseconds. Default lifetime of per-client session state
 /// (timings, PSK/RADIUS fields, PMKs) that must survive across
 /// associations but not forever.
+pub const HOUR_MS: u64 = 60 * 60 * 1000;
 pub const DAY_MS: u64 = 24 * 3600 * 1000;
 
 /// Two days in milliseconds. Lifetime of derived key material that is
@@ -2711,13 +2712,12 @@ impl StateStore {
     /// re-publishes anything the peer may have missed while it was down.
     /// Harmless for records the peer already has: LWW makes re-delivery a no-op.
     pub fn requeue_all(&self) -> usize {
-        let snap = self.snapshot(now_ms());
+        let snap = self.snapshot_typed(now_ms());
         let mut q = self.pending.lock().unwrap();
         for u in snap {
-            let value = StateValue::from_value(&u.key, u.value);
             q.push_back(PendingUpdate {
                 key: Arc::new(u.key),
-                value: Arc::new(value),
+                value: Arc::new(u.value),
                 version: Arc::new(u.version),
                 expires_at_ms: u.expires_at_ms,
             });

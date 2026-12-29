@@ -566,10 +566,6 @@ struct AppleDevice {
     name: String,
     #[serde(rename = "type", default)]
     kind: String,
-    #[serde(default)]
-    soc: String,
-    #[serde(default)]
-    released: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

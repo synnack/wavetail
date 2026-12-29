@@ -177,7 +177,7 @@ pub fn collect_issues(store: &StateStore, at: u64) -> Vec<Issue> {
     }
     for ap in &aps {
         if let Some(&t) = ap_last_contact.get(&ap.name) {
-            if at.saturating_sub(t) > 120_000 {
+            if at.saturating_sub(t) > crate::ops::AP_DOWN_MS {
                 push_issue(
                     &mut out,
                     "critical",

@@ -281,20 +281,6 @@ pub fn profile_private_psks(value: &serde_json::Value) -> Vec<PrivatePskConfig> 
 
 /// Match a profile state entry against an agent-reported Linux interface
 /// name, including the `phyN-apM` → `default_radioN` fallback.
-fn profile_matches_iface(value: &serde_json::Value, iface: &str) -> bool {
-    if value.get("ifname").and_then(|v| v.as_str()) == Some(iface)
-        || value.get("ifaces").and_then(|v| v.as_str()) == Some(iface)
-    {
-        return true;
-    }
-    iface
-        .strip_prefix("phy")
-        .and_then(|rest| rest.split('-').next())
-        .map(|n| format!("default_radio{n}"))
-        .map(|want| value.get("ifaces").and_then(|v| v.as_str()) == Some(want.as_str()))
-        .unwrap_or(false)
-}
-
 /// Private PSKs configured for the AP profile bound to `iface`.
 pub fn private_psks_for_iface(
     store: &StateStore,
@@ -1094,18 +1080,6 @@ fn node_args_u32(node: &KdlNode) -> Result<Vec<u32>, String> {
     Ok(out)
 }
 
-fn node_arg_strings(node: &KdlNode) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut idx = 0usize;
-    while let Some(v) = node.get(idx) {
-        if let Some(s) = kdl_value_string(v) {
-            out.push(s);
-        }
-        idx += 1;
-    }
-    out
-}
-
 fn canonical_tunnel_mode(mode: &str) -> String {
     match mode {
         "local_breakout" => "local-breakout".into(),
@@ -1482,7 +1456,7 @@ fn parse_radio_nodes(node: &KdlNode, owner: &str) -> Result<ParsedRadios, String
                             match snode.name().value() {
                                 "htmode" => o.htmode = node_arg_string(snode, 0),
                                 "txpower" => o.txpower = match snode.get(0) {
-                                    Some(KdlValue::Integer(i)) => Some(*i as i32),
+                                    Some(KdlValue::Integer(i)) => Some(i32::try_from(*i).map_err(|_| format!("{owner}: txpower out of range"))?),
                                     Some(KdlValue::String(s)) => Some(s.parse::<i32>().map_err(|_| format!("{owner}: invalid txpower '{s}'"))?),
                                     Some(_) => return Err(format!("{owner}: invalid txpower")),
                                     None => None,
@@ -1826,7 +1800,9 @@ pub fn parse_kdl(text: &str) -> Result<FleetConfig, String> {
                 if syslog.is_some() { return Err("duplicate syslog node".into()); }
                 let enabled = node_field_bool(node, &["enabled"])?.unwrap_or(true);
                 let host = node_field_string(node, &["host"]).unwrap_or_default();
-                let port = node_field_u32(node, &["port"])?.unwrap_or(DEFAULT_SYSLOG_TLS_PORT) as u16;
+                let port_u32 = node_field_u32(node, &["port"])?.unwrap_or(DEFAULT_SYSLOG_TLS_PORT);
+                let port = u16::try_from(port_u32)
+                    .map_err(|_| format!("syslog: port {port_u32} out of range"))?;
                 let ca = node_field_string(node, &["ca"]);
                 let cert = node_field_string(node, &["cert"]);
                 let key = node_field_string(node, &["key"]);
@@ -2959,17 +2935,17 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, Str
             }
         }
     }
+    let site_name_servers: Vec<String> = {
+        let mut sets: Vec<Vec<String>> = fleet.sites.values().map(|s| s.name_servers.clone()).collect();
+        sets.sort();
+        sets.dedup();
+        if sets.len() == 1 { sets.into_iter().next().unwrap_or_default() } else { Vec::new() }
+    };
     for (vlan_name, vc) in &fleet.vlans {
         let vid = vc.vlan_id;
         if vid == 0 {
             return Err(format!("vlan '{vlan_name}': invalid VLAN id 0"));
         }
-        let site_name_servers: Vec<String> = {
-            let mut sets: Vec<Vec<String>> = fleet.sites.values().map(|s| s.name_servers.clone()).collect();
-            sets.sort();
-            sets.dedup();
-            if sets.len() == 1 { sets.into_iter().next().unwrap_or_default() } else { Vec::new() }
-        };
         let routed = vc.routed_interface.as_ref().map(|ri| {
             let effective_ns = ri.name_servers.clone().unwrap_or_else(|| site_name_servers.clone());
             serde_json::json!({
@@ -3021,13 +2997,9 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, Str
         // If not yet discovered, we still store the fleet entry but can't
         // resolve profiles until the AP reports in.
         let discovered_radios: Vec<(String, String, String)> = store
-            .snapshot(now)
-            .iter()
-            .filter(|u| {
-                matches!(&u.key, StateKey::UserField { client: c, field } if c == &client && field == "ap_info")
-            })
-            .filter_map(|u| {
-                u.value["radios"].as_array().map(|arr| {
+            .get(&StateKey::UserField { client: client.clone(), field: "ap_info".into() }, now)
+            .and_then(|v| {
+                v["radios"].as_array().map(|arr| {
                     arr.iter()
                         .filter_map(|r| {
                             let phy = r["phy"].as_str()?.to_string();
@@ -3040,7 +3012,6 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, Str
                         .collect::<Vec<_>>()
                 })
             })
-            .next()
             .unwrap_or_default();
 
         let (eff_country, eff_mtu, eff_uci) = effective_ap_settings(fleet, ap)?;
@@ -3193,20 +3164,15 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, Str
         let keep_ifaces: std::collections::HashSet<&str> =
             resolved.bindings.iter().map(|b| b.iface.as_str()).collect();
         let stale_profiles: Vec<StateKey> = store
-            .snapshot(now)
+            .ap_user_fields(&ap.name, "profile:", now)
             .into_iter()
-            .filter_map(|u| match u.key {
-                StateKey::UserField { client: c, field }
-                    if c == client && field.starts_with("profile:") =>
-                {
-                    let iface = field.strip_prefix("profile:").unwrap_or("");
-                    if !keep_ifaces.contains(iface) {
-                        Some(StateKey::UserField { client: c, field })
-                    } else {
-                        None
-                    }
+            .filter_map(|(field, _)| {
+                let iface = field.strip_prefix("profile:")?;
+                if !keep_ifaces.contains(iface) {
+                    Some(StateKey::UserField { client: client.clone(), field })
+                } else {
+                    None
                 }
-                _ => None,
             })
             .collect();
         for key in stale_profiles {

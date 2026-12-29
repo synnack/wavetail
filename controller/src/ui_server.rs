@@ -13,7 +13,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 
 const MAX_HEADER: usize = 64 * 1024;
@@ -83,6 +83,7 @@ pub fn http_response(status: &str, content_type: &str, body: &[u8], extra: &[(St
     out
 }
 
+#[cfg(test)]
 fn add_security_headers(mut resp: Vec<u8>) -> Vec<u8> {
     let Some(pos) = resp.windows(4).position(|w| w == b"\r\n\r\n") else { return resp; };
     let mut headers = Vec::new();
@@ -288,13 +289,7 @@ async fn verify_remote_api_key(
     let v = remote.json("GET", "/v1/config/active", None).await.ok()?;
     let text = v.get("config").and_then(|c| c.as_str())?;
     let fleet = crate::fleet::parse_kdl(text).ok()?;
-    for (name, k) in &fleet.api_keys {
-        if crate::auth::verify_api_key_secret(secret, k) {
-            let role = Role::parse(&k.role).ok()?;
-            return Some((name.clone(), role));
-        }
-    }
-    None
+    crate::auth::verify_api_key_in_fleet(secret, &fleet)
 }
 
 impl UiServer {

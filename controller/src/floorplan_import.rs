@@ -447,8 +447,8 @@ fn run_worker_process(input: &Path, out_dir: &Path, format: &str, filename: &str
     }
     let mut child = cmd.spawn().map_err(|e| format!("spawn floorplan worker: {e}"))?;
     let pid = child.id() as i32;
-    let mut stdout = child.stdout.take().unwrap();
-    let mut stderr = child.stderr.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
     let out_t = std::thread::spawn(move || {
         let mut s = String::new();
         let _ = stdout.take(1024 * 1024).read_to_string(&mut s);
@@ -632,7 +632,7 @@ pub fn floorplans_from_model(model: &ImportModel) -> Result<Vec<Floorplan>, Stri
             profile: w.profile.clone().or_else(|| profile_for_hint(w.material_hint.as_deref())),
             attenuation_db: w.attenuation_db,
         }).collect();
-        let mut fp = Floorplan {
+        let fp = Floorplan {
             floor: f.id.clone(), site: String::new(), holes: vec![],
             name: if f.name.is_empty() { f.id.clone() } else { f.name.clone() },
             width_m: f.width_m,
@@ -657,14 +657,12 @@ pub fn floorplans_from_model(model: &ImportModel) -> Result<Vec<Floorplan>, Stri
 
 pub fn save_model(store: &StateStore, model: &ImportModel, site: &str) -> Result<Vec<Floorplan>, String> {
     let floors = floorplans_from_model(model)?;
+    let existing_floors = crate::rf::load_floorplans(store, crate::now_ms());
     for fp in &floors {
         let mut fp = fp.clone();
         if fp.site.is_empty() { fp.site = site.to_string(); }
-        if let Some(existing) = crate::rf::load_floorplans(store, crate::now_ms())
-            .into_iter()
-            .find(|x| x.floor == fp.floor)
-        {
-            fp.ap_placements = existing.ap_placements;
+        if let Some(existing) = existing_floors.iter().find(|x| x.floor == fp.floor) {
+            fp.ap_placements = existing.ap_placements.clone();
         }
         crate::rf::save_floorplan(store, &fp)?;
         store.set_local(

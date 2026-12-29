@@ -15,6 +15,13 @@ use crate::ha::{
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv6Addr};
 
+const BAND_COUNT: usize = 3;
+const BAND_NAMES: [&str; BAND_COUNT] = ["2g", "5g", "6g"];
+const CLIENT_FIELDS: [&str; 6] = ["ipv4", "ipv6", "ap", "owner", "vlan", "band"];
+const CLIENT_ADDR_FIELDS: [&str; 2] = ["ipv4", "ipv6"];
+const DHCPV4_DISCOVER: u8 = 1;
+const DHCPV4_REQUEST: u8 = 3;
+const DHCPV6_CLIENT_MESSAGE_TYPES: [u8; 6] = [1, 3, 4, 5, 6, 11];
 const ETHERNET_ADDR_LEN: usize = 6;
 const ETHERNET_SRC_MAC_START: usize = 6;
 const ETHERNET_SRC_MAC_END: usize = ETHERNET_SRC_MAC_START + ETHERNET_ADDR_LEN;
@@ -66,8 +73,8 @@ pub struct ClientOwnership {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MdnsPolicy {
     pub wireless_to_wired: bool,
-    pub wired_to_wireless: [bool; 3],
-    pub wireless_to_wireless: [bool; 3],
+    pub wired_to_wireless: [bool; BAND_COUNT],
+    pub wireless_to_wireless: [bool; BAND_COUNT],
     pub whitelist_active: bool,
     /// Allowed service types per (MAC, VLAN) — the same MAC on two VLANs
     /// is two separate mDNS identities with isolated entries. VLAN None is
@@ -77,12 +84,8 @@ pub struct MdnsPolicy {
 
 impl MdnsPolicy {
     fn band_idx(band: Option<&str>) -> Option<usize> {
-        match band {
-            Some("2g") => Some(0),
-            Some("5g") => Some(1),
-            Some("6g") => Some(2),
-            _ => None,
-        }
+        let band = band?;
+        BAND_NAMES.iter().position(|b| *b == band)
     }
     pub fn wired_allows(&self, band: Option<&str>) -> bool {
         Self::band_idx(band).map(|i| self.wired_to_wireless[i]).unwrap_or(false)
@@ -112,7 +115,7 @@ pub struct ProxyEngine {
     known_macs: HashSet<[u8; 6]>,
     pairs: HashMap<String, Vec<String>>,
     upstream_healthy: HashMap<String, bool>,
-    tunnel_healthy: HashMap<(String, String), bool>,
+    tunnel_healthy: HashMap<String, HashMap<String, bool>>,
     pub ra_cache: RaCache,
     pub ra_scheduler: RaRelayScheduler,
     mdns_policies: HashMap<String, MdnsPolicy>,
@@ -170,7 +173,7 @@ impl ProxyEngine {
                 upstream.insert(cid.clone(), h);
             }
         }
-        let mut tunnel = HashMap::new();
+        let mut tunnel: HashMap<String, HashMap<String, bool>> = HashMap::new();
         let mut pairs: HashMap<String, Vec<String>> = HashMap::new();
         let mut mdns_policies: HashMap<String, MdnsPolicy> = HashMap::new();
         let mut mdns_known_devices: HashSet<[u8; 6]> = HashSet::new();
@@ -186,7 +189,7 @@ impl ProxyEngine {
             for (field, value) in store.ap_user_fields(&ap, "bfd:", now) {
                 if let Some(ctl) = field.strip_prefix("bfd:") {
                     if let Some(h) = value.as_bool() {
-                        tunnel.insert((ap.clone(), ctl.to_string()), h);
+                        tunnel.entry(ap.clone()).or_default().insert(ctl.to_string(), h);
                     }
                 }
             }
@@ -197,7 +200,7 @@ impl ProxyEngine {
                 let mut pol = MdnsPolicy::default();
                 pol.wireless_to_wired = value.get("mdns_wireless_to_wired")
                     .and_then(|v| v.as_bool()).unwrap_or(false);
-                for (i, b) in ["2g", "5g", "6g"].iter().enumerate() {
+                for (i, b) in BAND_NAMES.iter().enumerate() {
                     pol.wired_to_wireless[i] = value
                         .get("mdns_wired_to_wireless")
                         .and_then(|v| v.get(*b))
@@ -247,7 +250,7 @@ impl ProxyEngine {
             }
         }
         let mut clients: HashMap<String, HashMap<String, serde_json::Value>> = HashMap::new();
-        for field in ["ipv4", "ipv6", "ap", "owner", "vlan", "band"] {
+        for field in CLIENT_FIELDS {
             for update in store.client_field_snapshot(field, now) {
                 let crate::StateKey::UserField { client, .. } = update.key else { continue };
                 clients.entry(client).or_default().insert(field.to_string(), update.value);
@@ -355,7 +358,7 @@ impl ProxyEngine {
         let band = fields.get("band").and_then(|v| v.as_str()).map(|s| s.to_string());
         let own = ClientOwnership { mac, ap: ap.clone(), owner: owner.clone(), vlan, band: band.clone() };
         let mut ips = Vec::new();
-        for f in ["ipv4", "ipv6"] {
+        for f in CLIENT_ADDR_FIELDS {
             let Some(v) = fields.get(f) else { continue };
             match v {
                 serde_json::Value::String(s) => {
@@ -390,8 +393,8 @@ impl ProxyEngine {
         mac_s: &str,
         now: u64,
     ) -> HashMap<String, serde_json::Value> {
-        let mut fields = HashMap::with_capacity(6);
-        for field in ["ipv4", "ipv6", "ap", "owner", "vlan", "band"] {
+        let mut fields = HashMap::with_capacity(CLIENT_FIELDS.len());
+        for field in CLIENT_FIELDS {
             if let Some(v) = store.get(
                 &crate::StateKey::UserField {
                     client: mac_s.to_string(),
@@ -477,7 +480,10 @@ impl ProxyEngine {
     }
 
     pub fn set_tunnel_health(&mut self, ap: &str, controller: &str, healthy: bool) {
-        self.tunnel_healthy.insert((ap.to_string(), controller.to_string()), healthy);
+        self.tunnel_healthy
+            .entry(ap.to_string())
+            .or_default()
+            .insert(controller.to_string(), healthy);
     }
 
     pub fn register_client(&mut self, binding: ClientBinding) {
@@ -533,7 +539,8 @@ impl ProxyEngine {
         self.upstream_healthy.get(controller).copied().unwrap_or(true)
             && self
                 .tunnel_healthy
-                .get(&(ap.to_string(), controller.to_string()))
+                .get(ap)
+                .and_then(|m| m.get(controller))
                 .copied()
                 .unwrap_or(true)
     }
@@ -546,54 +553,41 @@ impl ProxyEngine {
         if self.controller_healthy_for_ap(owner, ap) {
             return UpstreamDecision::Local;
         }
-        let mut candidates: Vec<&String> = self
-            .controllers
+        self.controllers
             .iter()
-            .filter(|c| {
-                c.as_str() != owner && self.controller_healthy_for_ap(c, ap)
-            })
-            .collect();
-        candidates.sort();
-        match candidates.first() {
-            Some(c) => UpstreamDecision::ForwardVia((*c).clone()),
-            None => UpstreamDecision::Unavailable,
-        }
+            .filter(|c| c.as_str() != owner && self.controller_healthy_for_ap(c, ap))
+            .min()
+            .map(|c| UpstreamDecision::ForwardVia(c.clone()))
+            .unwrap_or(UpstreamDecision::Unavailable)
     }
 
     /// True when this controller is responsible for answering wired
     /// ProxyARP/ND requests for the client: either the client owner with a
     /// healthy uplink and AP tunnel, or a healthy upstream proxy taking over
     /// during an owner-uplink/tunnel outage.
-    pub fn should_proxy_client(&self, client: &ClientBinding) -> bool {
+    fn should_proxy(&self, owner: &str, ap: &str) -> bool {
         if !self
             .tunnel_healthy
-            .get(&(client.ap.clone(), self.local_controller.clone()))
+            .get(ap)
+            .and_then(|m| m.get(self.local_controller.as_str()))
             .copied()
             .unwrap_or(true)
         {
             return false;
         }
-        match self.upstream_decision_for_ap(&client.owner, &client.ap) {
-            UpstreamDecision::Local => client.owner == self.local_controller,
+        match self.upstream_decision_for_ap(owner, ap) {
+            UpstreamDecision::Local => owner == self.local_controller,
             UpstreamDecision::ForwardVia(c) => c == self.local_controller,
             UpstreamDecision::Unavailable => false,
         }
     }
 
+    pub fn should_proxy_client(&self, client: &ClientBinding) -> bool {
+        self.should_proxy(&client.owner, &client.ap)
+    }
+
     fn should_proxy_owner(&self, own: &ClientOwnership) -> bool {
-        if !self
-            .tunnel_healthy
-            .get(&(own.ap.clone(), self.local_controller.clone()))
-            .copied()
-            .unwrap_or(true)
-        {
-            return false;
-        }
-        match self.upstream_decision_for_ap(&own.owner, &own.ap) {
-            UpstreamDecision::Local => own.owner == self.local_controller,
-            UpstreamDecision::ForwardVia(c) => c == self.local_controller,
-            UpstreamDecision::Unavailable => false,
-        }
+        self.should_proxy(&own.owner, &own.ap)
     }
 
     /// Ownership decision for a MAC, or None when the client is not in the
@@ -757,7 +751,7 @@ impl ProxyEngine {
     /// controller owns/should proxy.
     pub fn is_owned_dhcpv4(&self, frame: &[u8]) -> bool {
         let Some(msg) = parse_dhcpv4(frame) else { return false };
-        if !matches!(msg.msg_type, Some(1) | Some(3)) {
+        if !matches!(msg.msg_type, Some(DHCPV4_DISCOVER) | Some(DHCPV4_REQUEST)) {
             return false;
         }
         self.should_proxy_mac(&msg.client_mac).unwrap_or(false)
@@ -765,7 +759,7 @@ impl ProxyEngine {
 
     pub fn is_owned_dhcpv6(&self, frame: &[u8]) -> bool {
         let Some(msg) = parse_dhcpv6(frame) else { return false };
-        if !matches!(msg.msg_type, 1 | 3 | 4 | 5 | 6 | 11) {
+        if !DHCPV6_CLIENT_MESSAGE_TYPES.contains(&msg.msg_type) {
             return false;
         }
         let Some(cid) = msg.client_id else { return false };

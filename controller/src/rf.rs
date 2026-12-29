@@ -1041,62 +1041,6 @@ fn extract_svg_wall_segments(svg: &str, view: (f64, f64, f64, f64)) -> Vec<(Poin
     }
 }
 
-fn extract_svg_segments(svg: &str) -> Vec<(Point2, Point2)> {
-    let mut segs = Vec::new();
-    let mut i = 0usize;
-    let bytes = svg.as_bytes();
-    while let Some(rel) = svg[i..].find('<') {
-        let start = i + rel + 1;
-        let Some(end_rel) = svg[start..].find('>') else { break };
-        let end = start + end_rel;
-        let tag = &svg[start..end];
-        let name = tag.split_whitespace().next().unwrap_or("").trim_end_matches('/').to_ascii_lowercase();
-        match name.as_str() {
-            "line" => {
-                if let (Some(x1), Some(y1), Some(x2), Some(y2)) = (
-                    parse_f(attr(tag, "x1")), parse_f(attr(tag, "y1")),
-                    parse_f(attr(tag, "x2")), parse_f(attr(tag, "y2")),
-                ) {
-                    add_seg(&mut segs, Point2 { x: x1, y: y1 }, Point2 { x: x2, y: y2 });
-                }
-            }
-            "rect" => {
-                if let (Some(x), Some(y), Some(w), Some(h)) = (
-                    parse_f(attr(tag, "x")).or(Some(0.0)), parse_f(attr(tag, "y")).or(Some(0.0)),
-                    parse_f(attr(tag, "width")), parse_f(attr(tag, "height")),
-                ) {
-                    let a = Point2 { x, y };
-                    let b = Point2 { x: x + w, y };
-                    let c = Point2 { x: x + w, y: y + h };
-                    let d = Point2 { x, y: y + h };
-                    add_seg(&mut segs, a.clone(), b.clone());
-                    add_seg(&mut segs, b.clone(), c.clone());
-                    add_seg(&mut segs, c.clone(), d.clone());
-                    add_seg(&mut segs, d, a);
-                }
-            }
-            "polyline" | "polygon" => {
-                let pts = parse_svg_points_attr(tag);
-                for w in pts.windows(2) {
-                    add_seg(&mut segs, w[0].clone(), w[1].clone());
-                }
-                if name == "polygon" && pts.len() > 2 {
-                    add_seg(&mut segs, pts[pts.len() - 1].clone(), pts[0].clone());
-                }
-            }
-            "path" => {
-                if let Some(d) = attr(tag, "d") {
-                    segs.extend(parse_path_d(&d));
-                }
-            }
-            _ => {}
-        }
-        i = end + 1;
-        if i >= bytes.len() { break; }
-    }
-    merge_collinear_segments(segs)
-}
-
 fn same_line(a: &(Point2, Point2), b: &(Point2, Point2), tol: f64) -> bool {
     let (ax, ay) = (a.1.x - a.0.x, a.1.y - a.0.y);
     let (bx, by) = (b.1.x - b.0.x, b.1.y - b.0.y);
@@ -1740,191 +1684,8 @@ fn build_eps_grid(
     eps
 }
 
-fn cmul(a: Cx, b: Cx) -> Cx { a.mul(b) }
-fn cadd(a: Cx, b: Cx) -> Cx { a.add(b) }
-fn csub(a: Cx, b: Cx) -> Cx { a.sub(b) }
-
-fn matvec_helmholtz(
-    eps: &[Cx],
-    k0h2: f64,
-    cols: usize,
-    rows: usize,
-    x: &[Cx],
-    out: &mut [Cx],
-) {
-    let n = cols * rows;
-    for idx in 0..n {
-        let col = idx % cols;
-        let row = idx / cols;
-        let mut v = Cx::new(-4.0, 0.0).add(eps[idx].scale(k0h2)).mul(x[idx]);
-        if col > 0 { v = v.add(x[idx - 1]); }
-        if col + 1 < cols { v = v.add(x[idx + 1]); }
-        if row > 0 { v = v.add(x[idx - cols]); }
-        if row + 1 < rows { v = v.add(x[idx + cols]); }
-        out[idx] = v;
-    }
-}
-
-fn dot_herm(a: &[Cx], b: &[Cx]) -> Cx {
-    let mut s = Cx::new(0.0, 0.0);
-    for (x, y) in a.iter().zip(b.iter()) {
-        s = s.add(Cx::new(x.re, -x.im).mul(*y));
-    }
-    s
-}
-
-fn norm(a: &[Cx]) -> f64 {
-    a.iter().map(|x| x.abs2()).sum::<f64>().sqrt()
-}
-
-fn apply_diag_inv(a: &[Cx], inv: &[Cx], out: &mut [Cx]) {
-    for i in 0..a.len() { out[i] = a[i].mul(inv[i]); }
-}
-
 /// Solve (∇² + k0² ε) E = source on a 2D finite-difference grid using
 /// BiCGSTAB with a Jacobi preconditioner. Returns (field, iterations).
-fn solve_helmholtz_2d(
-    eps: &[Cx],
-    k0h2: f64,
-    cols: usize,
-    rows: usize,
-    source: usize,
-) -> Result<(Vec<Cx>, usize), String> {
-    let n = cols * rows;
-    if n == 0 || source >= n { return Err("invalid Helmholtz grid/source".into()); }
-    let mut b = vec![Cx::new(0.0, 0.0); n];
-    b[source] = Cx::new(1.0, 0.0);
-    let inv_diag: Vec<Cx> = (0..n).map(|i| {
-        let d = Cx::new(-4.0, 0.0).add(eps[i].scale(k0h2));
-        if d.abs2() < 1e-18 { Cx::new(1.0, 0.0) } else { Cx::new(1.0, 0.0).div(d) }
-    }).collect();
-    let mut x = vec![Cx::new(0.0, 0.0); n];
-    let mut r = b.clone();
-    let mut r_hat = r.clone();
-    let mut p = vec![Cx::new(0.0, 0.0); n];
-    let mut v = vec![Cx::new(0.0, 0.0); n];
-    let mut phat = vec![Cx::new(0.0, 0.0); n];
-    let mut s = vec![Cx::new(0.0, 0.0); n];
-    let mut shat = vec![Cx::new(0.0, 0.0); n];
-    let mut t = vec![Cx::new(0.0, 0.0); n];
-    let bnorm = norm(&b).max(1e-12);
-    let tol = bnorm * 1e-5;
-    let max_iter = 1200usize;
-    let mut rho_old = Cx::new(1.0, 0.0);
-    let mut alpha = Cx::new(1.0, 0.0);
-    let mut omega = Cx::new(1.0, 0.0);
-    let mut iter = 0usize;
-    let mut restarts = 0usize;
-    'outer: while iter < max_iter {
-        iter += 1;
-        let rho = dot_herm(&r_hat, &r);
-        if rho.abs2() < 1e-30 {
-            if norm(&r) <= tol { break; }
-            if restarts < 20 {
-                restarts += 1;
-                r_hat = r.clone();
-                p.fill(Cx::new(0.0, 0.0)); v.fill(Cx::new(0.0, 0.0));
-                rho_old = Cx::new(1.0, 0.0); alpha = Cx::new(1.0, 0.0); omega = Cx::new(1.0, 0.0);
-                continue 'outer;
-            }
-            break;
-        }
-        let beta = rho.div(rho_old).mul(alpha.div(omega));
-        for i in 0..n {
-            p[i] = r[i].add(beta.mul(p[i].sub(omega.mul(v[i]))));
-        }
-        apply_diag_inv(&p, &inv_diag, &mut phat);
-        matvec_helmholtz(eps, k0h2, cols, rows, &phat, &mut v);
-        let denom = dot_herm(&r_hat, &v);
-        if denom.abs2() < 1e-30 {
-            if restarts < 20 {
-                restarts += 1;
-                r_hat = r.clone();
-                p.fill(Cx::new(0.0, 0.0)); v.fill(Cx::new(0.0, 0.0));
-                rho_old = Cx::new(1.0, 0.0); alpha = Cx::new(1.0, 0.0); omega = Cx::new(1.0, 0.0);
-                continue 'outer;
-            }
-            break;
-        }
-        alpha = rho.div(denom);
-        for i in 0..n { s[i] = r[i].sub(alpha.mul(v[i])); }
-        if norm(&s) <= tol {
-            for i in 0..n { x[i] = x[i].add(alpha.mul(phat[i])); }
-            return Ok((x, iter));
-        }
-        apply_diag_inv(&s, &inv_diag, &mut shat);
-        matvec_helmholtz(eps, k0h2, cols, rows, &shat, &mut t);
-        let tt = dot_herm(&t, &t);
-        if tt.abs2() < 1e-30 {
-            if restarts < 20 {
-                restarts += 1;
-                r_hat = r.clone();
-                p.fill(Cx::new(0.0, 0.0)); v.fill(Cx::new(0.0, 0.0));
-                rho_old = Cx::new(1.0, 0.0); alpha = Cx::new(1.0, 0.0); omega = Cx::new(1.0, 0.0);
-                continue 'outer;
-            }
-            break;
-        }
-        omega = dot_herm(&t, &s).div(tt);
-        for i in 0..n {
-            x[i] = x[i].add(alpha.mul(phat[i])).add(omega.mul(shat[i]));
-            r[i] = s[i].sub(omega.mul(t[i]));
-        }
-        if norm(&r) <= tol { break; }
-        rho_old = rho;
-    }
-    if norm(&r) > bnorm * 1e-2 {
-        return Err(format!("Helmholtz solver did not converge (residual {:.3e})", norm(&r) / bnorm));
-    }
-    Ok((x, iter))
-}
-
-fn helmholtz_signals_for_ap(
-    fp: &Floorplan,
-    cols: usize,
-    rows: usize,
-    h: f64,
-    freq_hz: f64,
-    ap: &ApRfInput,
-    profiles: &HashMap<String, WallProfile>,
-    materials: &HashMap<String, Material>,
-) -> Result<(Vec<f64>, usize), String> {
-    let k0 = 2.0 * PI * freq_hz / C0;
-    // Keep the discrete wave resolvable on the interactive grid (at least
-    // ~6 cells per wavelength). Material absorption is evaluated at the
-    // effective frequency so wall/conductivity attenuation stays physical.
-    let k_solve = k0.min(1.0 / h);
-    let solve_freq_hz = k_solve * C0 / (2.0 * PI);
-    let k0h2 = k_solve * k_solve * h * h;
-    let col = ((ap.x / h).floor() as isize).clamp(1, cols as isize - 2) as usize;
-    let row = ((ap.y / h).floor() as isize).clamp(1, rows as isize - 2) as usize;
-    let source = row * cols + col;
-    let eps_walls = build_eps_grid(cols, rows, h, solve_freq_hz, freq_hz, fp, profiles, materials, true);
-    let eps_free = build_eps_grid(cols, rows, h, solve_freq_hz, freq_hz, fp, profiles, materials, false);
-    let (field_walls, it1) = solve_helmholtz_2d(&eps_walls, k0h2, cols, rows, source)?;
-    let (field_free, it2) = solve_helmholtz_2d(&eps_free, k0h2, cols, rows, source)?;
-    let eirp = ap.tx_power_dbm + ap.antenna_gain_dbi;
-    let mut signals = vec![f64::NEG_INFINITY; cols * rows];
-    for row in 0..rows {
-        for col in 0..cols {
-            let px = (col as f64 + 0.5) * h;
-            let py = (row as f64 + 0.5) * h;
-            let dx = px - ap.x;
-            let dy = py - ap.y;
-            let planar = (dx * dx + dy * dy).sqrt();
-            let dz = ap.height_m - 1.0;
-            let dist = (planar * planar + dz * dz).sqrt().max(0.5);
-            let idx = row * cols + col;
-            let fw = field_walls[idx].abs2().sqrt().max(1e-12);
-            let ff = field_free[idx].abs2().sqrt().max(1e-12);
-            let ratio = fw / ff;
-            let excess_loss = (-20.0 * ratio.log10()).clamp(-6.0, 120.0);
-            signals[idx] = eirp - fspl_db(dist, freq_hz) - facing_penalty(ap.antenna_profile.as_deref(), ap.azimuth_deg, ap.elevation_deg, dx, dy, dz) - excess_loss;
-        }
-    }
-    Ok((signals, it1 + it2))
-}
-
 /// Time-domain FDTD coverage for one AP. The walls and free-space fields are
 /// advanced together with the same source; their time-averaged energy ratio
 /// gives the excess propagation loss from reflections, diffraction and
@@ -2194,7 +1955,7 @@ pub fn build_wave_grid(
     let c0_m_per_ns = C0 / 1e9;
     let omega_rad_per_ns = k_solve * c0_m_per_ns;
     let mut min_n = f64::INFINITY;
-    let mut collect = |eps: &[Cx], min_n: &mut f64| -> (Vec<f32>, Vec<f32>, Vec<f64>) {
+    let collect = |eps: &[Cx], min_n: &mut f64| -> (Vec<f32>, Vec<f32>, Vec<f64>) {
         let mut n2 = Vec::with_capacity(eps.len());
         let mut re_n = Vec::with_capacity(eps.len());
         let mut im_n = Vec::with_capacity(eps.len());
@@ -3276,7 +3037,6 @@ mod tests {
         let mats: HashMap<String, Material> = default_materials().into_iter().map(|m| (m.id.clone(), m)).collect();
         let profs: HashMap<String, WallProfile> = default_profiles().into_iter().map(|p| (p.name.clone(), p)).collect();
         let g24 = wall_response(&profs["glass"], &mats, 2.437e9);
-        let g5 = wall_response(&profs["glass"], &mats, 5.5e9);
         let g6 = wall_response(&profs["glass"], &mats, 6.115e9);
         let n24 = complex_material_n(&mats["glass"], 2.437e9);
         let n6 = complex_material_n(&mats["glass"], 6.115e9);

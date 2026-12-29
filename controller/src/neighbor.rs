@@ -294,28 +294,37 @@ pub fn desired_neighbors_json(
 /// htmode suffix → NR chan-width enum (hostapd `enum nr_chan_width`).
 fn nr_chan_width(htmode: &str) -> u8 {
     if htmode.contains("160") {
-        3
+        NR_CHAN_WIDTH_160
     } else if htmode.contains("80") && !htmode.contains("20") {
-        2
+        NR_CHAN_WIDTH_80
     } else if htmode.contains("40") {
-        1
+        NR_CHAN_WIDTH_40
     } else {
-        0
+        NR_CHAN_WIDTH_20
     }
 }
 
 /// Center frequency segment 0 for 80/160 MHz (5 GHz channels).
+const NR_CHAN_WIDTH_20: u8 = 0;
+const NR_CHAN_WIDTH_40: u8 = 1;
+const NR_CHAN_WIDTH_80: u8 = 2;
+const NR_CHAN_WIDTH_160: u8 = 3;
+const NR_WIDE_BW_CHAN_SUBELEM: u8 = 6;
+const NR_WIDE_BW_CHAN_LEN: u8 = 3;
+const NEIGHBOR_REPORT_MAX_LEN: usize = 18;
+
 fn center_chan_5g(chan: u8, width: u8) -> u8 {
-    if width == 2 {
+    if width == NR_CHAN_WIDTH_80 {
         match chan {
             36..=48 => 42,
             52..=64 => 58,
             100..=112 => 106,
-            116..=128 | 132..=144 => 122,
+            116..=128 => 122,
+            132..=144 => 138,
             149..=161 => 155,
             _ => 0,
         }
-    } else if width == 3 {
+    } else if width == NR_CHAN_WIDTH_160 {
         match chan {
             36..=64 => 50,
             100..=128 => 114,
@@ -376,16 +385,16 @@ pub fn neighbor_report_hex(e: &NeighborEntry) -> String {
     }
     let chan = e.channel.min(255) as u8;
     let (phy, info) = phy_type_and_info(&e.mode, chan);
-    let mut out = Vec::with_capacity(14);
+    let mut out = Vec::with_capacity(NEIGHBOR_REPORT_MAX_LEN);
     out.extend_from_slice(&mac);
     out.extend_from_slice(&info.to_le_bytes());
     out.push(e.op_class.min(255) as u8);
     out.push(chan);
     out.push(phy);
     let width = nr_chan_width(&e.htmode);
-    if width >= 2 && !((1..=14).contains(&chan)) {
-        out.push(6); // WNM_NEIGHBOR_WIDE_BW_CHAN
-        out.push(3);
+    if width >= NR_CHAN_WIDTH_80 && !((1..=14).contains(&chan)) {
+        out.push(NR_WIDE_BW_CHAN_SUBELEM);
+        out.push(NR_WIDE_BW_CHAN_LEN);
         out.push(width);
         out.push(center_chan_5g(chan, width));
         out.push(0); // center freq segment 1
@@ -579,6 +588,12 @@ mod tests {
         assert_eq!(bytes[15], 2);
         assert_eq!(bytes[16], 42);
         assert_eq!(hex.len() % 2, 0);
+
+        // 5 GHz channel 132 is the 80 MHz center of 132..144 (channel 138).
+        let e132 = NeighborEntry { channel: 132, op_class: 128, mode: "ax".into(), htmode: "HE80".into(), ..e.clone() };
+        let h132 = neighbor_report_hex(&e132);
+        let b132: Vec<u8> = (0..h132.len()).step_by(2).map(|i| u8::from_str_radix(&h132[i..i + 2], 16).unwrap()).collect();
+        assert_eq!(b132[16], 138, "80 MHz center channel for 132..144 must be 138");
 
         // 2.4 GHz HE: HT phy, no wide-bw subelement
         let e24 = NeighborEntry { channel: 6, op_class: 81, mode: "ax".into(), htmode: "HE20".into(), ..e.clone() };

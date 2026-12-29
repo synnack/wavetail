@@ -14,8 +14,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket
 use std::time::{Duration, Instant};
 
 const PROBE_TTL_MS: u64 = 300_000;
-const CONTACT_TTL_MS: u64 = 300_000;
-const AP_DOWN_MS: u64 = 120_000;
+pub(crate) const AP_DOWN_MS: u64 = 120_000;
 /// DHCP probe for a controller-routed VLAN: one full DISCOVER round trip.
 const DHCP_PROBE_TIMEOUT_MS: u64 = 3000;
 /// HTTPS connectivity probe: single TCP connect to :443.
@@ -36,21 +35,6 @@ fn hex_decode(s: &str) -> Option<Vec<u8>> {
         out.push(((hi << 4) | lo) as u8);
     }
     Some(out)
-}
-
-fn csum16(mut sum: u32, data: &[u8]) -> u16 {
-    let mut i = 0;
-    while i + 1 < data.len() {
-        sum += u16::from_be_bytes([data[i], data[i + 1]]) as u32;
-        i += 2;
-    }
-    if i < data.len() { sum += (data[i] as u32) << 8; }
-    while (sum >> 16) != 0 { sum = (sum & 0xffff) + (sum >> 16); }
-    !(sum as u16)
-}
-
-fn ipv4_checksum(hdr: &[u8]) -> u16 {
-    csum16(0, hdr)
 }
 
 fn format_id_value(subtype: u8, val: &[u8]) -> String {
@@ -167,9 +151,18 @@ pub fn parse_dhcp_reply(frame: &[u8]) -> Option<DhcpReplyInfo> {
         offered_ip: (msg.yiaddr != [0, 0, 0, 0]).then(|| Ipv4Addr::new(msg.yiaddr[0], msg.yiaddr[1], msg.yiaddr[2], msg.yiaddr[3])),
         ..Default::default()
     };
-    let ip = frame.get(14..)?;
-    let ihl = ((ip[0] & 0x0f) as usize) * 4;
-    let bootp = frame.get(14 + ihl + 8..)?;
+    let ip = frame.get(crate::wire::ETH_HDR_LEN..)?;
+    if ip.len() < crate::wire::IPV4_MIN_HDR_LEN
+        || ip[0] >> 4 != crate::wire::IPV4_VERSION
+        || ip[crate::wire::IPV4_PROTO_OFFSET] != crate::wire::IPPROTO_UDP
+    {
+        return None;
+    }
+    let ihl = crate::wire::ipv4_ihl(ip[0]);
+    if ihl < crate::wire::IPV4_MIN_HDR_LEN {
+        return None;
+    }
+    let bootp = frame.get(crate::wire::ETH_HDR_LEN + ihl + crate::wire::UDP_HDR_LEN..)?;
     if bootp.len() < 240 { return None; }
     let mut off = 240usize;
     while off < bootp.len() {
@@ -224,7 +217,7 @@ pub fn build_dhcp_discover(mac: [u8; 6], xid: u32, hostname: &str) -> Vec<u8> {
     let ip_start = f.len();
     f.extend_from_slice(&[0x45, 0, 0, 0, 0, 0, 0, 0, 64, 17, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255]);
     f[ip_start + 2..ip_start + 4].copy_from_slice(&ip_len.to_be_bytes());
-    let csum = ipv4_checksum(&f[ip_start..ip_start + 20]);
+    let csum = crate::wire::ipv4_header_checksum(&f[ip_start..ip_start + 20]);
     f[ip_start + 10..ip_start + 12].copy_from_slice(&csum.to_be_bytes());
     f.extend_from_slice(&68u16.to_be_bytes());
     f.extend_from_slice(&67u16.to_be_bytes());

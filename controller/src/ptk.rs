@@ -12,11 +12,22 @@ use aes::Block;
 use hmac::{Hmac, Mac};
 use sha1::Sha1;
 use std::cell::RefCell;
-use std::sync::Arc;
 
 type HmacSha1 = Hmac<Sha1>;
 
 const PRF_LABEL: &[u8] = b"Pairwise key expansion";
+const EAPOL_KEY_DESC_RSN: u8 = 2;
+const EAPOL_KEY_MIN_LEN: usize = 97;
+const EAPOL_KEY_DATA_LEN_OFFSET: usize = 97;
+const EAPOL_KEY_DATA_OFFSET: usize = 99;
+const EAPOL_KEY_INFO_PAIRWISE: u16 = 0x0008;
+const EAPOL_KEY_INFO_ACK: u16 = 0x0080;
+const EAPOL_KEY_INFO_MIC: u16 = 0x0100;
+const RSN_EID: u8 = 48;
+const RSN_OUI: [u8; 3] = [0x00, 0x0f, 0xac];
+const CIPHER_SUITE_CCMP: u8 = 4;
+const CIPHER_SUITE_GCMP: u8 = 8;
+const RSN_IE_MIN_LEN: usize = 8;
 
 /// 802.11i PRF-512: iterated HMAC-SHA1 over A || 0x00 || B || counter.
 pub fn prf512(pmk: &[u8], b: &[u8]) -> Vec<u8> {
@@ -101,11 +112,11 @@ impl EapolKey {
     pub fn parse(eapol: &[u8]) -> Option<EapolKey> {
         // 802.1X header: version(1) type(1)=EAPOL-Key(3) body_len(2)
         // Fixed part through the MIC field ends at 97; require it all.
-        if eapol.len() < 97 || eapol[1] != 3 {
+        if eapol.len() < EAPOL_KEY_MIN_LEN || eapol[1] != 3 {
             return None;
         }
         let desc = eapol[4];
-        if desc != 2 {
+        if desc != EAPOL_KEY_DESC_RSN {
             return None; // RSN EAPoL-Key only (v2)
         }
         let key_info = u16::from_be_bytes([eapol[5], eapol[6]]);
@@ -114,13 +125,6 @@ impl EapolKey {
         let mic: [u8; 16] = eapol[81..97].try_into().ok()?;
         let mut frame = eapol.to_vec();
         frame[81..97].fill(0);
-        // Key type bit 0x08 in the low byte of key_info (LE): 1 = pairwise.
-        let from_ap = key_info & 0x0008 == 0; // M1/M3 have key type = pairwise too...
-        // Actually the ACK bit (0x0080) distinguishes M1/M3 (both set ACK);
-        // M1 sets Install... simplest discriminator used by capture code: the
-        // caller knows direction. Keep `from_ap` as caller-supplied via
-        // `with_direction` below.
-        let _ = from_ap;
         Some(EapolKey {
             from_ap: false,
             key_info,
@@ -142,12 +146,7 @@ impl EapolKey {
 /// single suite (e.g. GCMP-only) lets the controller pick the right split-MAC
 /// cipher, while a dual-suite client defaults to CCMP to match hostapd's order.
 pub fn eapol_pairwise_suite(eapol: &[u8]) -> Option<&'static str> {
-    if eapol.len() < 99 || eapol[1] != 3 || eapol[4] != 2 {
-        return None;
-    }
-    let kd_len = u16::from_le_bytes([eapol[97], eapol[98]]) as usize;
-    let end = (99 + kd_len).min(eapol.len());
-    let kd = &eapol[99..end];
+    let kd = eapol_key_data(eapol)?;
     let mut i = 0usize;
     while i + 2 <= kd.len() {
         let tag = kd[i];
@@ -155,7 +154,7 @@ pub fn eapol_pairwise_suite(eapol: &[u8]) -> Option<&'static str> {
         if i + 2 + len > kd.len() {
             break;
         }
-        if tag == 48 && len >= 8 {
+        if tag == RSN_EID && len >= RSN_IE_MIN_LEN {
             let ie = &kd[i + 2..i + 2 + len];
             let count = u16::from_le_bytes([ie[6], ie[7]]) as usize;
             let mut ccmp = false;
@@ -165,10 +164,10 @@ pub fn eapol_pairwise_suite(eapol: &[u8]) -> Option<&'static str> {
                 if off + 4 > ie.len() {
                     break;
                 }
-                if ie[off..off + 3] == [0x00, 0x0f, 0xac] {
+                if ie[off..off + 3] == RSN_OUI {
                     match ie[off + 3] {
-                        4 => ccmp = true,
-                        8 => gcmp = true,
+                        CIPHER_SUITE_CCMP => ccmp = true,
+                        CIPHER_SUITE_GCMP => gcmp = true,
                         _ => {}
                     }
                 }
@@ -187,12 +186,15 @@ pub fn eapol_pairwise_suite(eapol: &[u8]) -> Option<&'static str> {
 
 /// Extract the EAPOL-Key Key Data field (big-endian length at offset 97).
 pub fn eapol_key_data(eapol: &[u8]) -> Option<&[u8]> {
-    if eapol.len() < 99 || eapol[1] != 3 || eapol[4] != 2 {
+    if eapol.len() < EAPOL_KEY_DATA_OFFSET || eapol[1] != 3 || eapol[4] != EAPOL_KEY_DESC_RSN {
         return None;
     }
-    let len = u16::from_be_bytes([eapol[97], eapol[98]]) as usize;
-    let end = 99usize.checked_add(len)?;
-    (end <= eapol.len()).then(|| &eapol[99..end])
+    let len = u16::from_be_bytes([
+        eapol[EAPOL_KEY_DATA_LEN_OFFSET],
+        eapol[EAPOL_KEY_DATA_LEN_OFFSET + 1],
+    ]) as usize;
+    let end = EAPOL_KEY_DATA_OFFSET.checked_add(len)?;
+    (end <= eapol.len()).then(|| &eapol[EAPOL_KEY_DATA_OFFSET..end])
 }
 
 /// 802.11 KDF-SHA256 (hostapd sha256_prf_bits): HMAC-SHA256 over
@@ -396,123 +398,9 @@ mod aesni {
     /// XOR `input` with AES-CTR keystream (counter starts at 1) into `out`.
     /// Eight blocks are processed in parallel to hide AES-NI latency.
     #[target_feature(enable = "aes")]
-    pub(super) unsafe fn ctr_xor(
-        key: &Key,
-        nonce: &[u8; 13],
-        input: &[u8],
-        out: &mut [u8],
-    ) {
-        let keys = &key.0;
-        let mut base = [0u8; 16];
-        base[0] = 0x01;
-        base[1..14].copy_from_slice(nonce);
-        let n = input.len();
-        let mut off = 0usize;
-        let mut ctr = 1u16;
-        while off + 128 <= n {
-            let mut bs = [_mm_setzero_si128(); 8];
-            for j in 0..8 {
-                let mut b = base;
-                b[14] = (ctr >> 8) as u8;
-                b[15] = ctr as u8;
-                bs[j] = _mm_loadu_si128(b.as_ptr() as *const __m128i);
-                ctr = ctr.wrapping_add(1);
-            }
-            for j in 0..8 {
-                bs[j] = _mm_xor_si128(bs[j], keys[0]);
-            }
-            for r in 1..10 {
-                for j in 0..8 {
-                    bs[j] = _mm_aesenc_si128(bs[j], keys[r]);
-                }
-            }
-            for j in 0..8 {
-                bs[j] = _mm_aesenclast_si128(bs[j], keys[10]);
-                let p = _mm_loadu_si128(input.as_ptr().add(off + j * 16) as *const __m128i);
-                let x = _mm_xor_si128(p, bs[j]);
-                _mm_storeu_si128(out.as_mut_ptr().add(off + j * 16) as *mut __m128i, x);
-            }
-            off += 128;
-        }
-        while off + 16 <= n {
-            let mut b = base;
-            b[14] = (ctr >> 8) as u8;
-            b[15] = ctr as u8;
-            let b = _mm_loadu_si128(b.as_ptr() as *const __m128i);
-            let x = enc_block!(keys, b);
-            let p = _mm_loadu_si128(input.as_ptr().add(off) as *const __m128i);
-            _mm_storeu_si128(
-                out.as_mut_ptr().add(off) as *mut __m128i,
-                _mm_xor_si128(p, x),
-            );
-            ctr = ctr.wrapping_add(1);
-            off += 16;
-        }
-        if off < n {
-            let mut b = base;
-            b[14] = (ctr >> 8) as u8;
-            b[15] = ctr as u8;
-            let b = _mm_loadu_si128(b.as_ptr() as *const __m128i);
-            let x = enc_block!(keys, b);
-            let mut kb = [0u8; 16];
-            _mm_storeu_si128(kb.as_mut_ptr() as *mut __m128i, x);
-            for i in 0..(n - off) {
-                out[off + i] = input[off + i] ^ kb[i];
-            }
-        }
-    }
-
     /// CBC-MAC over B0 || AAD || plaintext; returns the 8-byte CCMP tag.
     #[target_feature(enable = "aes")]
-    pub(super) unsafe fn cbc_mac(
-        key: &Key,
-        nonce: &[u8; 13],
-        aad: &[u8],
-        plaintext: &[u8],
-    ) -> [u8; 8] {
-        let keys = &key.0;
-        let mut b0 = [0u8; 16];
-        b0[0] = 0x59;
-        b0[1..14].copy_from_slice(nonce);
-        b0[14..16].copy_from_slice(&(plaintext.len() as u16).to_be_bytes());
-        let mut x = _mm_loadu_si128(b0.as_ptr() as *const __m128i);
-        x = enc_block!(keys, x);
-        let mut aoff = 0usize;
-        while aoff < aad.len() {
-            let mut blk = [0u8; 16];
-            let n = (aad.len() - aoff).min(16);
-            blk[..n].copy_from_slice(&aad[aoff..aoff + n]);
-            let b = _mm_loadu_si128(blk.as_ptr() as *const __m128i);
-            x = enc_block!(keys, _mm_xor_si128(x, b));
-            aoff += n;
-        }
-        let mut poff = 0usize;
-        while poff < plaintext.len() {
-            let mut blk = [0u8; 16];
-            let n = (plaintext.len() - poff).min(16);
-            blk[..n].copy_from_slice(&plaintext[poff..poff + n]);
-            let b = _mm_loadu_si128(blk.as_ptr() as *const __m128i);
-            x = enc_block!(keys, _mm_xor_si128(x, b));
-            poff += n;
-        }
-        let mut tag = [0u8; 16];
-        _mm_storeu_si128(tag.as_mut_ptr() as *mut __m128i, x);
-        let mut out = [0u8; 8];
-        out.copy_from_slice(&tag[..8]);
-        out
-    }
-
     #[target_feature(enable = "aes")]
-    pub(super) unsafe fn s0(key: &Key, nonce: &[u8; 13]) -> [u8; 16] {
-        let keys = &key.0;
-        let mut b = [0u8; 16];
-        b[0] = 0x01;
-        b[1..14].copy_from_slice(nonce);
-        let x = enc_block!(keys, _mm_loadu_si128(b.as_ptr() as *const __m128i));
-        let mut out = [0u8; 16];
-        _mm_storeu_si128(out.as_mut_ptr() as *mut __m128i, x);
-        out
-    }
     #[target_feature(enable = "aes")]
     pub(super) unsafe fn aes_encrypt_block(key: &Key, block: [u8; 16]) -> [u8; 16] {
         let keys = &key.0;
@@ -2026,6 +1914,7 @@ fn ccmp_nonce(qos_tid: u8, a2: &[u8; 6], pn: u64) -> [u8; 13] {
     nonce
 }
 
+#[cfg(test)]
 fn ccmp_encrypt_crypto(
     tk: &[u8; 16],
     nonce: &[u8; 13],
@@ -3761,34 +3650,9 @@ pub fn handle_assoc_keyed(
     handle_assoc_keyed_inner(store, ap_cn, client, iface, at, None, None, None, None)
 }
 
-/// Like `handle_assoc_keyed`, but using the PMK just captured from the
-/// Access-Accept instead of re-reading and hex-decoding it from state.
-#[allow(clippy::too_many_arguments)]
-pub fn handle_assoc_keyed_with_pmk(
-    store: &StateStore,
-    ap_cn: &str,
-    client: &[u8; 6],
-    iface: &str,
-    at: u64,
-    pmk: &[u8; 32],
-    known_profile: Option<&std::sync::Arc<crate::ft::ProfileInfo>>,
-    known_targets: Option<&std::sync::Arc<crate::ft::ProfileTargets>>,
-) -> Option<Vec<u8>> {
-    handle_assoc_keyed_inner(
-        store,
-        ap_cn,
-        client,
-        iface,
-        at,
-        Some(pmk),
-        known_profile,
-        known_targets,
-        None,
-    )
-}
-
-/// Like `handle_assoc_keyed_with_pmk`, but stages the M1 state record into
-/// the caller's accept batch instead of committing a separate state write.
+/// Handle a controller-keyed association with a PMK already in hand, staging
+/// the M1 state record into the caller's accept batch instead of a separate
+/// state write.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn handle_assoc_keyed_with_pmk_staged(
     store: &StateStore,
@@ -3820,7 +3684,7 @@ fn handle_assoc_keyed_inner(
     ap_cn: &str,
     client: &[u8; 6],
     iface: &str,
-    at: u64,
+    _at: u64,
     known_pmk: Option<&[u8; 32]>,
     known_profile: Option<&std::sync::Arc<crate::ft::ProfileInfo>>,
     known_targets: Option<&std::sync::Arc<crate::ft::ProfileTargets>>,
@@ -4002,20 +3866,6 @@ pub fn store_tk(
 #[cfg(test)]
 mod keyed_tests {
     use super::*;
-
-    /// Minimal RSN IE for M2 key data (pairwise/akm selectors).
-    fn rsn_ie(pairwise: u8, akm: u8) -> Vec<u8> {
-        vec![
-            0x30, 20,
-            0x01, 0x00,
-            0x00, 0x0f, 0xac, 0x04, // group cipher CCMP
-            0x01, 0x00,
-            0x00, 0x0f, 0xac, pairwise, // pairwise cipher
-            0x01, 0x00,
-            0x00, 0x0f, 0xac, akm, // AKM
-            0x00, 0x00,
-        ]
-    }
 
     #[test]
     fn key_wrap_roundtrip_and_rejects_bad_lengths() {
@@ -4887,7 +4737,7 @@ mod tests {
         data.extend_from_slice(&anonce.max(snonce));
         let mut expect = Vec::new();
         for i in 0u8..=3u8 {
-            use hmac::{Hmac, Mac};
+            use hmac::Mac;
             type HmacSha1 = hmac::Hmac<sha1::Sha1>;
             let mut msg = b"Pairwise key expansion\x00".to_vec();
             msg.extend_from_slice(&data);
@@ -5458,6 +5308,15 @@ mod tests {
     }
 }
 
+fn hex_fixed<const N: usize>(hex: &str) -> [u8; N] {
+    let mut out = [0u8; N];
+    if let Some(bytes) = crate::dp_protocol::hex_decode(hex) {
+        let n = bytes.len().min(N);
+        out[..n].copy_from_slice(&bytes[..n]);
+    }
+    out
+}
+
 fn parse_pmk_hex(hex: &str) -> Option<[u8; 32]> {
     if hex.len() < 64 {
         return None;
@@ -5524,7 +5383,6 @@ pub fn handle_eapol(
     frame: &[u8],
     iface: Option<&str>,
 ) -> Result<serde_json::Value, String> {
-    let mac_str = |m: &[u8; 6]| format!("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}", m[0], m[1], m[2], m[3], m[4], m[5]);
     let Some(ek) = EapolKey::parse(frame) else {
         return Err("not an RSN EAPoL-Key frame".into());
     };
@@ -5535,9 +5393,9 @@ pub fn handle_eapol(
     // bit 3; ignore them so a group rekey cannot overwrite the PTK M1 state.
     // M1: ACK set, MIC clear, MIC field zero. M2: ACK clear, MIC set,
     // nonzero SNonce. M3 has ACK+MIC set; M4 has an all-zero nonce.
-    let pairwise = ek.key_info & 0x0008 != 0;
-    let ack_bit = ek.key_info & 0x0080 != 0;
-    let mic_bit = ek.key_info & 0x0100 != 0;
+    let pairwise = ek.key_info & EAPOL_KEY_INFO_PAIRWISE != 0;
+    let ack_bit = ek.key_info & EAPOL_KEY_INFO_ACK != 0;
+    let mic_bit = ek.key_info & EAPOL_KEY_INFO_MIC != 0;
     let mic_is_zero = ek.mic.iter().all(|&b| b == 0);
     let is_m1 = pairwise && ack_bit && !mic_bit && mic_is_zero;
     let is_m2 = pairwise
@@ -5552,10 +5410,7 @@ pub fn handle_eapol(
         // src = BSSID (AP), dst = client
         let bssid = mac_str(src);
         let client = mac_str(dst);
-        let mut anonce = [0u8; 32];
-        if ek.nonce.len() == 32 {
-            anonce.copy_from_slice(&ek.nonce);
-        }
+        let anonce = ek.nonce;
         store.set_m1_record(
             &client,
             crate::M1Record {
@@ -5614,9 +5469,10 @@ pub fn handle_eapol(
                 None => return Err("no PMK reported for client".into()),
             }
         } else {
-            let pmk = lookup_radius_pmk(store, &client, ssid_p, now)
-                .unwrap_or_else(|| pmk_from_psk(psk_p, ssid_p));
-            candidates.push((pmk, None));
+            match lookup_radius_pmk(store, &client, ssid_p, now) {
+                Some(pmk) => candidates.push((pmk, None)),
+                None => return Err("no PMK reported for client".into()),
+            }
         }
 
         // SNonce from M2; ANonce from the recorded M1.
@@ -5624,11 +5480,13 @@ pub fn handle_eapol(
             .get(&StateKey::UserField { client: format!("eapol:{client}"), field: "m1".into() }, now)
             .and_then(|v| v.get("anonce").and_then(|a| a.as_str()).map(|s| s.to_string()))
             .ok_or("no M1 recorded for this client")?;
-        let mut anonce = [0u8; 32];
-        for i in 0..32 {
-            anonce[i] = u8::from_str_radix(&anonce_hex[i * 2..i * 2 + 2], 16)
-                .map_err(|_| "bad anonce hex")?;
+        let anonce_bytes = crate::dp_protocol::hex_decode(&anonce_hex)
+            .ok_or("bad anonce hex")?;
+        if anonce_bytes.len() != 32 {
+            return Err("bad anonce hex".into());
         }
+        let mut anonce = [0u8; 32];
+        anonce.copy_from_slice(&anonce_bytes);
         let snonce = ek.nonce;
 
         // Verify the KCK MIC against M2 — this proves the derived PTK matches
@@ -5644,10 +5502,11 @@ pub fn handle_eapol(
             pmk_r1_name: [u8; 16],
         }
         let profile = iface.and_then(|i| crate::ft::profile_for(store, ap_cn, i, now));
-        let ft_profile = profile.as_ref().map(|p| p.ft).unwrap_or(false)
-            || crate::ft::profile_for(store, ap_cn, iface.unwrap_or(""), now)
+        let ft_profile = profile.as_ref().map(|p| p.ft).unwrap_or_else(|| {
+            crate::ft::profile_for(store, ap_cn, iface.unwrap_or(""), now)
                 .map(|p| p.ft)
-                .unwrap_or(false);
+                .unwrap_or(false)
+        });
         let mut matched: Option<(
             [u8; 32],
             Option<crate::fleet::PrivatePskConfig>,
@@ -5671,9 +5530,6 @@ pub fn handle_eapol(
                                 let (ssid, psk, _) = ssid_and_psk.as_ref().unwrap();
                                 let xxkey: Vec<u8> = if ft_sel == crate::ft_keys::AKM_FT_PSK {
                                     cand_pmk.to_vec()
-                                } else if ft_sel == crate::ft_keys::AKM_FT_SAE {
-                                    crate::okc::lookup_xxkey(store, &client, ssid, &enc, psk, now)
-                                        .unwrap_or_else(|| cand_pmk.to_vec())
                                 } else {
                                     crate::okc::lookup_xxkey(store, &client, ssid, &enc, psk, now)
                                         .unwrap_or_else(|| cand_pmk.to_vec())
@@ -6002,33 +5858,9 @@ pub fn handle_eapol(
                     (gh, 0, ih, ph)
                 }
             };
-            let hex16 = |s: &str| -> [u8; 16] {
-                let mut out = [0u8; 16];
-                let chars: Vec<char> = s.chars().collect();
-                for (i, ch) in chars.chunks(2).enumerate() {
-                    if i >= 16 || ch.len() != 2 {
-                        break;
-                    }
-                    let cs: String = ch.iter().collect();
-                    if let Ok(b) = u8::from_str_radix(&cs, 16) {
-                        out[i] = b;
-                    }
-                }
-                out
-            };
-            let gtk = hex16(&gtk_hex);
-            let igtk = hex16(&igtk_hex);
-            let mut ipn = [0u8; 6];
-            let ipn_chars: Vec<char> = ipn_hex.chars().collect();
-            for (i, ch) in ipn_chars.chunks(2).enumerate() {
-                if i >= 6 || ch.len() != 2 {
-                    break;
-                }
-                let cs: String = ch.iter().collect();
-                if let Ok(b) = u8::from_str_radix(&cs, 16) {
-                    ipn[i] = b;
-                }
-            }
+            let gtk = hex_fixed::<16>(&gtk_hex);
+            let igtk = hex_fixed::<16>(&igtk_hex);
+            let ipn = hex_fixed::<6>(&ipn_hex);
             let rc = store
                 .get(
                     &StateKey::UserField { client: format!("eapol:{client}"), field: "tx_replay".into() },
@@ -6244,11 +6076,7 @@ pub fn find_ap_profile_details(
 }
 
 fn bssid_mac(s: &str) -> [u8; 6] {
-    let mut out = [0u8; 6];
-    for (i, p) in s.split(':').enumerate() {
-        out[i] = u8::from_str_radix(p, 16).unwrap_or(0);
-    }
-    out
+    crate::splitmac::parse_mac(s).unwrap_or([0u8; 6])
 }
 
 #[cfg(test)]
@@ -6351,12 +6179,16 @@ mod gcmp_tests {
                 0x30, 20, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x04, 0x01, 0x00, 0x00, 0x0f,
                 0xac, suite_type, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x08, 0x00, 0x00,
             ];
-            f[97..99].copy_from_slice(&(rsn.len() as u16).to_le_bytes());
+            f[97..99].copy_from_slice(&(rsn.len() as u16).to_be_bytes());
             f.extend_from_slice(&rsn);
             f
         };
         assert_eq!(eapol_pairwise_suite(&make(4)), Some("ccmp"));
         assert_eq!(eapol_pairwise_suite(&make(8)), Some("gcmp"));
+        // A little-endian key-data length is not valid EAPOL-Key framing.
+        let mut wrong = make(8);
+        wrong[97..99].copy_from_slice(&(22u16).to_le_bytes());
+        assert_eq!(eapol_pairwise_suite(&wrong), None);
     }
 
     #[test]
@@ -6531,7 +6363,7 @@ mod enterprise_eap_tests {
         f[4] = 2; // RSN key descriptor
         f[5..7].copy_from_slice(&key_info.to_be_bytes());
         f[17..49].copy_from_slice(nonce);
-        f[97..99].copy_from_slice(&(key_data.len() as u16).to_le_bytes());
+        f[97..99].copy_from_slice(&(key_data.len() as u16).to_be_bytes());
         f.extend_from_slice(key_data);
         f
     }

@@ -5,8 +5,9 @@
 //! in the controller data plane (split-MAC Rust path and, for routed/tunneled
 //! traffic, via generated nftables bridge rules).
 
+use crate::wire::*;
 use crate::{StateKey, StateStore};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -45,13 +46,13 @@ impl Cidr {
         let addr: IpAddr = addr.parse().map_err(|_| format!("invalid prefix '{s}': bad address"))?;
         match addr {
             IpAddr::V4(v4) => {
-                if bits > 32 { return Err(format!("invalid prefix '{s}': prefix length > 32")); }
-                let mask = if bits == 0 { 0 } else { u32::MAX << (32 - bits) };
+                if bits as u32 > u32::BITS { return Err(format!("invalid prefix '{s}': prefix length > {}", u32::BITS)); }
+                let mask = if bits == 0 { 0 } else { u32::MAX << (u32::BITS - bits as u32) };
                 Ok(Cidr::V4 { net: u32::from(v4) & mask, mask, bits })
             }
             IpAddr::V6(v6) => {
-                if bits > 128 { return Err(format!("invalid prefix '{s}': prefix length > 128")); }
-                let mask = if bits == 0 { 0 } else { u128::MAX << (128 - bits) };
+                if bits as u32 > u128::BITS { return Err(format!("invalid prefix '{s}': prefix length > {}", u128::BITS)); }
+                let mask = if bits == 0 { 0 } else { u128::MAX << (u128::BITS - bits as u32) };
                 Ok(Cidr::V6 { net: u128::from(v6) & mask, mask, bits })
             }
         }
@@ -143,8 +144,7 @@ impl CompiledAcl {
     }
 
     pub fn is_restricted(&self) -> bool {
-        self.base != BaseAcl::None || self.rules.iter().any(|r| !r.accept || !r.prefix_only)
-            || !self.rules.is_empty()
+        self.base != BaseAcl::None || !self.rules.is_empty()
     }
 }
 
@@ -166,37 +166,66 @@ pub struct PacketInfo {
 
 impl PacketInfo {
     pub fn parse(frame: &[u8]) -> Option<Self> {
-        if frame.len() < 14 {
+        const MAX_VLAN_TAGS: usize = 8;
+        const ETH_P_QINQ_ALT: u16 = 0x9200;
+        const IPV6_NH_HOP_BY_HOP: u8 = 0;
+        const IPV6_NH_ROUTING: u8 = 43;
+        const IPV6_NH_FRAGMENT: u8 = 44;
+        const IPV6_NH_AH: u8 = 51;
+        const IPV6_NH_DEST_OPTS: u8 = 60;
+        const MAX_IPV6_EXT_HEADERS: usize = 16;
+        const IPV6_EXT_HDR_UNIT: usize = 8;
+        const IPV6_FRAG_HDR_LEN: usize = 8;
+        const IPV6_AH_UNIT_BYTES: usize = 4;
+        const IPV6_AH_UNIT_BYTES_MINUS_2: usize = 2;
+        if frame.len() < ETH_HDR_LEN {
             return None;
         }
-        let mut off = 12usize;
+        let mut off = ETH_ETHERTYPE_OFFSET;
         let mut ethertype = u16::from_be_bytes([frame[off], frame[off + 1]]);
         off += 2;
         // 802.1Q / 802.1ad tags (bounded stack; malformed/too deep is non-IP)
         let mut tags = 0usize;
-        while matches!(ethertype, 0x8100 | 0x88a8 | 0x9100 | 0x9200) {
-            if tags >= 8 || frame.len() < off + 4 { return None; }
+        while is_vlan_ethertype(ethertype) || ethertype == ETH_P_QINQ_ALT {
+            if tags >= MAX_VLAN_TAGS || frame.len() < off + VLAN_TAG_LEN { return None; }
             ethertype = u16::from_be_bytes([frame[off + 2], frame[off + 3]]);
-            off += 4;
+            off += VLAN_TAG_LEN;
             tags += 1;
         }
-        if ethertype == 0x0806 {
+        if ethertype == ETH_P_ARP {
             return Some(PacketInfo {
                 is_ip: false, is_ipv6: false, is_arp: true,
                 src: None, dst: None, proto: 0, src_port: None, dst_port: None,
                 tcp_flags: 0, icmp_type: None, nonfirst_fragment: false, l4_truncated: false,
             });
         }
-        if ethertype == 0x0800 {
-            if frame.len() < off + 20 { return None; }
-            let ihl = ((frame[off] & 0x0f) as usize) * 4;
-            if ihl < 20 || frame.len() < off + ihl { return None; }
-            let total_len = u16::from_be_bytes([frame[off + 2], frame[off + 3]]) as usize;
+        if ethertype == ETH_P_IPV4 {
+            if frame.len() < off + IPV4_MIN_HDR_LEN { return None; }
+            if (frame[off] >> 4) != IPV4_VERSION { return None; }
+            let ihl = ipv4_ihl(frame[off]);
+            if ihl < IPV4_MIN_HDR_LEN || frame.len() < off + ihl { return None; }
+            let total_len = u16::from_be_bytes([
+                frame[off + IPV4_TOTAL_LEN_OFFSET],
+                frame[off + IPV4_TOTAL_LEN_OFFSET + 1],
+            ]) as usize;
             let end = (off + total_len).min(frame.len());
-            let frag_off = u16::from_be_bytes([frame[off + 6], frame[off + 7]]) & 0x1fff;
-            let proto = frame[off + 9];
-            let src = IpAddr::V4(Ipv4Addr::new(frame[off + 12], frame[off + 13], frame[off + 14], frame[off + 15]));
-            let dst = IpAddr::V4(Ipv4Addr::new(frame[off + 16], frame[off + 17], frame[off + 18], frame[off + 19]));
+            let frag_off = u16::from_be_bytes([
+                frame[off + IPV4_FRAG_OFFSET_OFFSET],
+                frame[off + IPV4_FRAG_OFFSET_OFFSET + 1],
+            ]) & IPV4_FRAG_OFFSET_MASK;
+            let proto = frame[off + IPV4_PROTO_OFFSET];
+            let src = IpAddr::V4(Ipv4Addr::new(
+                frame[off + IPV4_SRC_OFFSET],
+                frame[off + IPV4_SRC_OFFSET + 1],
+                frame[off + IPV4_SRC_OFFSET + 2],
+                frame[off + IPV4_SRC_OFFSET + 3],
+            ));
+            let dst = IpAddr::V4(Ipv4Addr::new(
+                frame[off + IPV4_DST_OFFSET],
+                frame[off + IPV4_DST_OFFSET + 1],
+                frame[off + IPV4_DST_OFFSET + 2],
+                frame[off + IPV4_DST_OFFSET + 3],
+            ));
             let l4 = off + ihl;
             let (src_port, dst_port, tcp_flags, icmp_type, l4_truncated) = parse_l4(proto, frame, l4, end, frag_off != 0);
             return Some(PacketInfo {
@@ -206,36 +235,40 @@ impl PacketInfo {
                 nonfirst_fragment: frag_off != 0, l4_truncated,
             });
         }
-        if ethertype == 0x86dd {
-            if frame.len() < off + 40 { return None; }
-            if (frame[off] >> 4) != 6 { return None; }
-            let payload_len = u16::from_be_bytes([frame[off + 4], frame[off + 5]]) as usize;
-            let end = (off + 40 + payload_len).min(frame.len());
-            let mut next = frame[off + 6];
-            let mut l4 = off + 40;
+        if ethertype == ETH_P_IPV6 {
+            if frame.len() < off + IPV6_HDR_LEN { return None; }
+            if (frame[off] >> IPV6_VERSION_SHIFT) != IPV6_VERSION { return None; }
+            let payload_len = u16::from_be_bytes([
+                frame[off + IPV6_PAYLOAD_LEN_OFFSET],
+                frame[off + IPV6_PAYLOAD_LEN_OFFSET + 1],
+            ]) as usize;
+            let end = (off + IPV6_HDR_LEN + payload_len).min(frame.len());
+            let mut next = frame[off + IPV6_NEXT_HEADER_OFFSET];
+            let mut l4 = off + IPV6_HDR_LEN;
             let mut frag_nonfirst = false;
             let mut l4_truncated = false;
             let mut hops = 0usize;
-            while hops < 16 {
+            while hops < MAX_IPV6_EXT_HEADERS {
                 hops += 1;
                 match next {
-                    0 | 43 | 60 => {
+                    IPV6_NH_HOP_BY_HOP | IPV6_NH_ROUTING | IPV6_NH_DEST_OPTS => {
                         if l4 + 2 > end { return None; }
-                        let hlen = (frame[l4 + 1] as usize + 1) * 8;
+                        let hlen = (frame[l4 + 1] as usize + 1) * IPV6_EXT_HDR_UNIT;
                         if l4 + hlen > end { return None; }
                         next = frame[l4];
                         l4 += hlen;
                     }
-                    44 => {
-                        if l4 + 8 > end { return None; }
+                    IPV6_NH_FRAGMENT => {
+                        if l4 + IPV6_FRAG_HDR_LEN > end { return None; }
                         let fo = u16::from_be_bytes([frame[l4 + 2], frame[l4 + 3]]) >> 3;
                         if fo != 0 { frag_nonfirst = true; }
                         next = frame[l4];
-                        l4 += 8;
+                        l4 += IPV6_FRAG_HDR_LEN;
                     }
-                    51 => {
+                    IPV6_NH_AH => {
                         if l4 + 2 > end { return None; }
-                        let hlen = (frame[l4 + 1] as usize + 2) * 4;
+                        let hlen = (frame[l4 + 1] as usize + IPV6_AH_UNIT_BYTES_MINUS_2)
+                            * IPV6_AH_UNIT_BYTES;
                         if l4 + hlen > end { return None; }
                         next = frame[l4];
                         l4 += hlen;
@@ -243,13 +276,15 @@ impl PacketInfo {
                     _ => break,
                 }
             }
-            if hops >= 16 && matches!(next, 0 | 43 | 44 | 51 | 60) {
+            if hops >= MAX_IPV6_EXT_HEADERS
+                && matches!(next, IPV6_NH_HOP_BY_HOP | IPV6_NH_ROUTING | IPV6_NH_FRAGMENT | IPV6_NH_AH | IPV6_NH_DEST_OPTS)
+            {
                 l4_truncated = true;
             }
-            let mut src_b = [0u8; 16];
-            let mut dst_b = [0u8; 16];
-            src_b.copy_from_slice(&frame[off + 8..off + 24]);
-            dst_b.copy_from_slice(&frame[off + 24..off + 40]);
+            let mut src_b = [0u8; IPV6_ADDR_LEN];
+            let mut dst_b = [0u8; IPV6_ADDR_LEN];
+            src_b.copy_from_slice(&frame[off + IPV6_SRC_OFFSET..off + IPV6_SRC_OFFSET + IPV6_ADDR_LEN]);
+            dst_b.copy_from_slice(&frame[off + IPV6_DST_OFFSET..off + IPV6_DST_OFFSET + IPV6_ADDR_LEN]);
             let src = IpAddr::V6(Ipv6Addr::from(src_b));
             let dst = IpAddr::V6(Ipv6Addr::from(dst_b));
             let (src_port, dst_port, tcp_flags, icmp_type, l4_truncated2) = parse_l4(next, frame, l4, end, frag_nonfirst);
@@ -272,21 +307,22 @@ fn parse_l4(proto: u8, frame: &[u8], l4: usize, end: usize, nonfirst_fragment: b
     if nonfirst_fragment {
         return (None, None, 0, None, false);
     }
+    const TCP_FLAGS_OFFSET: usize = 13;
     match proto {
-        6 => {
-            if l4 + 20 > end { return (None, None, 0, None, true); }
+        IPPROTO_TCP => {
+            if l4 + TCP_HDR_LEN > end { return (None, None, 0, None, true); }
             let sp = u16::from_be_bytes([frame[l4], frame[l4 + 1]]);
             let dp = u16::from_be_bytes([frame[l4 + 2], frame[l4 + 3]]);
-            (Some(sp), Some(dp), frame[l4 + 13], None, false)
+            (Some(sp), Some(dp), frame[l4 + TCP_FLAGS_OFFSET], None, false)
         }
-        17 => {
-            if l4 + 8 > end { return (None, None, 0, None, true); }
+        IPPROTO_UDP => {
+            if l4 + UDP_HDR_LEN > end { return (None, None, 0, None, true); }
             let sp = u16::from_be_bytes([frame[l4], frame[l4 + 1]]);
             let dp = u16::from_be_bytes([frame[l4 + 2], frame[l4 + 3]]);
             (Some(sp), Some(dp), 0, None, false)
         }
-        1 | 58 => {
-            if l4 + 2 > end { return (None, None, 0, None, true); }
+        IPPROTO_ICMP | IPPROTO_ICMPV6 => {
+            if l4 + ICMP_HDR_LEN > end { return (None, None, 0, None, true); }
             (None, None, 0, Some(frame[l4]), false)
         }
         _ => (None, None, 0, None, false),
@@ -303,13 +339,18 @@ const BLOCKED_UDP_RANGES: &[(u16, u16)] = &[
     (69, 69), (67, 68), (546, 547),
 ];
 
-fn blocked_udp_bitmap() -> &'static [u64; 1024] {
-    static BITMAP: OnceLock<[u64; 1024]> = OnceLock::new();
+const UDP_BITS_PER_WORD: usize = u64::BITS as usize;
+const UDP_BITMAP_WORDS: usize = (u16::MAX as usize + 1) / UDP_BITS_PER_WORD;
+const EPHEMERAL_PORT_MIN: u16 = 1025;
+const MAX_WELL_KNOWN_PORT: u16 = EPHEMERAL_PORT_MIN - 1;
+
+fn blocked_udp_bitmap() -> &'static [u64; UDP_BITMAP_WORDS] {
+    static BITMAP: OnceLock<[u64; UDP_BITMAP_WORDS]> = OnceLock::new();
     BITMAP.get_or_init(|| {
-        let mut bm = [0u64; 1024];
+        let mut bm = [0u64; UDP_BITMAP_WORDS];
         for &(lo, hi) in BLOCKED_UDP_RANGES {
             for p in lo..=hi {
-                bm[(p / 64) as usize] |= 1u64 << (p % 64);
+                bm[(p as usize) / UDP_BITS_PER_WORD] |= 1u64 << ((p as usize) % UDP_BITS_PER_WORD);
             }
         }
         bm
@@ -318,17 +359,20 @@ fn blocked_udp_bitmap() -> &'static [u64; 1024] {
 
 #[inline]
 pub fn blocked_udp_port(port: u16) -> bool {
-    (blocked_udp_bitmap()[(port / 64) as usize] >> (port % 64)) & 1 != 0
+    (blocked_udp_bitmap()[(port as usize) / UDP_BITS_PER_WORD]
+        >> ((port as usize) % UDP_BITS_PER_WORD))
+        & 1
+        != 0
 }
 
 /// Complement of blocked UDP ports in 1025..=65535, as inclusive ranges.
 pub fn allowed_ephemeral_udp_ranges() -> Vec<(u16, u16)> {
     let mut out = Vec::new();
-    let mut start = 1025u32;
+    let mut start = EPHEMERAL_PORT_MIN as u32;
     let mut blocked: Vec<(u32, u32)> = BLOCKED_UDP_RANGES.iter()
         .map(|&(a, b)| (a as u32, b as u32))
-        .filter(|&(_, b)| b >= 1025)
-        .map(|(a, b)| (a.max(1025), b))
+        .filter(|&(_, b)| b >= EPHEMERAL_PORT_MIN as u32)
+        .map(|(a, b)| (a.max(EPHEMERAL_PORT_MIN as u32), b))
         .collect();
     blocked.sort_unstable();
     for (a, b) in blocked {
@@ -338,12 +382,34 @@ pub fn allowed_ephemeral_udp_ranges() -> Vec<(u16, u16)> {
         if b + 1 > start {
             start = b + 1;
         }
-        if start > 65535 { break; }
+        if start > u16::MAX as u32 { break; }
     }
-    if start <= 65535 {
-        out.push((start as u16, 65535));
+    if start <= u16::MAX as u32 {
+        out.push((start as u16, u16::MAX));
     }
     out
+}
+
+#[inline]
+fn icmp_control(proto: u8, icmp_type: Option<u8>) -> bool {
+    match proto {
+        IPPROTO_ICMPV6 => matches!(icmp_type, Some(t) if
+            (ICMPV6_TYPE_DEST_UNREACHABLE..=ICMPV6_TYPE_PARAM_PROBLEM).contains(&t)
+                || (ICMPV6_ND_TYPE_MIN..=ICMPV6_ND_TYPE_MAX).contains(&t)),
+        IPPROTO_ICMP => matches!(
+            icmp_type,
+            Some(ICMPV4_TYPE_ECHO_REPLY
+                | ICMPV4_TYPE_DEST_UNREACHABLE
+                | ICMPV4_TYPE_TIME_EXCEEDED
+                | ICMPV4_TYPE_PARAM_PROBLEM)
+        ),
+        _ => false,
+    }
+}
+
+#[inline]
+fn tcp_syn_only(flags: u8) -> bool {
+    (flags & TCP_FLAG_SYN) != 0 && (flags & TCP_FLAG_ACK) == 0
 }
 
 fn rule_matches(rule: &CompiledRule, pkt: &PacketInfo) -> bool {
@@ -418,10 +484,7 @@ impl CompiledAcl {
                 if !rule.accept {
                     return false;
                 }
-                if pkt.proto == 6
-                    && (pkt.tcp_flags & 0x02) != 0
-                    && (pkt.tcp_flags & 0x10) == 0
-                {
+                if pkt.proto == IPPROTO_TCP && tcp_syn_only(pkt.tcp_flags) {
                     continue;
                 }
                 return true;
@@ -430,27 +493,20 @@ impl CompiledAcl {
         // Proxy/control traffic is never blocked by the default-deny base:
         // ICMP errors/replies, ICMPv6 ND/RS/RA/MLD, DHCPv4/v6 both directions,
         // and mDNS UDP/5353 both directions.
-        if pkt.proto == 58
-            && matches!(pkt.icmp_type, Some(1..=4) | Some(130..=136))
-        {
+        if icmp_control(pkt.proto, pkt.icmp_type) {
             return true;
         }
-        if pkt.proto == 1
-            && matches!(pkt.icmp_type, Some(0) | Some(3) | Some(11) | Some(12))
-        {
-            return true;
-        }
-        if pkt.proto == 17 {
+        if pkt.proto == IPPROTO_UDP {
             if matches!(
                 (pkt.src_port, pkt.dst_port),
-                (Some(67), Some(68))
-                    | (Some(68), Some(67))
-                    | (Some(547), Some(546))
-                    | (Some(546), Some(547))
+                (Some(DHCPV4_SERVER_PORT), Some(DHCPV4_CLIENT_PORT))
+                    | (Some(DHCPV4_CLIENT_PORT), Some(DHCPV4_SERVER_PORT))
+                    | (Some(DHCPV6_SERVER_PORT), Some(DHCPV6_CLIENT_PORT))
+                    | (Some(DHCPV6_CLIENT_PORT), Some(DHCPV6_SERVER_PORT))
             ) {
                 return true;
             }
-            if pkt.src_port == Some(5353) || pkt.dst_port == Some(5353) {
+            if pkt.src_port == Some(MDNS_PORT) || pkt.dst_port == Some(MDNS_PORT) {
                 return true;
             }
         }
@@ -484,20 +540,8 @@ impl CompiledAcl {
             return !inbound;
         }
         // Essential control traffic is never broken by the base ACL.
-        if pkt.is_arp {
+        if icmp_control(pkt.proto, pkt.icmp_type) {
             return true;
-        }
-        if pkt.proto == 58 {
-            // ICMPv6: ND/RS/RA/MLD and errors must always pass.
-            if matches!(pkt.icmp_type, Some(1..=4) | Some(130..=136)) {
-                return true;
-            }
-        }
-        if pkt.proto == 1 {
-            // ICMP errors and echo replies.
-            if matches!(pkt.icmp_type, Some(0) | Some(3) | Some(11) | Some(12)) {
-                return true;
-            }
         }
         if self.base != BaseAcl::OutboundOnly {
             return true;
@@ -511,24 +555,24 @@ impl CompiledAcl {
             return false;
         }
         // DHCPv4/v6 client replies.
-        if pkt.proto == 17 {
+        if pkt.proto == IPPROTO_UDP {
             match (pkt.src_port, pkt.dst_port) {
-                (Some(67), Some(68)) | (Some(547), Some(546)) => return true,
+                (Some(DHCPV4_SERVER_PORT), Some(DHCPV4_CLIENT_PORT))
+                | (Some(DHCPV6_SERVER_PORT), Some(DHCPV6_CLIENT_PORT)) => return true,
                 _ => {}
             }
             if let Some(port) = pkt.dst_port {
-                if port > 1024 && !blocked_udp_port(port) {
+                if port > MAX_WELL_KNOWN_PORT && !blocked_udp_port(port) {
                     return true;
                 }
             }
             return false;
         }
-        if pkt.proto == 6 {
+        if pkt.proto == IPPROTO_TCP {
             // No inbound TCP SYN without ACK (new inbound connections).
-            let flags = pkt.tcp_flags;
-            return (flags & 0x02) == 0 || (flags & 0x10) != 0;
+            return !tcp_syn_only(pkt.tcp_flags);
         }
-        if pkt.proto == 1 || pkt.proto == 58 {
+        if pkt.proto == IPPROTO_ICMP || pkt.proto == IPPROTO_ICMPV6 {
             return true;
         }
         false
@@ -693,7 +737,7 @@ pub fn client_tunnel_mode(store: &StateStore, client: &str, at: u64) -> Option<S
 pub fn nft_ruleset(store: &StateStore, at: u64, ap_filter: Option<&str>) -> Option<String> {
     let snap = store.snapshot(at);
     let mut roles: HashMap<String, crate::fleet::ClientRoleConfig> = HashMap::new();
-    let mut role_compiled: HashMap<String, CompiledAcl> = HashMap::new();
+    let mut role_compiled: HashSet<String> = HashSet::new();
     for u in &snap {
         if let StateKey::UserField { client, field } = &u.key {
             if field == "config" {
@@ -701,8 +745,8 @@ pub fn nft_ruleset(store: &StateStore, at: u64, ap_filter: Option<&str>) -> Opti
                     if let Ok(cfg) = serde_json::from_value::<crate::fleet::ClientRoleConfig>(u.value.clone()) {
                         if let Ok(compiled) = CompiledAcl::compile(&cfg) {
                             if compiled.is_restricted() {
+                                role_compiled.insert(name.to_string());
                                 roles.insert(name.to_string(), cfg);
-                                role_compiled.insert(name.to_string(), compiled);
                             }
                         }
                     }
@@ -726,7 +770,7 @@ pub fn nft_ruleset(store: &StateStore, at: u64, ap_filter: Option<&str>) -> Opti
         if let StateKey::UserField { client, field } = &u.key {
             if field == "client_role" {
                 let Some(role) = u.value.as_str() else { continue };
-                if !role_compiled.contains_key(role) { continue; }
+                if !role_compiled.contains(role) { continue; }
                 let Some(macb) = crate::splitmac::parse_mac(client) else { continue };
                 let mode = client_tunnel_mode(store, client, at);
                 if let Some(ap) = ap_filter {
@@ -744,6 +788,20 @@ pub fn nft_ruleset(store: &StateStore, at: u64, ap_filter: Option<&str>) -> Opti
     clients.sort();
     clients.dedup();
 
+    const NFT_NON_IP_ACCEPT: &str = "        ether type != ip ether type != ip6 accept\n";
+    const NFT_ARP_ACCEPT: &str = "        ether type arp accept\n";
+    const NFT_ICMPV6_CONTROL_ACCEPT: &str =
+        "        icmpv6 type { 1, 2, 3, 4, 130, 131, 132, 133, 134, 135, 136 } accept\n";
+    const NFT_ICMP_CONTROL_ACCEPT: &str = "        icmp type { 0, 3, 11, 12 } accept\n";
+    const NFT_DHCPV4_REPLY_ACCEPT: &str = "        udp sport 67 udp dport 68 accept\n";
+    const NFT_DHCPV4_REQUEST_ACCEPT: &str = "        udp sport 68 udp dport 67 accept\n";
+    const NFT_DHCPV6_REPLY_ACCEPT: &str = "        udp sport 547 udp dport 546 accept\n";
+    const NFT_DHCPV6_REQUEST_ACCEPT: &str = "        udp sport 546 udp dport 547 accept\n";
+    const NFT_MDNS_SPORT_ACCEPT: &str = "        udp sport 5353 accept\n";
+    const NFT_MDNS_DPORT_ACCEPT: &str = "        udp dport 5353 accept\n";
+    const NFT_DROP: &str = "        drop\n";
+    const NFT_ACCEPT: &str = "        accept\n";
+    const NFT_OUTBOUND_ONLY_TAIL: &str = "        ip frag-off & 0x1fff != 0 drop\n        tcp flags & (syn|ack) == syn drop\n        meta l4proto tcp accept\n        udp dport @allowed_ephemeral_udp accept\n        meta l4proto icmp accept\n        meta l4proto icmpv6 accept\n        drop\n";
     let mut out = String::new();
     out.push_str("table bridge wavetail_acl {\n");
     out.push_str("    set allowed_ephemeral_udp {\n        type inet_service\n        flags interval\n        elements = { ");
@@ -859,34 +917,25 @@ pub fn nft_ruleset(store: &StateStore, at: u64, ap_filter: Option<&str>) -> Opti
                 }
             }
             if deny_base {
-                body.push_str("        ether type != ip ether type != ip6 accept\n");
-                body.push_str("        ether type arp accept\n");
-                body.push_str("        icmpv6 type { 1, 2, 3, 4, 130, 131, 132, 133, 134, 135, 136 } accept\n");
-                body.push_str("        icmp type { 0, 3, 11, 12 } accept\n");
-                body.push_str("        udp sport 67 udp dport 68 accept\n");
-                body.push_str("        udp sport 68 udp dport 67 accept\n");
-                body.push_str("        udp sport 547 udp dport 546 accept\n");
-                body.push_str("        udp sport 546 udp dport 547 accept\n");
-                body.push_str("        udp sport 5353 accept\n");
-                body.push_str("        udp dport 5353 accept\n");
-                body.push_str("        drop\n");
+                body.push_str(NFT_NON_IP_ACCEPT);
+            }
+            body.push_str(NFT_ARP_ACCEPT);
+            body.push_str(NFT_ICMPV6_CONTROL_ACCEPT);
+            body.push_str(NFT_ICMP_CONTROL_ACCEPT);
+            body.push_str(NFT_DHCPV4_REPLY_ACCEPT);
+            if deny_base {
+                body.push_str(NFT_DHCPV4_REQUEST_ACCEPT);
+            }
+            body.push_str(NFT_DHCPV6_REPLY_ACCEPT);
+            if deny_base {
+                body.push_str(NFT_DHCPV6_REQUEST_ACCEPT);
+                body.push_str(NFT_MDNS_SPORT_ACCEPT);
+                body.push_str(NFT_MDNS_DPORT_ACCEPT);
+                body.push_str(NFT_DROP);
+            } else if base == ACL_OUTBOUND_ONLY {
+                body.push_str(NFT_OUTBOUND_ONLY_TAIL);
             } else {
-                body.push_str("        ether type arp accept\n");
-                body.push_str("        icmpv6 type { 1, 2, 3, 4, 130, 131, 132, 133, 134, 135, 136 } accept\n");
-                body.push_str("        icmp type { 0, 3, 11, 12 } accept\n");
-                body.push_str("        udp sport 67 udp dport 68 accept\n");
-                body.push_str("        udp sport 547 udp dport 546 accept\n");
-                if base == ACL_OUTBOUND_ONLY {
-                    body.push_str("        ip frag-off & 0x1fff != 0 drop\n");
-                    body.push_str("        tcp flags & (syn|ack) == syn drop\n");
-                    body.push_str("        meta l4proto tcp accept\n");
-                    body.push_str("        udp dport @allowed_ephemeral_udp accept\n");
-                    body.push_str("        meta l4proto icmp accept\n");
-                    body.push_str("        meta l4proto icmpv6 accept\n");
-                    body.push_str("        drop\n");
-                } else {
-                    body.push_str("        accept\n");
-                }
+                body.push_str(NFT_ACCEPT);
             }
         }
         all_chains.push_str(&format!("    chain {in_chain} {{\n{body}    }}\n"));

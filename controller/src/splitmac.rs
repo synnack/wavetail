@@ -6,14 +6,51 @@
 //! CCMP/GCMP header + ciphertext + MIC). The AP does no pairwise crypto.
 
 use crate::ptk;
+use crate::wire::*;
 use crate::{StateKey, StateStore};
+
+const IEEE80211_HDR_LEN: usize = 24;
+const IEEE80211_QOS_CTL_LEN: usize = 2;
+const IEEE80211_HT_CTL_LEN: usize = 2;
+const IEEE80211_ADDR_LEN: usize = ETH_ALEN;
+const IEEE80211_ADDR1_OFFSET: usize = 4;
+const IEEE80211_ADDR2_OFFSET: usize = 10;
+const IEEE80211_ADDR3_OFFSET: usize = 16;
+const IEEE80211_FC_TYPE_MASK: u16 = 0x000c;
+const IEEE80211_FC_TYPE_DATA: u16 = 0x0008;
+const IEEE80211_FC_SUBTYPE_QOS: u16 = 0x0080;
+const IEEE80211_FC_TO_DS: u16 = 0x0100;
+const IEEE80211_FC_FROM_DS: u16 = 0x0200;
+pub(crate) const IEEE80211_FC_PROTECTED: u16 = 0x4000;
+const IEEE80211_FC_ORDER: u16 = 0x8000;
+const IEEE80211_QOS_TID_MASK: u16 = 0x000f;
+const IEEE80211_QOS_AMSDU_PRESENT: u16 = 0x0080;
+const LLC_SNAP_PREFIX: [u8; 3] = [0xaa, 0xaa, 0x03];
+const LLC_SNAP_LEN: usize = 8;
+const AMSDU_SUBFRAME_HDR_LEN: usize = 14;
+const AMSDU_ALIGN: usize = 4;
+const CCMP_HDR_LEN: usize = 8;
+const CCMP_MIC_LEN: usize = 8;
+const GCMP_MIC_LEN: usize = 16;
+const AMSDU_STACK_BUF: usize = 2048;
+pub const REASM_TTL_MS: u64 = 2000;
+const REASM_BITMAP_WORD_BITS: usize = u64::BITS as usize;
+const FRAG_ID_OFFSET: usize = 2;
+const FRAG_FLAGS_OFFSET: usize = 4;
+const FRAG_FLOW_OFFSET: usize = 5;
+const FRAG_OFF_OFFSET: usize = 6;
+const FRAG_TOTAL_OFFSET: usize = 8;
+const WG_WORST_OVERHEAD: u32 = 80;
+const IPSEC_OVERHEAD: u32 = 40;
+const MIN_RAW_CHUNK: usize = 256;
+const RAW_CHUNK_UDP_OVERHEAD: u32 = UDP_HDR_LEN as u32;
 
 /// Locally-administered EtherType for raw 802.11 frames (must match the
 /// AP mt76 `WAVETAIL_ETH_P` and `ap/tunnel-setup.sh`).
 pub const WAVETAIL_ETH_P: u16 = 0x88B5;
 
 /// Large raw frames (A-MSDU) are chunked by the AP RX hook with this
-/// 8-byte header so each tunnel packet fits the AP underlay MTU.
+/// 10-byte header so each tunnel packet fits the AP underlay MTU.
 pub const FRAG_MAGIC: [u8; 2] = [0x57, 0x43]; // "WC"
 pub const FRAG_HDR_LEN: usize = 10;
 pub const MAX_RAW_CHUNK: usize = 1900;
@@ -23,17 +60,18 @@ pub const MAX_RAW_FRAME: usize = 16384;
 /// the configured underlay MTU, including GRE/Ethernet/chunk headers and
 /// transport protection overhead. This formula must match tunnel-setup.sh.
 pub fn raw_chunk_size(mtu: u32, ipsec: bool, wireguard: bool, outer_v6: bool) -> usize {
-    let base = if outer_v6 { 40 + 8 + 14 + 10 } else { 20 + 8 + 14 + 10 };
+    let ip_hdr = if outer_v6 { IPV6_HDR_LEN } else { IPV4_MIN_HDR_LEN } as u32;
+    let base = ip_hdr + RAW_CHUNK_UDP_OVERHEAD + ETH_HDR_LEN as u32 + FRAG_HDR_LEN as u32;
     let protection = if wireguard {
         // Match ap_transport::wireguard's worst-case MTU when a WG interface
         // has any IPv6 peer.
-        80
+        WG_WORST_OVERHEAD
     } else if ipsec {
-        40
+        IPSEC_OVERHEAD
     } else {
         0
     };
-    (mtu.saturating_sub(base + protection) as usize).clamp(256, MAX_RAW_CHUNK)
+    (mtu.saturating_sub(base + protection) as usize).clamp(MIN_RAW_CHUNK, MAX_RAW_CHUNK)
 }
 
 /// Split a raw 802.11 MPDU into WC-header chunks. Frames that fit pass through.
@@ -43,7 +81,7 @@ pub fn chunk_raw_80211(raw: &[u8], chunk_size: usize, id: u16) -> Vec<Vec<u8>> {
         return vec![raw.to_vec()];
     }
     let total = raw.len() as u16;
-    let mut out = Vec::with_capacity((raw.len() + chunk_size - 1) / chunk_size);
+    let mut out = Vec::with_capacity(raw.len().div_ceil(chunk_size));
     let mut pos = 0usize;
     while pos < raw.len() {
         let end = (pos + chunk_size).min(raw.len());
@@ -104,11 +142,11 @@ impl ChunkReassembler {
         if !is_chunked(payload) {
             return Ok(Some(payload.to_vec()));
         }
-        let id = u16::from_be_bytes([payload[2], payload[3]]);
-        let flow = payload[5];
-        let _flags = payload[4];
-        let off = u16::from_be_bytes([payload[6], payload[7]]) as usize;
-        let total = u16::from_be_bytes([payload[8], payload[9]]) as usize;
+        let id = u16::from_be_bytes([payload[FRAG_ID_OFFSET], payload[FRAG_ID_OFFSET + 1]]);
+        let flow = payload[FRAG_FLOW_OFFSET];
+        let _flags = payload[FRAG_FLAGS_OFFSET];
+        let off = u16::from_be_bytes([payload[FRAG_OFF_OFFSET], payload[FRAG_OFF_OFFSET + 1]]) as usize;
+        let total = u16::from_be_bytes([payload[FRAG_TOTAL_OFFSET], payload[FRAG_TOTAL_OFFSET + 1]]) as usize;
         let chunk = &payload[FRAG_HDR_LEN..];
         if total == 0 || total > MAX_RAW_FRAME || off + chunk.len() > total || chunk.is_empty() {
             return Err("bad chunk header".into());
@@ -125,7 +163,7 @@ impl ChunkReassembler {
         }
         if !self.partial.contains_key(&key) {
             if self.partial.len() >= MAX_PARTIAL_FRAMES {
-                self.expire(now_ms, 2000);
+                self.expire(now_ms, REASM_TTL_MS);
                 if self.partial.len() >= MAX_PARTIAL_FRAMES {
                     if let Some(oldest) = self.partial.iter()
                         .min_by_key(|(_, p)| p.last_ms).map(|(k, _)| *k)
@@ -137,7 +175,7 @@ impl ChunkReassembler {
             self.partial.insert(key, PartialFrame {
                 total,
                 data: vec![0u8; total],
-                got: vec![0u64; (total + 63) / 64],
+                got: vec![0u64; total.div_ceil(REASM_BITMAP_WORD_BITS)],
                 received: 0,
                 last_ms: now_ms,
             });
@@ -147,20 +185,20 @@ impl ChunkReassembler {
             *p = PartialFrame {
                 total,
                 data: vec![0u8; total],
-                got: vec![0u64; (total + 63) / 64],
+                got: vec![0u64; total.div_ceil(REASM_BITMAP_WORD_BITS)],
                 received: 0,
                 last_ms: now_ms,
             };
         }
         let end = off + chunk.len();
         p.data[off..end].copy_from_slice(chunk);
-        let mut w = off / 64;
-        let last_w = (end.saturating_sub(1)) / 64;
+        let mut w = off / REASM_BITMAP_WORD_BITS;
+        let last_w = (end.saturating_sub(1)) / REASM_BITMAP_WORD_BITS;
         while w <= last_w {
-            let base = w * 64;
+            let base = w * REASM_BITMAP_WORD_BITS;
             let lo = off.saturating_sub(base);
-            let hi = (end - base).min(64);
-            let mask = if hi == 64 {
+            let hi = (end - base).min(REASM_BITMAP_WORD_BITS);
+            let mask = if hi == REASM_BITMAP_WORD_BITS {
                 !0u64 << lo
             } else {
                 ((1u64 << hi) - 1) & (!0u64 << lo)
@@ -185,30 +223,16 @@ pub fn mac_str(m: &[u8; 6]) -> String {
 }
 
 pub fn parse_mac(s: &str) -> Option<[u8; 6]> {
-    let mut out = [0u8; 6];
+    let mut out = [0u8; ETH_ALEN];
     let mut n = 0;
     for p in s.split(':') {
-        if n >= 6 || p.len() != 2 {
+        if n >= ETH_ALEN || p.len() != 2 {
             return None;
         }
         out[n] = u8::from_str_radix(p, 16).ok()?;
         n += 1;
     }
-    (n == 6).then_some(out)
-}
-
-fn hex_decode(s: &str) -> Option<Vec<u8>> {
-    if s.len() % 2 != 0 {
-        return None;
-    }
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(s.len() / 2);
-    for i in (0..b.len()).step_by(2) {
-        let hi = (b[i] as char).to_digit(16)?;
-        let lo = (b[i + 1] as char).to_digit(16)?;
-        out.push(((hi << 4) | lo) as u8);
-    }
-    Some(out)
+    (n == ETH_ALEN).then_some(out)
 }
 
 #[derive(Clone, Debug)]
@@ -442,7 +466,7 @@ fn parse_tk_value(v: &serde_json::Value) -> Option<TkEntry> {
         return None;
     }
     let tk_hex = v.get("tk")?.as_str()?.to_string();
-    let tk_bytes = hex_decode(&tk_hex)?;
+    let tk_bytes = crate::dp_protocol::hex_decode(&tk_hex)?;
     let tk: [u8; 16] = tk_bytes.try_into().ok()?;
     let aa = parse_mac(v.get("aa")?.as_str()?)?;
     let suite = v.get("suite").and_then(|x| x.as_str()).unwrap_or("ccmp").to_string();
@@ -525,30 +549,61 @@ pub fn unwrap_raw_80211(eth: &[u8]) -> Option<&[u8]> {
 }
 
 fn is_qos(fc: u16) -> bool {
-    (fc & 0x000c) == 0x0008 && (fc & 0x0080) != 0
+    (fc & IEEE80211_FC_TYPE_MASK) == IEEE80211_FC_TYPE_DATA
+        && (fc & IEEE80211_FC_SUBTYPE_QOS) != 0
 }
 
 /// Extract the client MAC from an uplink raw 802.11 data frame.
 pub fn uplink_client_mac(raw: &[u8]) -> Option<[u8; 6]> {
-    if raw.len() < 24 {
+    if raw.len() < IEEE80211_HDR_LEN {
         return None;
     }
     let fc = u16::from_le_bytes([raw[0], raw[1]]);
-    if (fc & 0x000c) != 0x0008 || fc & 0x4000 == 0 {
+    if (fc & IEEE80211_FC_TYPE_MASK) != IEEE80211_FC_TYPE_DATA || fc & IEEE80211_FC_PROTECTED == 0 {
         return None;
     }
-    let to_ds = fc & 0x0100 != 0;
-    let from_ds = fc & 0x0200 != 0;
+    let to_ds = fc & IEEE80211_FC_TO_DS != 0;
+    let from_ds = fc & IEEE80211_FC_FROM_DS != 0;
     if to_ds && from_ds {
         return None;
     }
     if to_ds {
-        Some(raw[10..16].try_into().ok()?)
+        Some(raw[IEEE80211_ADDR2_OFFSET..IEEE80211_ADDR2_OFFSET + IEEE80211_ADDR_LEN].try_into().ok()?)
     } else if from_ds {
-        Some(raw[4..10].try_into().ok()?)
+        Some(raw[IEEE80211_ADDR1_OFFSET..IEEE80211_ADDR1_OFFSET + IEEE80211_ADDR_LEN].try_into().ok()?)
     } else {
         None
     }
+}
+
+#[inline]
+fn split_amsdu_subframes(plaintext: &[u8], frames: &mut Vec<Vec<u8>>) -> Result<(), String> {
+    let mut off = 0usize;
+    while off + AMSDU_SUBFRAME_HDR_LEN <= plaintext.len() {
+        let len = u16::from_be_bytes([
+            plaintext[off + AMSDU_SUBFRAME_HDR_LEN - 2],
+            plaintext[off + AMSDU_SUBFRAME_HDR_LEN - 1],
+        ]) as usize;
+        let end = off
+            .checked_add(AMSDU_SUBFRAME_HDR_LEN)
+            .and_then(|x| x.checked_add(len))
+            .ok_or("bad A-MSDU subframe")?;
+        if end > plaintext.len() {
+            return Err("bad A-MSDU subframe".into());
+        }
+        let sub = &plaintext[off + AMSDU_SUBFRAME_HDR_LEN..end];
+        if sub.len() < LLC_SNAP_LEN {
+            return Err("short A-MSDU payload".into());
+        }
+        let mut eth = Vec::with_capacity(ETH_HDR_LEN + sub.len() - LLC_SNAP_LEN);
+        eth.extend_from_slice(&plaintext[off..off + ETH_ALEN]);
+        eth.extend_from_slice(&plaintext[off + ETH_ALEN..off + 2 * ETH_ALEN]);
+        eth.extend_from_slice(&sub[6..8]);
+        eth.extend_from_slice(&sub[8..]);
+        frames.push(eth);
+        off = (end + AMSDU_ALIGN - 1) & !(AMSDU_ALIGN - 1);
+    }
+    Ok(())
 }
 
 /// Decrypt an uplink raw 802.11 frame using a known TK entry.
@@ -572,29 +627,29 @@ pub fn decrypt_uplink_frames_with_tk(
     tk: &[u8; 16],
     kind: CryptoKind,
 ) -> Result<(Vec<Vec<u8>>, [u8; 6], u8, u64), String> {
-    if raw.len() < 24 {
+    if raw.len() < IEEE80211_HDR_LEN {
         return Err("short 802.11 frame".into());
     }
     let fc = u16::from_le_bytes([raw[0], raw[1]]);
-    if (fc & 0x000c) != 0x0008 {
+    if (fc & IEEE80211_FC_TYPE_MASK) != IEEE80211_FC_TYPE_DATA {
         return Err("not a data frame".into());
     }
-    if fc & 0x4000 == 0 {
+    if fc & IEEE80211_FC_PROTECTED == 0 {
         return Err("not protected".into());
     }
-    let to_ds = fc & 0x0100 != 0;
-    let from_ds = fc & 0x0200 != 0;
+    let to_ds = fc & IEEE80211_FC_TO_DS != 0;
+    let from_ds = fc & IEEE80211_FC_FROM_DS != 0;
     if to_ds && from_ds {
         return Err("4-address not supported".into());
     }
     let qos = is_qos(fc);
-    let hdr_len = 24 + if qos { 2 } else { 0 };
+    let hdr_len = IEEE80211_HDR_LEN + if qos { IEEE80211_QOS_CTL_LEN } else { 0 };
     if raw.len() < hdr_len {
         return Err("short header".into());
     }
-    let a1 = &raw[4..10];
-    let a2 = &raw[10..16];
-    let a3 = &raw[16..22];
+    let a1 = &raw[IEEE80211_ADDR1_OFFSET..IEEE80211_ADDR1_OFFSET + IEEE80211_ADDR_LEN];
+    let a2 = &raw[IEEE80211_ADDR2_OFFSET..IEEE80211_ADDR2_OFFSET + IEEE80211_ADDR_LEN];
+    let a3 = &raw[IEEE80211_ADDR3_OFFSET..IEEE80211_ADDR3_OFFSET + IEEE80211_ADDR_LEN];
     let client: [u8; 6] = if to_ds {
         a2.try_into().unwrap()
     } else if from_ds {
@@ -603,43 +658,43 @@ pub fn decrypt_uplink_frames_with_tk(
         return Err("not a DS frame".into());
     };
     let qos_ctl = if qos {
-        u16::from_le_bytes([raw[24], raw[25]])
+        u16::from_le_bytes([raw[IEEE80211_HDR_LEN], raw[IEEE80211_HDR_LEN + 1]])
     } else {
         0
     };
-    let tid = if qos { (qos_ctl & 0x0f) as u8 } else { 0 };
+    let tid = if qos { (qos_ctl & IEEE80211_QOS_TID_MASK) as u8 } else { 0 };
 
-    let amsdu = qos && (qos_ctl & 0x0080) != 0;
+    let amsdu = qos && (qos_ctl & IEEE80211_QOS_AMSDU_PRESENT) != 0;
     let mic_len = match kind {
-        CryptoKind::Ccmp => 8usize,
-        CryptoKind::Gcmp => 16usize,
+        CryptoKind::Ccmp => CCMP_MIC_LEN,
+        CryptoKind::Gcmp => GCMP_MIC_LEN,
         CryptoKind::Open => return Err("open kind on protected path".into()),
     };
     let ct_len = raw
         .len()
-        .checked_sub(hdr_len + 8 + mic_len)
+        .checked_sub(hdr_len + CCMP_HDR_LEN + mic_len)
         .ok_or("short protected frame")?;
     if !amsdu {
-        let mut eth = vec![0u8; 6 + ct_len];
+        let mut eth = vec![0u8; ETH_ALEN + ct_len];
         let pn = match kind {
-            CryptoKind::Ccmp => ptk::ccmp_decrypt_pn_into(tk, raw, &mut eth[6..]),
-            CryptoKind::Gcmp => ptk::gcmp_decrypt_pn_into(tk, raw, &mut eth[6..]),
+            CryptoKind::Ccmp => ptk::ccmp_decrypt_pn_into(tk, raw, &mut eth[ETH_ALEN..]),
+            CryptoKind::Gcmp => ptk::gcmp_decrypt_pn_into(tk, raw, &mut eth[ETH_ALEN..]),
             CryptoKind::Open => unreachable!(),
         }
         .map_err(|e| e.to_string())?;
-        if eth[6..9] != [0xAA, 0xAA, 0x03] {
+        if eth[ETH_ALEN..ETH_ALEN + LLC_SNAP_PREFIX.len()] != LLC_SNAP_PREFIX {
             return Err("not LLC/SNAP".into());
         }
         if to_ds {
-            eth[0..6].copy_from_slice(a3);
-            eth[6..12].copy_from_slice(a2);
+            eth[0..ETH_ALEN].copy_from_slice(a3);
+            eth[ETH_ALEN..2 * ETH_ALEN].copy_from_slice(a2);
         } else {
-            eth[0..6].copy_from_slice(a1);
-            eth[6..12].copy_from_slice(a3);
+            eth[0..ETH_ALEN].copy_from_slice(a1);
+            eth[ETH_ALEN..2 * ETH_ALEN].copy_from_slice(a3);
         }
         return Ok((vec![eth], client, tid, pn));
     }
-    let mut stack_buf = [0u8; 2048];
+    let mut stack_buf = [0u8; AMSDU_STACK_BUF];
     let mut heap_buf;
     let plaintext: &mut [u8] = if ct_len <= stack_buf.len() {
         &mut stack_buf[..ct_len]
@@ -656,37 +711,15 @@ pub fn decrypt_uplink_frames_with_tk(
 
     let mut frames = Vec::with_capacity(4);
     if amsdu {
-        let mut off = 0usize;
-        while off + 14 <= plaintext.len() {
-            let len = u16::from_be_bytes([plaintext[off + 12], plaintext[off + 13]]) as usize;
-            if off + 14 + len > plaintext.len() {
-                return Err("bad A-MSDU subframe".into());
-            }
-            let sub = &plaintext[off + 14..off + 14 + len];
-            if sub.len() < 8 {
-                return Err("short A-MSDU payload".into());
-            }
-            let eth_len = 6 + sub.len();
-            let mut eth = Vec::with_capacity(eth_len);
-            unsafe {
-                let p = eth.as_mut_ptr();
-                std::ptr::copy_nonoverlapping(plaintext.as_ptr().add(off), p, 6);
-                std::ptr::copy_nonoverlapping(plaintext.as_ptr().add(off + 6), p.add(6), 6);
-                std::ptr::copy_nonoverlapping(sub.as_ptr().add(6), p.add(12), 2);
-                std::ptr::copy_nonoverlapping(sub.as_ptr().add(8), p.add(14), sub.len() - 8);
-                eth.set_len(eth_len);
-            }
-            frames.push(eth);
-            off += (14 + len + 3) & !3;
-        }
+        split_amsdu_subframes(plaintext, &mut frames)?;
     } else {
-        if plaintext.len() < 8 {
+        if plaintext.len() < LLC_SNAP_LEN {
             return Err("short LLC payload".into());
         }
-        if plaintext[0..3] != [0xAA, 0xAA, 0x03] {
+        if plaintext[0..LLC_SNAP_PREFIX.len()] != LLC_SNAP_PREFIX {
             return Err("not LLC/SNAP".into());
         }
-        let mut eth = Vec::with_capacity(14 + plaintext.len() - 8);
+        let mut eth = Vec::with_capacity(ETH_HDR_LEN + plaintext.len() - LLC_SNAP_LEN);
         if to_ds {
             eth.extend_from_slice(a3);
             eth.extend_from_slice(a2);
@@ -718,68 +751,51 @@ pub fn decrypt_uplink_frames(
 /// Convert an unprotected uplink 802.11 data MPDU (open BSS) into Ethernet
 /// frame(s). Returns (frames, client_mac, tid).
 pub fn parse_unprotected_uplink(raw: &[u8]) -> Result<(Vec<Vec<u8>>, [u8; 6], u8), String> {
-    if raw.len() < 24 {
+    if raw.len() < IEEE80211_HDR_LEN {
         return Err("short 802.11 frame".into());
     }
     let fc = u16::from_le_bytes([raw[0], raw[1]]);
-    if (fc & 0x000c) != 0x0008 {
+    if (fc & IEEE80211_FC_TYPE_MASK) != IEEE80211_FC_TYPE_DATA {
         return Err("not a data frame".into());
     }
-    if fc & 0x4000 != 0 {
+    if fc & IEEE80211_FC_PROTECTED != 0 {
         return Err("protected frame on open path".into());
     }
-    let to_ds = fc & 0x0100 != 0;
-    let from_ds = fc & 0x0200 != 0;
+    let to_ds = fc & IEEE80211_FC_TO_DS != 0;
+    let from_ds = fc & IEEE80211_FC_FROM_DS != 0;
     if !to_ds || from_ds {
         return Err("unexpected direction on open uplink".into());
     }
     let qos = is_qos(fc);
-    let mut hdr_len = 24 + if qos { 2 } else { 0 };
-    if fc & 0x8000 != 0 {
-        hdr_len += 2; // HT Control
+    let mut hdr_len = IEEE80211_HDR_LEN + if qos { IEEE80211_QOS_CTL_LEN } else { 0 };
+    if fc & IEEE80211_FC_ORDER != 0 {
+        hdr_len += IEEE80211_HT_CTL_LEN;
     }
     if raw.len() < hdr_len {
         return Err("short header".into());
     }
-    let a2 = &raw[10..16];
-    let a3 = &raw[16..22];
+    let a2 = &raw[IEEE80211_ADDR2_OFFSET..IEEE80211_ADDR2_OFFSET + IEEE80211_ADDR_LEN];
+    let a3 = &raw[IEEE80211_ADDR3_OFFSET..IEEE80211_ADDR3_OFFSET + IEEE80211_ADDR_LEN];
     let client: [u8; 6] = a2.try_into().unwrap();
     let qos_ctl = if qos {
-        u16::from_le_bytes([raw[24], raw[25]])
+        u16::from_le_bytes([raw[IEEE80211_HDR_LEN], raw[IEEE80211_HDR_LEN + 1]])
     } else {
         0
     };
-    let tid = if qos { (qos_ctl & 0x0f) as u8 } else { 0 };
-    let amsdu = qos && (qos_ctl & 0x0080) != 0;
+    let tid = if qos { (qos_ctl & IEEE80211_QOS_TID_MASK) as u8 } else { 0 };
+    let amsdu = qos && (qos_ctl & IEEE80211_QOS_AMSDU_PRESENT) != 0;
     let plaintext = &raw[hdr_len..];
     let mut frames = Vec::with_capacity(4);
     if amsdu {
-        let mut off = 0usize;
-        while off + 14 <= plaintext.len() {
-            let len = u16::from_be_bytes([plaintext[off + 12], plaintext[off + 13]]) as usize;
-            if off + 14 + len > plaintext.len() {
-                return Err("bad A-MSDU subframe".into());
-            }
-            let sub = &plaintext[off + 14..off + 14 + len];
-            if sub.len() < 8 {
-                return Err("short A-MSDU payload".into());
-            }
-            let mut eth = Vec::with_capacity(6 + sub.len());
-            eth.extend_from_slice(&plaintext[off..off + 6]);
-            eth.extend_from_slice(&plaintext[off + 6..off + 12]);
-            eth.extend_from_slice(&sub[6..8]);
-            eth.extend_from_slice(&sub[8..]);
-            frames.push(eth);
-            off += (14 + len + 3) & !3;
-        }
+        split_amsdu_subframes(plaintext, &mut frames)?;
     } else {
-        if plaintext.len() < 8 {
+        if plaintext.len() < LLC_SNAP_LEN {
             return Err("short LLC payload".into());
         }
-        if plaintext[0..3] != [0xAA, 0xAA, 0x03] {
+        if plaintext[0..LLC_SNAP_PREFIX.len()] != LLC_SNAP_PREFIX {
             return Err("not LLC/SNAP".into());
         }
-        let mut eth = Vec::with_capacity(14 + plaintext.len() - 8);
+        let mut eth = Vec::with_capacity(ETH_HDR_LEN + plaintext.len() - LLC_SNAP_LEN);
         eth.extend_from_slice(a3);
         eth.extend_from_slice(a2);
         eth.extend_from_slice(&plaintext[6..8]);
@@ -798,27 +814,27 @@ pub fn decode_open_uplink(
     raw: &[u8],
     at_ms: u64,
 ) -> Option<Result<(Vec<Vec<u8>>, [u8; 6], u8), String>> {
-    if raw.len() < 24 {
+    if raw.len() < IEEE80211_HDR_LEN {
         return None;
     }
     let fc = u16::from_le_bytes([raw[0], raw[1]]);
-    if (fc & 0x000c) != 0x0008 || fc & 0x4000 != 0 {
+    if (fc & IEEE80211_FC_TYPE_MASK) != IEEE80211_FC_TYPE_DATA || fc & IEEE80211_FC_PROTECTED != 0 {
         return None;
     }
-    let to_ds = fc & 0x0100 != 0;
-    let from_ds = fc & 0x0200 != 0;
+    let to_ds = fc & IEEE80211_FC_TO_DS != 0;
+    let from_ds = fc & IEEE80211_FC_FROM_DS != 0;
     if to_ds && from_ds {
         return None;
     }
     let client: [u8; 6] = if to_ds {
-        raw[10..16].try_into().ok()?
+        raw[IEEE80211_ADDR2_OFFSET..IEEE80211_ADDR2_OFFSET + IEEE80211_ADDR_LEN].try_into().ok()?
     } else if from_ds {
-        raw[4..10].try_into().ok()?
+        raw[IEEE80211_ADDR1_OFFSET..IEEE80211_ADDR1_OFFSET + IEEE80211_ADDR_LEN].try_into().ok()?
     } else {
         return None;
     };
     let open = lookup_open(store, &mac_str(&client), at_ms)?;
-    if raw[4..10] != open.bssid {
+    if raw[IEEE80211_ADDR1_OFFSET..IEEE80211_ADDR1_OFFSET + IEEE80211_ADDR_LEN] != open.bssid {
         return None;
     }
     Some(parse_unprotected_uplink(raw))
@@ -832,10 +848,10 @@ pub fn encrypt_downlink_open(
     sc: u16,
     tid: u8,
 ) -> Result<Vec<u8>, String> {
-    if eth.len() < 14 {
+    if eth.len() < ETH_HDR_LEN {
         return Err("short ethernet frame".into());
     }
-    let src: [u8; 6] = eth[6..12].try_into().unwrap();
+    let src: [u8; 6] = eth[ETH_ALEN..2 * ETH_ALEN].try_into().unwrap();
     Ok(crate::ptk::build_downlink_frame_open_qos(
         bssid, client, &src, sc, tid, &eth[12..],
     ))
@@ -883,11 +899,11 @@ pub fn append_downlink_for_crypto_into(
     tid: u8,
     out: &mut Vec<u8>,
 ) -> Result<(), String> {
-    if eth.len() < 14 {
+    if eth.len() < ETH_HDR_LEN {
         return Err("short ethernet frame".into());
     }
-    let src: [u8; 6] = eth[6..12].try_into().unwrap();
-    let body = &eth[12..];
+    let src: [u8; 6] = eth[ETH_ALEN..2 * ETH_ALEN].try_into().unwrap();
+    let body = &eth[ETH_ETHERTYPE_OFFSET..];
     match crypto.kind {
         CryptoKind::Open => {
             ptk::write_downlink_frame_open_qos_into(
@@ -922,11 +938,11 @@ pub fn encrypt_downlink_amsdu_for_crypto(
         return Err("A-MSDU needs at least two subframes".into());
     }
     let first = eths[0];
-    if first.len() < 14 {
+    if first.len() < ETH_HDR_LEN {
         return Err("short ethernet frame".into());
     }
-    let dst: [u8; 6] = first[0..6].try_into().unwrap();
-    let src: [u8; 6] = first[6..12].try_into().unwrap();
+    let dst: [u8; 6] = first[0..ETH_ALEN].try_into().unwrap();
+    let src: [u8; 6] = first[ETH_ALEN..2 * ETH_ALEN].try_into().unwrap();
     let suite = match crypto.kind {
         CryptoKind::Ccmp => "ccmp",
         CryptoKind::Gcmp => "gcmp",
@@ -955,10 +971,10 @@ pub fn encrypt_downlink_for_entry(
     sc: u16,
     tid: u8,
 ) -> Result<Vec<u8>, String> {
-    if eth.len() < 14 {
+    if eth.len() < ETH_HDR_LEN {
         return Err("short ethernet frame".into());
     }
-    let dst: [u8; 6] = eth[0..6].try_into().unwrap();
+    let dst: [u8; 6] = eth[0..ETH_ALEN].try_into().unwrap();
     encrypt_downlink_for_client(entry, &dst, eth, pn, sc, tid)
 }
 
@@ -975,11 +991,11 @@ pub fn encrypt_downlink_for_client(
     sc: u16,
     tid: u8,
 ) -> Result<Vec<u8>, String> {
-    if eth.len() < 14 {
+    if eth.len() < ETH_HDR_LEN {
         return Err("short ethernet frame".into());
     }
-    let src: [u8; 6] = eth[6..12].try_into().unwrap();
-    let body = &eth[12..]; // ethertype + payload
+    let src: [u8; 6] = eth[ETH_ALEN..2 * ETH_ALEN].try_into().unwrap();
+    let body = &eth[ETH_ETHERTYPE_OFFSET..]; // ethertype + payload
     match entry.suite.as_str() {
         "ccmp" => Ok(ptk::build_downlink_frame_qos(
             &entry.tk, pn, &entry.aa, client, &src, client, sc, tid, body,
@@ -1004,11 +1020,11 @@ pub fn encrypt_downlink_amsdu_for_entry(
         return Err("A-MSDU needs at least two subframes".into());
     }
     let first = eths[0];
-    if first.len() < 14 {
+    if first.len() < ETH_HDR_LEN {
         return Err("short ethernet frame".into());
     }
-    let dst: [u8; 6] = first[0..6].try_into().unwrap();
-    let src: [u8; 6] = first[6..12].try_into().unwrap();
+    let dst: [u8; 6] = first[0..ETH_ALEN].try_into().unwrap();
+    let src: [u8; 6] = first[ETH_ALEN..2 * ETH_ALEN].try_into().unwrap();
     ptk::build_downlink_frame_amsdu_eths_qos(
         &entry.tk,
         pn,
@@ -1031,10 +1047,10 @@ pub fn encrypt_downlink_frame(
     tid: u8,
     at_ms: u64,
 ) -> Result<Vec<u8>, String> {
-    if eth.len() < 14 {
+    if eth.len() < ETH_HDR_LEN {
         return Err("short ethernet frame".into());
     }
-    let dst: [u8; 6] = eth[0..6].try_into().unwrap();
+    let dst: [u8; 6] = eth[0..ETH_ALEN].try_into().unwrap();
     let dst_s = mac_str(&dst);
     let entry = lookup_tk(store, &dst_s, at_ms).ok_or("no TK for client")?;
     encrypt_downlink_for_entry(&entry, eth, pn, sc, tid)

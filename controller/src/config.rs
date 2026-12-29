@@ -11,8 +11,11 @@ use crate::{now_ms, StateKey, StateStore};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -1685,7 +1688,7 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
                     .map(|s| s.trim().trim_matches('"').trim_matches('\'').to_string())
                     .filter(|s| !s.is_empty())
                     .collect();
-                rchildren.nodes_mut().clear();
+                rchildren.nodes_mut().retain(|n| n.name().value() != "ssid");
                 for v in values {
                     let mut sn = new_kdl_node("ssid");
                     sn.push(KdlEntry::new(KdlValue::from(v.as_str())));
@@ -1798,7 +1801,7 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
                     .map(|s| s.trim().trim_matches('"').trim_matches('\'').to_string())
                     .filter(|s| !s.is_empty())
                     .collect();
-                rchildren.nodes_mut().clear();
+                rchildren.nodes_mut().retain(|n| n.name().value() != "ssid");
                 for v in values {
                     let mut sn = new_kdl_node("ssid");
                     sn.push(KdlEntry::new(KdlValue::from(v.as_str())));
@@ -2918,13 +2921,6 @@ impl ConfigManager {
             .and_then(|u| u.value.as_str().map(|s| s.to_string()))
     }
 
-    fn active_source(&self) -> String {
-        self.store
-            .get_update(&active_key(), now_ms())
-            .map(|u| u.version.controller_id.to_string())
-            .unwrap_or_else(|| "unknown".to_string())
-    }
-
     pub fn candidate_text(&self) -> Option<String> {
         self.candidate.lock().unwrap().clone()
     }
@@ -3066,13 +3062,32 @@ impl ConfigManager {
                 fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
             }
         }
-        let tmp = path.with_file_name(format!(
-            ".{}.tmp.{}",
-            path.file_name().and_then(|s| s.to_str()).unwrap_or("fleet.kdl"),
-            std::process::id()
-        ));
-        fs::write(&tmp, text).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-        fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))?;
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("fleet.kdl");
+        let tmp = loop {
+            let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let candidate = path.with_file_name(format!(".{name}.tmp.{}.{n}", std::process::id()));
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&candidate)
+            {
+                Ok(mut f) => {
+                    if let Err(e) = f.write_all(text.as_bytes()).and_then(|_| f.sync_all()) {
+                        let _ = fs::remove_file(&candidate);
+                        return Err(format!("write {}: {e}", candidate.display()));
+                    }
+                    break candidate;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 1024 => continue,
+                Err(e) => return Err(format!("create {}: {e}", candidate.display())),
+            }
+        };
+        if let Err(e) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("rename {}: {e}", path.display()));
+        }
         Ok(())
     }
 
@@ -3150,8 +3165,8 @@ impl ConfigManager {
     /// commits and for changes received from a peer.
     fn apply_active_text(&self, text: &str) -> Result<usize, String> {
         let fleet = parse_fleet_text(text)?;
-        let n = fleet::apply_fleet(&fleet, &self.store)?;
         self.render_files(text)?;
+        let n = fleet::apply_fleet(&fleet, &self.store)?;
         *self.last_applied.lock().unwrap() = Some(text.to_string());
         Ok(n)
     }
@@ -3190,8 +3205,8 @@ impl ConfigManager {
                 }
             }
         }
-        self.store.set_local(active_key(), serde_json::json!(text), None);
         self.apply_active_text(text)?;
+        self.store.set_local(active_key(), serde_json::json!(text), None);
         *self.candidate.lock().unwrap() = None;
         if let Some(deadline_ms) = confirmed_deadline_ms {
             let prev = previous.unwrap_or_default();
@@ -3227,7 +3242,13 @@ impl ConfigManager {
         if v.is_null() {
             return None;
         }
-        serde_json::from_value(v).ok()
+        match serde_json::from_value(v) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                eprintln!("config: invalid commit_confirmed state: {e}");
+                None
+            }
+        }
     }
 
     pub fn rollback(&self, n: usize) -> Result<String, String> {
@@ -3383,7 +3404,9 @@ impl ConfigManager {
                             &update.version.controller_id,
                             Some("synced from peer"),
                         );
-                        let _ = self.git_commit(text, &msg);
+                        if let Err(e) = self.git_commit(text, &msg) {
+                            eprintln!("config: git commit failed: {e}");
+                        }
                     }
                     self.apply_active_text(text)?;
                     res.active_changed = true;
@@ -3395,7 +3418,9 @@ impl ConfigManager {
                 let _ = parse_fleet_text(&conf.previous)?;
                 if self.git.dir.is_some() {
                     let msg = self.commit_message("rollback", "commit-confirmed", Some("timer expired"));
-                    let _ = self.git_commit(&conf.previous, &msg);
+                    if let Err(e) = self.git_commit(&conf.previous, &msg) {
+                        eprintln!("config: rollback git commit failed: {e}");
+                    }
                 }
                 self.store.set_local(active_key(), serde_json::json!(conf.previous), None);
                 self.apply_active_text(&conf.previous)?;
@@ -3406,14 +3431,22 @@ impl ConfigManager {
         }
         if self.git.mode == GitMode::Upstream && self.git.remote.is_some() {
             let due = {
-                let last = self.last_poll.lock().unwrap();
-                last.elapsed() >= Duration::from_secs(self.git.poll_s.max(1))
+                let mut last = self.last_poll.lock().unwrap_or_else(|e| e.into_inner());
+                if last.elapsed() >= Duration::from_secs(self.git.poll_s.max(1)) {
+                    *last = Instant::now();
+                    true
+                } else {
+                    false
+                }
             };
             if due {
-                *self.last_poll.lock().unwrap() = Instant::now();
-                if let Ok(Some(_)) = self.poll_upstream() {
-                    res.upstream_changed = true;
-                    res.active_changed = true;
+                match self.poll_upstream() {
+                    Ok(Some(_)) => {
+                        res.upstream_changed = true;
+                        res.active_changed = true;
+                    }
+                    Ok(None) => {}
+                    Err(e) => eprintln!("config: upstream poll failed: {e}"),
                 }
             }
         }
@@ -3788,6 +3821,28 @@ ap "ap1" {
             serde_json::json!({"radios":[{"phy":"phy0","band":"2g"},{"phy":"phy1","band":"5g"}]}),
             None,
         );
+    }
+
+    #[test]
+    fn radio_ssid_list_preserves_sibling_radio_children() {
+        let with_rp = set_config_path(BASE, "ap.ap1.radio.2g.radio-profile", "rp2").unwrap();
+        let with_ssid = set_config_path(&with_rp, "ap.ap1.radio.2g.ssid", "lab-ssid").unwrap();
+        let with_second = set_config_path(&with_ssid, "ap.ap1.radio.2g.ssid", "other-ssid").unwrap();
+        assert!(with_second.contains("radio-profile"), "{with_second}");
+        assert!(with_second.contains("ssid"), "{with_second}");
+        assert!(with_second.contains("other-ssid"), "{with_second}");
+    }
+
+    #[test]
+    fn write_file_atomic_replaces_content_with_private_permissions() {
+        let (mgr, dir) = manager("atomic", false);
+        let path = dir.join("fleet.kdl");
+        mgr.write_file_atomic(&path, "one").unwrap();
+        mgr.write_file_atomic(&path, "two").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "two");
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
     }
 
     #[test]

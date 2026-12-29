@@ -6,7 +6,7 @@
 //! `wavetail.otlp_logs`). No raw key material is returned to the dashboard.
 
 use crate::{now_ms, StateKey, StateStore};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::sync::RwLock;
 
 static CLICKHOUSE_URL: RwLock<Option<String>> = RwLock::new(None);
@@ -83,15 +83,18 @@ pub fn overview(store: &StateStore, at_ms: u64) -> Overview {
             uplink_healthy: ctrl_health.get(&cid).copied().unwrap_or(true),
         });
     }
-    let now = now_ms();
-    let online_window_ms = 120_000u64;
+    let recent_aps: std::collections::HashSet<&str> = users
+        .iter()
+        .filter(|u| {
+            u.last_seen_ms
+                .map(|t| at_ms.saturating_sub(t) <= crate::ops::AP_DOWN_MS)
+                .unwrap_or(false)
+        })
+        .filter_map(|u| u.ap.as_deref())
+        .collect();
     let aps_online = aps
         .iter()
-        .filter(|a| {
-            a.endpoint.is_some()
-                || users.iter().any(|u| u.ap.as_deref() == Some(a.name.as_str())
-                    && u.last_seen_ms.map(|t| now.saturating_sub(t) <= online_window_ms).unwrap_or(false))
-        })
+        .filter(|a| a.endpoint.is_some() || recent_aps.contains(a.name.as_str()))
         .count();
     let mut c2 = 0; let mut c5 = 0; let mut c6 = 0;
     for u in &users {
@@ -1232,8 +1235,6 @@ pub async fn dashboard(store: &StateStore, at_ms: u64, range_s: u64) -> Dashboar
             offline += 1; "offline"
         } else if bfd_down.contains(&name) {
             warning += 1; "warning"
-        } else if bfd_seen.contains(&name) && bfd_down.contains(&name) {
-            warning += 1; "warning"
         } else {
             online += 1; "online"
         };
@@ -1996,11 +1997,13 @@ pub(crate) const MAX_RANGE_S: u64 = 86_400;
 pub(crate) const STATION_HISTORY_MAX_RANGE_S: u64 = 30 * DAY_SECS;
 const DAY_SECS: u64 = 24 * 3600;
 
-fn phy_overhead_model(rate_bps: f64, band: Option<&str>, active_clients: usize) -> (f64, f64, f64, f64, f64, f64, f64, f64, f64) {
+const PHY_SLOT_US: f64 = 9.0;
+
+fn phy_overhead_model(rate_bps: f64, _band: Option<&str>, active_clients: usize) -> (f64, f64, f64, f64, f64, f64, f64, f64) {
     // 802.11 frame-exchange overhead estimate. A-MPDU aggregation amortizes
     // per-PPDU preamble/backoff/ACK over several MPDUs; contention grows with
     // the number of active clients sharing the radio.
-    let slot_us = if band == Some("2g") { 9.0 } else { 9.0 };
+    let slot_us = PHY_SLOT_US;
     let preamble_us = if rate_bps > 500e6 { 60.0 } else if rate_bps > 54e6 { 40.0 } else { 20.0 };
     let sifs_us = 16.0;
     let difs_us = sifs_us + 2.0 * slot_us;
@@ -2011,19 +2014,18 @@ fn phy_overhead_model(rate_bps: f64, band: Option<&str>, active_clients: usize) 
     let backoff_slots = 7.5 * contention;
     let backoff_us = backoff_slots * slot_us;
     let ampdu_frames = if rate_bps >= 500e6 { 32.0 } else if rate_bps >= 100e6 { 16.0 } else if rate_bps >= 20e6 { 8.0 } else { 4.0 };
-    (slot_us, preamble_us, sifs_us, difs_us, ack_us, backoff_slots, backoff_us, ampdu_frames, 0.0)
+    (slot_us, preamble_us, sifs_us, difs_us, ack_us, backoff_slots, backoff_us, ampdu_frames)
 }
 
 fn frame_efficiency(rate_bps: f64, band: Option<&str>, active_clients: usize) -> f64 {
     if !(rate_bps.is_finite() && rate_bps > 0.0) { return 0.0; }
-    let (slot_us, preamble_us, sifs_us, difs_us, ack_us, _bs, backoff_us, ampdu_frames, _) =
+    let (_slot_us, preamble_us, sifs_us, difs_us, ack_us, _bs, backoff_us, ampdu_frames) =
         phy_overhead_model(rate_bps, band, active_clients);
     let wire_bytes_per_mpdu = 1530.0; // 1500B payload + ~30B MAC/PHY framing
     let payload_bits_per_mpdu = 1500.0 * 8.0;
     let data_us = (wire_bytes_per_mpdu * 8.0 * ampdu_frames) / rate_bps * 1e6;
     let overhead_us = preamble_us + sifs_us + difs_us + ack_us + backoff_us;
     let total_us = data_us + overhead_us;
-    let _ = slot_us;
     ((payload_bits_per_mpdu * ampdu_frames) / (rate_bps * total_us / 1e6)).clamp(0.0, 1.0)
 }
 
@@ -2048,7 +2050,7 @@ pub fn estimate_goodput(
     let contention = 1.0 / (1.0 + 0.05 * (n - 1) as f64);
     let usable = available * contention;
     let rate_for_model = phy_down.or(phy_up).unwrap_or(0.0);
-    let (slot_us, preamble_us, sifs_us, difs_us, ack_us, backoff_slots, backoff_us, ampdu_frames, _) =
+    let (slot_us, preamble_us, sifs_us, difs_us, ack_us, backoff_slots, backoff_us, ampdu_frames) =
         phy_overhead_model(rate_for_model, band, n);
     let eff_down = phy_down.map(|r| frame_efficiency(r, band, n));
     let eff_up = phy_up.map(|r| frame_efficiency(r, band, n));
@@ -2224,7 +2226,6 @@ pub async fn sta_detail(store: &StateStore, mac: &str, range_s: u64, limit: u64)
     let active_clients = active_at(&active_counts, latest_sample_ts);
     let estimate = estimate_goodput(phy_down, phy_up, expected, airtime_util, band.as_deref(), active_clients);
     let available = estimate.available_airtime_pct / 100.0;
-    let util = estimate.airtime_utilization_pct.unwrap_or(0.0).clamp(0.0, 100.0) / 100.0;
     detail.goodput_estimate = Some(estimate);
     // Composite per-client health: combine state-derived trouble with the
     // latest RF/link telemetry. Keep the raw inputs alongside the reasons so

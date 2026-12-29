@@ -23,9 +23,18 @@ const PL_1M_DB: f64 = 40.0;
 
 /// Log-normal shadowing spread used for coarse RSSI range uncertainty (dB).
 const SHADOWING_DB: f64 = 6.0;
+const MIN_RANGE_M: f64 = 0.5;
+const MAX_RANGE_M: f64 = 150.0;
+const MAX_FIX_RADIUS_M: f64 = 40.0;
+const MIN_FIX_RADIUS_M: f64 = 2.0;
+const RCPI_MAX: u32 = 220;
+const RCPI_PER_DBM: f64 = 2.0;
+const RCPI_DBM_OFFSET: f64 = 110.0;
+const OBS_TTL_MS: u64 = 600_000;
+const OBS_STORE_TTL_MS: u64 = 700_000;
 
 pub fn rcpi_to_dbm(rcpi: u32) -> f64 {
-    rcpi.min(220) as f64 / 2.0 - 110.0
+    rcpi.min(RCPI_MAX) as f64 / RCPI_PER_DBM - RCPI_DBM_OFFSET
 }
 
 /// Estimate distance from an RSSI reading with the same log-distance model
@@ -39,7 +48,7 @@ pub fn rssi_range_m(rssi_dbm: f64, eirp_dbm: f64, pl_1m_db: f64) -> Option<f64> 
     Some(
         10f64
             .powf((loss - pl_1m_db) / (10.0 * PATH_LOSS_EXPONENT))
-            .clamp(0.5, 150.0),
+            .clamp(MIN_RANGE_M, MAX_RANGE_M),
     )
 }
 
@@ -47,7 +56,7 @@ pub fn rssi_range_m(rssi_dbm: f64, eirp_dbm: f64, pl_1m_db: f64) -> Option<f64> 
 /// estimate, floored at 2 m and capped at 40 m like the lateration fix.
 pub fn rssi_outer_radius_m(distance_m: f64) -> f64 {
     let factor = 10f64.powf(SHADOWING_DB / (10.0 * PATH_LOSS_EXPONENT));
-    (distance_m * factor).clamp(2.0, 40.0)
+    (distance_m * factor).clamp(MIN_FIX_RADIUS_M, MAX_FIX_RADIUS_M)
 }
 
 /// One anchor observation: reporter BSS + the client's RCPI for it.
@@ -106,7 +115,7 @@ pub fn laterate(
             continue;
         }
         let d = 10f64.powf((loss - PL_1M_DB) / (10.0 * PATH_LOSS_EXPONENT))
-            .clamp(0.5, 150.0);
+            .clamp(MIN_RANGE_M, MAX_RANGE_M);
         *floors.entry(floor.as_str()).or_default() += 1.0 / (d * d);
         pts.push((*ax, *ay, d, o.bssid.clone()));
     }
@@ -299,7 +308,7 @@ pub fn localize(store: &StateStore, obs: &[Observation], at: u64) -> Option<Fix>
     }
 
     const STEP_M: f64 = 0.5;
-    const SIGMA_DB: f64 = 6.0;
+    const SIGMA_DB: f64 = SHADOWING_DB;
     const DELTA_CHI2: f64 = 2.30; // ~1 sigma, 2D position (68%)
     let pl_1m = |freq_hz: f64| 20.0 * (freq_hz / 1e6).log10() - 27.55;
 
@@ -470,9 +479,9 @@ pub fn record_observations(store: &StateStore, client: &str, obs: &[Observation]
         );
     }
     // Prune entries older than 10 minutes.
-    let cutoff = now.saturating_sub(600_000);
+    let cutoff = now.saturating_sub(OBS_TTL_MS);
     map.retain(|_, v| v.get("at_ms").and_then(|v| v.as_u64()).unwrap_or(0) >= cutoff);
-    let ttl = Some(now + 700_000);
+    let ttl = Some(now + OBS_STORE_TTL_MS);
     store.set_local(key, serde_json::Value::Object(map), ttl);
 }
 
@@ -485,7 +494,7 @@ pub fn client_observations(store: &StateStore, client: &str, at: u64) -> Vec<Obs
         return Vec::new();
     };
     let Some(obj) = v.as_object() else { return Vec::new() };
-    let cutoff = at.saturating_sub(600_000);
+    let cutoff = at.saturating_sub(OBS_TTL_MS);
     obj.iter()
         .filter_map(|(bssid, e)| {
             let at_ms = e.get("at_ms").and_then(|v| v.as_u64())?;

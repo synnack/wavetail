@@ -33,7 +33,7 @@ fn measure(name: &str, bytes_per_op: usize, mut f: impl FnMut()) {
     // Warm up caches / branch predictors and calibrate iteration count.
     f();
     let mut iters: u64 = 1;
-    let mut elapsed = Duration::ZERO;
+    let mut elapsed;
     loop {
         let t = Instant::now();
         for _ in 0..iters {

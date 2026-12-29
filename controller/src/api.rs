@@ -164,6 +164,7 @@ struct XxKeyReport {
 
 #[derive(Debug, Deserialize)]
 struct BssInventoryReport {
+    #[allow(dead_code)]
     ifname: String,
     bssid: String,
     #[serde(default)]
@@ -176,6 +177,7 @@ struct BssInventoryReport {
 
 #[derive(Debug, Deserialize)]
 struct BeaconReportRequest {
+    #[allow(dead_code)]
     ifname: String,
     client: String,
     #[serde(default)]
@@ -187,6 +189,7 @@ struct BeaconReportEntry {
     bssid: String,
     rcpi: u32,
     #[serde(default)]
+    #[allow(dead_code)]
     rsni: u32,
 }
 
@@ -2320,7 +2323,9 @@ fn handle_agent_ap_info(store: &StateStore, value: serde_json::Value, client_cn:
                 at,
             ).and_then(|v| v.as_str().map(String::from)) {
                 if let Ok(fleet) = crate::fleet::parse_kdl(&text) {
-                    let _ = crate::fleet::apply_fleet(&fleet, store);
+                    if let Err(e) = crate::fleet::apply_fleet(&fleet, store) {
+                        eprintln!("ap_info fleet apply failed: {e}");
+                    }
                 }
             }
         }
@@ -2414,6 +2419,10 @@ fn build_desired_state(store: &StateStore, cn: &str) -> Vec<u8> {
             }
         }
         let assigned = !profile.is_null();
+        let ap_fleet = store.get(
+            &StateKey::UserField { client: client.clone(), field: "fleet".into() },
+            at,
+        ).unwrap_or(serde_json::Value::Null);
         let controller_pair = store
             .get(
                 &StateKey::UserField { client: client.clone(), field: "pair".into() },
@@ -2518,7 +2527,7 @@ fn build_desired_state(store: &StateStore, cn: &str) -> Vec<u8> {
         // weak (RCPI units; dBm = rcpi/2 - 110). Decisions use beacon
         // table reports only — the AP never leaves its channel. Fleet
         // steer_btm gates it (default on).
-        let mut steer = true;
+        let steer = ap_fleet.get("steer_btm").and_then(|v| v.as_bool()).unwrap_or(true);
         let mut btm: Vec<serde_json::Value> = Vec::new();
         let mut own_bssids: std::collections::HashSet<String> = std::collections::HashSet::new();
         for e in crate::neighbor::ap_bss(store, cn, at) {
@@ -2546,12 +2555,6 @@ fn build_desired_state(store: &StateStore, cn: &str) -> Vec<u8> {
             let StateKey::UserField { client, .. } = &u.key else { return None };
             u.value.as_str().filter(|a| a == &cn).map(|_| (client.clone(), ()))
         }) {
-            if let Some(v) = store.get(
-                &StateKey::UserField { client: format!("ap:{cn}"), field: "fleet".into() },
-                at,
-            ) {
-                steer = v.get("steer_btm").and_then(|v| v.as_bool()).unwrap_or(true);
-            }
             if !steer {
                 continue;
             }
@@ -2627,7 +2630,7 @@ fn build_desired_state(store: &StateStore, cn: &str) -> Vec<u8> {
         let mut beacon_snr_dbm: Option<i64> = None;
         let mut beacon_interval_s: Option<u64> = None;
         let mut beacon_all_clients: Option<bool> = None;
-        let mut loc_req = store
+        let loc_req = store
             .get(
                 &StateKey::UserField { client: client.clone(), field: "loc_req".into() },
                 at,
@@ -2665,10 +2668,6 @@ fn build_desired_state(store: &StateStore, cn: &str) -> Vec<u8> {
         probe_vlans.sort_unstable();
         probe_vlans.dedup();
         let probe_domain = crate::ops::probe_domain(store, at);
-        let ap_fleet = store.get(
-            &StateKey::UserField { client: client.clone(), field: "fleet".into() },
-            at,
-        ).unwrap_or(serde_json::Value::Null);
         let mdns_whitelist_active = ap_fleet.get("mdns_whitelist_active")
             .and_then(|v| v.as_bool()).unwrap_or(false);
         let mdns_devices = ap_fleet.get("mdns_devices").cloned()
@@ -3172,6 +3171,7 @@ async fn route_inner(
     }
 }
 
+#[cfg(test)]
 async fn route_config(
     cfg: &ConfigManager,
     method: &str,
@@ -3352,20 +3352,7 @@ async fn route_config_inner(
 /// Extract a bearer API key from request headers (`Authorization: Bearer`
 /// or `X-Api-Key`).
 fn api_bearer(headers: &[(String, String)]) -> Option<String> {
-    for (k, v) in headers {
-        if k == "authorization" {
-            let t = v.trim();
-            if let Some(rest) = t.strip_prefix("Bearer ").or_else(|| t.strip_prefix("bearer ")) {
-                let secret = rest.trim();
-                if !secret.is_empty() { return Some(secret.to_string()); }
-            }
-        }
-        if k == "x-api-key" {
-            let secret = v.trim();
-            if !secret.is_empty() { return Some(secret.to_string()); }
-        }
-    }
-    None
+    crate::mcp::bearer_from_headers(headers)
 }
 
 /// Authenticate a bearer API key against the active fleet config. Returns
@@ -3375,13 +3362,7 @@ fn api_key_auth(cfg: &ConfigManager, headers: &[(String, String)]) -> Option<(St
     let secret = api_bearer(headers)?;
     let text = cfg.active_text()?;
     let fleet = crate::fleet::parse_kdl(&text).ok()?;
-    for (name, k) in &fleet.api_keys {
-        if crate::auth::verify_api_key_secret(&secret, k) {
-            let role = crate::auth::Role::parse(&k.role).ok()?;
-            return Some((name.clone(), role));
-        }
-    }
-    None
+    crate::auth::verify_api_key_in_fleet(&secret, &fleet)
 }
 
 fn path_without_query(path: &str) -> &str {
@@ -3578,15 +3559,27 @@ async fn route_read(
 /// it; the agent reuses connections continuously, browsers occasionally.
 const KEEP_ALIVE_IDLE: std::time::Duration = std::time::Duration::from_secs(120);
 
+fn resp_is_ok(resp: &[u8]) -> bool {
+    resp.starts_with(b"HTTP/1.1 200")
+}
+
+fn config_route_changed(path_only: &str, ok: bool) -> bool {
+    ok && matches!(
+        path_only,
+        "/v1/config/commit"
+            | "/v1/config/rollback"
+            | "/v1/config/git/pull"
+            | "/v1/config/confirm"
+    )
+}
+
 async fn route_one(
     tls: &mut tokio_rustls::server::TlsStream<TcpStream>,
     store: &Arc<StateStore>,
     config: &Arc<ConfigManager>,
-    lan_ip: &str,
     cn: Option<&str>,
     is_admin: bool,
     peer_ip: Option<IpAddr>,
-    mut changed: bool,
 ) -> Result<(Vec<u8>, bool, ClientPersistence), ()> {
     let (method, path, body, persistence, headers) = match read_request(tls).await {
         Ok(r) => r,
@@ -3659,11 +3652,7 @@ async fn route_one(
         } else if path_only.starts_with("/v1/config") {
             let redact = role.1.needs_redacted_config() || redact_query;
             let resp = route_config_inner(config, &method, path_only, &body, true, Some(actor), redact).await;
-            let ok = String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200");
-            let changed = ok && (path_only == "/v1/config/commit"
-                || path_only == "/v1/config/rollback"
-                || path_only == "/v1/config/git/pull"
-                || path_only == "/v1/config/confirm");
+            let changed = config_route_changed(path_only, resp_is_ok(&resp));
             (resp, changed)
         } else if path_only.starts_with("/v1/admin/") {
             let resp = route_inner(store, &method, path_only, &body, true, Some(actor), peer_ip, Some(config)).await;
@@ -3673,16 +3662,11 @@ async fn route_one(
         }
     } else if path_only.starts_with("/v1/config") {
         let resp = route_config_inner(config, &method, path_only, &body, is_admin, cn, redact_query).await;
-        let ok = String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200");
-        let changed = ok && (path_only == "/v1/config/commit"
-            || path_only == "/v1/config/rollback"
-            || path_only == "/v1/config/git/pull"
-            || path_only == "/v1/config/confirm");
+        let changed = config_route_changed(path_only, resp_is_ok(&resp));
         (resp, changed)
     } else {
         let resp = route_inner(store, &method, &path, &body, is_admin, cn, peer_ip, Some(config)).await;
-        let ok = String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200");
-        let changed = ok && path_only == "/v1/ui/config/commit";
+        let changed = resp_is_ok(&resp) && path_only == "/v1/ui/config/commit";
         (resp, changed)
     };
     Ok((response, config_changed, persistence))
@@ -3720,7 +3704,7 @@ async fn handle_conn(
     for _ in 0..10_000 {
         match tokio::time::timeout(
             KEEP_ALIVE_IDLE,
-            route_one(&mut tls, &store, &config, &lan_ip, cn.as_deref(), is_admin, peer_ip, changed),
+            route_one(&mut tls, &store, &config, cn.as_deref(), is_admin, peer_ip),
         )
         .await
         {
@@ -3890,7 +3874,11 @@ mod http_tests {
                 }
             }
         }
-        let body = data[header_end + 4..].to_vec();
+        let body_all = &data[header_end + 4..];
+        if body_all.len() < content_length {
+            return Err("short body".into());
+        }
+        let body = body_all[..content_length].to_vec();
         Ok((method, path, body))
     }
 
@@ -5719,7 +5707,7 @@ ap "ap1" {
     }
 
     #[test]
-    fn api_key_bearerParsing_roles_and_read_routes() {
+    fn api_key_bearer_parsing_roles_and_read_routes() {
         let hdrs = vec![
             ("authorization".to_string(), "Bearer wfk_abc".to_string()),
             ("x-api-key".to_string(), "wfk_alt".to_string()),

@@ -7,6 +7,7 @@
 
 use crate::ha;
 use crate::proxy::ProxyEngine;
+use crate::wire::*;
 use crate::{StateKey, StateStore};
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
@@ -16,13 +17,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const ETH_P_ALL: u16 = 0x0003;
-const ETH_P_ARP: u16 = 0x0806;
-const ETH_P_IPV6: u16 = 0x86dd;
-const ETH_P_8021Q: u16 = 0x8100;
 
 pub fn vlan_from_frame(frame: &[u8]) -> u16 {
-    if frame.len() >= 18 && u16::from_be_bytes([frame[12], frame[13]]) == ETH_P_8021Q {
-        u16::from_be_bytes([frame[14], frame[15]]) & 0x0fff
+    if frame.len() >= ETH_TAGGED_HDR_LEN
+        && u16::from_be_bytes([frame[12], frame[13]]) == ETH_P_8021Q
+    {
+        u16::from_be_bytes([frame[14], frame[15]]) & VLAN_VID_MASK
     } else {
         0
     }
@@ -39,14 +39,12 @@ const BPF_LD: u16 = 0x00;
 const BPF_LDX: u16 = 0x01;
 const BPF_RET: u16 = 0x06;
 const BPF_JMP: u16 = 0x05;
-const BPF_W: u16 = 0x00;
 const BPF_H: u16 = 0x08;
 const BPF_B: u16 = 0x10;
 const BPF_ABS: u16 = 0x20;
 const BPF_IND: u16 = 0x40;
 const BPF_MSH: u16 = 0xa0;
 const BPF_K: u16 = 0x00;
-const BPF_JA: u16 = 0x00;
 const BPF_JEQ: u16 = 0x10;
 
 struct BpfBuilder {
@@ -75,13 +73,8 @@ impl BpfBuilder {
             self.fixups.push((idx, false, l));
         }
     }
-    fn ja(&mut self, label: &'static str) {
-        let idx = self.insns.len();
-        self.emit(BPF_JMP | BPF_JA | BPF_K, 0);
-        self.fixups.push((idx, true, label));
-    }
     fn finish(mut self) -> Vec<libc::sock_filter> {
-        for (idx, is_true, label) in self.fixups.clone() {
+        for (idx, is_true, label) in std::mem::take(&mut self.fixups) {
             let target = self.labels[label];
             let off = target.saturating_sub(idx + 1);
             assert!(off <= 255, "BPF jump too far to {label}: {off}");
@@ -97,79 +90,95 @@ impl BpfBuilder {
 
 /// Kernel-side classic BPF filter so the proxy worker never receives bulk
 /// traffic: only ARP, ICMPv6 RS/RA/NS/NA, and UDP 67/68/546/547/5353.
+const BPF_ACCEPT_ALL: u32 = u32::MAX;
+
 fn build_proxy_bpf() -> Vec<libc::sock_filter> {
+    const ETH_TYPE_OFFSET: u32 = ETH_ETHERTYPE_OFFSET as u32;
+    const VLAN_TYPE_OFFSET: u32 = (ETH_ETHERTYPE_OFFSET + VLAN_TAG_LEN) as u32;
     let mut b = BpfBuilder::new();
     // Ethernet type at offset 12; handle 802.1Q by re-reading at 16.
-    b.emit(BPF_LD | BPF_H | BPF_ABS, 12);
-    b.jeq(0x8100, Some("vlan"), Some("novlan"));
+    b.emit(BPF_LD | BPF_H | BPF_ABS, ETH_TYPE_OFFSET);
+    b.jeq(ETH_P_8021Q as u32, Some("vlan"), Some("novlan"));
     b.label("novlan");
-    b.jeq(0x0806, Some("accept"), None);
-    b.jeq(0x86dd, Some("ipv6_novlan"), None);
-    b.jeq(0x0800, Some("ipv4_novlan"), None);
+    b.jeq(ETH_P_ARP as u32, Some("accept"), None);
+    b.jeq(ETH_P_IPV6 as u32, Some("ipv6_novlan"), None);
+    b.jeq(ETH_P_IPV4 as u32, Some("ipv4_novlan"), None);
     b.emit(BPF_RET | BPF_K, 0);
     b.label("vlan");
-    b.emit(BPF_LD | BPF_H | BPF_ABS, 16);
-    b.jeq(0x0806, Some("accept"), None);
-    b.jeq(0x86dd, Some("ipv6_vlan"), None);
-    b.jeq(0x0800, Some("ipv4_vlan"), None);
+    b.emit(BPF_LD | BPF_H | BPF_ABS, VLAN_TYPE_OFFSET);
+    b.jeq(ETH_P_ARP as u32, Some("accept"), None);
+    b.jeq(ETH_P_IPV6 as u32, Some("ipv6_vlan"), None);
+    b.jeq(ETH_P_IPV4 as u32, Some("ipv4_vlan"), None);
     b.emit(BPF_RET | BPF_K, 0);
 
     // IPv6: only ICMPv6 (next header 58) types RS/RA/NS/NA, or UDP
     // 546/547/5353.
-    for (label, base) in [("ipv6_novlan", 14u32), ("ipv6_vlan", 18u32)] {
+    for (label, base) in [
+        ("ipv6_novlan", ETH_HDR_LEN as u32),
+        ("ipv6_vlan", ETH_TAGGED_HDR_LEN as u32),
+    ] {
         b.label(label);
-        b.emit(BPF_LD | BPF_B | BPF_ABS, base + 6);
-        b.jeq(58, Some(if base == 14 { "icmp6_novlan" } else { "icmp6_vlan" }), None);
-        b.jeq(17, Some(if base == 14 { "udp6_novlan" } else { "udp6_vlan" }), None);
+        b.emit(BPF_LD | BPF_B | BPF_ABS, base + IPV6_NEXT_HEADER_OFFSET as u32);
+        b.jeq(IPPROTO_ICMPV6 as u32, Some(if base == ETH_HDR_LEN as u32 { "icmp6_novlan" } else { "icmp6_vlan" }), None);
+        b.jeq(IPPROTO_UDP as u32, Some(if base == ETH_HDR_LEN as u32 { "udp6_novlan" } else { "udp6_vlan" }), None);
         b.emit(BPF_RET | BPF_K, 0);
     }
-    for (label, base) in [("icmp6_novlan", 14u32), ("icmp6_vlan", 18u32)] {
+    for (label, base) in [
+        ("icmp6_novlan", ETH_HDR_LEN as u32),
+        ("icmp6_vlan", ETH_TAGGED_HDR_LEN as u32),
+    ] {
         b.label(label);
-        b.emit(BPF_LD | BPF_B | BPF_ABS, base + 40);
-        b.jeq(133, Some("accept"), None);
-        b.jeq(134, Some("accept"), None);
-        b.jeq(135, Some("accept"), None);
-        b.jeq(136, Some("accept"), None);
+        b.emit(BPF_LD | BPF_B | BPF_ABS, base + IPV6_HDR_LEN as u32);
+        b.jeq(ICMPV6_TYPE_RS as u32, Some("accept"), None);
+        b.jeq(ICMPV6_TYPE_RA as u32, Some("accept"), None);
+        b.jeq(ICMPV6_TYPE_NS as u32, Some("accept"), None);
+        b.jeq(ICMPV6_TYPE_NA as u32, Some("accept"), None);
         b.emit(BPF_RET | BPF_K, 0);
     }
-    for (label, base) in [("udp6_novlan", 14u32), ("udp6_vlan", 18u32)] {
+    for (label, base) in [
+        ("udp6_novlan", ETH_HDR_LEN as u32),
+        ("udp6_vlan", ETH_TAGGED_HDR_LEN as u32),
+    ] {
         b.label(label);
-        b.emit(BPF_LD | BPF_H | BPF_ABS, base + 40);
-        b.jeq(546, Some("accept"), None);
-        b.jeq(547, Some("accept"), None);
-        b.jeq(5353, Some("accept"), None);
-        b.emit(BPF_LD | BPF_H | BPF_ABS, base + 42);
-        b.jeq(546, Some("accept"), None);
-        b.jeq(547, Some("accept"), None);
-        b.jeq(5353, Some("accept"), None);
+        b.emit(BPF_LD | BPF_H | BPF_ABS, base + IPV6_HDR_LEN as u32);
+        b.jeq(DHCPV6_CLIENT_PORT as u32, Some("accept"), None);
+        b.jeq(DHCPV6_SERVER_PORT as u32, Some("accept"), None);
+        b.jeq(MDNS_PORT as u32, Some("accept"), None);
+        b.emit(BPF_LD | BPF_H | BPF_ABS, base + IPV6_HDR_LEN as u32 + 2);
+        b.jeq(DHCPV6_CLIENT_PORT as u32, Some("accept"), None);
+        b.jeq(DHCPV6_SERVER_PORT as u32, Some("accept"), None);
+        b.jeq(MDNS_PORT as u32, Some("accept"), None);
         b.emit(BPF_RET | BPF_K, 0);
     }
 
     // IPv4: UDP only, ports 67/68/5353; X = IHL bytes for options support.
     for (label, base, udp_label) in [
-        ("ipv4_novlan", 14u32, "udp4_novlan"),
-        ("ipv4_vlan", 18u32, "udp4_vlan"),
+        ("ipv4_novlan", ETH_HDR_LEN as u32, "udp4_novlan"),
+        ("ipv4_vlan", ETH_TAGGED_HDR_LEN as u32, "udp4_vlan"),
     ] {
         b.label(label);
-        b.emit(BPF_LD | BPF_B | BPF_ABS, base + 9);
-        b.jeq(17, Some(udp_label), None);
+        b.emit(BPF_LD | BPF_B | BPF_ABS, base + IPV4_PROTO_OFFSET as u32);
+        b.jeq(IPPROTO_UDP as u32, Some(udp_label), None);
         b.emit(BPF_RET | BPF_K, 0);
     }
-    for (label, base) in [("udp4_novlan", 14u32), ("udp4_vlan", 18u32)] {
+    for (label, base) in [
+        ("udp4_novlan", ETH_HDR_LEN as u32),
+        ("udp4_vlan", ETH_TAGGED_HDR_LEN as u32),
+    ] {
         b.label(label);
         b.emit(BPF_LDX | BPF_B | BPF_MSH, base);
         b.emit(BPF_LD | BPF_H | BPF_IND, base);
-        b.jeq(67, Some("accept"), None);
-        b.jeq(68, Some("accept"), None);
-        b.jeq(5353, Some("accept"), None);
+        b.jeq(DHCPV4_SERVER_PORT as u32, Some("accept"), None);
+        b.jeq(DHCPV4_CLIENT_PORT as u32, Some("accept"), None);
+        b.jeq(MDNS_PORT as u32, Some("accept"), None);
         b.emit(BPF_LD | BPF_H | BPF_IND, base + 2);
-        b.jeq(67, Some("accept"), None);
-        b.jeq(68, Some("accept"), None);
-        b.jeq(5353, Some("accept"), None);
+        b.jeq(DHCPV4_SERVER_PORT as u32, Some("accept"), None);
+        b.jeq(DHCPV4_CLIENT_PORT as u32, Some("accept"), None);
+        b.jeq(MDNS_PORT as u32, Some("accept"), None);
         b.emit(BPF_RET | BPF_K, 0);
     }
     b.label("accept");
-    b.emit(BPF_RET | BPF_K, 0xffff_ffff);
+    b.emit(BPF_RET | BPF_K, BPF_ACCEPT_ALL);
     b.finish()
 }
 
@@ -220,16 +229,16 @@ fn open_packet_socket(ifindex: i32) -> Option<RawFd> {
 }
 
 fn send_frame(fd: RawFd, ifindex: i32, frame: &[u8]) {
-    if frame.len() < 14 {
+    if frame.len() < ETH_HDR_LEN {
         return;
     }
     let mut sll: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
     sll.sll_family = libc::AF_PACKET as u16;
     sll.sll_ifindex = ifindex;
-    sll.sll_halen = 6;
-    sll.sll_addr[..6].copy_from_slice(&frame[0..6]);
+    sll.sll_halen = ETH_ALEN as u8;
+    sll.sll_addr[..ETH_ALEN].copy_from_slice(&frame[0..ETH_ALEN]);
     sll.sll_protocol = u16::from_be_bytes([frame[12], frame[13]]).to_be();
-    unsafe {
+    let r = unsafe {
         libc::sendto(
             fd,
             frame.as_ptr() as *const libc::c_void,
@@ -237,29 +246,42 @@ fn send_frame(fd: RawFd, ifindex: i32, frame: &[u8]) {
             0,
             &sll as *const libc::sockaddr_ll as *const libc::sockaddr,
             std::mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t,
-        );
+        )
+    };
+    if r < 0 {
+        static SEND_ERRORS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SEND_ERRORS.fetch_add(1, Ordering::Relaxed);
+        if n < 10 || n % 1000 == 0 {
+            eprintln!("proxy: sendto failed: {}", std::io::Error::last_os_error());
+        }
     }
 }
 
 fn icmpv6_type(frame: &[u8]) -> Option<u8> {
-    let base = if frame.len() >= 18 && u16::from_be_bytes([frame[12], frame[13]]) == ETH_P_8021Q {
-        18
+    let base = if frame.len() >= ETH_TAGGED_HDR_LEN
+        && u16::from_be_bytes([frame[12], frame[13]]) == ETH_P_8021Q
+    {
+        ETH_TAGGED_HDR_LEN
     } else {
-        14
+        ETH_HDR_LEN
     };
-    if frame.len() < base + 41 {
+    if frame.len() < base + IPV6_HDR_LEN + 1 {
         return None;
     }
-    if u16::from_be_bytes([frame[base - 2], frame[base - 1]]) != ETH_P_IPV6 && base == 14 {
+    let ethertype = if base == ETH_TAGGED_HDR_LEN {
+        u16::from_be_bytes([frame[16], frame[17]])
+    } else {
+        u16::from_be_bytes([frame[base - 2], frame[base - 1]])
+    };
+    if ethertype != ETH_P_IPV6 {
         return None;
     }
-    if base == 18 && u16::from_be_bytes([frame[16], frame[17]]) != ETH_P_IPV6 {
+    if frame[base] >> IPV6_VERSION_SHIFT != IPV6_VERSION
+        || frame[base + IPV6_NEXT_HEADER_OFFSET] != IPPROTO_ICMPV6
+    {
         return None;
     }
-    if frame[base] >> 4 != 6 || frame[base + 6] != 58 {
-        return None;
-    }
-    Some(frame[base + 40])
+    Some(frame[base + IPV6_HDR_LEN])
 }
 
 
@@ -350,10 +372,12 @@ fn frame_vlan(frame: &[u8], default_vlan: u16) -> u16 {
 }
 
 fn strip_outer_vlan(frame: &[u8]) -> Vec<u8> {
-    if frame.len() >= 18 && u16::from_be_bytes([frame[12], frame[13]]) == ETH_P_8021Q {
-        let mut out = Vec::with_capacity(frame.len() - 4);
-        out.extend_from_slice(&frame[0..12]);
-        out.extend_from_slice(&frame[16..]);
+    if frame.len() >= ETH_TAGGED_HDR_LEN
+        && u16::from_be_bytes([frame[12], frame[13]]) == ETH_P_8021Q
+    {
+        let mut out = Vec::with_capacity(frame.len() - VLAN_TAG_LEN);
+        out.extend_from_slice(&frame[..ETH_ETHERTYPE_OFFSET]);
+        out.extend_from_slice(&frame[ETH_ETHERTYPE_OFFSET + VLAN_TAG_LEN..]);
         out
     } else {
         frame.to_vec()
@@ -412,6 +436,7 @@ impl ProxyShared {
             relay_port: 67,
         }
     }
+    #[cfg(test)]
     pub(crate) fn new_sim(wired_by_vlan: HashMap<u16, String>) -> Self {
         Self {
             send_fd: -1,
@@ -441,27 +466,26 @@ impl ProxyShared {
     /// Reply to a client on a tunnel port. Multi-VLAN split-MAC TAPs use
     /// 802.1Q tags for every VLAN except the default untagged PVID.
     pub(crate) fn send_to_client_iface(&self, iface: &str, vlan: u16, frame: &[u8]) {
-        let already_tagged =
-            frame.len() >= 18 && u16::from_be_bytes([frame[12], frame[13]]) == crate::dataplane::ETH_P_8021Q;
+        let already_tagged = frame.len() >= ETH_TAGGED_HDR_LEN
+            && u16::from_be_bytes([frame[12], frame[13]]) == ETH_P_8021Q;
         if iface.starts_with("split")
             && self.split_default_vlan != 0
             && vlan != 0
             && vlan != self.split_default_vlan
-            && frame.len() >= 14
+            && frame.len() >= ETH_HDR_LEN
             && !already_tagged
         {
-            let mut out = Vec::with_capacity(frame.len() + 4);
-            out.extend_from_slice(&frame[..12]);
-            out.push(0x81);
-            out.push(0x00);
-            out.push(((vlan >> 8) as u8) & 0x0f);
-            out.push(vlan as u8);
-            out.extend_from_slice(&frame[12..]);
+            let mut out = Vec::with_capacity(frame.len() + VLAN_TAG_LEN);
+            out.extend_from_slice(&frame[..ETH_ETHERTYPE_OFFSET]);
+            out.extend_from_slice(&ETH_P_8021Q.to_be_bytes());
+            out.extend_from_slice(&(vlan & VLAN_VID_MASK).to_be_bytes());
+            out.extend_from_slice(&frame[ETH_ETHERTYPE_OFFSET..]);
             self.send_to_iface(iface, &out);
         } else {
             self.send_to_iface(iface, frame);
         }
     }
+    #[cfg(test)]
     pub(crate) fn take_captured(&mut self) -> Vec<(String, Vec<u8>)> {
         match &self.captured {
             Some(cap) => std::mem::take(&mut *cap.lock().unwrap()),
@@ -473,7 +497,7 @@ impl ProxyShared {
 pub(crate) fn persist_ra(shared: &Arc<Mutex<ProxyShared>>, entry: &ha::RaCacheEntry) {
     let store = shared.lock().unwrap().store.clone();
     let Some(store) = store else { return };
-    let hex: String = entry.router_ipv6.iter().map(|b| format!("{b:02x}")).collect();
+    let hex = crate::dp_protocol::hex_encode(&entry.router_ipv6);
     let key = crate::StateKey::UserField {
         client: "ra".into(),
         field: format!("{}:{}", entry.vlan, hex),
@@ -490,19 +514,8 @@ pub(crate) fn persist_ra(shared: &Arc<Mutex<ProxyShared>>, entry: &ha::RaCacheEn
 
 pub(crate) fn iface_mac(iface: &str) -> [u8; 6] {
     if let Ok(s) = std::fs::read_to_string(format!("/sys/class/net/{iface}/address")) {
-        let parts: Vec<&str> = s.trim().split(':').collect();
-        if parts.len() == 6 {
-            let mut mac = [0u8; 6];
-            let mut ok = true;
-            for (i, p) in parts.iter().enumerate() {
-                match u8::from_str_radix(p, 16) {
-                    Ok(b) => mac[i] = b,
-                    Err(_) => { ok = false; break; }
-                }
-            }
-            if ok {
-                return mac;
-            }
+        if let Some(mac) = crate::splitmac::parse_mac(s.trim()) {
+            return mac;
         }
     }
     [0x02, 0, 0, 0, 0, 0xfe]
@@ -557,116 +570,104 @@ pub(crate) fn emit_ownership_announcements(
     sent
 }
 
-fn dhcpv4_udp(frame: &[u8]) -> Option<(&[u8], u16, u16)> {
-    let base = if frame.len() >= 18 && u16::from_be_bytes([frame[12], frame[13]]) == ETH_P_8021Q {
-        18
+fn l3_offset(frame: &[u8]) -> (usize, u16) {
+    if frame.len() >= ETH_TAGGED_HDR_LEN
+        && u16::from_be_bytes([frame[12], frame[13]]) == ETH_P_8021Q
+    {
+        (ETH_TAGGED_HDR_LEN, u16::from_be_bytes([frame[16], frame[17]]))
+    } else if frame.len() >= ETH_HDR_LEN {
+        (ETH_HDR_LEN, u16::from_be_bytes([frame[12], frame[13]]))
     } else {
-        14
-    };
-    if frame.len() < base + 20 {
+        (ETH_HDR_LEN, 0)
+    }
+}
+
+fn dhcpv4_udp(frame: &[u8]) -> Option<(&[u8], u16, u16)> {
+    let (base, ethertype) = l3_offset(frame);
+    if ethertype != ETH_P_IPV4 || frame.len() < base + IPV4_MIN_HDR_LEN {
         return None;
     }
     let ip = &frame[base..];
-    if ip[0] >> 4 != 4 || ip[9] != 17 {
+    if ip[0] >> 4 != IPV4_VERSION || ip[IPV4_PROTO_OFFSET] != IPPROTO_UDP {
         return None;
     }
-    let ihl = (ip[0] & 0x0f) as usize * 4;
-    if ihl < 20 || ip.len() < ihl + 8 {
+    let ihl = ipv4_ihl(ip[0]);
+    if ihl < IPV4_MIN_HDR_LEN || ip.len() < ihl + UDP_HDR_LEN {
         return None;
     }
     let udp = &ip[ihl..];
     let sport = u16::from_be_bytes([udp[0], udp[1]]);
     let dport = u16::from_be_bytes([udp[2], udp[3]]);
-    Some((&udp[8..], sport, dport))
+    Some((&udp[UDP_HDR_LEN..], sport, dport))
 }
 
 fn dhcpv6_udp(frame: &[u8]) -> Option<(&[u8], u16, u16, [u8; 16])> {
-    let base = if frame.len() >= 18 && u16::from_be_bytes([frame[12], frame[13]]) == ETH_P_8021Q {
-        18
-    } else {
-        14
-    };
-    if frame.len() < base + 40 + 8 {
+    let (base, ethertype) = l3_offset(frame);
+    if ethertype != ETH_P_IPV6 || frame.len() < base + IPV6_HDR_LEN + UDP_HDR_LEN {
         return None;
     }
     let ip = &frame[base..];
-    if ip[0] >> 4 != 6 || ip[6] != 17 {
+    if ip[0] >> IPV6_VERSION_SHIFT != IPV6_VERSION
+        || ip[IPV6_NEXT_HEADER_OFFSET] != IPPROTO_UDP
+    {
         return None;
     }
-    let udp = &ip[40..];
+    let udp = &ip[IPV6_HDR_LEN..];
     let sport = u16::from_be_bytes([udp[0], udp[1]]);
     let dport = u16::from_be_bytes([udp[2], udp[3]]);
-    let mut src = [0u8; 16];
-    src.copy_from_slice(&ip[8..24]);
-    Some((&udp[8..], sport, dport, src))
-}
-
-fn checksum_sum(mut sum: u32, bytes: &[u8]) -> u32 {
-    let mut chunks = bytes.chunks_exact(2);
-    for c in &mut chunks {
-        sum += u16::from_be_bytes([c[0], c[1]]) as u32;
-    }
-    if let Some(&b) = chunks.remainder().first() {
-        sum += (b as u32) << 8;
-    }
-    sum
-}
-
-fn checksum_fold(mut sum: u32) -> u16 {
-    while sum >> 16 != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    !(sum as u16)
+    let mut src = [0u8; IPV6_ADDR_LEN];
+    src.copy_from_slice(&ip[IPV6_SRC_OFFSET..IPV6_SRC_OFFSET + IPV6_ADDR_LEN]);
+    Some((&udp[UDP_HDR_LEN..], sport, dport, src))
 }
 
 fn ipv4_header_valid(ip: &[u8], ihl: usize) -> bool {
-    ip.len() >= ihl && ihl >= 20 && checksum_fold(checksum_sum(0, &ip[..ihl])) == 0
+    ip.len() >= ihl && ihl >= IPV4_MIN_HDR_LEN && ipv4_header_checksum_valid(&ip[..ihl])
 }
 
 fn udp4_checksum_valid(ip: &[u8], ihl: usize, udp: &[u8], udp_len: usize) -> bool {
-    if udp_len < 8 || udp_len > udp.len() || ip.len() < 20 || ihl > ip.len() {
+    if udp_len < UDP_HDR_LEN || udp_len > udp.len() || ip.len() < IPV4_MIN_HDR_LEN || ihl > ip.len() {
         return false;
     }
     if u16::from_be_bytes([udp[6], udp[7]]) == 0 {
         return true; /* IPv4 UDP checksum is optional */
     }
-    let mut sum = checksum_sum(0, &ip[12..20]);
-    sum += 17;
+    let mut sum = checksum_sum(0, &ip[IPV4_SRC_OFFSET..IPV4_DST_OFFSET + 4]);
+    sum += IPPROTO_UDP as u32;
     sum += udp_len as u32;
     checksum_fold(checksum_sum(sum, &udp[..udp_len])) == 0
 }
 
 fn udp6_checksum_valid(ip6: &[u8], udp: &[u8], udp_len: usize) -> bool {
-    if ip6.len() < 40 || udp_len < 8 || udp_len > udp.len() {
+    if ip6.len() < IPV6_HDR_LEN || udp_len < UDP_HDR_LEN || udp_len > udp.len() {
         return false;
     }
-    let mut sum = checksum_sum(0, &ip6[8..40]);
-    sum += 17;
+    let mut sum = checksum_sum(0, &ip6[IPV6_SRC_OFFSET..IPV6_DST_OFFSET + IPV6_ADDR_LEN]);
+    sum += IPPROTO_UDP as u32;
     sum += udp_len as u32;
     checksum_fold(checksum_sum(sum, &udp[..udp_len])) == 0
 }
 
 pub(crate) fn valid_dhcpv4_timing_frame(frame: &[u8], msg: &crate::ha::DhcpV4Message) -> bool {
-    if frame.len() < 14 || frame[12..14] != [0x08, 0x00] {
+    if frame.len() < ETH_HDR_LEN || frame[12..14] != ETH_P_IPV4.to_be_bytes() {
         return false;
     }
-    let ip = &frame[14..];
-    if ip.len() < 20 || ip[0] >> 4 != 4 || ip[9] != 17 {
+    let ip = &frame[ETH_HDR_LEN..];
+    if ip.len() < IPV4_MIN_HDR_LEN || ip[0] >> 4 != IPV4_VERSION || ip[IPV4_PROTO_OFFSET] != IPPROTO_UDP {
         return false;
     }
-    let ihl = (ip[0] & 0x0f) as usize * 4;
-    if ihl < 20 || ip.len() < ihl + 8 || !ipv4_header_valid(ip, ihl) {
+    let ihl = ipv4_ihl(ip[0]);
+    if ihl < IPV4_MIN_HDR_LEN || ip.len() < ihl + UDP_HDR_LEN || !ipv4_header_valid(ip, ihl) {
         return false;
     }
     let ip_total = u16::from_be_bytes([ip[2], ip[3]]) as usize;
-    if ip_total < ihl + 8 || ip_total > ip.len()
-        || (u16::from_be_bytes([ip[6], ip[7]]) & 0x3fff) != 0
+    if ip_total < ihl + UDP_HDR_LEN || ip_total > ip.len()
+        || (u16::from_be_bytes([ip[6], ip[7]]) & IPV4_FRAGMENT_MASK) != 0
     {
         return false;
     }
     let udp = &ip[ihl..];
     let udp_len = u16::from_be_bytes([udp[4], udp[5]]) as usize;
-    if udp_len < 8 || udp_len > ip_total - ihl
+    if udp_len < UDP_HDR_LEN || udp_len > ip_total - ihl
         || !udp4_checksum_valid(ip, ihl, udp, udp_len)
     {
         return false;
@@ -675,18 +676,18 @@ pub(crate) fn valid_dhcpv4_timing_frame(frame: &[u8], msg: &crate::ha::DhcpV4Mes
     let dport = u16::from_be_bytes([udp[2], udp[3]]);
     match msg.op {
         1 => {
-            sport == 68
-                && dport == 67
+            sport == DHCPV4_CLIENT_PORT
+                && dport == DHCPV4_SERVER_PORT
                 && frame[6..12] == msg.client_mac
-                && (frame[6] & 1) == 0
-                && frame[6..12] != [0u8; 6]
+                && (frame[6] & MAC_MULTICAST_BIT) == 0
+                && frame[6..12] != ZERO_MAC
         }
         2 => {
-            sport == 67
-                && dport == 68
-                && (frame[..6] == [0xffu8; 6] || frame[..6] == msg.client_mac)
-                && (frame[6] & 1) == 0
-                && frame[6..12] != [0u8; 6]
+            sport == DHCPV4_SERVER_PORT
+                && dport == DHCPV4_CLIENT_PORT
+                && (frame[..6] == BROADCAST_MAC || frame[..6] == msg.client_mac)
+                && (frame[6] & MAC_MULTICAST_BIT) == 0
+                && frame[6..12] != ZERO_MAC
                 && ip[12..16] != [0u8; 4]
                 && (ip[12] & 0xf0) != 0xe0
         }
@@ -697,43 +698,45 @@ pub(crate) fn valid_dhcpv4_timing_frame(frame: &[u8], msg: &crate::ha::DhcpV4Mes
 pub(crate) fn valid_dhcpv6_timing_frame(
     frame: &[u8], msg: &crate::ha::DhcpV6Message, client_mac: &[u8; 6],
 ) -> bool {
-    if frame.len() < 14 + 40 + 8 || frame[12..14] != [0x86, 0xdd] {
+    if frame.len() < ETH_HDR_LEN + IPV6_HDR_LEN + UDP_HDR_LEN
+        || frame[12..14] != ETH_P_IPV6.to_be_bytes()
+    {
         return false;
     }
-    let ip6 = &frame[14..];
-    if ip6[0] >> 4 != 6 || ip6[6] != 17 {
+    let ip6 = &frame[ETH_HDR_LEN..];
+    if ip6[0] >> IPV6_VERSION_SHIFT != IPV6_VERSION
+        || ip6[IPV6_NEXT_HEADER_OFFSET] != IPPROTO_UDP
+    {
         return false;
     }
-    let plen = u16::from_be_bytes([ip6[4], ip6[5]]) as usize;
-    if plen < 8 || plen > ip6.len().saturating_sub(40) {
+    let plen = u16::from_be_bytes([
+        ip6[IPV6_PAYLOAD_LEN_OFFSET],
+        ip6[IPV6_PAYLOAD_LEN_OFFSET + 1],
+    ]) as usize;
+    if plen < UDP_HDR_LEN || plen > ip6.len().saturating_sub(IPV6_HDR_LEN) {
         return false;
     }
-    let udp = &ip6[40..];
+    let udp = &ip6[IPV6_HDR_LEN..];
     let ulen = u16::from_be_bytes([udp[4], udp[5]]) as usize;
-    if ulen < 8 || ulen > plen || !udp6_checksum_valid(ip6, udp, ulen) {
+    if ulen < UDP_HDR_LEN || ulen > plen || !udp6_checksum_valid(ip6, udp, ulen) {
         return false;
     }
     let sport = u16::from_be_bytes([udp[0], udp[1]]);
     let dport = u16::from_be_bytes([udp[2], udp[3]]);
     if matches!(msg.msg_type, 1 | 3 | 4 | 11) {
-        sport == 546 && dport == 547 && frame[6..12] == *client_mac
+        sport == DHCPV6_CLIENT_PORT && dport == DHCPV6_SERVER_PORT && frame[6..12] == *client_mac
     } else if matches!(msg.msg_type, 2 | 7) {
-        sport == 547 && dport == 546 && ip6[8..24] != [0; 16] && ip6[8] != 0xff
+        sport == DHCPV6_SERVER_PORT
+            && dport == DHCPV6_CLIENT_PORT
+            && ip6[8..24] != [0; 16]
+            && ip6[8] != 0xff
     } else {
         false
     }
 }
 
-const ETH_P_IPV4: u16 = 0x0800;
 const VLAN_PROBE_MAC_PREFIX: [u8; 4] = [0x02, 0x57, 0x49, 0x46];
-const IPV4_HEADER_LEN: usize = 20;
-const UDP_HEADER_LEN: usize = 8;
 const BOOTP_MIN_LEN: usize = 240;
-const IPV4_IHL_MASK: u8 = 0x0f;
-const IPV4_IHL_WORDS_TO_BYTES: usize = 4;
-const IPPROTO_UDP: u8 = 17;
-const DHCP_CLIENT_PORT: u16 = 68;
-const DHCP_SERVER_PORT: u16 = 67;
 const DHCP_MSG_TYPE_OPTION: u8 = 53;
 const DHCP_OPTION_LEN_ONE: u8 = 1;
 const DHCP_DISCOVER: u8 = 1;
@@ -749,29 +752,29 @@ pub(crate) fn is_vlan_probe_frame(frame: &[u8]) -> bool {
     } else {
         (14, &frame[12..14])
     };
-    if frame.len() < base + IPV4_HEADER_LEN + UDP_HEADER_LEN + BOOTP_MIN_LEN
+    if frame.len() < base + IPV4_MIN_HDR_LEN + UDP_HDR_LEN + BOOTP_MIN_LEN
         || frame[6..10] != VLAN_PROBE_MAC_PREFIX
         || ethertype != ETH_P_IPV4.to_be_bytes()
     {
         return false;
     }
     let ip = &frame[base..];
-    if ip[9] != IPPROTO_UDP {
+    if ip[IPV4_PROTO_OFFSET] != IPPROTO_UDP {
         return false;
     }
-    let ihl = (ip[0] & IPV4_IHL_MASK) as usize * IPV4_IHL_WORDS_TO_BYTES;
-    if ihl < IPV4_HEADER_LEN
-        || frame.len() < base + ihl + UDP_HEADER_LEN + BOOTP_MIN_LEN
+    let ihl = ipv4_ihl(ip[0]);
+    if ihl < IPV4_MIN_HDR_LEN
+        || frame.len() < base + ihl + UDP_HDR_LEN + BOOTP_MIN_LEN
     {
         return false;
     }
     let udp = &frame[base + ihl..];
-    if u16::from_be_bytes([udp[0], udp[1]]) != DHCP_CLIENT_PORT
-        || u16::from_be_bytes([udp[2], udp[3]]) != DHCP_SERVER_PORT
+    if u16::from_be_bytes([udp[0], udp[1]]) != DHCPV4_CLIENT_PORT
+        || u16::from_be_bytes([udp[2], udp[3]]) != DHCPV4_SERVER_PORT
     {
         return false;
     }
-    let bootp = &udp[UDP_HEADER_LEN..];
+    let bootp = &udp[UDP_HDR_LEN..];
     bootp[0] == 1
         && bootp[236..240] == DHCP_MAGIC_COOKIE
         && bootp[240..243] == [DHCP_MSG_TYPE_OPTION, DHCP_OPTION_LEN_ONE, DHCP_DISCOVER]
@@ -785,10 +788,10 @@ fn worker_accepts_frame(_iface: &str, is_wired: bool, pkttype: u8, frame: &[u8])
 }
 
 pub(crate) fn valid_arp_sender_frame(frame: &[u8]) -> Option<[u8; 6]> {
-    let l3 = if frame.len() >= 42 && frame[12..14] == [0x08, 0x06] {
+    let l3 = if frame.len() >= 42 && frame[12..14] == ETH_P_ARP.to_be_bytes() {
         14
-    } else if frame.len() >= 46 && frame[12..14] == [0x81, 0x00]
-        && frame[16..18] == [0x08, 0x06]
+    } else if frame.len() >= 46 && frame[12..14] == ETH_P_8021Q.to_be_bytes()
+        && frame[16..18] == ETH_P_ARP.to_be_bytes()
     {
         18
     } else {
@@ -811,10 +814,10 @@ pub(crate) fn valid_arp_sender_frame(frame: &[u8]) -> Option<[u8; 6]> {
 }
 
 pub(crate) fn valid_client_nd_timing_frame(frame: &[u8]) -> Option<[u8; 6]> {
-    let l3 = if frame.len() >= 14 + 40 + 8 && frame[12..14] == [0x86, 0xdd] {
+    let l3 = if frame.len() >= 14 + 40 + 8 && frame[12..14] == ETH_P_IPV6.to_be_bytes() {
         14
-    } else if frame.len() >= 18 + 40 + 8 && frame[12..14] == [0x81, 0x00]
-        && frame[16..18] == [0x86, 0xdd]
+    } else if frame.len() >= 18 + 40 + 8 && frame[12..14] == ETH_P_8021Q.to_be_bytes()
+        && frame[16..18] == ETH_P_IPV6.to_be_bytes()
     {
         18
     } else {
@@ -877,27 +880,33 @@ pub(crate) fn valid_nd_timing_frame(frame: &[u8], reply: bool, mac: &[u8; 6]) ->
 }
 
 pub(crate) fn udp_ports(frame: &[u8]) -> Option<(u16, u16)> {
-    if frame.len() < 14 {
+    if frame.len() < ETH_HDR_LEN {
         return None;
     }
     let et = u16::from_be_bytes([frame[12], frame[13]]);
-    if et == 0x0800 {
-        let ip = &frame[14..];
-        if ip.len() < 20 || ip[0] >> 4 != 4 || ip[9] != 17 {
+    if et == ETH_P_IPV4 {
+        let ip = &frame[ETH_HDR_LEN..];
+        if ip.len() < IPV4_MIN_HDR_LEN
+            || ip[0] >> 4 != IPV4_VERSION
+            || ip[IPV4_PROTO_OFFSET] != IPPROTO_UDP
+        {
             return None;
         }
-        let ihl = (ip[0] & 0x0f) as usize * 4;
-        if ihl < 20 || ip.len() < ihl + 8 {
+        let ihl = ipv4_ihl(ip[0]);
+        if ihl < IPV4_MIN_HDR_LEN || ip.len() < ihl + UDP_HDR_LEN {
             return None;
         }
         let udp = &ip[ihl..];
         Some((u16::from_be_bytes([udp[0], udp[1]]), u16::from_be_bytes([udp[2], udp[3]])))
-    } else if et == 0x86dd {
-        let ip = &frame[14..];
-        if ip.len() < 40 + 8 || ip[0] >> 4 != 6 || ip[6] != 17 {
+    } else if et == ETH_P_IPV6 {
+        let ip = &frame[ETH_HDR_LEN..];
+        if ip.len() < IPV6_HDR_LEN + UDP_HDR_LEN
+            || ip[0] >> IPV6_VERSION_SHIFT != IPV6_VERSION
+            || ip[IPV6_NEXT_HEADER_OFFSET] != IPPROTO_UDP
+        {
             return None;
         }
-        let udp = &ip[40..];
+        let udp = &ip[IPV6_HDR_LEN..];
         Some((u16::from_be_bytes([udp[0], udp[1]]), u16::from_be_bytes([udp[2], udp[3]])))
     } else {
         None
@@ -905,39 +914,13 @@ pub(crate) fn udp_ports(frame: &[u8]) -> Option<(u16, u16)> {
 }
 
 fn is_mdns_frame(frame: &[u8]) -> bool {
-    if frame.len() < 14 || (frame[0] & 1) == 0 {
+    if frame.len() < ETH_HDR_LEN || (frame[0] & MAC_MULTICAST_BIT) == 0 {
         return false;
     }
     match udp_ports(frame) {
-        Some((s, d)) => s == 5353 || d == 5353,
+        Some((s, d)) => s == MDNS_PORT || d == MDNS_PORT,
         None => false,
     }
-}
-
-fn udp6_checksum(src: &[u8; 16], dst: &[u8; 16], udp: &[u8]) -> u16 {
-    let mut sum: u32 = 0;
-    for chunk in [src.as_slice(), dst.as_slice()].iter() {
-        for w in chunk.chunks_exact(2) {
-            sum += u16::from_be_bytes([w[0], w[1]]) as u32;
-        }
-    }
-    let len = udp.len() as u32;
-    sum += (len >> 16) & 0xffff;
-    sum += len & 0xffff;
-    sum += 17;
-    let mut i = 0;
-    while i + 1 < udp.len() {
-        sum += u16::from_be_bytes([udp[i], udp[i + 1]]) as u32;
-        i += 2;
-    }
-    if i < udp.len() {
-        sum += (udp[i] as u32) << 8;
-    }
-    while (sum >> 16) != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    let out = !(sum as u16);
-    if out == 0 { 0xffff } else { out }
 }
 
 fn rewrite_dhcpv4_reply(frame: &[u8], client_mac: [u8; 6]) -> Option<Vec<u8>> {
@@ -979,7 +962,7 @@ fn rewrite_dhcpv6_reply(
     ip[40 + 7] = 0;
     let csum = {
         let udp = &ip[40..40 + udp_len];
-        udp6_checksum(&src, &client_link_local, udp)
+        udp_checksum_v6(&src, &client_link_local, udp)
     };
     ip[40 + 6..40 + 8].copy_from_slice(&csum.to_be_bytes());
     Some(out)
@@ -1090,55 +1073,8 @@ fn adjust_v4_lengths(frame: &mut [u8], delta: i32) {
     let dst: [u8; 4] = frame[14 + 16..14 + 20].try_into().unwrap();
     frame[u + 6] = 0;
     frame[u + 7] = 0;
-    let csum = udp4_checksum(src, dst, &frame[u..]);
+    let csum = udp_checksum_v4(src, dst, &frame[u..]);
     frame[u + 6..u + 8].copy_from_slice(&csum.to_be_bytes());
-}
-
-fn ipv4_header_checksum(hdr: &[u8]) -> u16 {
-    let mut sum: u32 = 0;
-    let mut i = 0;
-    while i + 1 < hdr.len() {
-        sum += u16::from_be_bytes([hdr[i], hdr[i + 1]]) as u32;
-        i += 2;
-    }
-    if i < hdr.len() {
-        sum += (hdr[i] as u32) << 8;
-    }
-    while (sum >> 16) != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    !(sum as u16)
-}
-
-/// IPv4 pseudo-header UDP checksum (v4 analogue of udp6_checksum).
-fn udp4_checksum(src: [u8; 4], dst: [u8; 4], udp: &[u8]) -> u16 {
-    let mut sum: u32 = 0;
-    for chunk in [src.as_slice(), dst.as_slice()] {
-        for w in chunk.chunks_exact(2) {
-            sum += u16::from_be_bytes([w[0], w[1]]) as u32;
-        }
-    }
-    let len = udp.len() as u32;
-    sum += (len >> 16) & 0xffff;
-    sum += len & 0xffff;
-    sum += 17;
-    let mut i = 0;
-    while i + 1 < udp.len() {
-        sum += u16::from_be_bytes([udp[i], udp[i + 1]]) as u32;
-        i += 2;
-    }
-    if i < udp.len() {
-        sum += (udp[i] as u32) << 8;
-    }
-    while (sum >> 16) != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    let out = !(sum as u16);
-    if out == 0 {
-        0xffff
-    } else {
-        out
-    }
 }
 
 /// Insert a Relay-Agent-Information (option 82) into a DHCPv4 request
@@ -1161,7 +1097,7 @@ fn insert_dhcpv4_option82(frame: &[u8], circuit_id: &str, remote_id: &str) -> Op
         return None;
     }
     let bootp_off = 14 + ihl + 8;
-    if frame[bootp_off + 236..bootp_off + 240] != [99, 130, 83, 99] {
+    if frame[bootp_off + 236..bootp_off + 240] != DHCP_MAGIC_COOKIE {
         return None;
     }
     let sub = 2 + circuit_id.len() + 2 + remote_id.len();
@@ -1228,7 +1164,7 @@ fn strip_dhcpv4_option82(frame: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let bootp_off = 14 + ihl + 8;
-    if frame[bootp_off + 236..bootp_off + 240] != [99, 130, 83, 99] {
+    if frame[bootp_off + 236..bootp_off + 240] != DHCP_MAGIC_COOKIE {
         return None;
     }
     let mut off = bootp_off + 240;
@@ -1312,13 +1248,36 @@ fn insert_dhcpv6_interface_id(frame: &[u8], interface_id: &str) -> Option<Vec<u8
     let dst: [u8; 16] = out[14 + 24..14 + 40].try_into().unwrap();
     out[u + 6] = 0;
     out[u + 7] = 0;
-    let csum = udp6_checksum(&src, &dst, &out[u..]);
+    let csum = udp_checksum_v6(&src, &dst, &out[u..]);
     out[u + 6..u + 8].copy_from_slice(&csum.to_be_bytes());
     Some(out)
 }
 
 fn is_client_dhcpv6_type(t: u8) -> bool {
     matches!(t, 1 | 3 | 4 | 5 | 6 | 11)
+}
+
+fn record_dhcpv4_reply_lease(
+    store: &StateStore,
+    frame: &[u8],
+    msg: &ha::DhcpV4Message,
+    vlan: u16,
+    now: u64,
+) {
+    let mac_s = crate::splitmac::mac_str(&msg.client_mac);
+    if valid_dhcpv4_timing_frame(frame, msg) {
+        crate::users::record_dhcpv4_timing(store, &mac_s, vlan, msg, now);
+    }
+    if msg.msg_type == Some(5) && msg.yiaddr != [0; 4] {
+        let ip = std::net::Ipv4Addr::from(msg.yiaddr);
+        crate::bindings::record_client_addr(
+            store,
+            &mac_s,
+            "ipv4",
+            &ip.to_string(),
+            Some(now.saturating_add(crate::HOUR_MS)),
+        );
+    }
 }
 
 fn record_tunnel_binding(
@@ -1328,13 +1287,13 @@ fn record_tunnel_binding(
         Some(store) => store,
         None => return,
     };
-    let expires = Some(crate::now_ms().saturating_add(3600_000));
-    let mac = if clean.len() >= 12 {
-        format!("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
-                clean[6], clean[7], clean[8], clean[9], clean[10], clean[11])
-    } else {
+    let expires = Some(now.saturating_add(crate::HOUR_MS));
+    if clean.len() < 2 * ETH_ALEN {
         return;
-    };
+    }
+    let mut src_mac = [0u8; ETH_ALEN];
+    src_mac.copy_from_slice(&clean[ETH_ALEN..2 * ETH_ALEN]);
+    let mac = crate::splitmac::mac_str(&src_mac);
     if ethertype == ETH_P_ARP {
         if let Some(macb) = valid_arp_sender_frame(clean) {
             crate::users::record_first_ts(&store, &crate::splitmac::mac_str(&macb), "first_arp_at", now);
@@ -1411,20 +1370,18 @@ pub(crate) fn handle_tunnel_frame(
             crate::mdns::record_frame(&store, vlan, &clean, ap.as_deref(), area.as_deref(), now);
         }
         let services = crate::mdns::services_in_frame(&clean);
-        let (is_device, to_wired, targets, w2w) = {
+        let (to_wired, targets, w2w) = {
             let eng = engine.lock().unwrap();
             if eng.mdns_is_known_device(&src_mac) {
-                (true, false, eng.mdns_wireless_device_targets(&src_mac, &services), Vec::new())
+                (false, eng.mdns_wireless_device_targets(&src_mac, &services), Vec::new())
             } else {
                 (
-                    false,
                     eng.mdns_wireless_to_wired(&src_mac, &services),
                     Vec::new(),
                     eng.mdns_wireless_to_wireless_targets(&src_mac, &services),
                 )
             }
         };
-        let _ = is_device;
         if to_wired {
             let wired = shared.lock().unwrap().wired_by_vlan.get(&vlan).cloned();
             if let Some(wired) = wired {
@@ -1454,10 +1411,10 @@ pub(crate) fn handle_tunnel_frame(
         }
         return;
     }
-    if ethertype != ETH_P_IPV6 && ethertype != 0x0800 {
+    if ethertype != ETH_P_IPV6 && ethertype != ETH_P_IPV4 {
         return;
     }
-    if ethertype == 0x0800 {
+    if ethertype == ETH_P_IPV4 {
         if let Some((_payload, sport, dport)) = dhcpv4_udp(&clean) {
             if sport == 68 && dport == 67 {
                 let Some(msg) = ha::parse_dhcpv4(&clean) else { return };
@@ -1515,22 +1472,9 @@ pub(crate) fn handle_tunnel_frame(
                         }
                         crate::managed_dhcp::ManagedOutcome::Reply(reply) => {
                             if let Some(rmsg) = ha::parse_dhcpv4(&reply) {
-                                let mac_s = format!(
-                                    "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
-                                    rmsg.client_mac[0], rmsg.client_mac[1], rmsg.client_mac[2],
-                                    rmsg.client_mac[3], rmsg.client_mac[4], rmsg.client_mac[5]
-                                );
                                 let reply_store = shared.lock().unwrap().store.clone();
                                 if let Some(store) = reply_store {
-                                    if valid_dhcpv4_timing_frame(&reply, &rmsg) {
-                                        crate::users::record_dhcpv4_timing(&store, &mac_s, vlan, &rmsg, now);
-                                    }
-                                    if rmsg.msg_type == Some(5) && rmsg.yiaddr != [0; 4] {
-                                        let ip = std::net::Ipv4Addr::from(rmsg.yiaddr);
-                                        crate::bindings::record_client_addr(
-                                            &store, &mac_s, "ipv4", &ip.to_string(), Some(now.saturating_add(3_600_000)),
-                                        );
-                                    }
+                                    record_dhcpv4_reply_lease(&store, &reply, &rmsg, vlan, now);
                                 }
                             }
                             // A locally originated controller VLAN probe is
@@ -1735,7 +1679,7 @@ pub(crate) fn handle_wired_frame(
         }
         return;
     }
-    if ethertype == 0x0800 {
+    if ethertype == ETH_P_IPV4 {
         if let Some((_payload, sport, dport)) = dhcpv4_udp(&clean) {
             if sport == 67 && dport == 68 {
                 let Some(msg) = ha::parse_dhcpv4(&clean) else { return };
@@ -1746,18 +1690,7 @@ pub(crate) fn handle_wired_frame(
                 if let Some(p) = pending {
                     if let Some(reply) = rewrite_dhcpv4_reply(&clean, msg.client_mac) {
                         if let Some(store) = shared.lock().unwrap().store.clone() {
-                            let mac_s = format!("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
-                                msg.client_mac[0], msg.client_mac[1], msg.client_mac[2],
-                                msg.client_mac[3], msg.client_mac[4], msg.client_mac[5]);
-                            if valid_dhcpv4_timing_frame(&clean, &msg) {
-                                crate::users::record_dhcpv4_timing(&store, &mac_s, vlan, &msg, now);
-                            }
-                            if msg.msg_type == Some(5) && msg.yiaddr != [0; 4] {
-                                let ip = std::net::Ipv4Addr::from(msg.yiaddr);
-                                crate::bindings::record_client_addr(
-                                    &store, &mac_s, "ipv4", &ip.to_string(), Some(crate::now_ms().saturating_add(3_600_000)),
-                                );
-                            }
+                            record_dhcpv4_reply_lease(&store, &clean, &msg, vlan, now);
                         }
                         let sh = shared.lock().unwrap();
                         sh.send_to_client_iface(&p.iface, p.vlan, &reply);
@@ -1860,16 +1793,19 @@ fn worker(
     };
     let mut buf = vec![0u8; 4096];
     loop {
-        if ifindex(&iface) != Some(iface_index) {
-            break;
-        }
         let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
         let rc = unsafe { libc::poll(&mut pfd, 1, 100) };
         if rc < 0 {
+            if ifindex(&iface) != Some(iface_index) {
+                break;
+            }
             std::thread::sleep(Duration::from_millis(20));
             continue;
         }
         if rc == 0 {
+            if ifindex(&iface) != Some(iface_index) {
+                break;
+            }
             continue;
         }
         if poll_needs_backoff(pfd.revents) {
@@ -1948,20 +1884,7 @@ pub(crate) fn relay_receiver(sock: Arc<std::net::UdpSocket>, shared: Arc<Mutex<P
                 };
                 let Some((vlan, mac, frame)) = out else { continue; };
                 if let Some(msg) = ha::parse_dhcpv4(&frame) {
-                    let mac_s = format!(
-                        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
-                        msg.client_mac[0], msg.client_mac[1], msg.client_mac[2],
-                        msg.client_mac[3], msg.client_mac[4], msg.client_mac[5]
-                    );
-                    if valid_dhcpv4_timing_frame(&frame, &msg) {
-                        crate::users::record_dhcpv4_timing(&store, &mac_s, vlan, &msg, now);
-                    }
-                    if msg.msg_type == Some(5) && msg.yiaddr != [0; 4] {
-                        let ip = std::net::Ipv4Addr::from(msg.yiaddr);
-                        crate::bindings::record_client_addr(
-                            &store, &mac_s, "ipv4", &ip.to_string(), Some(now.saturating_add(3_600_000)),
-                        );
-                    }
+                    record_dhcpv4_reply_lease(&store, &frame, &msg, vlan, now);
                 }
                 if let Some(clean) = rewrite_dhcpv4_reply(&frame, mac) {
                     let iface = shared.lock().unwrap().client_ifaces.get(&(vlan, mac)).cloned();
@@ -2292,7 +2215,7 @@ mod tests {
         let src = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
         assert_eq!(
             u16::from_be_bytes([udp[6], udp[7]]),
-            udp6_checksum(&src, &ll, &zero)
+            udp_checksum_v6(&src, &ll, &zero)
         );
     }
 
@@ -2436,7 +2359,7 @@ veth102_br        102 PVID Egress Untagged
         let dst: [u8; 4] = out[14 + 16..14 + 20].try_into().unwrap();
         assert_eq!(
             u16::from_be_bytes([out[14 + ihl + 6], out[14 + ihl + 7]]),
-            udp4_checksum(src, dst, &udp),
+            udp_checksum_v4(src, dst, &udp),
             "recomputed UDP checksum is valid"
         );
         let mut iphdr = out[14..14 + ihl].to_vec();
@@ -2476,7 +2399,7 @@ veth102_br        102 PVID Egress Untagged
     #[test]
     fn dhcpv4_request_without_ap_state_is_forwarded_untouched() {
         let mac = [0x02, 0, 0, 0, 0, 0x99];
-        let req = dhcpv4_request_frame(mac);
+        let _req = dhcpv4_request_frame(mac);
         // No known AP → no circuit id → no insertion (never fabricate).
         assert!(client_relay_info(&StateStore::new("controller0"), "02:00:00:00:00:99", crate::now_ms()).is_none());
     }
@@ -2526,7 +2449,7 @@ veth102_br        102 PVID Egress Untagged
         udp[7] = 0;
         assert_eq!(
             u16::from_be_bytes([out[14 + ihl + 6], out[14 + ihl + 7]]),
-            udp4_checksum(src, dst, &udp)
+            udp_checksum_v4(src, dst, &udp)
         );
         let mut iphdr = out[14..14 + ihl].to_vec();
         let stored_ip = u16::from_be_bytes([iphdr[10], iphdr[11]]);
@@ -2583,7 +2506,7 @@ veth102_br        102 PVID Egress Untagged
         let mut udp = out[u..].to_vec();
         udp[6] = 0;
         udp[7] = 0;
-        assert_eq!(u16::from_be_bytes([out[u + 6], out[u + 7]]), udp6_checksum(&src, &dst, &udp));
+        assert_eq!(u16::from_be_bytes([out[u + 6], out[u + 7]]), udp_checksum_v6(&src, &dst, &udp));
 
         // Server messages are never tagged (function refuses).
         let mut reply = dhcpv6_solicit_frame(ll);

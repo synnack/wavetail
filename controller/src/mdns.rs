@@ -346,7 +346,21 @@ pub fn record_frame(
         .remove("services")
         .and_then(|v| v.as_object().cloned())
         .unwrap_or_default();
-    if services.len() > MAX_SERVICES_PER_DEVICE { services.retain(|_, _| false); }
+    if services.len() > MAX_SERVICES_PER_DEVICE {
+        let mut ordered: Vec<(String, u64)> = services
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.clone(),
+                    v.get("last_seen_ms").and_then(|x| x.as_u64()).unwrap_or(0),
+                )
+            })
+            .collect();
+        ordered.sort_by_key(|(_, t)| *t);
+        for (k, _) in ordered.into_iter().take(services.len() - MAX_SERVICES_PER_DEVICE) {
+            services.remove(&k);
+        }
+    }
     for svc in &obs.record_services {
         if !services.contains_key(svc) && services.len() >= MAX_SERVICES_PER_DEVICE {
             continue;
@@ -512,6 +526,43 @@ mod tests {
         assert_eq!(devices[0]["ip"], "10.0.100.5");
         assert_eq!(devices[0]["services"][0]["service"], "_ipp._tcp");
         assert_eq!(devices[0]["services"][0]["instances"][0], "Kyocera ECOSYS M5521cdn");
+    }
+
+    #[test]
+    fn oversized_service_map_is_pruned_to_newest() {
+        let s = StateStore::new("mdns-prune");
+        let now = now_ms();
+        let mac = "02:00:00:00:00:11";
+        let mut services = Map::new();
+        for i in 0..MAX_SERVICES_PER_DEVICE {
+            services.insert(
+                format!("_svc{i}._tcp"),
+                json!({"last_seen_ms": now.saturating_sub(1000 + i as u64)}),
+            );
+        }
+        let root = json!({
+            "devices": {
+                mac: {
+                    "mac": mac,
+                    "vlan": 100,
+                    "first_seen_ms": now.saturating_sub(5000),
+                    "last_seen_ms": now.saturating_sub(1000),
+                    "services": Value::Object(services),
+                }
+            }
+        });
+        s.set_local(
+            StateKey::UserField { client: "mdns:100".into(), field: "db".into() },
+            root,
+            None,
+        );
+        let frame = mdns_response([0x02, 0, 0, 0, 0, 0x11], "_ipp._tcp", "p", "p.local", "a=b");
+        record_frame(&s, 100, &frame, None, None, now);
+        let snap = snapshot_json(&s, now);
+        let dev = &snap["devices"][0];
+        let svcs = dev["services"].as_array().unwrap();
+        assert!(svcs.len() <= MAX_SERVICES_PER_DEVICE, "services: {svcs:?}");
+        assert!(svcs.iter().any(|v| v["service"] == "_ipp._tcp"));
     }
 
     #[test]

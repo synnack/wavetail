@@ -1,6 +1,4 @@
-use hmac::{Hmac, Mac};
 use md5::{Digest, Md5};
-use serde_json::json;
 use std::sync::Arc;
 use crate::{now_ms, StateKey, StateStore};
 
@@ -8,6 +6,25 @@ thread_local! {
     static HMAC_KEY_CACHE: std::cell::RefCell<Option<(Vec<u8>, Md5, Md5)>> =
         const { std::cell::RefCell::new(None) };
 }
+
+pub(crate) const RADIUS_FIXED_HEADER_LEN: usize = 4;
+pub(crate) const RADIUS_HEADER_LEN: usize = 20;
+pub(crate) const RADIUS_MAX_PACKET_LEN: usize = 4096;
+pub(crate) const RADIUS_AUTHENTICATOR_LEN: usize = 16;
+const RADIUS_ATTR_HEADER_LEN: usize = 2;
+const RADIUS_ATTR_MAX_LEN: usize = 255;
+const RADIUS_MSG_AUTH_LEN: usize = 16;
+const MD5_BLOCK_LEN: usize = 64;
+const MD5_DIGEST_LEN: usize = 16;
+const HMAC_IPAD: u8 = 0x36;
+const HMAC_OPAD: u8 = 0x5c;
+pub(crate) const EAP_ATTR_MAX_LEN: usize = 253;
+const MPPE_SALT_LEN: usize = 2;
+const MPPE_SALT_FLAG: u8 = 0x80;
+
+const ACCT_STATUS_START: u32 = 1;
+const ACCT_STATUS_STOP: u32 = 2;
+const ACCT_STATUS_INTERIM_UPDATE: u32 = 3;
 
 fn hmac_md5_states(secret: &[u8]) -> (Md5, Md5) {
     HMAC_KEY_CACHE.with(|cell| {
@@ -17,20 +34,20 @@ fn hmac_md5_states(secret: &[u8]) -> (Md5, Md5) {
                 return (ipad.clone(), opad.clone());
             }
         }
-        let mut key_block = [0u8; 64];
-        if secret.len() > 64 {
+        let mut key_block = [0u8; MD5_BLOCK_LEN];
+        if secret.len() > MD5_BLOCK_LEN {
             let mut h = Md5::new();
             h.update(secret);
             let d = h.finalize();
-            key_block[..16].copy_from_slice(&d);
+            key_block[..MD5_DIGEST_LEN].copy_from_slice(&d);
         } else {
             key_block[..secret.len()].copy_from_slice(secret);
         }
-        let mut ipad = [0u8; 64];
-        let mut opad = [0u8; 64];
-        for i in 0..64 {
-            ipad[i] = key_block[i] ^ 0x36;
-            opad[i] = key_block[i] ^ 0x5c;
+        let mut ipad = [0u8; MD5_BLOCK_LEN];
+        let mut opad = [0u8; MD5_BLOCK_LEN];
+        for i in 0..MD5_BLOCK_LEN {
+            ipad[i] = key_block[i] ^ HMAC_IPAD;
+            opad[i] = key_block[i] ^ HMAC_OPAD;
         }
         let mut inner = Md5::new();
         inner.update(&ipad);
@@ -41,11 +58,11 @@ fn hmac_md5_states(secret: &[u8]) -> (Md5, Md5) {
     })
 }
 
-fn hmac_md5_finish(mut inner: Md5, mut outer: Md5) -> [u8; 16] {
+fn hmac_md5_finish(inner: Md5, mut outer: Md5) -> [u8; MD5_DIGEST_LEN] {
     let digest = inner.finalize();
     outer.update(&digest);
     let out = outer.finalize();
-    let mut tag = [0u8; 16];
+    let mut tag = [0u8; MD5_DIGEST_LEN];
     tag.copy_from_slice(&out);
     tag
 }
@@ -64,6 +81,8 @@ pub const COA_ACK: u8 = 44;
 pub const COA_NAK: u8 = 45;
 
 pub const ATTR_USER_NAME: u8 = 1;
+pub const ATTR_USER_PASSWORD: u8 = 2;
+pub const ATTR_PROXY_STATE: u8 = 33;
 pub const ATTR_FILTER_ID: u8 = 11;
 pub const ATTR_CALLED_STATION_ID: u8 = 30;
 pub const ATTR_CALLING_STATION_ID: u8 = 31;
@@ -85,6 +104,8 @@ pub const ATTR_ACCT_OUTPUT_OCTETS: u8 = 43;
 pub const ATTR_NAS_IDENTIFIER: u8 = 60;
 pub const ATTR_ACCT_DELAY_TIME: u8 = 104;
 pub const ATTR_STATE: u8 = 24;
+pub const EAP_HEADER_LEN: usize = 4;
+pub const EAP_FAILURE_CODE: u8 = 4;
 pub const ATTR_ACCT_SESSION_TIME: u8 = 46;
 pub const ATTR_ACCT_TERMINATE_CAUSE: u8 = 49;
 pub const MS_MPPE_RECV_KEY: u8 = 17;
@@ -116,24 +137,24 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 impl Packet {
     pub fn parse(data: &[u8]) -> Result<Self, String> {
-        if data.len() < 20 || data.len() > 4096 {
+        if data.len() < RADIUS_HEADER_LEN || data.len() > RADIUS_MAX_PACKET_LEN {
             return Err("bad radius packet length".into());
         }
         let len = u16::from_be_bytes([data[2], data[3]]) as usize;
-        if len < 20 || len != data.len() {
+        if len < RADIUS_HEADER_LEN || len != data.len() {
             return Err("radius length mismatch".into());
         }
-        let mut authenticator = [0u8; 16];
-        authenticator.copy_from_slice(&data[4..20]);
+        let mut authenticator = [0u8; RADIUS_AUTHENTICATOR_LEN];
+        authenticator.copy_from_slice(&data[4..RADIUS_HEADER_LEN]);
         let mut attrs = Vec::new();
-        let mut pos = 20;
+        let mut pos = RADIUS_HEADER_LEN;
         while pos < len {
-            if pos + 2 > len {
+            if pos + RADIUS_ATTR_HEADER_LEN > len {
                 return Err("truncated radius attribute".into());
             }
             let typ = data[pos];
             let alen = data[pos + 1] as usize;
-            if alen < 2 || pos + alen > len {
+            if alen < RADIUS_ATTR_HEADER_LEN || pos + alen > len {
                 return Err("bad radius attribute length".into());
             }
             attrs.push(Attribute {
@@ -162,8 +183,8 @@ impl Packet {
         authenticator: &[u8; 16],
         zero_message_authenticator: bool,
     ) -> Vec<u8> {
-        let attrs_len: usize = self.attrs.iter().map(|a| a.value.len() + 2).sum();
-        let len = 20 + attrs_len;
+        let attrs_len: usize = self.attrs.iter().map(|a| a.value.len() + RADIUS_ATTR_HEADER_LEN).sum();
+        let len = RADIUS_HEADER_LEN + attrs_len;
         let mut out = Vec::with_capacity(len);
         out.push(self.code);
         out.push(self.id);
@@ -171,12 +192,12 @@ impl Packet {
         out.extend_from_slice(authenticator);
         for attr in &self.attrs {
             out.push(attr.typ);
-            out.push((attr.value.len() + 2) as u8);
+            out.push((attr.value.len() + RADIUS_ATTR_HEADER_LEN) as u8);
             if zero_message_authenticator
                 && attr.typ == ATTR_MESSAGE_AUTHENTICATOR
-                && attr.value.len() == 16
+                && attr.value.len() == RADIUS_MSG_AUTH_LEN
             {
-                out.extend_from_slice(&[0u8; 16]);
+                out.extend_from_slice(&[0u8; RADIUS_MSG_AUTH_LEN]);
             } else {
                 out.extend_from_slice(&attr.value);
             }
@@ -246,7 +267,7 @@ impl Packet {
     pub fn message_authenticator_attr(&self) -> Option<&Attribute> {
         self.attrs
             .iter()
-            .find(|a| a.typ == ATTR_MESSAGE_AUTHENTICATOR && a.value.len() == 16)
+            .find(|a| a.typ == ATTR_MESSAGE_AUTHENTICATOR && a.value.len() == RADIUS_MSG_AUTH_LEN)
     }
 
     /// Parse RFC 2868 tunnel attributes into the dynamic VLAN ID assigned by
@@ -374,9 +395,7 @@ pub fn remove_mppe_keys(packet: &mut Packet) {
 
 pub fn verify_request_authenticator(packet: &Packet, secret: &[u8]) -> bool {
     // Only accounting/status requests use a computed Request Authenticator.
-    let mut copy = packet.clone();
-    copy.authenticator = [0u8; 16];
-    let bytes = copy.encode();
+    let bytes = packet.encode_with_authenticator(&[0u8; RADIUS_AUTHENTICATOR_LEN], false);
     let mut h = Md5::new();
     h.update(&bytes);
     h.update(secret);
@@ -385,7 +404,7 @@ pub fn verify_request_authenticator(packet: &Packet, secret: &[u8]) -> bool {
 }
 
 pub fn sign_request_authenticator(packet: &mut Packet, secret: &[u8]) {
-    let bytes = packet.encode_with_authenticator(&[0u8; 16], false);
+    let bytes = packet.encode_with_authenticator(&[0u8; RADIUS_AUTHENTICATOR_LEN], false);
     let mut h = Md5::new();
     h.update(&bytes);
     h.update(secret);
@@ -529,7 +548,7 @@ pub fn encode_access_request(
     }
     out.push(b':');
     out.extend_from_slice(ssid.as_bytes());
-    for chunk in eap.chunks(253) {
+    for chunk in eap.chunks(EAP_ATTR_MAX_LEN) {
         push_wire_attr(&mut out, ATTR_EAP_MESSAGE, chunk);
     }
     if let Some(st) = state {
@@ -640,8 +659,8 @@ pub fn set_message_authenticator(
 
 fn mppe_encrypt(secret: &[u8], request_auth: &[u8; 16], salt: &[u8], plain: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(plain.len());
-    let mut prev = [0u8; 16];
-    for (block, chunk) in plain.chunks(16).enumerate() {
+    let mut prev = [0u8; MD5_DIGEST_LEN];
+    for (block, chunk) in plain.chunks(MD5_DIGEST_LEN).enumerate() {
         let mut h = Md5::new();
         h.update(secret);
         if block == 0 {
@@ -651,7 +670,7 @@ fn mppe_encrypt(secret: &[u8], request_auth: &[u8; 16], salt: &[u8], plain: &[u8
             h.update(&prev);
         }
         let b = h.finalize();
-        let mut c_block = [0u8; 16];
+        let mut c_block = [0u8; MD5_DIGEST_LEN];
         for i in 0..chunk.len() {
             let c = chunk[i] ^ b[i];
             out.push(c);
@@ -664,8 +683,8 @@ fn mppe_encrypt(secret: &[u8], request_auth: &[u8; 16], salt: &[u8], plain: &[u8
 
 fn mppe_decrypt(secret: &[u8], request_auth: &[u8; 16], salt: &[u8], cipher: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(cipher.len());
-    let mut prev = [0u8; 16];
-    for (block, chunk) in cipher.chunks_exact(16).enumerate() {
+    let mut prev = [0u8; MD5_DIGEST_LEN];
+    for (block, chunk) in cipher.chunks_exact(MD5_DIGEST_LEN).enumerate() {
         let mut h = Md5::new();
         h.update(secret);
         if block == 0 {
@@ -675,7 +694,7 @@ fn mppe_decrypt(secret: &[u8], request_auth: &[u8; 16], salt: &[u8], cipher: &[u
             h.update(&prev);
         }
         let b = h.finalize();
-        for i in 0..16 {
+        for i in 0..MD5_DIGEST_LEN {
             out.push(chunk[i] ^ b[i]);
         }
         prev.copy_from_slice(chunk);
@@ -689,12 +708,12 @@ pub fn decrypt_user_password(
     secret: &[u8],
     request_auth: &[u8; 16],
 ) -> Result<Vec<u8>, String> {
-    if encrypted.is_empty() || encrypted.len() % 16 != 0 {
+    if encrypted.is_empty() || encrypted.len() % MD5_DIGEST_LEN != 0 {
         return Err("bad user-password length".into());
     }
     let mut out = Vec::with_capacity(encrypted.len());
-    let mut prev: Vec<u8> = Vec::new();
-    for block in 0..encrypted.len() / 16 {
+    let mut prev = [0u8; MD5_DIGEST_LEN];
+    for block in 0..encrypted.len() / MD5_DIGEST_LEN {
         let mut h = Md5::new();
         h.update(secret);
         if block == 0 {
@@ -703,12 +722,12 @@ pub fn decrypt_user_password(
             h.update(&prev);
         }
         let b = h.finalize();
-        let start = block * 16;
-        let c = &encrypted[start..start + 16];
-        for i in 0..16 {
+        let start = block * MD5_DIGEST_LEN;
+        let c = &encrypted[start..start + MD5_DIGEST_LEN];
+        for i in 0..MD5_DIGEST_LEN {
             out.push(c[i] ^ b[i]);
         }
-        prev = c.to_vec();
+        prev.copy_from_slice(c);
     }
     while out.last() == Some(&0) {
         out.pop();
@@ -725,12 +744,12 @@ pub fn encrypt_user_password(
     if p.is_empty() {
         p.push(0);
     }
-    while p.len() % 16 != 0 {
+    while p.len() % MD5_DIGEST_LEN != 0 {
         p.push(0);
     }
     let mut out = Vec::with_capacity(p.len());
-    let mut prev: Vec<u8> = Vec::new();
-    for block in 0..p.len() / 16 {
+    let mut prev = [0u8; MD5_DIGEST_LEN];
+    for block in 0..p.len() / MD5_DIGEST_LEN {
         let mut h = Md5::new();
         h.update(secret);
         if block == 0 {
@@ -739,10 +758,10 @@ pub fn encrypt_user_password(
             h.update(&prev);
         }
         let b = h.finalize();
-        let start = block * 16;
-        let mut c = Vec::with_capacity(16);
-        for i in 0..16 {
-            c.push(p[start + i] ^ b[i]);
+        let start = block * MD5_DIGEST_LEN;
+        let mut c = [0u8; MD5_DIGEST_LEN];
+        for i in 0..MD5_DIGEST_LEN {
+            c[i] = p[start + i] ^ b[i];
         }
         out.extend_from_slice(&c);
         prev = c;
@@ -755,12 +774,12 @@ pub fn decrypt_mppe_key(
     secret: &[u8],
     request_auth: &[u8; 16],
 ) -> Result<Vec<u8>, String> {
-    if attr_value.len() < 2 + 16 {
+    if attr_value.len() < MPPE_SALT_LEN + MD5_DIGEST_LEN {
         return Err("mppe key attribute too short".into());
     }
-    let salt = &attr_value[..2];
-    let ciphertext = &attr_value[2..];
-    if ciphertext.len() % 16 != 0 {
+    let salt = &attr_value[..MPPE_SALT_LEN];
+    let ciphertext = &attr_value[MPPE_SALT_LEN..];
+    if ciphertext.len() % MD5_DIGEST_LEN != 0 {
         return Err("mppe ciphertext not block aligned".into());
     }
     let plain = mppe_decrypt(secret, request_auth, salt, ciphertext);
@@ -777,14 +796,14 @@ pub fn encrypt_mppe_key(
     secret: &[u8],
     request_auth: &[u8; 16],
 ) -> Vec<u8> {
-    let mut plain = Vec::with_capacity(1 + key.len() + 15);
+    let mut plain = Vec::with_capacity(1 + key.len() + MD5_DIGEST_LEN - 1);
     plain.push(key.len() as u8);
     plain.extend_from_slice(key);
-    while plain.len() % 16 != 0 {
+    while plain.len() % MD5_DIGEST_LEN != 0 {
         plain.push(0);
     }
     let cipher = mppe_encrypt(secret, request_auth, &salt, &plain);
-    let mut out = Vec::with_capacity(2 + cipher.len());
+    let mut out = Vec::with_capacity(MPPE_SALT_LEN + cipher.len());
     out.extend_from_slice(&salt);
     out.extend_from_slice(&cipher);
     out
@@ -827,53 +846,57 @@ fn make_ms_vsa(typ: u8, value: &[u8]) -> Attribute {
     }
 }
 
-fn remove_ms_mppe_keys(packet: &mut Packet) {
-    let mut new_attrs = Vec::new();
-    for attr in &packet.attrs {
-        if let Some(subs) = ms_subattrs(attr) {
-            let kept: Vec<(u8, Vec<u8>)> = subs
-                .into_iter()
-                .filter(|(t, _)| *t != MS_MPPE_SEND_KEY && *t != MS_MPPE_RECV_KEY)
-                .collect();
-            if kept.is_empty() {
-                continue;
+/// Pack Microsoft vendor subattributes into one or more 255-byte VSAs.
+fn pack_ms_subattrs(subs: Vec<(u8, Vec<u8>)>) -> Vec<Attribute> {
+    let mut out = Vec::new();
+    let mut current: Vec<(u8, Vec<u8>)> = Vec::new();
+    let mut current_len = 6usize;
+    for (t, v) in subs {
+        let needed = 2 + v.len();
+        if current_len + needed > RADIUS_ATTR_MAX_LEN && !current.is_empty() {
+            let mut val = Vec::new();
+            val.extend_from_slice(&VENDOR_MICROSOFT.to_be_bytes());
+            for (ct, cv) in current.drain(..) {
+                val.push(ct);
+                val.push((cv.len() + 2) as u8);
+                val.extend_from_slice(&cv);
             }
-            if kept.len() == 1 {
-                new_attrs.push(make_ms_vsa(kept[0].0, &kept[0].1));
-            } else {
-                // Re-pack subattributes into VSAs, splitting if needed.
-                let mut current: Vec<(u8, Vec<u8>)> = Vec::new();
-                let mut current_len = 6usize;
-                for (t, v) in kept {
-                    let needed = 2 + v.len();
-                    if current_len + needed > 255 && !current.is_empty() {
-                        let mut val = Vec::new();
-                        val.extend_from_slice(&VENDOR_MICROSOFT.to_be_bytes());
-                        for (ct, cv) in current.drain(..) {
-                            val.push(ct);
-                            val.push((cv.len() + 2) as u8);
-                            val.extend_from_slice(&cv);
-                        }
-                        new_attrs.push(Attribute { typ: ATTR_VENDOR_SPECIFIC, value: val });
-                        current_len = 6;
-                    }
-                    current_len += needed;
-                    current.push((t, v));
-                }
-                if !current.is_empty() {
-                    let mut val = Vec::new();
-                    val.extend_from_slice(&VENDOR_MICROSOFT.to_be_bytes());
-                    for (ct, cv) in current {
-                        val.push(ct);
-                        val.push((cv.len() + 2) as u8);
-                        val.extend_from_slice(&cv);
-                    }
-                    new_attrs.push(Attribute { typ: ATTR_VENDOR_SPECIFIC, value: val });
-                }
-            }
-        } else {
-            new_attrs.push(attr.clone());
+            out.push(Attribute { typ: ATTR_VENDOR_SPECIFIC, value: val });
+            current_len = 6;
         }
+        current_len += needed;
+        current.push((t, v));
+    }
+    if !current.is_empty() {
+        let mut val = Vec::new();
+        val.extend_from_slice(&VENDOR_MICROSOFT.to_be_bytes());
+        for (ct, cv) in current {
+            val.push(ct);
+            val.push((cv.len() + 2) as u8);
+            val.extend_from_slice(&cv);
+        }
+        out.push(Attribute { typ: ATTR_VENDOR_SPECIFIC, value: val });
+    }
+    out
+}
+
+fn remove_ms_mppe_keys(packet: &mut Packet) {
+    let attrs = std::mem::take(&mut packet.attrs);
+    let mut new_attrs = Vec::with_capacity(attrs.len());
+    for attr in attrs {
+        let Some(subs) = ms_subattrs(&attr) else {
+            new_attrs.push(attr);
+            continue;
+        };
+        if !subs.iter().any(|(t, _)| *t == MS_MPPE_SEND_KEY || *t == MS_MPPE_RECV_KEY) {
+            new_attrs.push(attr);
+            continue;
+        }
+        let kept: Vec<(u8, Vec<u8>)> = subs
+            .into_iter()
+            .filter(|(t, _)| *t != MS_MPPE_SEND_KEY && *t != MS_MPPE_RECV_KEY)
+            .collect();
+        new_attrs.extend(pack_ms_subattrs(kept));
     }
     packet.attrs = new_attrs;
 }
@@ -909,22 +932,25 @@ pub fn replace_mppe_keys(
     request_auth: &[u8; 16],
     recv: &[u8],
     send: &[u8],
-) {
-    remove_ms_mppe_keys(packet);
-    let mut salt = [0u8; 2];
+) -> Result<(), String> {
+    let mut salt = [0u8; MPPE_SALT_LEN];
+    let mut salt2 = [0u8; MPPE_SALT_LEN];
     let rng = ring::rand::SystemRandom::new();
-    let _ = ring::rand::SecureRandom::fill(&rng, &mut salt);
-    salt[0] |= 0x80;
-    let recv_enc = encrypt_mppe_key(recv, salt, secret, request_auth);
-    packet.attrs.push(make_ms_vsa(MS_MPPE_RECV_KEY, &recv_enc));
-    let mut salt2 = [0u8; 2];
-    let _ = ring::rand::SecureRandom::fill(&rng, &mut salt2);
-    salt2[0] |= 0x80;
+    ring::rand::SecureRandom::fill(&rng, &mut salt)
+        .map_err(|_| "RNG failure generating MPPE salt".to_string())?;
+    ring::rand::SecureRandom::fill(&rng, &mut salt2)
+        .map_err(|_| "RNG failure generating MPPE salt".to_string())?;
+    salt[0] |= MPPE_SALT_FLAG;
+    salt2[0] |= MPPE_SALT_FLAG;
     if salt2 == salt {
         salt2[1] ^= 0x01;
     }
+    let recv_enc = encrypt_mppe_key(recv, salt, secret, request_auth);
     let send_enc = encrypt_mppe_key(send, salt2, secret, request_auth);
+    remove_ms_mppe_keys(packet);
+    packet.attrs.push(make_ms_vsa(MS_MPPE_RECV_KEY, &recv_enc));
     packet.attrs.push(make_ms_vsa(MS_MPPE_SEND_KEY, &send_enc));
+    Ok(())
 }
 
 fn parse_mac(s: &str) -> Option<[u8; 6]> {
@@ -1021,26 +1047,6 @@ pub fn derive_pmkid(pmk: &[u8], aa: &[u8; 6], spa: &[u8; 6]) -> [u8; 16] {
     let mut out = [0u8; 16];
     out.copy_from_slice(&tag.as_ref()[..16]);
     out
-}
-
-/// Borrow a single attribute value from raw RADIUS wire bytes.
-pub(crate) fn wire_attr_str<'a>(raw: &'a [u8], typ: u8) -> Option<&'a str> {
-    if raw.len() < 20 {
-        return None;
-    }
-    let mut pos = 20usize;
-    while pos + 2 <= raw.len() {
-        let t = raw[pos];
-        let alen = raw[pos + 1] as usize;
-        if alen < 2 || pos + alen > raw.len() {
-            return None;
-        }
-        if t == typ {
-            return std::str::from_utf8(&raw[pos + 2..pos + alen]).ok();
-        }
-        pos += alen;
-    }
-    None
 }
 
 fn extract_msk_wire(
@@ -1160,7 +1166,7 @@ fn capture_pmk_from_accept_wire_inner(
     secret: &[u8],
     request_auth: &[u8; 16],
     store: &StateStore,
-    mut batch: Option<&mut crate::StateBatch<'_>>,
+    batch: Option<&mut crate::StateBatch<'_>>,
 ) -> Result<Option<CapturedPmk>, String> {
     #[cfg(test)]
     let extract_t0 = crate::eap_relay::thread_cpu_ns();
@@ -1173,9 +1179,54 @@ fn capture_pmk_from_accept_wire_inner(
     let Some((recv, send)) = extracted else {
         return Ok(None);
     };
+    let (req_user, req_calling, req_called) = wire_attr_values(request_raw);
+    let (pkt_user, pkt_calling, pkt_called) = wire_attr_values(packet_raw);
+    capture_pmk_from_msk(
+        &recv, &send,
+        req_user, req_calling, req_called,
+        pkt_user, pkt_calling, pkt_called,
+        store, batch,
+    )
+}
+
+/// Capture PMK from an Access-Accept whose MS-MPPE keys were already
+/// decrypted, avoiding a second MSK extraction on the proxy hot path.
+pub(crate) fn capture_pmk_from_accept_with_msk(
+    packet: &Packet,
+    request: &Packet,
+    recv: &[u8],
+    send: &[u8],
+    store: &StateStore,
+) -> Result<Option<CapturedPmk>, String> {
+    capture_pmk_from_msk(
+        recv, send,
+        request.get_str(ATTR_USER_NAME),
+        request.get_str(ATTR_CALLING_STATION_ID),
+        request.get_str(ATTR_CALLED_STATION_ID),
+        packet.get_str(ATTR_USER_NAME),
+        packet.get_str(ATTR_CALLING_STATION_ID),
+        packet.get_str(ATTR_CALLED_STATION_ID),
+        store,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn capture_pmk_from_msk(
+    recv: &[u8],
+    send: &[u8],
+    req_user: Option<&str>,
+    req_calling: Option<&str>,
+    req_called: Option<&str>,
+    pkt_user: Option<&str>,
+    pkt_calling: Option<&str>,
+    pkt_called: Option<&str>,
+    store: &StateStore,
+    mut batch: Option<&mut crate::StateBatch<'_>>,
+) -> Result<Option<CapturedPmk>, String> {
     let mut msk = Vec::with_capacity(recv.len() + send.len());
-    msk.extend_from_slice(&recv);
-    msk.extend_from_slice(&send);
+    msk.extend_from_slice(recv);
+    msk.extend_from_slice(send);
     if msk.len() < 32 {
         return Err("MSK shorter than 32 bytes".into());
     }
@@ -1188,8 +1239,6 @@ fn capture_pmk_from_accept_wire_inner(
     } else {
         None
     };
-    let (req_user, req_calling, req_called) = wire_attr_values(request_raw);
-    let (pkt_user, pkt_calling, pkt_called) = wire_attr_values(packet_raw);
     let Some(client_s) = req_calling.or(pkt_calling) else {
         return Ok(Some(CapturedPmk { pmk, xxkey }));
     };
@@ -1277,13 +1326,14 @@ pub fn accounting_presence(
         return Ok(None);
     };
     let status_code = packet
-        .get(40)
+        .get(ATTR_ACCT_STATUS_TYPE)
+        .filter(|v| v.len() == 4)
         .map(|v| u32::from_be_bytes([v[0], v[1], v[2], v[3]]))
         .unwrap_or(0);
     let status = match status_code {
-        1 => "Start",
-        2 => "Stop",
-        3 => "Interim-Update",
+        ACCT_STATUS_START => "Start",
+        ACCT_STATUS_STOP => "Stop",
+        ACCT_STATUS_INTERIM_UPDATE => "Interim-Update",
         _ => return Ok(None),
     };
     let client = format!(
@@ -1314,7 +1364,7 @@ pub fn accounting_presence(
     fields.insert("output_octets".into(), serde_json::json!(output));
     let session_time = u32_be(packet.get(ATTR_ACCT_SESSION_TIME));
     fields.insert("session_time_s".into(), serde_json::json!(session_time));
-    let terminate = packet.get_string(49).unwrap_or_default();
+    let terminate = packet.get_string(ATTR_ACCT_TERMINATE_CAUSE).unwrap_or_default();
     if !terminate.is_empty() {
         fields.insert("terminate_cause".into(), serde_json::json!(terminate));
     }
@@ -1408,11 +1458,11 @@ mod tests {
             authenticator: [0; 16],
             attrs: vec![],
         };
-        replace_mppe_keys(&mut resp, upstream, &req_auth, &recv, &send);
+        replace_mppe_keys(&mut resp, upstream, &req_auth, &recv, &send).unwrap();
         let (r, s) = extract_msk(&resp, upstream, &req_auth).unwrap().unwrap();
         assert_eq!(r, recv);
         assert_eq!(s, send);
-        replace_mppe_keys(&mut resp, ap, &req_auth, &r, &s);
+        replace_mppe_keys(&mut resp, ap, &req_auth, &r, &s).unwrap();
         let (r2, s2) = extract_msk(&resp, ap, &req_auth).unwrap().unwrap();
         assert_eq!(r2, recv);
         assert_eq!(s2, send);
@@ -1424,6 +1474,21 @@ mod tests {
             assert_ne!(wrong_r, recv);
             assert_ne!(wrong_s, send);
         }
+    }
+
+    #[test]
+    fn accounting_presence_ignores_short_status_attribute() {
+        let store = std::sync::Arc::new(StateStore::new("test"));
+        let mut req = Packet {
+            code: ACCOUNTING_REQUEST,
+            id: 4,
+            authenticator: [0; 16],
+            attrs: Vec::new(),
+        };
+        req.add(ATTR_USER_NAME, b"alice".to_vec());
+        req.add(ATTR_CALLING_STATION_ID, b"aa:bb:cc:dd:ee:ff".to_vec());
+        req.add(ATTR_ACCT_STATUS_TYPE, vec![1]);
+        assert_eq!(accounting_presence(&req, &store).unwrap(), None);
     }
 
     #[tokio::test]
@@ -1459,7 +1524,7 @@ mod tests {
 
     fn accept_with_tunnel(tag: Option<u8>, typ: Option<u32>, medium: Option<u32>, group: Option<&[u8]>) -> Packet {
         let mut p = Packet { code: ACCESS_ACCEPT, id: 1, authenticator: [0; 16], attrs: Vec::new() };
-        let mut enc3 = |v: u32, t: u8| {
+        let enc3 = |v: u32, t: u8| {
             let mut b = vec![t];
             b.push((v >> 16) as u8);
             b.push((v >> 8) as u8);
