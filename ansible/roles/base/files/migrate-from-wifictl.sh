@@ -54,6 +54,15 @@ for bin in wifictl wifictl-controller wifictl-dp-worker wifictl-mcp \
            wifictl-floorplan-worker; do
     rm -f "$ROOT/usr/local/bin/$bin"
 done
+# dpkg-style backups from earlier manual installs (wifictl.<pid>.<date>~,
+# wifictl.<date>.bak, wifictl.bak.<epoch>, and any other wifictl* strays).
+for stray in "$ROOT"/usr/local/bin/wifictl*; do
+    [ -e "$stray" ] || continue
+    case "${stray##*/}" in
+        wifictl) rm -f "$stray" ;;
+    esac
+    rm -f "$stray"
+done
 
 # Old sysctl drop-ins from the pre-rename base role (superseded by the
 # 99-wavetail-*.conf files).
