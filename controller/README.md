@@ -16,3 +16,8 @@ ca = "/etc/wavetail/pki/ca.crt"
 `cargo test` covers the DashMap LWW/expiry core and peer protocol. The mTLS
 transport/binary are scaffolding; certificates and systemd packaging come from
 the Ansible playbook.
+
+The RADIUS hot path links OpenSSL's `libcrypto` for accelerated MD5; building
+from source requires the OpenSSL development headers (for example
+`libssl-dev` on Debian). Runtime targets already have `libssl3` via the base
+`openssl` package.

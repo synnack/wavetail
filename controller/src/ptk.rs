@@ -3647,7 +3647,9 @@ pub fn handle_assoc_keyed(
     iface: &str,
     at: u64,
 ) -> Option<Vec<u8>> {
-    handle_assoc_keyed_inner(store, ap_cn, client, iface, at, None, None, None, None)
+    handle_assoc_keyed_inner(
+        store, ap_cn, client, iface, at, None, None, None, None, None, false, None,
+    )
 }
 
 /// Handle a controller-keyed association with a PMK already in hand, staging
@@ -3662,6 +3664,8 @@ pub(crate) fn handle_assoc_keyed_with_pmk_staged(
     iface: &str,
     at: u64,
     pmk: &[u8; 32],
+    known_bssid: [u8; 6],
+    known_client_s: &str,
     known_profile: Option<&std::sync::Arc<crate::ft::ProfileInfo>>,
     known_targets: Option<&std::sync::Arc<crate::ft::ProfileTargets>>,
 ) -> Option<Vec<u8>> {
@@ -3674,6 +3678,9 @@ pub(crate) fn handle_assoc_keyed_with_pmk_staged(
         Some(pmk),
         known_profile,
         known_targets,
+        Some(known_bssid),
+        Some(known_client_s),
+        true,
         Some(batch),
     )
 }
@@ -3688,22 +3695,34 @@ fn handle_assoc_keyed_inner(
     known_pmk: Option<&[u8; 32]>,
     known_profile: Option<&std::sync::Arc<crate::ft::ProfileInfo>>,
     known_targets: Option<&std::sync::Arc<crate::ft::ProfileTargets>>,
+    known_bssid: Option<[u8; 6]>,
+    known_client_s: Option<&str>,
+    known_not_blacklisted: bool,
     mut batch: Option<&mut crate::StateBatch<'_>>,
 ) -> Option<Vec<u8>> {
     let now = crate::now_ms();
-    let bssid = known_targets
-        .and_then(|targets| {
-            targets
-                .iter()
-                .find(|(ta, ti, _, _)| ta == ap_cn && ti == iface)
-                .map(|(_, _, bssid, _)| *bssid)
-        })
-        .or_else(|| keyed_bssid_for(store, ap_cn, iface, now))?;
-    let client_s = mac_str(client);
-    if crate::users::is_client_blacklisted(store, &client_s, now) {
+    let bssid = match known_bssid {
+        Some(b) => b,
+        None => known_targets
+            .and_then(|targets| {
+                targets
+                    .iter()
+                    .find(|(ta, ti, _, _)| ta == ap_cn && ti == iface)
+                    .map(|(_, _, bssid, _)| *bssid)
+            })
+            .or_else(|| keyed_bssid_for(store, ap_cn, iface, now))?,
+    };
+    let client_owned;
+    let client_s: &str = match known_client_s {
+        Some(s) => s,
+        None => {
+            client_owned = mac_str(client);
+            &client_owned
+        }
+    };
+    if !known_not_blacklisted && crate::users::is_client_blacklisted(store, client_s, now) {
         return None;
     }
-    let bssid_s = mac_str(&bssid);
     let profile = match known_profile {
         Some(p) => p.clone(),
         None => crate::ft::profile_for(store, ap_cn, iface, now)?,
@@ -3718,14 +3737,14 @@ fn handle_assoc_keyed_inner(
     let is_sae = crate::encryption::is_sae(enc);
     let is_owe = crate::encryption::is_owe(enc);
     let assoc_ft = store
-        .user_field_bool(&client_s, "assoc_ft", "", now)
+        .user_field_bool(client_s, "assoc_ft", "", now)
         .unwrap_or(false);
     let pmk: [u8; 32] = if is_psk {
         pmk_from_psk(psk, ssid)
     } else if is_sae || is_owe {
         // SAE/OWE PMK is reported by the agent after hostapd completes the
         // SAE authentication or OWE Diffie-Hellman exchange.
-        match lookup_radius_pmk(store, &client_s, ssid, now) {
+        match lookup_radius_pmk(store, client_s, ssid, now) {
             Some(p) => p,
             None => return None,
         }
@@ -3735,7 +3754,7 @@ fn handle_assoc_keyed_inner(
         // Enterprise: EAP-Request/Identity goes out first; M1 only after the
         // relay's Access-Accept has captured the PMK. Without a captured PMK
         // there is nothing to derive from yet.
-        match lookup_radius_pmk(store, &client_s, ssid, now) {
+        match lookup_radius_pmk(store, client_s, ssid, now) {
             Some(p) => p,
             None => {
                 let eap: [u8; 5] = [1, 1, 0, 5, 1]; // EAP-Request/Identity
@@ -3744,7 +3763,7 @@ fn handle_assoc_keyed_inner(
         }
     };
     let assoc_akm = store
-        .user_field_u64(&client_s, "assoc_akm", "", now)
+        .user_field_u64(client_s, "assoc_akm", "", now)
         .unwrap_or(0) as u32;
     // OKC: for enterprise profiles advertise the target-BSS PMKID in M1 so a
     // client with a cached PMKSA can respond with M2 directly instead of
@@ -3772,7 +3791,7 @@ fn handle_assoc_keyed_inner(
     // Reuse a very recent M1 (same ANonce/replay counter) so repeated
     // association polls or an Access-Accept/poll race don't rotate the
     // ANonce while the client is answering the previous M1.
-    let existing_m1 = store.m1_lookup(&client_s, now);
+    let existing_m1 = store.m1_lookup(client_s, now);
     if let Some((anonce, rc, at_ms)) = existing_m1 {
         if at_ms > 0 && now.saturating_sub(at_ms) < 5_000 {
             return Some(build_eapol_m1_pmkid_80211(
@@ -3802,22 +3821,22 @@ fn handle_assoc_keyed_inner(
     // Replay counter: monotonic per client, +1 per EAPoL-Key message sent.
     // The value is persisted by M3; M1 only needs the next value and records
     // it in the m1 state record (saves a second state write per accept).
-    let tx_rc = store.eapol_tx_replay(&client_s, now).unwrap_or(0);
+    let tx_rc = store.eapol_tx_replay(client_s, now).unwrap_or(0);
     let m1_rc = existing_m1.map(|(_, rc, _)| rc).unwrap_or(0);
     let rc = tx_rc.max(m1_rc) + 1;
     // Record the M1 exactly as the sniffed-M1 branch does, so the M2 path
     // finds the ANonce it needs.
     let m1_record = crate::M1Record {
-        bssid: bssid_s.clone(),
+        bssid: mac_str(&bssid),
         anonce,
-        client: client_s.clone(),
+        client: client_s.to_string(),
         rc,
         at_ms: now,
     };
     if let Some(b) = batch.as_deref_mut() {
-        b.set_m1_record(&client_s, m1_record, Some(now + 300_000));
+        b.set_m1_record(client_s, m1_record, Some(now + 300_000));
     } else {
-        store.set_m1_record(&client_s, m1_record, Some(now + 300_000));
+        store.set_m1_record(client_s, m1_record, Some(now + 300_000));
     }
     Some(build_eapol_m1_pmkid_80211(
         client, &bssid, &anonce, rc, descriptor_ver, okc_pmkid.as_ref(),

@@ -24,6 +24,7 @@ pub mod eap_relay;
 pub mod encryption;
 pub mod evpn;
 pub mod fingerprint;
+pub mod fast_md5;
 pub mod fleet;
 pub mod floorplan_import;
 pub mod ft;

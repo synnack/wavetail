@@ -159,6 +159,19 @@ fn seed_ap(store: &StateStore) {
     );
 }
 
+fn round_eap(index: usize, round: usize) -> Vec<u8> {
+    if round == 0 {
+        eap_identity(round as u8 + 1)
+    } else {
+        let method = match (index + round) % 3 {
+            0 => 21,
+            1 => 6,
+            _ => 26,
+        };
+        eap_response(round as u8 + 1, method, round)
+    }
+}
+
 async fn route_raw(
     store: &StateStore,
     method: &str,
@@ -281,19 +294,65 @@ async fn controller_full_auth_storm_with_80k_active_clients() {
     let cpu0 = process_cpu_ns();
     let main_cpu0 = crate::eap_relay::thread_cpu_ns();
     let start = Instant::now();
-    let mut tasks = Vec::with_capacity(auth_clients);
-    for i in 0..auth_clients {
-        let store = store.clone();
-        tasks.push(tokio::spawn(async move { full_auth_client(&store, i).await }));
-    }
     let mut sum_assoc = Duration::ZERO;
     let mut sum_eap = Duration::ZERO;
     let mut sum_binding = Duration::ZERO;
-    for task in tasks {
-        let (a, e, b) = task.await.unwrap();
-        sum_assoc += a;
-        sum_eap += e;
-        sum_binding += b;
+    if env_flag("SCALE_PURE_ASYNC") {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        let notify = crate::eap_relay::async_completion_notify();
+        let before = crate::eap_relay::ASYNC_COMPLETIONS.load(Ordering::Relaxed);
+        let rounds_done: Arc<Vec<AtomicU8>> =
+            Arc::new((0..auth_clients).map(|_| AtomicU8::new(0)).collect());
+        let hook_rounds = rounds_done.clone();
+        let hook_store = store.clone();
+        let hook: Arc<dyn Fn([u8; 6]) + Send + Sync> = Arc::new(move |client: [u8; 6]| {
+            let index = ((client[4] as usize) << 8) | client[5] as usize;
+            let done = hook_rounds[index].fetch_add(1, Ordering::Relaxed) + 1;
+            if (done as usize) < eap_rounds {
+                let ok = crate::eap_relay::submit_async(
+                    hook_store.clone(),
+                    AP_CN.to_string(),
+                    IFACE.to_string(),
+                    client,
+                    BSSID,
+                    round_eap(index, done as usize),
+                );
+                assert!(ok, "submit_async rejected client {index} round {done}");
+            }
+        });
+        crate::eap_relay::set_async_completion_hook(Some(hook));
+        for i in 0..auth_clients {
+            let ok = crate::eap_relay::submit_async(
+                store.clone(),
+                AP_CN.to_string(),
+                IFACE.to_string(),
+                client_mac(i),
+                BSSID,
+                round_eap(i, 0),
+            );
+            assert!(ok, "submit_async rejected client {i} round 0");
+        }
+        let target = before + (auth_clients * eap_rounds) as u64;
+        while crate::eap_relay::ASYNC_COMPLETIONS.load(Ordering::Relaxed) < target {
+            let notified = notify.notified();
+            if crate::eap_relay::ASYNC_COMPLETIONS.load(Ordering::Relaxed) >= target {
+                break;
+            }
+            notified.await;
+        }
+        crate::eap_relay::set_async_completion_hook(None);
+    } else {
+        let mut tasks = Vec::with_capacity(auth_clients);
+        for i in 0..auth_clients {
+            let store = store.clone();
+            tasks.push(tokio::spawn(async move { full_auth_client(&store, i).await }));
+        }
+        for task in tasks {
+            let (a, e, b) = task.await.unwrap();
+            sum_assoc += a;
+            sum_eap += e;
+            sum_binding += b;
+        }
     }
     let elapsed = start.elapsed();
     stop.store(true, std::sync::atomic::Ordering::Relaxed);

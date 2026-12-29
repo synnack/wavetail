@@ -1,4 +1,4 @@
-use md5::{Digest, Md5};
+use crate::fast_md5::Md5;
 use std::sync::Arc;
 use crate::{now_ms, StateKey, StateStore};
 

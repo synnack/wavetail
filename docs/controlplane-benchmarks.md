@@ -16,6 +16,16 @@ This drives 2,000 concurrent full authentications, each with 6 EAP rounds
 (12,000 RADIUS exchanges), against 80,000 seeded active clients. The reported
 rate is full authentications per second (`2000 / elapsed`).
 
+Production-path variant (no per-exchange benchmark oneshot waiter; each
+`submit_async` completion feeds that client's next round, matching AP
+pipelining):
+
+```sh
+SCALE_PURE_ASYNC=1 SCALE_SKIP_ASSOC=1 SCALE_SKIP_EAP=0 SCALE_SKIP_BINDING=1 \
+  SCALE_EAP_ROUNDS=6 wavetail_core --exact \
+  scale_tests::controller_full_auth_storm_with_80k_active_clients --nocapture
+```
+
 ## Results
 
 | Change set | Elapsed | Full auth/s | Controller CPU | Notes |
@@ -29,6 +39,7 @@ rate is full authentications per second (`2000 / elapsed`).
 | Typed desired-state protobuf + hot user-key index | 95.1 ms | ~21.0k | ~122 ms | Best observed run; hot `StateKey` lookups/repeated writes reuse indexed `Arc<StateKey>` |
 | Fused EAP reactor completion + prost multi-connection peer sync | 103-131 ms | 15.2-19.4k | ~129-168 ms | Best observed 103.0 ms (~19.4k) under high host load; production `submit_async` no longer spawns a task per exchange, benchmark `submit_owned` still wakes a oneshot waiter |
 | Staged accept batch + PMK/PMKSA indexes + two-phase reactor drain | 135-229 ms | 8.7-14.7k | ~168-278 ms | Measured while a separate OpenWRT image build loaded the shared host; state time stayed ~12-17 ms for 8,007 keys across 2,000 accept batches, so the elapsed delta is host noise rather than a clear regression |
+| Accept-context M1, sharded sessions/inflight, OpenSSL MD5, 2 reactor workers, completion offload | 69.2-107.3 ms async; 79.8-107.5 ms owned | 18.6-28.9k async; 18.6-25.1k owned | ~132-196 ms | Best 69.2 ms (~28.9k full auth/s) under load ~9-12; median ~94 ms async / ~87 ms owned. Three bounded control-plane threads (2 reactor workers + 1 Tokio worker); pure production `submit_async` path with per-client pipelining |
 
 Full association + binding + EAP storm (HTTP JSON assoc/binding, 2,000 clients,
 6 EAP rounds, 80k active) measured ~226-241 ms (~8.3-8.8k auth/s) before the
@@ -61,8 +72,22 @@ path.
   extraction, and direct 802.11 frame construction for EAPOL and M1.
 - Batched ANonce generation (4 KiB thread-local RNG buffer) and reused EAP
   session identity/SSID `Arc`s across challenge rounds.
-- Kept bounded workers (single Tokio worker plus one bounded reactor thread);
+- Kept bounded workers (one Tokio worker plus two bounded reactor workers);
   no per-request threads, forks, or blocking API calls.
+- Sharded the RADIUS reactor across two client-hash-selected workers (8
+  connected UDP sockets and 2,048 slots each), with per-worker epoll/eventfd
+  loops and a shared runtime completion receiver. Fused completions are
+  handed to the Tokio worker instead of blocking the reactor's recvmmsg loop.
+- Replaced the global session and in-flight maps with sharded `DashMap`/
+  `DashSet` lookups so reactor prepare and worker completion no longer
+  contend on one mutex.
+- Passed the known BSSID, client string, profile/targets, and blacklist state
+  from the Access-Accept path into the M1 builder, skipping redundant lookups
+  and one MAC-string allocation per accept.
+- Switched the RADIUS MD5 calls (request HMAC, response authenticator,
+  Message-Authenticator, MPPE key decrypt) to OpenSSL's assembly-accelerated
+  MD5 through a minimal `fast_md5` wrapper; RFC 1321 vectors are unit-tested
+  and the existing RADIUS/HMAC tests cover the integration.
 - Fused EAP exchange + completion handling into the RADIUS reactor queue:
   `submit_async` enqueues a `FusedEapJob` and the reactor thread runs
   prepare/complete (state updates, PMK/OKC/M1, raw frame injection) without a
@@ -163,11 +188,14 @@ multi-connection live-update pool (rolling-upgrade JSON fallback remains).
   results. The production path uses `submit_async` (no per-exchange task or
   oneshot); the legacy async path remains fallback.
 - Must remain bounded (<4 workers) and must not introduce per-request threads,
-  forks, or blocking timers. Verified: still one bounded reactor thread plus
-  one Tokio worker.
-- Remaining follow-up: benchmark the pure production `submit_async` path
-  without the benchmark's oneshot waiter, and evaluate moving completion back
-  to the worker if reactor-thread serialization limits wall throughput.
+  forks, or blocking timers. Verified: two bounded reactor threads plus one
+  Tokio worker (three control-plane threads total).
+- ~~Benchmark the pure production `submit_async` path without the benchmark's
+  oneshot waiter, and evaluate moving completion back to the worker if
+  reactor-thread serialization limits wall throughput.~~ Done: `SCALE_PURE_ASYNC=1`
+  drives per-client pipelined `submit_async`; completion is offloaded to the
+  Tokio worker. Pure async best 69.2 ms (~28.9k auth/s), owned best 79.8 ms
+  (~25.1k auth/s) on the same host run.
 
 ### 4. Remaining CPU cuts toward 40k full auths/s
 - ~~Remove `StateKey` String allocations on hot lookups~~ (done: field ->
@@ -182,10 +210,29 @@ multi-connection live-update pool (rolling-upgrade JSON fallback remains).
   epoll-ready sockets, then run completion work).
 - ~~Full-state ClickHouse snapshot on every dirty tick~~ (done: coalesced
   dirty-key persistence with typed updates and failed-batch requeue).
-- Pass known accept context (BSSID, profile/targets, blacklist state) into the
-  M1 path to skip redundant lookups.
-- Revisit RADIUS MD5/HMAC cost (software MD5 vs faster implementation) if
-  needed after I/O and scheduling cuts.
+- ~~Pass known accept context (BSSID, profile/targets, blacklist state) into
+  the M1 path to skip redundant lookups.~~ Done; M1 time dropped roughly 30%
+  (about 7 ms -> 4-5 ms per 2,000 accepts in the benchmark).
+- ~~Revisit RADIUS MD5/HMAC cost (software MD5 vs faster implementation) if
+  needed after I/O and scheduling cuts.~~ Done with OpenSSL MD5 (`fast_md5`);
+  microbenchmark ~17% faster than the pure-Rust md-5 crate and ~8-10% lower
+  RADIUS build/verify time in the storm.
+- ~~Evaluate parallel reactor workers / kernel UDP overhead to approach 40k
+  full auth/s while staying <4 bounded workers.~~ Done with two sharded
+  reactor workers; best pure-async run is 69.2 ms (~28.9k auth/s). Remaining
+  gap to 50 ms is worker-side accept/state CPU plus loopback UDP kernel cost.
 - Re-measure with an external RADIUS server or clarify whether 40k target
   means full 6-round auths/s or RADIUS exchanges/s; loopback kernel I/O is
-  ~40-45 ms of controller CPU for 12k exchanges on this host.
+  ~35-55 ms across the reactor workers for 12k exchanges on this host.
+
+## Live 2-AP scale note
+
+With the `sta_ack_slot` MUAR parameter added to the repository mt76 patch and
+deployed to the STA host, 5 GHz reached 512/512 connected (504 DHCP, 508
+SLAAC). 2 GHz improved past the previous ~450 stall, peaking at 494/512
+connected; the remaining clients stay in auth/retry on `u6plus-01` `w2v102`,
+where hostapd reports `Could not add STA to kernel driver` and station counts
+churn down over long runs. That AP has 503 station entries plus 20 BSS +
+global WCID entries in the 544-entry table, so the mt7915e station allocator
+(currently capped at `MT7915_WTBL_STA` = 524) is the next limit rather than the
+ACK-slot mapping.
