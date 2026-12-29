@@ -3758,7 +3758,7 @@ pub fn handle_assoc_keyed(
     iface: &str,
     at: u64,
 ) -> Option<Vec<u8>> {
-    handle_assoc_keyed_inner(store, ap_cn, client, iface, at, None, None, None)
+    handle_assoc_keyed_inner(store, ap_cn, client, iface, at, None, None, None, None)
 }
 
 /// Like `handle_assoc_keyed`, but using the PMK just captured from the
@@ -3783,9 +3783,38 @@ pub fn handle_assoc_keyed_with_pmk(
         Some(pmk),
         known_profile,
         known_targets,
+        None,
     )
 }
 
+/// Like `handle_assoc_keyed_with_pmk`, but stages the M1 state record into
+/// the caller's accept batch instead of committing a separate state write.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn handle_assoc_keyed_with_pmk_staged(
+    store: &StateStore,
+    batch: &mut crate::StateBatch<'_>,
+    ap_cn: &str,
+    client: &[u8; 6],
+    iface: &str,
+    at: u64,
+    pmk: &[u8; 32],
+    known_profile: Option<&std::sync::Arc<crate::ft::ProfileInfo>>,
+    known_targets: Option<&std::sync::Arc<crate::ft::ProfileTargets>>,
+) -> Option<Vec<u8>> {
+    handle_assoc_keyed_inner(
+        store,
+        ap_cn,
+        client,
+        iface,
+        at,
+        Some(pmk),
+        known_profile,
+        known_targets,
+        Some(batch),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn handle_assoc_keyed_inner(
     store: &StateStore,
     ap_cn: &str,
@@ -3795,6 +3824,7 @@ fn handle_assoc_keyed_inner(
     known_pmk: Option<&[u8; 32]>,
     known_profile: Option<&std::sync::Arc<crate::ft::ProfileInfo>>,
     known_targets: Option<&std::sync::Arc<crate::ft::ProfileTargets>>,
+    mut batch: Option<&mut crate::StateBatch<'_>>,
 ) -> Option<Vec<u8>> {
     let now = crate::now_ms();
     let bssid = known_targets
@@ -3913,17 +3943,18 @@ fn handle_assoc_keyed_inner(
     let rc = tx_rc.max(m1_rc) + 1;
     // Record the M1 exactly as the sniffed-M1 branch does, so the M2 path
     // finds the ANonce it needs.
-    store.set_m1_record(
-        &client_s,
-        crate::M1Record {
-            bssid: bssid_s.clone(),
-            anonce,
-            client: client_s.clone(),
-            rc,
-            at_ms: now,
-        },
-        Some(now + 300_000),
-    );
+    let m1_record = crate::M1Record {
+        bssid: bssid_s.clone(),
+        anonce,
+        client: client_s.clone(),
+        rc,
+        at_ms: now,
+    };
+    if let Some(b) = batch.as_deref_mut() {
+        b.set_m1_record(&client_s, m1_record, Some(now + 300_000));
+    } else {
+        store.set_m1_record(&client_s, m1_record, Some(now + 300_000));
+    }
     Some(build_eapol_m1_pmkid_80211(
         client, &bssid, &anonce, rc, descriptor_ver, okc_pmkid.as_ref(),
     ))

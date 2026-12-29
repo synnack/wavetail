@@ -119,13 +119,24 @@ fn lookup_pmk(store: &StateStore, client_s: &str, ssid: &str, at: u64) -> Option
     best.map(|(_, p)| p)
 }
 
-fn clear_client(store: &StateStore, client_s: &str, at: u64) {
+fn stage_clear_client(
+    store: &StateStore,
+    batch: &mut crate::StateBatch<'_>,
+    client_s: &str,
+    at: u64,
+) {
     for key in store.pmksa_keys_for_client(client_s, at) {
-        store.set_local(key, serde_json::Value::Null, None);
+        batch.set_state_key(key, crate::StateValue::Null, None);
     }
 }
 
-fn prune(store: &StateStore, client_s: &str, targets: &crate::ft::ProfileTargets, at: u64) {
+fn stage_prune(
+    store: &StateStore,
+    batch: &mut crate::StateBatch<'_>,
+    client_s: &str,
+    targets: &crate::ft::ProfileTargets,
+    at: u64,
+) {
     let mut remove = Vec::new();
     for key in store.pmksa_keys_for_client(client_s, at) {
         let StateKey::UserField { client, field } = &key else {
@@ -148,7 +159,7 @@ fn prune(store: &StateStore, client_s: &str, targets: &crate::ft::ProfileTargets
         }
     }
     for key in remove {
-        store.set_local(key, serde_json::Value::Null, None);
+        batch.set_state_key(key, crate::StateValue::Null, None);
     }
 }
 
@@ -161,11 +172,15 @@ pub fn update_neighbors(
     client_s: &str,
     at: u64,
 ) -> usize {
-    update_neighbors_inner(store, ap_cn, iface, client_s, at, None)
+    let mut batch = store.batch();
+    let n = update_neighbors_inner(store, &mut batch, ap_cn, iface, client_s, at, None);
+    batch.commit();
+    n
 }
 
 fn update_neighbors_inner(
     store: &StateStore,
+    batch: &mut crate::StateBatch<'_>,
     ap_cn: &str,
     iface: &str,
     client_s: &str,
@@ -176,39 +191,43 @@ fn update_neighbors_inner(
         return 0;
     };
     let Some(profile) = crate::ft::profile_for(store, ap_cn, iface, at) else {
-        clear_client(store, client_s, at);
+        stage_clear_client(store, batch, client_s, at);
         return 0;
     };
     if !is_enterprise(&profile.encryption) {
-        clear_client(store, client_s, at);
+        stage_clear_client(store, batch, client_s, at);
         return 0;
     }
     let Some((profile, targets)) = crate::ft::okc_targets(store, ap_cn, iface, at) else {
-        clear_client(store, client_s, at);
+        stage_clear_client(store, batch, client_s, at);
         return 0;
     };
-    let pmk = match known_pmk {
-        Some(p) if p.len() == 32 => p.to_vec(),
+    let pmk: [u8; 32] = match known_pmk {
+        Some(p) if p.len() == 32 => p.try_into().expect("checked pmk length"),
         _ => match lookup_pmk(store, client_s, &profile.ssid, at) {
-            Some(p) => p,
-            None => {
-                clear_client(store, client_s, at);
+            Some(p) if p.len() == 32 => p.try_into().expect("checked pmk length"),
+            _ => {
+                stage_clear_client(store, batch, client_s, at);
                 return 0;
             }
         },
     };
     let akmp = akmp_for_encryption(&profile.encryption);
     let mut written = 0usize;
+    let mut new_keys = 0usize;
     for (target_ap, target_iface, bssid, _target_prof) in targets.iter() {
         let pmkid = derive_pmkid(&pmk, bssid, &client_mac, akmp);
-        store.set_pmksa_record(
+        if store.hot_pmksa_key(target_ap, client_s, target_iface).is_none() {
+            new_keys += 1;
+        }
+        batch.set_pmksa_record(
             target_ap,
             client_s,
             target_iface,
             crate::PmksaRecord {
                 iface: target_iface.to_string(),
                 mac: client_s.to_string(),
-                pmk: pmk.clone(),
+                pmk,
                 pmkid,
                 akmp,
                 expires_s: PMKSA_EXPIRES_S,
@@ -217,8 +236,8 @@ fn update_neighbors_inner(
         );
         written += 1;
     }
-    if store.pmksa_count_for_client(client_s) > targets.len() {
-        prune(store, client_s, &targets, at);
+    if store.pmksa_count_for_client(client_s) + new_keys > targets.len() {
+        stage_prune(store, batch, client_s, &targets, at);
     }
     written
 }
@@ -267,11 +286,15 @@ pub(crate) fn lookup_xxkey(store: &StateStore, client_s: &str, ssid: &str, enc: 
 /// PMK-R1/PTK for its own BSSID. The controller still owns the dataplane TK
 /// (reported back by the agent via `/v1/agent/tk`).
 pub fn update_keyed_pmksa(store: &StateStore, client_s: &str, at: u64) -> usize {
-    update_keyed_pmksa_inner(store, client_s, at, None, None)
+    let mut batch = store.batch();
+    let n = update_keyed_pmksa_inner(store, &mut batch, client_s, at, None, None);
+    batch.commit();
+    n
 }
 
 fn update_keyed_pmksa_inner(
     store: &StateStore,
+    batch: &mut crate::StateBatch<'_>,
     client_s: &str,
     at: u64,
     known_xxkey: Option<&[u8]>,
@@ -314,6 +337,7 @@ fn update_keyed_pmksa_inner(
     };
     write_keyed_pmksa_targets(
         store,
+        batch,
         client_s,
         &client_mac,
         &ap,
@@ -327,6 +351,7 @@ fn update_keyed_pmksa_inner(
 #[allow(clippy::too_many_arguments)]
 fn write_keyed_pmksa_targets(
     store: &StateStore,
+    batch: &mut crate::StateBatch<'_>,
     client_s: &str,
     client_mac: &[u8; 6],
     ap: &str,
@@ -338,7 +363,12 @@ fn write_keyed_pmksa_targets(
     #[cfg(test)]
     let misc_t0 = crate::eap_relay::thread_cpu_ns();
     let akmp = akmp_for_keyed_ft(encryption);
+    let pmk: [u8; 32] = match xxkey.try_into() {
+        Ok(p) => p,
+        Err(_) => return 0,
+    };
     let mut written = 0usize;
+    let mut new_keys = 0usize;
     #[cfg(test)]
     crate::eap_relay::OKC_MISC_NS.fetch_add(
         crate::eap_relay::thread_cpu_ns().saturating_sub(misc_t0),
@@ -355,14 +385,17 @@ fn write_keyed_pmksa_targets(
         );
         #[cfg(test)]
         let json_t0 = crate::eap_relay::thread_cpu_ns();
-        store.set_pmksa_record(
+        if store.hot_pmksa_key(target_ap, client_s, target_iface).is_none() {
+            new_keys += 1;
+        }
+        batch.set_pmksa_record(
             target_ap,
             client_s,
             target_iface,
             crate::PmksaRecord {
                 iface: target_iface.to_string(),
                 mac: client_s.to_string(),
-                pmk: xxkey.to_vec(),
+                pmk,
                 pmkid,
                 akmp,
                 expires_s: PMKSA_EXPIRES_S,
@@ -376,8 +409,8 @@ fn write_keyed_pmksa_targets(
         );
         written += 1;
     }
-    if store.pmksa_count_for_client(client_s) > targets.len() {
-        prune(store, client_s, targets, at);
+    if store.pmksa_count_for_client(client_s) + new_keys > targets.len() {
+        stage_prune(store, batch, client_s, targets, at);
     }
     written
 }
@@ -394,22 +427,36 @@ pub fn on_client_assoc(
     if parse_mac(client_s).is_none() {
         return;
     }
+    let mut batch = store.batch();
     if crate::users::is_client_blacklisted(store, client_s, at) {
-        clear_client(store, client_s, at);
+        stage_clear_client(store, &mut batch, client_s, at);
+        batch.commit();
         return;
     }
-    update_neighbors(store, ap_cn, iface, client_s, at);
-    update_keyed_pmksa(store, client_s, at);
+    update_neighbors_inner(store, &mut batch, ap_cn, iface, client_s, at, None);
+    update_keyed_pmksa_inner(store, &mut batch, client_s, at, None, Some((ap_cn, iface)));
+    batch.commit();
 }
 
 /// A fresh RADIUS PMK was captured: recompute OKC entries for the client's
 /// current AP/iface if known.
 pub fn on_pmk_available(store: &StateStore, client_s: &str, at: u64) {
+    let mut batch = store.batch();
+    on_pmk_available_staged(store, &mut batch, client_s, at);
+    batch.commit();
+}
+
+pub(crate) fn on_pmk_available_staged(
+    store: &StateStore,
+    batch: &mut crate::StateBatch<'_>,
+    client_s: &str,
+    at: u64,
+) {
     if parse_mac(client_s).is_none() {
         return;
     }
     if crate::users::is_client_blacklisted(store, client_s, at) {
-        clear_client(store, client_s, at);
+        stage_clear_client(store, batch, client_s, at);
         return;
     }
     let ap = store
@@ -425,9 +472,9 @@ pub fn on_pmk_available(store: &StateStore, client_s: &str, at: u64) {
         )
         .and_then(|v| v.as_str().map(String::from));
     if let (Some(ap), Some(iface)) = (ap, iface) {
-        update_neighbors(store, &ap, &iface, client_s, at);
+        update_neighbors_inner(store, batch, &ap, &iface, client_s, at, None);
     }
-    update_keyed_pmksa(store, client_s, at);
+    update_keyed_pmksa_inner(store, batch, client_s, at, None, None);
 }
 
 /// Like `on_pmk_available`, but with the PMK/XXKey captured from the
@@ -445,8 +492,39 @@ pub fn on_pmk_available_with_keys(
     known_targets: Option<&crate::ft::ProfileTargetResult>,
     client_mac: &[u8; 6],
 ) {
+    let mut batch = store.batch();
+    on_pmk_available_with_keys_staged(
+        store,
+        &mut batch,
+        client_s,
+        ap_cn,
+        iface,
+        at,
+        pmk,
+        xxkey,
+        known_profile,
+        known_targets,
+        client_mac,
+    );
+    batch.commit();
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn on_pmk_available_with_keys_staged(
+    store: &StateStore,
+    batch: &mut crate::StateBatch<'_>,
+    client_s: &str,
+    ap_cn: &str,
+    iface: &str,
+    at: u64,
+    pmk: &[u8; 32],
+    xxkey: Option<&[u8; 32]>,
+    known_profile: Option<&std::sync::Arc<crate::ft::ProfileInfo>>,
+    known_targets: Option<&crate::ft::ProfileTargetResult>,
+    client_mac: &[u8; 6],
+) {
     if crate::users::is_client_blacklisted(store, client_s, at) {
-        clear_client(store, client_s, at);
+        stage_clear_client(store, batch, client_s, at);
         return;
     }
     // Controller-keyed profiles do not use OKC neighbor PMKSAs; the keyed
@@ -458,32 +536,43 @@ pub fn on_pmk_available_with_keys(
             .unwrap_or(false),
     };
     if !controller_keyed {
-        update_neighbors_inner(store, ap_cn, iface, client_s, at, Some(pmk));
+        update_neighbors_inner(store, batch, ap_cn, iface, client_s, at, Some(pmk));
     }
+    // FT XXKey is the second 256 bits of the MSK when present; otherwise the
+    // PMK is the fallback keying material. Passing it directly avoids reading
+    // the just-staged PMK back out of the store.
+    let keyed_key: &[u8] = match xxkey {
+        Some(x) => x.as_slice(),
+        None => pmk.as_slice(),
+    };
     if let Some((profile, targets)) = known_targets {
         update_keyed_pmksa_with_targets(
             store,
+            batch,
             client_s,
             client_mac,
             ap_cn,
             at,
-            xxkey.map(|x| x.as_slice()),
+            Some(keyed_key),
             profile,
             targets,
         );
     } else {
         update_keyed_pmksa_inner(
             store,
+            batch,
             client_s,
             at,
-            xxkey.map(|x| x.as_slice()),
+            Some(keyed_key),
             Some((ap_cn, iface)),
         );
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn update_keyed_pmksa_with_targets(
     store: &StateStore,
+    batch: &mut crate::StateBatch<'_>,
     client_s: &str,
     client_mac: &[u8; 6],
     ap: &str,
@@ -503,7 +592,17 @@ fn update_keyed_pmksa_with_targets(
             None => return 0,
         },
     };
-    write_keyed_pmksa_targets(store, client_s, client_mac, ap, xxkey, &profile.encryption, targets, at)
+    write_keyed_pmksa_targets(
+        store,
+        batch,
+        client_s,
+        client_mac,
+        ap,
+        xxkey,
+        &profile.encryption,
+        targets,
+        at,
+    )
 }
 
 /// Recompute OKC entries for all known clients on an AP (BSS map update).
@@ -527,12 +626,15 @@ pub fn recompute_for_ap(store: &StateStore, ap_cn: &str, at: u64) {
         }
     }
     for (client, iface) in clients {
+        let mut batch = store.batch();
         if crate::users::is_client_blacklisted(store, &client, at) {
-            clear_client(store, &client, at);
+            stage_clear_client(store, &mut batch, &client, at);
+            batch.commit();
             continue;
         }
-        update_neighbors(store, ap_cn, &iface, &client, at);
-        update_keyed_pmksa(store, &client, at);
+        update_neighbors_inner(store, &mut batch, ap_cn, &iface, &client, at, None);
+        update_keyed_pmksa_inner(store, &mut batch, &client, at, None, Some((ap_cn, &iface)));
+        batch.commit();
     }
 }
 

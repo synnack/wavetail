@@ -28,6 +28,7 @@ rate is full authentications per second (`2000 / elapsed`).
 | Latest reactor slots + direct frame/RNG/attr optimizations | 111-112 ms | ~17.8k | ~152-158 ms | Measured under high host load; best single run before final slot tweak was 95.5 ms |
 | Typed desired-state protobuf + hot user-key index | 95.1 ms | ~21.0k | ~122 ms | Best observed run; hot `StateKey` lookups/repeated writes reuse indexed `Arc<StateKey>` |
 | Fused EAP reactor completion + prost multi-connection peer sync | 103-131 ms | 15.2-19.4k | ~129-168 ms | Best observed 103.0 ms (~19.4k) under high host load; production `submit_async` no longer spawns a task per exchange, benchmark `submit_owned` still wakes a oneshot waiter |
+| Staged accept batch + PMK/PMKSA indexes + two-phase reactor drain | 135-229 ms | 8.7-14.7k | ~168-278 ms | Measured while a separate OpenWRT image build loaded the shared host; state time stayed ~12-17 ms for 8,007 keys across 2,000 accept batches, so the elapsed delta is host noise rather than a clear regression |
 
 Full association + binding + EAP storm (HTTP JSON assoc/binding, 2,000 clients,
 6 EAP rounds, 80k active) measured ~226-241 ms (~8.3-8.8k auth/s) before the
@@ -68,6 +69,18 @@ path.
   per-exchange Tokio task spawn. `submit_owned` awaits a oneshot for tests and
   callers that need returned frames; the legacy async exchange path remains as
   fallback when no reactor slot/config is available.
+- Access-Accept state writes are staged into a `StateBatch` and committed once:
+  identity, role, eap_auth_at, PMK, PMKSA, M1, and RADIUS VLAN updates share
+  one version/sequence, one pending-queue lock, and one peer `Notify` wakeup.
+  Validation (blacklist/generation) runs before commit, so aborted accepts no
+  longer leave partial writes.
+- Added hot canonical-key indexes for PMK `(client, ssid)` and PMKSA
+  `(ap, client, iface)` keys so repeated writes reuse `Arc<StateKey>` instead
+  of rebuilding `StateKey` Strings. `PmksaRecord.pmk` is now a fixed `[u8; 32]`
+  instead of a per-target `Vec<u8>`.
+- The RADIUS reactor now drains all ready sockets/`recvmmsg` batches before
+  running fused EAP completions, keeping kernel queues moving and separating
+  reactor I/O time from accept-path CPU time in the benchmark.
 - The peer link now uses typed prost `PeerMessage` frames over mTLS with
   4-byte length framing. Hot `StateValue` variants (`Pmk`, `Pmksa`, `M1`,
   `Identity`, accounting, etc.) are encoded directly instead of materializing
@@ -155,8 +168,13 @@ multi-connection live-update pool (rolling-upgrade JSON fallback remains).
 - ~~Remove `StateKey` String allocations on hot lookups~~ (done: field ->
   client -> `Arc<StateKey>` index for hot user fields and EAPOL m1/tx_replay;
   still evaluate a secondary index for PMK/PMKSA writes).
-- Coalesce/batch state writes and peer-pending queue pushes; evaluate folding
-  `eap_auth_at` into PMK state if schema/peer compatibility allows.
+- ~~Coalesce/batch state writes and peer-pending queue pushes~~ (done for the
+  Access-Accept path: one `StateBatch` commit per accept, one peer wakeup;
+  still evaluate folding `eap_auth_at` into PMK state if schema/peer
+  compatibility allows, and fixed-size `PmkRecord.msk` / `M1Record` strings).
+- ~~Index PMK/PMKSA keys and remove `PmksaRecord.pmk` heap allocation~~ (done).
+- ~~Two-phase reactor drain~~ (done: collect fused completions while draining
+  epoll-ready sockets, then run completion work).
 - Pass known accept context (BSSID, profile/targets, blacklist state) into the
   M1 path to skip redundant lookups.
 - Revisit RADIUS MD5/HMAC cost (software MD5 vs faster implementation) if

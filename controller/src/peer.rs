@@ -132,7 +132,7 @@ fn value_to_proto(value: &StateValue) -> Result<peer_pb::PeerStateValue, String>
         StateValue::Pmksa(r) => Kind::Pmksa(peer_pb::PeerPmksaRecord {
             iface: r.iface.clone(),
             mac: r.mac.clone(),
-            pmk: r.pmk.clone(),
+            pmk: r.pmk.to_vec(),
             pmkid: r.pmkid.to_vec(),
             akmp: r.akmp,
             expires_s: r.expires_s,
@@ -201,7 +201,7 @@ fn value_from_proto(value: peer_pb::PeerStateValue) -> Result<StateValue, String
         Some(Kind::Pmksa(r)) => Ok(StateValue::Pmksa(crate::PmksaRecord {
             iface: r.iface,
             mac: r.mac,
-            pmk: r.pmk,
+            pmk: fixed_bytes(r.pmk, "pmksa pmk")?,
             pmkid: fixed_bytes(r.pmkid, "pmksa pmkid")?,
             akmp: r.akmp,
             expires_s: r.expires_s,
@@ -513,7 +513,7 @@ mod tests {
                 StateValue::Pmksa(PmksaRecord {
                     iface: "w".into(),
                     mac: "c".into(),
-                    pmk: vec![1, 2, 3],
+                    pmk: [1u8; 32],
                     pmkid: [4u8; 16],
                     akmp: 2,
                     expires_s: 600,

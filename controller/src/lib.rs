@@ -168,7 +168,7 @@ pub struct PmkRecord {
 pub struct PmksaRecord {
     pub iface: String,
     pub mac: String,
-    pub pmk: Vec<u8>,
+    pub pmk: [u8; 32],
     pub pmkid: [u8; 16],
     pub akmp: u32,
     pub expires_s: u32,
@@ -365,7 +365,7 @@ impl StateValue {
                             if let (Some(iface), Some(mac), Some(pmk), Some(pmkid), Some(akmp), Some(expires_s)) = (
                                 obj.get("iface").and_then(|v| v.as_str()).map(String::from),
                                 obj.get("mac").and_then(|v| v.as_str()).map(String::from),
-                                obj.get("pmk").and_then(|v| v.as_str()).and_then(crate::dp_protocol::hex_decode),
+                                obj.get("pmk").and_then(|v| v.as_str()).and_then(hex_array::<32>),
                                 obj.get("pmkid").and_then(|v| v.as_str()).and_then(hex_array::<16>),
                                 json_u64(&value, "akmp").map(|n| n as u32),
                                 json_u64(&value, "expires_s").map(|n| n as u32),
@@ -752,6 +752,17 @@ pub struct StateStore {
     /// Client MAC -> PMKID set, so per-client PMK lookups/clears do not scan
     /// every PMK record in the store.
     pmk_ids_by_client: FastMap<String, std::collections::HashSet<String>>,
+    /// Client MAC -> SSID/PMKID -> canonical PMK StateKey Arc.
+    pmk_key_index: FastMap<String, std::collections::HashMap<String, Arc<StateKey>, FastBuild>>,
+    /// AP name -> client MAC -> iface -> canonical PMKSA StateKey Arc.
+    pmksa_key_index: FastMap<
+        String,
+        std::collections::HashMap<
+            String,
+            std::collections::HashMap<String, Arc<StateKey>, FastBuild>,
+            FastBuild,
+        >,
+    >,
     /// Control/config entries that are neither client-MAC, AP, DHCP nor
     /// floorplan scoped (vlans, controllers, roles, blacklist, RA cache...),
     /// keyed by client id then field for direct dictionary lookup.
@@ -811,6 +822,146 @@ fn proxy_client_field(field: &str) -> bool {
     matches!(field, "ipv4" | "ipv6" | "ap" | "owner" | "vlan" | "band")
 }
 
+/// Staged local state mutation batch. Keys remain individually addressable in
+/// the store, but an Access-Accept can stage all its writes and commit them
+/// with one version, one pending-queue lock, and one peer wakeup.
+pub struct StateBatch<'a> {
+    store: &'a StateStore,
+    updates: Vec<(Arc<StateKey>, StateValue, Option<u64>)>,
+}
+
+impl<'a> StateBatch<'a> {
+    fn user_key(&self, client: &str, field: &str) -> Arc<StateKey> {
+        self.store.hot_user_key(field, client).unwrap_or_else(|| {
+            Arc::new(StateKey::UserField {
+                client: client.to_string(),
+                field: field.to_string(),
+            })
+        })
+    }
+
+    pub fn set_user_field_state_if_changed(
+        &mut self,
+        client: &str,
+        field: &str,
+        value: StateValue,
+        expires_at_ms: Option<u64>,
+    ) -> bool {
+        if let Some(key) = self.store.hot_user_key(field, client) {
+            if let Some(existing) = self.store.map.get(&key) {
+                if existing.value.as_ref() == &value && existing.expires_at_ms == expires_at_ms {
+                    return false;
+                }
+            }
+            self.updates.push((key, value, expires_at_ms));
+            return true;
+        }
+        if matches!(value, StateValue::Null) && expires_at_ms.is_none() {
+            return false;
+        }
+        self.updates.push((
+            Arc::new(StateKey::UserField {
+                client: client.to_string(),
+                field: field.to_string(),
+            }),
+            value,
+            expires_at_ms,
+        ));
+        true
+    }
+
+    pub fn set_identity_record(
+        &mut self,
+        client: &str,
+        record: IdentityRecord,
+        expires_at_ms: Option<u64>,
+    ) {
+        let value = StateValue::Identity(record);
+        let key = self.user_key(client, "identity");
+        if let Some(existing) = self.store.map.get(&key) {
+            if existing.value.as_ref() == &value {
+                return;
+            }
+        }
+        self.updates.push((key, value, expires_at_ms));
+    }
+
+    pub fn set_eap_auth_at(&mut self, client: &str, at_ms: u64, expires_at_ms: Option<u64>) {
+        let key = self.user_key(client, "eap_auth_at");
+        self.updates.push((key, StateValue::EapAuthAt(at_ms), expires_at_ms));
+    }
+
+    pub fn set_pmk_record(
+        &mut self,
+        client: &str,
+        ssid: &str,
+        record: PmkRecord,
+        expires_at_ms: Option<u64>,
+    ) {
+        let key = self.store.hot_pmk_key(client, ssid).unwrap_or_else(|| {
+            Arc::new(StateKey::Pmk {
+                client: client.to_string(),
+                pmkid: ssid.to_string(),
+            })
+        });
+        self.updates.push((key, StateValue::Pmk(record), expires_at_ms));
+    }
+
+    pub fn set_pmksa_record(
+        &mut self,
+        ap_cn: &str,
+        client_s: &str,
+        iface: &str,
+        record: PmksaRecord,
+        expires_at_ms: Option<u64>,
+    ) {
+        let key = self
+            .store
+            .hot_pmksa_key(ap_cn, client_s, iface)
+            .unwrap_or_else(|| {
+                Arc::new(StateKey::UserField {
+                    client: format!("ap:{ap_cn}"),
+                    field: format!("pmksa:{client_s}:{iface}"),
+                })
+            });
+        self.updates.push((key, StateValue::Pmksa(record), expires_at_ms));
+    }
+
+    pub fn set_m1_record(&mut self, client: &str, record: M1Record, expires_at_ms: Option<u64>) {
+        let key = self.store.hot_user_key("eapol:m1", client).unwrap_or_else(|| {
+            Arc::new(StateKey::UserField {
+                client: format!("eapol:{client}"),
+                field: "m1".into(),
+            })
+        });
+        self.updates.push((key, StateValue::M1(record), expires_at_ms));
+    }
+
+    pub fn set_state_key(
+        &mut self,
+        key: StateKey,
+        value: StateValue,
+        expires_at_ms: Option<u64>,
+    ) {
+        self.updates.push((Arc::new(key), value, expires_at_ms));
+    }
+
+    pub fn commit(self) -> usize {
+        #[cfg(test)]
+        let t0 = crate::eap_relay::thread_cpu_ns();
+        let applied = self.store.apply_batch_arc(self.updates);
+        #[cfg(test)]
+        if applied > 0 {
+            crate::eap_relay::STATE_WRITE_NS.fetch_add(
+                crate::eap_relay::thread_cpu_ns().saturating_sub(t0),
+                Ordering::Relaxed,
+            );
+            crate::eap_relay::STATE_WRITES.fetch_add(applied as u64, Ordering::Relaxed);
+        }
+        applied
+    }
+}
+
 impl StateStore {
     pub fn new(controller_id: impl Into<String>) -> Self {
         Self {
@@ -834,6 +985,8 @@ impl StateStore {
             floorplan_entries: FastMap::with_hasher(FastBuild::default()),
             pmk_entries: FastMap::with_hasher(FastBuild::default()),
             pmk_ids_by_client: FastMap::with_hasher(FastBuild::default()),
+            pmk_key_index: FastMap::with_hasher(FastBuild::default()),
+            pmksa_key_index: FastMap::with_hasher(FastBuild::default()),
             control_entries: FastMap::with_hasher(FastBuild::default()),
             field_keys: FastMap::with_hasher(FastBuild::default()),
             field_key_index: FastMap::with_hasher(FastBuild::default()),
@@ -920,6 +1073,9 @@ impl StateStore {
         let StateKey::UserField { client, field } = key_arc.as_ref() else {
             return;
         };
+        if field.starts_with("pmksa:") {
+            return;
+        }
         let (idx_field, idx_client) = if let Some(raw) = client.strip_prefix("eapol:") {
             (format!("eapol:{field}"), raw)
         } else {
@@ -932,6 +1088,9 @@ impl StateStore {
     }
 
     fn remove_user_key_index(&self, client: &str, field: &str) {
+        if field.starts_with("pmksa:") {
+            return;
+        }
         let (idx_field, idx_client) = if let Some(raw) = client.strip_prefix("eapol:") {
             (format!("eapol:{field}"), raw.to_string())
         } else {
@@ -939,6 +1098,60 @@ impl StateStore {
         };
         if let Some(inner) = self.field_key_index.get(&idx_field) {
             inner.remove(&idx_client);
+        }
+    }
+
+    fn hot_pmk_key(&self, client: &str, ssid: &str) -> Option<Arc<StateKey>> {
+        self.pmk_key_index
+            .get(client)?
+            .get(ssid)
+            .cloned()
+    }
+
+    fn index_pmk_key(&self, key_arc: &Arc<StateKey>) {
+        let StateKey::Pmk { client, pmkid } = key_arc.as_ref() else { return };
+        self.pmk_key_index
+            .entry(client.clone())
+            .or_default()
+            .insert(pmkid.clone(), key_arc.clone());
+    }
+
+    fn remove_pmk_key_index(&self, client: &str, pmkid: &str) {
+        if let Some(mut inner) = self.pmk_key_index.get_mut(client) {
+            inner.remove(pmkid);
+        }
+    }
+
+    pub(crate) fn hot_pmksa_key(&self, ap_cn: &str, client_s: &str, iface: &str) -> Option<Arc<StateKey>> {
+        self.pmksa_key_index
+            .get(ap_cn)?
+            .get(client_s)?
+            .get(iface)
+            .cloned()
+    }
+
+    fn index_pmksa_key(&self, key_arc: &Arc<StateKey>) {
+        let StateKey::UserField { client, field } = key_arc.as_ref() else { return };
+        let Some(ap) = client.strip_prefix("ap:") else { return };
+        let Some(rest) = field.strip_prefix("pmksa:") else { return };
+        let Some((mac, iface)) = rest.rsplit_once(':') else { return };
+        self.pmksa_key_index
+            .entry(ap.to_string())
+            .or_default()
+            .entry(mac.to_string())
+            .or_default()
+            .insert(iface.to_string(), key_arc.clone());
+    }
+
+    fn remove_pmksa_key_index(&self, key: &StateKey) {
+        let StateKey::UserField { client, field } = key else { return };
+        let Some(ap) = client.strip_prefix("ap:") else { return };
+        let Some(rest) = field.strip_prefix("pmksa:") else { return };
+        let Some((mac, iface)) = rest.rsplit_once(':') else { return };
+        if let Some(mut by_client) = self.pmksa_key_index.get_mut(ap) {
+            if let Some(by_iface) = by_client.get_mut(mac) {
+                by_iface.remove(iface);
+            }
         }
     }
 
@@ -982,6 +1195,10 @@ impl StateStore {
         }
         self.apply_new_local(key, new_value, expires_at_ms, true, true);
         true
+    }
+
+    pub(crate) fn batch(&self) -> StateBatch<'_> {
+        StateBatch { store: self, updates: Vec::with_capacity(8) }
     }
 
     /// Apply an already-typed local value without JSON conversion.
@@ -1040,9 +1257,14 @@ impl StateStore {
         record: PmkRecord,
         expires_at_ms: Option<u64>,
     ) {
+        let value = StateValue::Pmk(record);
+        if let Some(key) = self.hot_pmk_key(client, ssid) {
+            self.apply_new_local_arc(key, value, expires_at_ms, true, true);
+            return;
+        }
         self.set_state_local(
             StateKey::Pmk { client: client.to_string(), pmkid: ssid.to_string() },
-            StateValue::Pmk(record),
+            value,
             expires_at_ms,
         );
     }
@@ -1204,73 +1426,13 @@ impl StateStore {
         state_value: StateValue,
         expires_at_ms: Option<u64>,
     ) {
-        #[cfg(test)]
-        let t0 = crate::eap_relay::thread_cpu_ns();
-        let field = format!("pmksa:{client_s}:{iface}");
-        let key = StateKey::UserField {
-            client: format!("ap:{ap_cn}"),
-            field: field.clone(),
-        };
-        let key_arc = Arc::new(key);
-        let version = Version {
-            timestamp_ms: now_ms(),
-            controller_id: self.controller_id.clone(),
-            seq: self.seq.fetch_add(1, Ordering::SeqCst) + 1,
-        };
-        let stored = StoredValue {
-            value: Arc::new(state_value),
-            version: Arc::new(version),
-            expires_at_ms,
-        };
-        let should_apply = {
-            use dashmap::mapref::entry::Entry;
-            match self.map.entry(key_arc.clone()) {
-                Entry::Occupied(mut e) => {
-                    if *stored.version > *e.get().version {
-                        e.insert(stored.clone());
-                        true
-                    } else {
-                        false
-                    }
-                }
-                Entry::Vacant(e) => {
-                    e.insert(stored.clone());
-                    true
-                }
-            }
-        };
-        if !should_apply {
-            return;
-        }
-        self.pending.lock().unwrap().push_back(PendingUpdate {
-            key: key_arc.clone(),
-            value: stored.value.clone(),
-            version: stored.version.clone(),
-            expires_at_ms,
+        let key = self.hot_pmksa_key(ap_cn, client_s, iface).unwrap_or_else(|| {
+            Arc::new(StateKey::UserField {
+                client: format!("ap:{ap_cn}"),
+                field: format!("pmksa:{client_s}:{iface}"),
+            })
         });
-        self.pending_notify.notify_one();
-        self.dirty.store(true, Ordering::SeqCst);
-        self.mutation_seq.fetch_add(1, Ordering::SeqCst);
-        self.client_mutation_seq.fetch_add(1, Ordering::SeqCst);
-        self.ap_pmksa_entries
-            .entry(ap_cn.to_string())
-            .or_default()
-            .insert(field, stored);
-        let mut entry = self
-            .pmksa_by_client
-            .entry(client_s.to_string())
-            .or_default();
-        if !entry.iter().any(|k| k.as_ref() == key_arc.as_ref()) {
-            entry.push(key_arc);
-        }
-        #[cfg(test)]
-        {
-            crate::eap_relay::STATE_WRITE_NS.fetch_add(
-                crate::eap_relay::thread_cpu_ns().saturating_sub(t0),
-                Ordering::Relaxed,
-            );
-            crate::eap_relay::STATE_WRITES.fetch_add(1, Ordering::Relaxed);
-        }
+        self.apply_new_local_arc(key, state_value, expires_at_ms, true, true);
     }
 
     /// Compare the stored RADIUS identity without building/cloning a JSON
@@ -1350,6 +1512,40 @@ impl StateStore {
         true
     }
 
+    /// Typed hot user-field write that skips unchanged values/expiries and
+    /// never creates an absent null tombstone. Reuses the indexed key Arc.
+    pub fn set_user_field_state_if_changed(
+        &self,
+        client: &str,
+        field: &str,
+        value: StateValue,
+        expires_at_ms: Option<u64>,
+    ) -> bool {
+        if let Some(key) = self.hot_user_key(field, client) {
+            if let Some(existing) = self.map.get(&key) {
+                if existing.value.as_ref() == &value && existing.expires_at_ms == expires_at_ms {
+                    return false;
+                }
+            }
+            self.apply_new_local_arc(key, value, expires_at_ms, true, true);
+            return true;
+        }
+        if matches!(value, StateValue::Null) && expires_at_ms.is_none() {
+            return false;
+        }
+        self.apply_new_local(
+            StateKey::UserField {
+                client: client.to_string(),
+                field: field.to_string(),
+            },
+            value,
+            expires_at_ms,
+            true,
+            true,
+        );
+        true
+    }
+
     /// Local replacement that does not queue the update for peer sync. Used
     /// by dataplane worker processes to mirror their shard's crypto snapshot
     /// into a process-local StateStore without growing a pending queue.
@@ -1419,6 +1615,17 @@ impl StateStore {
             version: Arc::new(version),
             expires_at_ms,
         };
+        self.apply_stored_arc(key_arc, stored, expires_at_ms, queue, track)
+    }
+
+    fn apply_stored_arc(
+        &self,
+        key_arc: Arc<StateKey>,
+        stored: StoredValue,
+        expires_at_ms: Option<u64>,
+        queue: bool,
+        track: bool,
+    ) -> bool {
         let should_apply = {
             use dashmap::mapref::entry::Entry;
             match self.map.entry(key_arc.clone()) {
@@ -1433,6 +1640,8 @@ impl StateStore {
                 Entry::Vacant(e) => {
                     e.insert(stored.clone());
                     self.index_user_key(&key_arc);
+                    self.index_pmk_key(&key_arc);
+                    self.index_pmksa_key(&key_arc);
                     true
                 }
             }
@@ -1546,6 +1755,66 @@ impl StateStore {
         should_apply
     }
 
+    fn apply_batch_arc(
+        &self,
+        updates: Vec<(Arc<StateKey>, StateValue, Option<u64>)>,
+    ) -> usize {
+        if updates.is_empty() {
+            return 0;
+        }
+        // Preserve last-write-wins for duplicate keys within the same batch
+        // without allocating a second vector in the common unique-key case.
+        let has_duplicate = updates
+            .iter()
+            .enumerate()
+            .any(|(i, u)| updates[..i].iter().any(|x| x.0 == u.0));
+        let deduped = if has_duplicate {
+            let mut out: Vec<(Arc<StateKey>, StateValue, Option<u64>)> =
+                Vec::with_capacity(updates.len());
+            for update in updates {
+                if let Some(pos) = out.iter().position(|x| x.0 == update.0) {
+                    out[pos] = update;
+                } else {
+                    out.push(update);
+                }
+            }
+            out
+        } else {
+            updates
+        };
+        let version = Arc::new(Version {
+            timestamp_ms: now_ms(),
+            controller_id: self.controller_id.clone(),
+            seq: self.seq.fetch_add(1, Ordering::SeqCst) + 1,
+        });
+        let mut applied = 0usize;
+        let mut queued = false;
+        let mut q = self.pending.lock().unwrap();
+        for (key_arc, value, expires_at_ms) in deduped {
+            let stored = StoredValue {
+                value: Arc::new(value),
+                version: version.clone(),
+                expires_at_ms,
+            };
+            let value_arc = stored.value.clone();
+            if self.apply_stored_arc(key_arc.clone(), stored, expires_at_ms, false, true) {
+                applied += 1;
+                q.push_back(PendingUpdate {
+                    key: key_arc,
+                    value: value_arc,
+                    version: version.clone(),
+                    expires_at_ms,
+                });
+                queued = true;
+            }
+        }
+        drop(q);
+        if queued {
+            self.pending_notify.notify_one();
+        }
+        applied
+    }
+
     fn note_key_change(&self, key: &StateKey) {
         let StateKey::UserField { client, field } = key else { return };
         if matches!(field.as_str(), "tk" | "open_bss" | "vlan" | "raw_chunk_size") {
@@ -1586,6 +1855,9 @@ impl StateStore {
     fn remove_key_indexes(&self, key: &StateKey) {
         if let StateKey::UserField { client, field } = key {
             self.remove_user_key_index(client, field);
+            if field.starts_with("pmksa:") {
+                self.remove_pmksa_key_index(key);
+            }
             if let Some(ap) = client.strip_prefix("ap:") {
                 if field.starts_with("profile:") {
                     let old = self
@@ -1987,6 +2259,7 @@ impl StateStore {
         let StateKey::Pmk { client, pmkid } = key else {
             return;
         };
+        self.remove_pmk_key_index(client, pmkid);
         if let Some(mut ids) = self.pmk_ids_by_client.get_mut(client) {
             self.pmk_entries.remove(key);
             ids.remove(pmkid);
@@ -2578,7 +2851,7 @@ mod state_tests {
             PmksaRecord {
                 iface: "w2v5".into(),
                 mac: mac.into(),
-                pmk: vec![0x55; 32],
+                pmk: [0x55; 32],
                 pmkid: [0x66; 16],
                 akmp: 1,
                 expires_s: 43200,
@@ -2604,6 +2877,120 @@ mod state_tests {
             json!("w2v5")
         );
         assert_eq!(other.m1_lookup(mac, now), Some(([0x44; 32], 7, now)));
+    }
+
+    #[test]
+    fn staged_batch_commits_once_dedups_and_indexes_reuse_keys() {
+        let s = StateStore::new("batch");
+        let now = now_ms();
+        let mac = "02:00:00:00:00:77";
+        let mut batch = s.batch();
+        batch.set_identity_record(
+            mac,
+            IdentityRecord {
+                radius_user: Some("alice".into()),
+                outer_identity: Some("anon".into()),
+            },
+            Some(now + 60_000),
+        );
+        batch.set_eap_auth_at(mac, now, Some(now + 60_000));
+        batch.set_pmk_record(
+            mac,
+            "wifictl-eap",
+            PmkRecord { pmk: [1u8; 32], msk: vec![2, 3], pmkid: [4u8; 16] },
+            Some(now + 60_000),
+        );
+        batch.set_pmksa_record(
+            "ap1",
+            mac,
+            "w2v5",
+            PmksaRecord {
+                iface: "w2v5".into(),
+                mac: mac.into(),
+                pmk: [5u8; 32],
+                pmkid: [6u8; 16],
+                akmp: 1,
+                expires_s: 43200,
+            },
+            Some(now + 60_000),
+        );
+        batch.set_m1_record(
+            mac,
+            M1Record {
+                bssid: "02:00:00:00:00:02".into(),
+                anonce: [7u8; 32],
+                client: mac.into(),
+                rc: 1,
+                at_ms: now,
+            },
+            Some(now + 60_000),
+        );
+        assert!(!batch.set_user_field_state_if_changed(
+            mac,
+            "client_role",
+            StateValue::Null,
+            None
+        ));
+        assert_eq!(batch.commit(), 5);
+        assert_eq!(s.pending_len(), 5);
+        let pending = s.drain_pending_typed(10);
+        assert_eq!(pending.len(), 5);
+        let seq = pending[0].version.seq;
+        assert!(pending.iter().all(|u| u.version.seq == seq), "batch shares one version");
+        assert!(s.identity_matches(mac, "alice", "anon", now));
+        assert_eq!(
+            s.get(&StateKey::UserField { client: mac.into(), field: "eap_auth_at".into() }, now),
+            Some(json!(now))
+        );
+        assert!(s.hot_pmk_key(mac, "wifictl-eap").is_some());
+        assert!(s.hot_pmksa_key("ap1", mac, "w2v5").is_some());
+
+        // Dropping a staged batch leaves the store untouched.
+        let mut uncommitted = s.batch();
+        uncommitted.set_eap_auth_at(mac, now + 9, None);
+        drop(uncommitted);
+        assert_eq!(
+            s.get(&StateKey::UserField { client: mac.into(), field: "eap_auth_at".into() }, now),
+            Some(json!(now))
+        );
+
+        // Duplicate keys in one batch keep the last staged value.
+        let mut dup = s.batch();
+        dup.set_eap_auth_at(mac, now + 2, None);
+        dup.set_eap_auth_at(mac, now + 3, None);
+        assert_eq!(dup.commit(), 1);
+        assert_eq!(
+            s.get(&StateKey::UserField { client: mac.into(), field: "eap_auth_at".into() }, now),
+            Some(json!(now + 3))
+        );
+
+        // Repeated PMK/PMKSA writes reuse canonical key Arcs (no new key alloc).
+        let pmk_key_1 = s.hot_pmk_key(mac, "wifictl-eap").unwrap();
+        s.set_pmk_record(
+            mac,
+            "wifictl-eap",
+            PmkRecord { pmk: [9u8; 32], msk: vec![8], pmkid: [7u8; 16] },
+            None,
+        );
+        let pmk_key_2 = s.hot_pmk_key(mac, "wifictl-eap").unwrap();
+        assert!(Arc::ptr_eq(&pmk_key_1, &pmk_key_2));
+        let pmksa_key_1 = s.hot_pmksa_key("ap1", mac, "w2v5").unwrap();
+        s.set_pmksa_record(
+            "ap1",
+            mac,
+            "w2v5",
+            PmksaRecord {
+                iface: "w2v5".into(),
+                mac: mac.into(),
+                pmk: [3u8; 32],
+                pmkid: [4u8; 16],
+                akmp: 1,
+                expires_s: 43200,
+            },
+            None,
+        );
+        let pmksa_key_2 = s.hot_pmksa_key("ap1", mac, "w2v5").unwrap();
+        assert!(Arc::ptr_eq(&pmksa_key_1, &pmksa_key_2));
     }
 
     #[tokio::test]

@@ -1941,6 +1941,8 @@ fn eap_reactor_fuses_exchange_completion() {
         "fn prepare_fused_eap_job",
         "fn finish_fused_eap",
         "eap_queue: Mutex<Vec<FusedEapJob>>",
+        "completed_fused: Vec<(usize, FusedEapPending, Result<Vec<u8>, String>)>",
+        "Two-phase completion",
     ] {
         assert!(relay.contains(marker), "fused EAP reactor marker missing: {marker}");
     }

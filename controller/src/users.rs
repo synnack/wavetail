@@ -931,14 +931,22 @@ pub(crate) fn radius_vlan_for(store: &StateStore, mac: &str, at_ms: u64) -> Opti
 /// Record a RADIUS-assigned client role (Filter-Id). None clears it.
 pub(crate) fn apply_client_role(store: &StateStore, mac: &str, role: Option<&str>, _at_ms: u64) {
     let value = match role {
-        Some(r) if !r.is_empty() => serde_json::json!(r),
-        _ => serde_json::Value::Null,
+        Some(r) if !r.is_empty() => crate::StateValue::Json(serde_json::json!(r)),
+        _ => crate::StateValue::Null,
     };
-    store.set_local_if_changed(
-        StateKey::UserField { client: mac.to_string(), field: "client_role".into() },
-        value,
-        None,
-    );
+    store.set_user_field_state_if_changed(mac, "client_role", value, None);
+}
+
+pub(crate) fn stage_client_role(
+    batch: &mut crate::StateBatch<'_>,
+    mac: &str,
+    role: Option<&str>,
+) {
+    let value = match role {
+        Some(r) if !r.is_empty() => crate::StateValue::Json(serde_json::json!(r)),
+        _ => crate::StateValue::Null,
+    };
+    batch.set_user_field_state_if_changed(mac, "client_role", value, None);
 }
 
 pub(crate) fn client_role_for(store: &StateStore, mac: &str, at_ms: u64) -> Option<String> {
@@ -951,11 +959,7 @@ pub(crate) fn client_role_for(store: &StateStore, mac: &str, at_ms: u64) -> Opti
 }
 
 pub(crate) fn clear_client_role(store: &StateStore, mac: &str) {
-    store.set_local_if_changed(
-        StateKey::UserField { client: mac.to_string(), field: "client_role".into() },
-        serde_json::Value::Null,
-        None,
-    );
+    store.set_user_field_state_if_changed(mac, "client_role", crate::StateValue::Null, None);
 }
 
 /// Apply the role/VLAN policy of a matched private PSK, mirroring RADIUS
@@ -1036,6 +1040,61 @@ pub(crate) fn apply_radius_vlan(
                     store.set_local_if_changed(
                         StateKey::UserField { client: mac.to_string(), field: "vlan".into() },
                         serde_json::Value::Null,
+                        None,
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Staged variant of apply_radius_vlan where the caller already resolved the
+/// role/assigned VLAN override. Writes into the accept batch instead of
+/// committing each field separately.
+pub(crate) fn stage_radius_vlan(
+    batch: &mut crate::StateBatch<'_>,
+    mac: &str,
+    policy: Option<&crate::fleet::DynamicVlanPolicy>,
+    assigned: Option<u16>,
+    at_ms: u64,
+) {
+    let ttl = Some(at_ms.saturating_add(24 * 3600 * 1000));
+    match assigned {
+        Some(vid) => {
+            batch.set_user_field_state_if_changed(
+                mac,
+                "radius_vlan",
+                crate::StateValue::U64(vid as u64),
+                ttl,
+            );
+            batch.set_user_field_state_if_changed(
+                mac,
+                "vlan",
+                crate::StateValue::U64(vid as u64),
+                ttl,
+            );
+        }
+        None => {
+            batch.set_user_field_state_if_changed(
+                mac,
+                "radius_vlan",
+                crate::StateValue::Null,
+                None,
+            );
+            match policy.and_then(|p| p.static_vlan) {
+                Some(static_vid) => {
+                    batch.set_user_field_state_if_changed(
+                        mac,
+                        "vlan",
+                        crate::StateValue::U64(static_vid as u64),
+                        ttl,
+                    );
+                }
+                None => {
+                    batch.set_user_field_state_if_changed(
+                        mac,
+                        "vlan",
+                        crate::StateValue::Null,
                         None,
                     );
                 }

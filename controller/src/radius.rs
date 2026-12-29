@@ -1126,6 +1126,42 @@ pub fn capture_pmk_from_accept_wire(
     request_auth: &[u8; 16],
     store: &StateStore,
 ) -> Result<Option<CapturedPmk>, String> {
+    capture_pmk_from_accept_wire_inner(
+        packet_raw,
+        request_raw,
+        secret,
+        request_auth,
+        store,
+        None,
+    )
+}
+
+pub(crate) fn capture_pmk_from_accept_wire_staged(
+    packet_raw: &[u8],
+    request_raw: &[u8],
+    secret: &[u8],
+    request_auth: &[u8; 16],
+    store: &StateStore,
+    batch: &mut crate::StateBatch<'_>,
+) -> Result<Option<CapturedPmk>, String> {
+    capture_pmk_from_accept_wire_inner(
+        packet_raw,
+        request_raw,
+        secret,
+        request_auth,
+        store,
+        Some(batch),
+    )
+}
+
+fn capture_pmk_from_accept_wire_inner(
+    packet_raw: &[u8],
+    request_raw: &[u8],
+    secret: &[u8],
+    request_auth: &[u8; 16],
+    store: &StateStore,
+    mut batch: Option<&mut crate::StateBatch<'_>>,
+) -> Result<Option<CapturedPmk>, String> {
     #[cfg(test)]
     let extract_t0 = crate::eap_relay::thread_cpu_ns();
     let extracted = extract_msk_wire(packet_raw, secret, request_auth)?;
@@ -1186,33 +1222,34 @@ pub fn capture_pmk_from_accept_wire(
     if !radius_user.is_empty() || !outer_identity.is_empty() {
         let check_now = now_ms();
         if !store.identity_matches(&client_key, radius_user, outer_identity, check_now) {
-            store.set_identity_record(
-                &client_key,
-                crate::IdentityRecord {
-                    radius_user: (!radius_user.is_empty()).then(|| radius_user.to_string()),
-                    outer_identity: (!outer_identity.is_empty()).then(|| outer_identity.to_string()),
-                },
-                Some(check_now + 7 * 24 * 3600 * 1000),
-            );
+            let identity = crate::IdentityRecord {
+                radius_user: (!radius_user.is_empty()).then(|| radius_user.to_string()),
+                outer_identity: (!outer_identity.is_empty()).then(|| outer_identity.to_string()),
+            };
+            let expires = Some(check_now + 7 * 24 * 3600 * 1000);
+            if let Some(b) = batch.as_deref_mut() {
+                b.set_identity_record(&client_key, identity, expires);
+            } else {
+                store.set_identity_record(&client_key, identity, expires);
+            }
         }
     }
     // Mark that a full RADIUS/EAP authentication just completed for this
     // client. The 4-way-handshake verifier compares this timestamp with the
     // current M1 to distinguish full EAP from cached-PMKSA OKC.
     let accept_now = now_ms();
-    store.set_eap_auth_at(
-        &client_key,
-        accept_now,
-        Some(accept_now + 24 * 3600 * 1000),
-    );
+    let eap_expires = Some(accept_now + 24 * 3600 * 1000);
     // Key by (client, ssid): the PMK is scoped to the SSID it authenticated against.
     // Same SSID on different APs → same PMK, different PMKID (derived per-AP).
-    store.set_pmk_record(
-        &client_key,
-        &ssid,
-        crate::PmkRecord { pmk, msk, pmkid },
-        Some(now_ms() + 24 * 3600 * 1000),
-    );
+    let pmk_expires = Some(now_ms() + 24 * 3600 * 1000);
+    let record = crate::PmkRecord { pmk, msk, pmkid };
+    if let Some(b) = batch.as_deref_mut() {
+        b.set_eap_auth_at(&client_key, accept_now, eap_expires);
+        b.set_pmk_record(&client_key, &ssid, record, pmk_expires);
+    } else {
+        store.set_eap_auth_at(&client_key, accept_now, eap_expires);
+        store.set_pmk_record(&client_key, &ssid, record, pmk_expires);
+    }
     #[cfg(test)]
     crate::eap_relay::CAP_JSON_NS.fetch_add(
         crate::eap_relay::thread_cpu_ns().saturating_sub(json_t0),

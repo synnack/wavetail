@@ -894,6 +894,7 @@ fn reactor_thread_main(inner: &Arc<ReactorQueue>, upstream: SocketAddr) {
     };
     let mut eap_pending: Vec<Option<FusedEapPending>> =
         (0..REACTOR_SOCKETS * REACTOR_IDS).map(|_| None).collect();
+    let mut completed_fused: Vec<(usize, FusedEapPending, Result<Vec<u8>, String>)> = Vec::new();
     let mut recv_scratch = {
         let mut recv_iovecs: Vec<libc::iovec> = recv_bufs
             .iter_mut()
@@ -1080,6 +1081,7 @@ fn reactor_thread_main(inner: &Arc<ReactorQueue>, upstream: SocketAddr) {
                 &inner.slots,
                 &mut deadlines,
                 &mut eap_pending,
+                &mut completed_fused,
                 &mut recv_bufs,
                 &mut recv_scratch,
             );
@@ -1092,6 +1094,19 @@ fn reactor_thread_main(inner: &Arc<ReactorQueue>, upstream: SocketAddr) {
             if pending_waiters == 0 {
                 next_deadline = None;
             }
+        }
+        // Two-phase completion: finish all state/frame work only after every
+        // ready socket has been drained, so recvmmsg/sendmmsg keep kernel
+        // queues moving instead of alternating with accept-path CPU work.
+        for (slot, job, resp) in completed_fused.drain(..) {
+            finish_fused_eap(
+                &inner.slots,
+                slot,
+                slot / REACTOR_IDS,
+                (slot % REACTOR_IDS) as u8,
+                job,
+                resp,
+            );
         }
     }
 }
@@ -1225,6 +1240,7 @@ fn reactor_drain_socket(
     slots: &ReactorSlots,
     deadlines: &mut [Option<std::time::Instant>],
     eap_pending: &mut [Option<FusedEapPending>],
+    completed_fused: &mut Vec<(usize, FusedEapPending, Result<Vec<u8>, String>)>,
     recv_bufs: &mut [[u8; 4096]],
     scratch: &mut ReactorRecvScratch,
 ) -> usize {
@@ -1265,14 +1281,7 @@ fn reactor_drain_socket(
             }
             deadlines[slot] = None;
             if let Some(job) = eap_pending[slot].take() {
-                finish_fused_eap(
-                    slots,
-                    slot,
-                    sock_idx,
-                    id as u8,
-                    job,
-                    Ok(recv_bufs[i][..len].to_vec()),
-                );
+                completed_fused.push((slot, job, Ok(recv_bufs[i][..len].to_vec())));
                 drained += 1;
                 continue;
             }
@@ -2030,7 +2039,8 @@ fn complete_eap_response(
                 };
                 return vec![eapol_frame(&client, &bssid, &[4, id, 0, 4])];
             }
-            crate::users::apply_client_role(store, client_s, role_name.as_deref(), now);
+            let mut batch = store.batch();
+            crate::users::stage_client_role(&mut batch, client_s, role_name.as_deref());
             // Capture the MSK/PMK exactly as the AP-side proxy does.
             #[cfg(test)]
             let skip_pmk = skip_accept_step("EAP_SKIP_PMK");
@@ -2040,7 +2050,14 @@ fn complete_eap_response(
             if !skip_pmk {
                 #[cfg(test)]
                 let pmk_t0 = thread_cpu_ns();
-                match radius::capture_pmk_from_accept_wire(&resp, &encoded, &cfg.secret, &req_auth, store) {
+                match radius::capture_pmk_from_accept_wire_staged(
+                    &resp,
+                    &encoded,
+                    &cfg.secret,
+                    &req_auth,
+                    store,
+                    &mut batch,
+                ) {
                     Ok(v) => captured_pmk = v,
                     Err(e) => eprintln!("eap-relay: key capture error: {e}"),
                 }
@@ -2055,7 +2072,13 @@ fn complete_eap_response(
                 let policy_dynamic = policy.as_ref().map(|p| p.dynamic_vlan).unwrap_or(false);
                 let role_vlan = role_check.as_ref().ok().copied().flatten();
                 if role_vlan.is_some() || v.is_some() || policy_dynamic {
-                    crate::users::apply_radius_vlan(store, client_s, policy.as_ref(), role_vlan.or(v), now);
+                    crate::users::stage_radius_vlan(
+                        &mut batch,
+                        client_s,
+                        policy.as_ref(),
+                        role_vlan.or(v),
+                        now,
+                    );
                 }
             }
             if blacklisted_now(crate::now_ms()) || generation_of(&client) != gen_before {
@@ -2079,8 +2102,9 @@ fn complete_eap_response(
                 #[cfg(test)]
                 let okc_t0 = thread_cpu_ns();
                 if let Some(c) = &captured_pmk {
-                    crate::okc::on_pmk_available_with_keys(
+                    crate::okc::on_pmk_available_with_keys_staged(
                         store,
+                        &mut batch,
                         client_s,
                         ap_cn,
                         iface,
@@ -2092,7 +2116,7 @@ fn complete_eap_response(
                         &client,
                     );
                 } else {
-                    crate::okc::on_pmk_available(store, client_s, now);
+                    crate::okc::on_pmk_available_staged(store, &mut batch, client_s, now);
                 }
                 #[cfg(test)]
                 ACC_OKC_NS.fetch_add(thread_cpu_ns().saturating_sub(okc_t0), std::sync::atomic::Ordering::Relaxed);
@@ -2116,8 +2140,9 @@ fn complete_eap_response(
                 #[cfg(test)]
                 let m1_t0 = thread_cpu_ns();
                 let m1 = match &captured_pmk {
-                    Some(c) => crate::ptk::handle_assoc_keyed_with_pmk(
+                    Some(c) => crate::ptk::handle_assoc_keyed_with_pmk_staged(
                         store,
+                        &mut batch,
                         ap_cn,
                         &client,
                         iface,
@@ -2134,6 +2159,11 @@ fn complete_eap_response(
                 #[cfg(test)]
                 ACC_M1_NS.fetch_add(thread_cpu_ns().saturating_sub(m1_t0), std::sync::atomic::Ordering::Relaxed);
             }
+            if blacklisted_now(crate::now_ms()) || generation_of(&client) != gen_before {
+                crate::users::invalidate_client_sessions(store, client_s, crate::now_ms());
+                return Vec::new();
+            }
+            batch.commit();
             #[cfg(test)]
             let skip_acct = skip_accept_step("EAP_SKIP_ACCT");
             #[cfg(not(test))]
