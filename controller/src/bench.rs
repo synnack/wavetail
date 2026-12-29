@@ -4,7 +4,6 @@
 //! The benchmark target calls [`run`]; it measures pure functions locally,
 //! without needing APs, radios, or network traffic.
 
-#![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)] // explicit range-bounded casts; keep conversions branch-free
 use crate::{config, dataplane, fleet, ptk, radius, splitmac, StateKey, StateStore};
 use std::collections::HashMap;
 use std::hint::black_box;
@@ -30,7 +29,6 @@ fn rdtsc() -> u64 {
 
 const FLEET_KDL: &str = include_str!("../../tests/fixtures/fleet.kdl");
 
-#[allow(clippy::similar_names)]
 fn measure(name: &str, bytes_per_op: usize, mut f: impl FnMut()) {
     // Warm up caches / branch predictors and calibrate iteration count.
     f();
@@ -123,7 +121,6 @@ fn fixture_store() -> Arc<StateStore> {
 /// # Panics
 ///
 /// Panics if an internal invariant is violated.
-#[allow(clippy::similar_names, clippy::too_many_lines)]
 pub fn run() {
     // Ramp the CPU out of idle before the first measurement.
     let spin_until = Instant::now() + Duration::from_millis(300);

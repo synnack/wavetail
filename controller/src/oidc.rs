@@ -6,7 +6,6 @@
 //! userinfo `sub` binding. No JWT library is used; ring verifies RSA/ECDSA
 //! signatures directly.
 
-#![allow(clippy::cast_possible_truncation)] // explicit range-bounded casts; keep conversions branch-free
 use crate::auth::Role;
 use crate::remote::HttpClient;
 use ring::digest;
@@ -208,31 +207,30 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-#[allow(clippy::many_single_char_names)]
 fn encode_base64(bytes: &[u8], standard: bool) -> String {
     const URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     const STD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let alphabet = if standard { STD } else { URL };
     let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
-    let mut i = 0;
-    while i < bytes.len() {
-        let a = u32::from(bytes[i]);
-        let b = if i + 1 < bytes.len() { u32::from(bytes[i + 1]) } else { 0 };
-        let c = if i + 2 < bytes.len() { u32::from(bytes[i + 2]) } else { 0 };
-        let n = (a << 16) | (b << 8) | c;
-        out.push(alphabet[((n >> 18) & 63) as usize] as char);
-        out.push(alphabet[((n >> 12) & 63) as usize] as char);
-        if i + 1 < bytes.len() {
-            out.push(alphabet[((n >> 6) & 63) as usize] as char);
+    let mut idx = 0;
+    while idx < bytes.len() {
+        let byte_a = u32::from(bytes[idx]);
+        let byte_b = if idx + 1 < bytes.len() { u32::from(bytes[idx + 1]) } else { 0 };
+        let byte_c = if idx + 2 < bytes.len() { u32::from(bytes[idx + 2]) } else { 0 };
+        let group = (byte_a << 16) | (byte_b << 8) | byte_c;
+        out.push(alphabet[((group >> 18) & 63) as usize] as char);
+        out.push(alphabet[((group >> 12) & 63) as usize] as char);
+        if idx + 1 < bytes.len() {
+            out.push(alphabet[((group >> 6) & 63) as usize] as char);
         } else if standard {
             out.push('=');
         }
-        if i + 2 < bytes.len() {
-            out.push(alphabet[(n & 63) as usize] as char);
+        if idx + 2 < bytes.len() {
+            out.push(alphabet[(group & 63) as usize] as char);
         } else if standard {
             out.push('=');
         }
-        i += 3;
+        idx += 3;
     }
     out
 }

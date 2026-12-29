@@ -775,7 +775,6 @@ mod tests {
         );
     }
 
-    #[allow(clippy::similar_names)]
     fn bss(store: &StateStore, ap: &str, iface: &str, mac: &str) {
         let key = StateKey::UserField {
             client: format!("ap:{ap}"),

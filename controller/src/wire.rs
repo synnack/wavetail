@@ -4,7 +4,6 @@
 //! proxy and probe parsers from drifting apart. All helpers are tiny and
 //! inlined so they cost nothing on the hot paths.
 
-#![allow(clippy::cast_possible_truncation)] // explicit range-bounded casts; keep conversions branch-free
 /// Constant-time byte-slice equality for MACs, signatures and tokens.
 #[inline]
 #[must_use]

@@ -22,7 +22,6 @@ fn usage() -> ! {
 }
 
 #[tokio::main]
-#[allow(clippy::items_after_statements)]
 async fn main() {
     let mut url: Option<String> = None;
     let mut key: Option<String> = None;

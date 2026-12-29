@@ -5,7 +5,6 @@
 //! 4-way handshake nonces, and owns the TK for uplink decryption. The AP stays
 //! keyless on the RX side (mt7915 `wavetail_nokey` experiment).
 
-#![allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap, clippy::cast_sign_loss)] // explicit range-bounded casts; keep conversions branch-free
 use crate::{StateKey, StateStore};
 use crate::splitmac::mac_str;
 use aes::cipher::{BlockEncrypt, KeyInit};
@@ -57,7 +56,6 @@ const RSN_IE_MIN_LEN: usize = 8;
 /// PTK = PRF-512(PMK, "Pairwise key expansion",
 ///                Min(AA,SPA) || Max(AA,SPA) || Min(ANonce,SNonce) || Max(ANonce,SNonce))
 /// Layout: KCK(0..16) KEK(16..32) TK(32..48).
-#[allow(clippy::similar_names)]
 #[must_use] pub fn derive_ptk(
     pmk: &[u8],
     aa: &[u8; 6],
@@ -227,7 +225,6 @@ pub fn kdf_sha256(pmk: &[u8], label: &str, data: &[u8], out: &mut [u8]) {
 }
 
 /// PTK derivation using HMAC-SHA-256 for WPA3/WPA2-SHA256 AKMs.
-#[allow(clippy::similar_names)]
 #[must_use] pub fn derive_ptk_sha256(
     pmk: &[u8],
     aa: &[u8; 6],
@@ -425,7 +422,6 @@ mod aesni {
     /// CBC-MAC is serial, so interleaving the independent CTR chain lets the
     /// out-of-order core hide the CTR AES work in the CBC-MAC latency slots.
     #[target_feature(enable = "aes")]
-    #[allow(clippy::too_many_lines)]
     pub(super) unsafe fn ccmp_crypt_raw(
         key: &Key,
         nonce: &[u8; 13],
@@ -547,7 +543,6 @@ mod aesni {
     /// independent CBC-MAC/CTR chains to hide AES-NI latency. `len` must be
     /// a multiple of 16; returns the four 8-byte MICs.
     #[target_feature(enable = "aes")]
-    #[allow(clippy::too_many_lines)]
     pub(super) unsafe fn ccmp_encrypt_batch4_in_place(
         keys: &[Key; 4],
         nonces: &[[u8; 13]; 4],
@@ -776,7 +771,6 @@ mod aesni {
     }
 
     #[target_feature(enable = "pclmulqdq,ssse3")]
-    #[allow(clippy::many_single_char_names)]
     unsafe fn ghash_update_blocks(
         mut state: __m128i,
         blocks: *const u8,
@@ -784,15 +778,15 @@ mod aesni {
         powers: &GcmPowers,
         rev: __m128i,
     ) -> __m128i {
-        let h = _mm_loadu_si128(powers.h0[0].as_ptr().cast::<__m128i>());
-        let mut i = 0usize;
-        while i + 8 <= nblocks {
+        let h_power = _mm_loadu_si128(powers.h0[0].as_ptr().cast::<__m128i>());
+        let mut block_idx = 0usize;
+        while block_idx + 8 <= nblocks {
             let mut acc0 = _mm_setzero_si128();
             let mut acc1 = _mm_setzero_si128();
             let mut acc2 = _mm_setzero_si128();
-            let b = blocks.add(i * 16);
+            let block_ptr = blocks.add(block_idx * 16);
             let x0 = _mm_shuffle_epi8(
-                _mm_loadu_si128(b.cast::<__m128i>()),
+                _mm_loadu_si128(block_ptr.cast::<__m128i>()),
                 rev,
             );
             ghash_acc_block!(
@@ -802,37 +796,37 @@ mod aesni {
             );
             ghash_acc_block!(
                 acc0, acc1, acc2,
-                _mm_shuffle_epi8(_mm_loadu_si128(b.add(16).cast::<__m128i>()), rev),
+                _mm_shuffle_epi8(_mm_loadu_si128(block_ptr.add(16).cast::<__m128i>()), rev),
                 powers.h0[6], powers.h2[6]
             );
             ghash_acc_block!(
                 acc0, acc1, acc2,
-                _mm_shuffle_epi8(_mm_loadu_si128(b.add(32).cast::<__m128i>()), rev),
+                _mm_shuffle_epi8(_mm_loadu_si128(block_ptr.add(32).cast::<__m128i>()), rev),
                 powers.h0[5], powers.h2[5]
             );
             ghash_acc_block!(
                 acc0, acc1, acc2,
-                _mm_shuffle_epi8(_mm_loadu_si128(b.add(48).cast::<__m128i>()), rev),
+                _mm_shuffle_epi8(_mm_loadu_si128(block_ptr.add(48).cast::<__m128i>()), rev),
                 powers.h0[4], powers.h2[4]
             );
             ghash_acc_block!(
                 acc0, acc1, acc2,
-                _mm_shuffle_epi8(_mm_loadu_si128(b.add(64).cast::<__m128i>()), rev),
+                _mm_shuffle_epi8(_mm_loadu_si128(block_ptr.add(64).cast::<__m128i>()), rev),
                 powers.h0[3], powers.h2[3]
             );
             ghash_acc_block!(
                 acc0, acc1, acc2,
-                _mm_shuffle_epi8(_mm_loadu_si128(b.add(80).cast::<__m128i>()), rev),
+                _mm_shuffle_epi8(_mm_loadu_si128(block_ptr.add(80).cast::<__m128i>()), rev),
                 powers.h0[2], powers.h2[2]
             );
             ghash_acc_block!(
                 acc0, acc1, acc2,
-                _mm_shuffle_epi8(_mm_loadu_si128(b.add(96).cast::<__m128i>()), rev),
+                _mm_shuffle_epi8(_mm_loadu_si128(block_ptr.add(96).cast::<__m128i>()), rev),
                 powers.h0[1], powers.h2[1]
             );
             ghash_acc_block!(
                 acc0, acc1, acc2,
-                _mm_shuffle_epi8(_mm_loadu_si128(b.add(112).cast::<__m128i>()), rev),
+                _mm_shuffle_epi8(_mm_loadu_si128(block_ptr.add(112).cast::<__m128i>()), rev),
                 powers.h0[0], powers.h2[0]
             );
             let t2 = _mm_xor_si128(acc2, _mm_xor_si128(acc0, acc1));
@@ -841,31 +835,31 @@ mod aesni {
             let v2 = _mm_xor_si128(acc1, _mm_shuffle_epi32(t2, 0x0E));
             let v3 = _mm_shuffle_epi32(acc1, 0x0E);
             state = poly_reduce(v0, v1, v2, v3);
-            i += 8;
+            block_idx += 8;
         }
-        while i < nblocks {
-            let n = (nblocks - i).min(8);
-            if n == 1 {
-                let x = _mm_loadu_si128(blocks.add(i * 16).cast::<__m128i>());
-                let x = _mm_xor_si128(_mm_shuffle_epi8(x, rev), state);
-                state = poly_mul(x, h);
-                i += 1;
+        while block_idx < nblocks {
+            let batch_count = (nblocks - block_idx).min(8);
+            if batch_count == 1 {
+                let lane = _mm_loadu_si128(blocks.add(block_idx * 16).cast::<__m128i>());
+                let lane = _mm_xor_si128(_mm_shuffle_epi8(lane, rev), state);
+                state = poly_mul(lane, h_power);
+                block_idx += 1;
                 continue;
             }
             let mut acc0 = _mm_setzero_si128();
             let mut acc1 = _mm_setzero_si128();
             let mut acc2 = _mm_setzero_si128();
-            for j in 0..n {
-                let x = _mm_shuffle_epi8(
-                    _mm_loadu_si128(blocks.add((i + j) * 16).cast::<__m128i>()),
+            for sub_idx in 0..batch_count {
+                let lane = _mm_shuffle_epi8(
+                    _mm_loadu_si128(blocks.add((block_idx + sub_idx) * 16).cast::<__m128i>()),
                     rev,
                 );
-                let x = if j == 0 { _mm_xor_si128(x, state) } else { x };
-                let p = n - 1 - j;
-                let h0 = _mm_loadu_si128(powers.h0[p].as_ptr().cast::<__m128i>());
-                let h2 = _mm_loadu_si128(powers.h2[p].as_ptr().cast::<__m128i>());
-                let x0 = x;
-                let x1 = _mm_shuffle_epi32(x, 0x0E);
+                let lane = if sub_idx == 0 { _mm_xor_si128(lane, state) } else { lane };
+                let power_idx = batch_count - 1 - sub_idx;
+                let h0 = _mm_loadu_si128(powers.h0[power_idx].as_ptr().cast::<__m128i>());
+                let h2 = _mm_loadu_si128(powers.h2[power_idx].as_ptr().cast::<__m128i>());
+                let x0 = lane;
+                let x1 = _mm_shuffle_epi32(lane, 0x0E);
                 let x2 = _mm_xor_si128(x0, x1);
                 acc0 = _mm_xor_si128(acc0, _mm_clmulepi64_si128(x0, h0, 0x00));
                 acc1 = _mm_xor_si128(acc1, _mm_clmulepi64_si128(x0, h0, 0x11));
@@ -877,13 +871,12 @@ mod aesni {
             let v2 = _mm_xor_si128(acc1, _mm_shuffle_epi32(t2, 0x0E));
             let v3 = _mm_shuffle_epi32(acc1, 0x0E);
             state = poly_reduce(v0, v1, v2, v3);
-            i += n;
+            block_idx += batch_count;
         }
         state
     }
 
     #[target_feature(enable = "pclmulqdq,ssse3")]
-    #[allow(clippy::similar_names)]
     pub(super) unsafe fn ghash_pclmul(
         powers: &GcmPowers,
         aad: &[u8],
@@ -1034,7 +1027,6 @@ mod aesni {
 
     /// AES-GCM CTR using 256-bit VAES (two blocks per instruction).
     #[target_feature(enable = "aes,avx,avx2")]
-    #[allow(clippy::too_many_lines)]
     pub(super) unsafe fn gcm_ctr_xor_vaes_from(
         key: &Key,
         nonce: &[u8; 12],
@@ -1293,7 +1285,6 @@ mod aesni {
 
     /// GHASH using 256-bit VPCLMULQDQ (two block products per instruction).
     #[target_feature(enable = "avx,avx2")]
-    #[allow(clippy::similar_names)]
     pub(super) unsafe fn ghash_vpclmul(
         powers: &GcmPowers,
         aad: &[u8],
@@ -1403,7 +1394,6 @@ mod aesni {
 
     /// AES-GCM CTR keystream (counter starts at 2), `src`/`dst` may alias.
     #[target_feature(enable = "aes")]
-    #[allow(clippy::too_many_lines)]
     pub(super) unsafe fn gcm_ctr_xor_raw_from(
         key: &Key,
         nonce: &[u8; 12],
@@ -1614,7 +1604,6 @@ mod aesni {
     /// Fused AES-GCM CTR + GHASH using 256-bit VAES/VPCLMUL over 128-byte
     /// chunks so AES and CLMUL work overlap in the out-of-order window.
     #[target_feature(enable = "aes,avx,avx2")]
-    #[allow(clippy::similar_names, clippy::too_many_arguments, clippy::too_many_lines)]
     pub(super) unsafe fn gcm_crypt_vaes(
         key: &Key,
         powers: &GcmPowers,
@@ -2040,7 +2029,6 @@ fn ccmp_encrypt_crypto_generic(
     mic
 }
 
-#[allow(clippy::too_many_arguments)]
 #[must_use] pub fn ccmp_encrypt_fc(
     tk: &[u8; 16],
     fc: u16,
@@ -2065,7 +2053,6 @@ fn ccmp_encrypt_crypto_generic(
 }
 
 /// Downlink CCMP encrypt (AP → client: From DS=1, Protected).
-#[allow(clippy::too_many_arguments)]
 #[must_use] pub fn ccmp_encrypt(
     tk: &[u8; 16],
     pn: u64,
@@ -2375,7 +2362,6 @@ pub fn write_downlink_frame_open_qos_into(
 /// Like [`build_downlink_frame`], with an explicit sequence-control field
 /// and `QoS` TID. The controller owns both the PN and the sequence number for
 /// split-MAC downlink frames so the CCMP AAD matches what the client sees.
-#[allow(clippy::too_many_arguments)]
 #[must_use] pub fn build_downlink_frame_qos(
     tk: &[u8; 16],
     pn: u64,
@@ -2393,7 +2379,6 @@ pub fn write_downlink_frame_open_qos_into(
 }
 
 /// Reuse-buffer variant of [`build_downlink_frame_qos`].
-#[allow(clippy::too_many_arguments)]
 pub fn write_downlink_frame_qos_into(
     tk: &[u8; 16],
     pn: u64,
@@ -2439,7 +2424,6 @@ pub fn write_downlink_frame_qos_into(
 }
 /// Build a downlink `QoS` frame carrying an A-MSDU (`QoS` Control A-MSDU Present
 /// bit set). `amsdu_plaintext` is the concatenated A-MSDU subframe stream.
-#[allow(clippy::too_many_arguments)]
 #[must_use] pub fn build_downlink_frame_amsdu_qos(
     tk: &[u8; 16],
     pn: u64,
@@ -2476,7 +2460,6 @@ pub fn write_downlink_frame_qos_into(
 /// # Errors
 ///
 /// Returns an error when the operation fails or input is invalid.
-#[allow(clippy::too_many_arguments)]
 pub fn build_downlink_frame_amsdu_eths_qos(
     tk: &[u8; 16],
     pn: u64,
@@ -2581,7 +2564,6 @@ fn gcmp_nonce(a2: impl std::borrow::Borrow<[u8; 6]>, pn: u64) -> [u8; 12] {
 }
 
 #[cfg(target_arch = "x86_64")]
-#[allow(clippy::items_after_statements)]
 fn gcmp_encrypt_in_place_aesni(
     tk: &[u8; 16],
     nonce: &[u8; 12],
@@ -2690,7 +2672,6 @@ fn gcmp_encrypt_in_place_generic(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[allow(clippy::items_after_statements)]
 fn gcmp_decrypt_raw_aesni(
     tk: &[u8; 16],
     nonce: &[u8; 12],
@@ -2906,7 +2887,6 @@ fn gcmp_encrypt_in_place(
 }
 
 /// GCMP header: PN (6) + key id byte; MIC 16 bytes appended after the payload.
-#[allow(clippy::too_many_arguments)]
 #[must_use] pub fn gcmp_encrypt(
     tk: &[u8; 16],
     pn: u64,
@@ -2943,7 +2923,6 @@ fn gcmp_encrypt_in_place(
 }
 
 /// GCMP downlink frame with explicit sequence-control field and `QoS` TID.
-#[allow(clippy::too_many_arguments)]
 #[must_use] pub fn build_downlink_frame_gcmp_qos(
     tk: &[u8; 16],
     pn: u64,
@@ -2961,7 +2940,6 @@ fn gcmp_encrypt_in_place(
 }
 
 /// Reuse-buffer variant of [`build_downlink_frame_gcmp_qos`].
-#[allow(clippy::too_many_arguments)]
 pub fn write_downlink_frame_gcmp_qos_into(
     tk: &[u8; 16],
     pn: u64,
@@ -3006,7 +2984,6 @@ pub fn write_downlink_frame_gcmp_qos_into(
     }
 }
 /// Build a downlink `QoS` GCMP frame carrying an A-MSDU.
-#[allow(clippy::too_many_arguments)]
 #[must_use] pub fn build_downlink_frame_gcmp_amsdu_qos(
     tk: &[u8; 16],
     pn: u64,
@@ -3053,12 +3030,11 @@ pub(crate) fn bench_ccmp_batch4(
             aesni::ccmp_encrypt_batch4_in_place(&keys, &nonces, &aads, bufs)
         });
     }
-    for buf in bufs.iter_mut() {
-        let mic = ccmp_encrypt_in_place(tk, nonce, aad, buf);
-        // Caller benchmark uses x86; fallback just fills mic below.
-        let _ = mic;
+    let mut mics = [[0u8; 8]; 4];
+    for (i, buf) in bufs.iter_mut().enumerate() {
+        mics[i] = ccmp_encrypt_in_place(tk, nonce, aad, buf);
     }
-    [[0u8; 8]; 4]
+    mics
 }
 
 #[doc(hidden)]
@@ -3334,7 +3310,6 @@ fn eapol_mic(kck: &[u8], frame_mic_zeroed: &[u8]) -> [u8; 16] {
 /// Layout matches `EapolKey::parse`: 802.1X hdr(4), desc type(1), key info(2),
 /// key len(2), replay(8), nonce(32), IV(16), RSC(8), key id(8), MIC(16),
 /// key data len(2), key data.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_eapol_key(
     key_info: u16,
     key_len: u16,
@@ -3468,7 +3443,6 @@ fn build_eapol_m1_pmkid_80211(
 /// # Errors
 ///
 /// Returns an error when the operation fails or input is invalid.
-#[allow(clippy::similar_names, clippy::too_many_arguments)]
 pub fn build_eapol_m3(
     client: &[u8; 6],
     bssid: &[u8; 6],
@@ -3493,7 +3467,6 @@ pub fn build_eapol_m3(
 /// # Errors
 ///
 /// Returns an error when the operation fails or input is invalid.
-#[allow(clippy::similar_names, clippy::too_many_arguments)]
 pub fn build_eapol_m3_mic(
     client: &[u8; 6],
     bssid: &[u8; 6],
@@ -3708,7 +3681,6 @@ pub fn handle_assoc_keyed(
 /// Handle a controller-keyed association with a PMK already in hand, staging
 /// the M1 state record into the caller's accept batch instead of a separate
 /// state write.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn handle_assoc_keyed_with_pmk_staged(
     store: &StateStore,
     batch: &mut crate::StateBatch<'_>,
@@ -3739,7 +3711,6 @@ pub(crate) fn handle_assoc_keyed_with_pmk_staged(
     )
 }
 
-#[allow(clippy::items_after_statements, clippy::similar_names, clippy::too_many_arguments, clippy::too_many_lines)]
 fn handle_assoc_keyed_inner(
     store: &StateStore,
     ap_cn: &str,
@@ -3889,7 +3860,6 @@ fn handle_assoc_keyed_inner(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn store_tk(
     store: &StateStore,
     client: &str,
@@ -3970,7 +3940,6 @@ mod keyed_tests {
     }
 
     #[test]
-    #[allow(clippy::similar_names)]
     fn m3_mic_verifies_and_gtk_survives_wrap_unwrap() {
         let client = [0x02, 0, 0, 0, 0, 1];
         let bssid = [0x02, 0, 0, 0, 0, 2];
@@ -4304,7 +4273,6 @@ mod eap_relay_tests {
     }
 
     #[test]
-    #[allow(clippy::items_after_statements)]
     fn mock_radius_responds_directly() {
         let secret = b"testing123".to_vec();
         let mock = spawn_mock_radius(&secret);
@@ -4325,7 +4293,6 @@ mod eap_relay_tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::too_many_lines)]
     async fn full_enterprise_keyed_flow() {
         let _g = crate::eap_relay::TEST_LOCK.lock().await;
         let secret = b"testing123".to_vec();
@@ -4618,7 +4585,6 @@ mod identity_lifecycle_tests {
     /// PSK association must set USER/OUTER-ID to the STA MAC, and must NOT
     /// inherit an identity recorded while the client was on another BSS.
     #[test]
-    #[allow(clippy::similar_names)]
     fn psk_handshake_resets_identity_to_sta_mac() {
         let store = StateStore::new("psk-ident");
         let client = "02:00:00:00:00:42";
@@ -4765,7 +4731,6 @@ mod tests {
     /// Debug: dump the server-side KCK + M2 for the live-hardware inputs so
     /// the python client frame can be diffed byte by byte.
     #[test]
-    #[allow(clippy::similar_names)]
     fn dump_m2_bytes_for_live_diff() {
         let pmk = pmk_from_psk("wavetail-lab-test-key", "wavetail-keyed-2g");
         let client = [0x02u8, 0, 0, 0, 0, 0x42];
@@ -4788,7 +4753,6 @@ mod tests {
     /// Interop: PTK must match the standard 802.11i PRF-512 (HMAC-SHA1,
     /// counter 0..=3), computed independently here like every real client.
     #[test]
-    #[allow(clippy::similar_names)]
     fn ptk_matches_standard_prf512() {
         let pmk = [[0x5au8; 16], [0x5bu8; 16]].concat();
         let pmk: [u8; 32] = pmk.try_into().unwrap();
@@ -4823,7 +4787,6 @@ mod tests {
     /// (EAP-TLS PMK + `ANonce` from the controller's M1). The KCK MIC must
     /// verify with the derived PTK; this catches PRF counter/ordering bugs.
     #[test]
-    #[allow(clippy::similar_names)]
     fn real_wpa2_m2_mic_verifies() {
         let pmk: [u8; 32] = [
             0x49, 0x21, 0x9a, 0xec, 0x17, 0xf7, 0xbf, 0x96,
@@ -5003,7 +4966,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::similar_names)]
     fn keyed_m2_yields_m3_and_gtk_state() {
         let store = StateStore::new("m3-test");
         let cn = "ap2";
@@ -5086,7 +5048,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::similar_names)]
     fn m3_wraps_gtk_and_igtk_together() {
         let client = [0x02u8, 0, 0, 0, 0, 1];
         let bssid = [0x02u8, 0, 0, 0, 0, 2];
@@ -5118,7 +5079,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::similar_names)]
     fn unkeyed_m2_does_not_materialize_gtk() {        let store = StateStore::new("shadow-test");
         let client = [0x02u8, 0, 0, 0, 0, 1];
         let bssid = [0x02u8, 0, 0, 0, 0, 2];
@@ -5188,7 +5148,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::similar_names)]
     fn mic_roundtrip() {
         let pmk = [0x33u8; 32];
         let aa = [0x02u8, 0, 0, 0, 0, 1];
@@ -5453,7 +5412,6 @@ fn report(ok: bool, detail: &str) -> serde_json::Value {
 /// # Panics
 ///
 /// Panics if an internal invariant is violated.
-#[allow(clippy::items_after_statements, clippy::similar_names, clippy::too_many_lines)]
 pub fn handle_eapol(
     store: &StateStore,
     ap_cn: &str,
@@ -6365,7 +6323,6 @@ mod eap_pmk_tests {
     }
 
     #[test]
-    #[allow(clippy::similar_names)]
     fn sha256_ptk_matches_reference_and_mic_roundtrip() {
         let pmk = [0x33u8; 32];
         let aa = [0x02u8, 0, 0, 0, 0, 1];
@@ -6466,7 +6423,6 @@ mod enterprise_eap_tests {
         store
     }
 
-    #[allow(clippy::similar_names)]
     fn run_handshake(profile_enc: &str, descriptor_ver: u16, pairwise: u8,
                      akm: u8, expect_suite: &str) {
         let pmk = [0x33u8; 32];
@@ -6523,7 +6479,6 @@ mod enterprise_eap_tests {
     }
 
     #[test]
-    #[allow(clippy::similar_names)]
     fn duplicate_and_stale_eapol_m2_handling() {
         let pmk = [0x33u8; 32];
         let anonce = [0x11u8; 32];
@@ -6577,7 +6532,6 @@ mod enterprise_eap_tests {
     }
 
     #[test]
-    #[allow(clippy::similar_names)]
     fn psk_profile_ignores_stale_radius_pmk_for_same_client() {
         let store = StateStore::new("test");
         let now = crate::now_ms();
@@ -6670,7 +6624,6 @@ mod enterprise_eap_tests {
 mod socket_lifecycle_tests {
     // Verify the mock answers a CONNECTED-socket sender (as the relay now is).
     #[test]
-    #[allow(clippy::items_after_statements)]
     fn mock_answers_connected_sender() {
         let secret = b"testing123".to_vec();
         let mock = crate::ptk::eap_relay_tests::spawn_mock_radius(&secret);
@@ -6697,7 +6650,6 @@ mod socket_lifecycle_tests {
 mod socket_lifecycle_tests2 {
     // Relay-path integration: submit through handle_eap_response and watch both sides.
     #[tokio::test]
-    #[allow(clippy::items_after_statements)]
     async fn relay_exchange_with_mock() {
         let _g = crate::eap_relay::TEST_LOCK.lock().await;
         let secret = b"testing123".to_vec();
@@ -7035,7 +6987,6 @@ mod ft_controller_tests {
     }
 
     #[test]
-    #[allow(clippy::similar_names)]
     fn keyed_enhanced_open_uses_owe_akm_and_hmac_sha256() {
         let rsn = keyed_rsn_ie_for("enhanced-open", false, None);
         let info = crate::ft_keys::parse_rsn_ie(&rsn).unwrap();
@@ -7135,7 +7086,6 @@ mod ft_controller_tests {
     }
 
     #[test]
-    #[allow(clippy::similar_names)]
     fn keyed_okc_m1_advertises_target_pmkid_and_m2_verifies() {
         let s = setup("wpa2", true, false, "");
         let now = crate::now_ms();
@@ -7300,7 +7250,6 @@ mod private_psk_keyed_tests {
         let _ = handle_assoc_keyed(store, AP, client, IFACE, crate::now_ms()).expect("M1");
     }
 
-    #[allow(clippy::similar_names)]
     fn m2_with_key(store: &StateStore, client: impl std::borrow::Borrow<[u8; 6]>, key: &str) -> Vec<u8> {
         let client = std::borrow::Borrow::<[u8; 6]>::borrow(&client);
         let client_s = mac_str(client);

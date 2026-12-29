@@ -2,7 +2,6 @@
 //! Argon2id password hashes (legacy PBKDF2 hashes accepted for verification),
 //! HMAC-signed stateless sessions, CSRF tokens and RBAC.
 
-#![allow(clippy::cast_possible_truncation)] // explicit range-bounded casts; keep conversions branch-free
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::Argon2;
 use ring::hmac;

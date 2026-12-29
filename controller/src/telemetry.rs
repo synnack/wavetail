@@ -5,7 +5,6 @@
 //! (the APs push OTLP to Vector which writes `wavetail.otlp_metrics` and
 //! `wavetail.otlp_logs`). No raw key material is returned to the dashboard.
 
-#![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss, clippy::cast_sign_loss)] // explicit range-bounded casts; keep conversions branch-free
 use crate::{now_ms, StateKey, StateStore};
 use serde::Serialize;
 use std::sync::RwLock;
@@ -58,7 +57,6 @@ pub struct Overview {
 /// list (and search) lives in the Clients tab, which filters server-side.
 const OVERVIEW_USER_CAP: usize = 1000;
 
-#[allow(clippy::too_many_lines)]
 pub fn overview(store: &StateStore, at_ms: u64) -> Overview {
     let aps = crate::users::build_aps(store, at_ms);
     let users = crate::users::build_users(store, at_ms);
@@ -860,7 +858,6 @@ fn parse_clients_series_rows(text: &str) -> Result<Vec<TimePoint>, String> {
     Ok(by_t.into_iter().map(|(t_ms, value)| TimePoint { t_ms, value }).collect())
 }
 
-#[allow(clippy::too_many_lines)]
 pub async fn ap_detail(store: &StateStore, ap_name: &str, at_ms: u64, range_s: u64) -> ApDetail {
     let ov = overview(store, at_ms);
     let mut status_reasons = Vec::new();
@@ -1204,7 +1201,6 @@ fn rank_worst_clients(
     out
 }
 
-#[allow(clippy::too_many_lines)]
 pub async fn dashboard(store: &StateStore, at_ms: u64, range_s: u64) -> DashboardData {
     let ov = overview(store, at_ms);
     let users = crate::users::build_users(store, at_ms);
@@ -1491,7 +1487,6 @@ struct HealthMetrics {
     telemetry_seen: bool,
 }
 
-#[allow(clippy::too_many_lines)]
 fn evaluate_client_health(m: &HealthMetrics, state_trouble: &[String]) -> ClientHealth {
     let mut reasons: Vec<String> = Vec::new();
     let mut bad = false;
@@ -1786,7 +1781,6 @@ fn parse_log_rows(text: &str) -> Result<Vec<StaLogRow>, String> {
 /// Aggregate raw station metric rows into dashboard points, computing
 /// goodput from counter deltas (bytes/s -> bits/s) and preserving signal,
 /// expected throughput, retry/failure and airtime values.
-#[allow(clippy::too_many_lines)]
 fn build_goodput_series(rows: &[(i64, String, f64)]) -> Vec<TelemetryPoint> {
     #[derive(Default)]
     struct Bucket {
@@ -2124,7 +2118,6 @@ pub async fn latest_station_signal(mac: &str) -> Option<f64> {
     avg.or(raw)
 }
 
-#[allow(clippy::similar_names, clippy::too_many_lines)]
 pub async fn sta_detail(store: &StateStore, mac: &str, range_s: u64, limit: u64) -> StaDetail {
     let at = now_ms();
     let detail_state = state_fields(store, mac, at);

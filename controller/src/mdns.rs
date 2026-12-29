@@ -3,7 +3,6 @@
 //! Frames are only parsed from traffic already observed by the controller
 //! proxies. No active mDNS queries are sent.
 
-#![allow(clippy::cast_possible_truncation)] // explicit range-bounded casts; keep conversions branch-free
 use crate::{now_ms, StateKey, StateStore};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};

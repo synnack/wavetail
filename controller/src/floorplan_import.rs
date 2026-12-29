@@ -6,7 +6,6 @@
 //! drops to nobody when running as root), then validates the worker's
 //! canonical model and sanitized SVG before returning it.
 
-#![allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)] // explicit range-bounded casts; keep conversions branch-free
 use crate::rf::{Floorplan, Point2, Wall};
 use crate::{StateKey, StateStore};
 use serde::{Deserialize, Serialize};
@@ -273,32 +272,31 @@ fn ext_for(format: &str, filename: &str) -> String {
 /// # Errors
 ///
 /// Returns an error when the operation fails or input is invalid.
-#[allow(clippy::many_single_char_names)]
-pub fn decode_b64(s: &str) -> Result<Vec<u8>, String> {
-    let bytes: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+pub fn decode_b64(input: &str) -> Result<Vec<u8>, String> {
+    let bytes: Vec<u8> = input.bytes().filter(|sextet_b| !sextet_b.is_ascii_whitespace()).collect();
     let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
-    let val = |b: u8| -> Option<u8> {
-        match b {
-            b'A'..=b'Z' => Some(b - b'A'),
-            b'a'..=b'z' => Some(b - b'a' + 26),
-            b'0'..=b'9' => Some(b - b'0' + 52),
+    let val = |byte: u8| -> Option<u8> {
+        match byte {
+            b'A'..=b'Z' => Some(byte - b'A'),
+            b'a'..=b'z' => Some(byte - b'a' + 26),
+            b'0'..=b'9' => Some(byte - b'0' + 52),
             b'+' | b'-' => Some(62),
             b'/' | b'_' => Some(63),
             _ => None,
         }
     };
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'=' { break; }
-        let a = val(bytes[i]).ok_or("invalid base64")?;
-        let b = if i + 1 < bytes.len() && bytes[i + 1] != b'=' { val(bytes[i + 1]).ok_or("invalid base64")? } else { 0 };
-        let c = if i + 2 < bytes.len() && bytes[i + 2] != b'=' { val(bytes[i + 2]).ok_or("invalid base64")? } else { 0 };
-        let d = if i + 3 < bytes.len() && bytes[i + 3] != b'=' { val(bytes[i + 3]).ok_or("invalid base64")? } else { 0 };
-        let n = (u32::from(a) << 18) | (u32::from(b) << 12) | (u32::from(c) << 6) | u32::from(d);
-        out.push((n >> 16) as u8);
-        if i + 2 < bytes.len() && bytes[i + 2] != b'=' { out.push((n >> 8) as u8); }
-        if i + 3 < bytes.len() && bytes[i + 3] != b'=' { out.push(n as u8); }
-        i += 4;
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if bytes[idx] == b'=' { break; }
+        let sextet_a = val(bytes[idx]).ok_or("invalid base64")?;
+        let sextet_b = if idx + 1 < bytes.len() && bytes[idx + 1] != b'=' { val(bytes[idx + 1]).ok_or("invalid base64")? } else { 0 };
+        let sextet_c = if idx + 2 < bytes.len() && bytes[idx + 2] != b'=' { val(bytes[idx + 2]).ok_or("invalid base64")? } else { 0 };
+        let sextet_d = if idx + 3 < bytes.len() && bytes[idx + 3] != b'=' { val(bytes[idx + 3]).ok_or("invalid base64")? } else { 0 };
+        let group = (u32::from(sextet_a) << 18) | (u32::from(sextet_b) << 12) | (u32::from(sextet_c) << 6) | u32::from(sextet_d);
+        out.push((group >> 16) as u8);
+        if idx + 2 < bytes.len() && bytes[idx + 2] != b'=' { out.push((group >> 8) as u8); }
+        if idx + 3 < bytes.len() && bytes[idx + 3] != b'=' { out.push(group as u8); }
+        idx += 4;
     }
     Ok(out)
 }
@@ -584,10 +582,8 @@ fn import_request_blocking(req: ImportRequest) -> Result<ImportResult, String> {
         if unsafe { libc::geteuid() } == 0 {
             let n = 65534u32;
             for p in [&base, &in_dir, &out_dir, &input_path] {
-                if let Ok(c) = std::ffi::CString::new(p.to_string_lossy().as_bytes()) {
-                    if unsafe { libc::chown(c.as_ptr(), n, n) } != 0 {
-                        return Err(format!("chown {} failed", p.display()));
-                    }
+                if let Err(e) = std::os::unix::fs::chown(p, Some(n), Some(n)) {
+                    return Err(format!("chown {} failed: {e}", p.display()));
                 }
             }
         }

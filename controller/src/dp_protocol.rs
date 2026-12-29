@@ -1,7 +1,6 @@
 //! Control-plane ↔ dataplane-worker protocol types, client-shard hashing, and
 //! the classic-BPF fanout program used to steer uplink raw frames to shards.
 
-#![allow(clippy::cast_possible_truncation)] // explicit range-bounded casts; keep conversions branch-free
 use serde::{Deserialize, Serialize};
 
 /// Stable 8-bit client flow hash. The AP raw hook writes the same byte into
@@ -352,69 +351,68 @@ mod tests {
     use super::*;
 
     /// Tiny classic-BPF evaluator covering the opcodes used by our program.
-    #[allow(clippy::many_single_char_names)]
     fn eval(prog: &[SockFilter], packet: &[u8]) -> u32 {
-        let mut a: u32 = 0;
-        let mut x: u32 = 0;
+        let mut accumulator: u32 = 0;
+        let mut x_reg: u32 = 0;
         let mut pc = 0usize;
         while pc < prog.len() {
-            let f = prog[pc];
-            let class = f.code & 0x07;
+            let filter = prog[pc];
+            let class = filter.code & 0x07;
             match class {
                 BPF_LD => {
-                    let size = f.code & 0x18;
-                    if f.code & 0xe0 == BPF_ABS {
-                        let mut v = [0u8; 4];
-                        let n = match size {
+                    let size = filter.code & 0x18;
+                    if filter.code & 0xe0 == BPF_ABS {
+                        let mut bytes = [0u8; 4];
+                        let width = match size {
                             BPF_B => 1,
                             0x08 => 2,
                             _ => 4,
                         };
-                        for (i, byte) in v.iter_mut().enumerate().take(n) {
-                            if let Some(b) = packet.get(f.k as usize + i) {
-                                *byte = *b;
+                        for (offset, byte) in bytes.iter_mut().enumerate().take(width) {
+                            if let Some(byte_value) = packet.get(filter.k as usize + offset) {
+                                *byte = *byte_value;
                             }
                         }
-                        a = match n {
-                            1 => u32::from(v[0]),
-                            2 => u32::from(u16::from_be_bytes([v[0], v[1]])),
-                            _ => u32::from_be_bytes(v),
+                        accumulator = match width {
+                            1 => u32::from(bytes[0]),
+                            2 => u32::from(u16::from_be_bytes([bytes[0], bytes[1]])),
+                            _ => u32::from_be_bytes(bytes),
                         };
                     } else {
-                        a = f.k;
+                        accumulator = filter.k;
                     }
                 }
                 BPF_MISC => {
-                    if f.code & 0x80 == 0 {
-                        x = a;
+                    if filter.code & 0x80 == 0 {
+                        x_reg = accumulator;
                     } else {
-                        a = x;
+                        accumulator = x_reg;
                     }
                 }
-                BPF_ALU => match f.code & 0xf0 {
-                    BPF_XOR => a ^= x,
-                    BPF_MOD => a %= if f.code & 0x08 == 0 { f.k } else { x },
+                BPF_ALU => match filter.code & 0xf0 {
+                    BPF_XOR => accumulator ^= x_reg,
+                    BPF_MOD => accumulator %= if filter.code & 0x08 == 0 { filter.k } else { x_reg },
                     _ => panic!("alu op"),
                 },
-                BPF_JMP => match f.code & 0xf0 {
+                BPF_JMP => match filter.code & 0xf0 {
                     BPF_JA => {
-                        pc += 1 + f.k as usize;
+                        pc += 1 + filter.k as usize;
                         continue;
                     }
                     BPF_JEQ => {
-                        let t = if f.code & 0x08 == 0 { f.k } else { x };
-                        pc += 1 + if a == t { f.jt as usize } else { f.jf as usize };
+                        let operand = if filter.code & 0x08 == 0 { filter.k } else { x_reg };
+                        pc += 1 + if accumulator == operand { filter.jt as usize } else { filter.jf as usize };
                         continue;
                     }
                     BPF_JSET => {
-                        let t = if f.code & 0x08 == 0 { f.k } else { x };
-                        pc += 1 + if a & t != 0 { f.jt as usize } else { f.jf as usize };
+                        let operand = if filter.code & 0x08 == 0 { filter.k } else { x_reg };
+                        pc += 1 + if accumulator & operand != 0 { filter.jt as usize } else { filter.jf as usize };
                         continue;
                     }
                     _ => panic!("jmp op"),
                 },
-                BPF_RET => return if f.code & 0x18 == BPF_A { a } else { f.k },
-                _ => panic!("op {}", f.code),
+                BPF_RET => return if filter.code & 0x18 == BPF_A { accumulator } else { filter.k },
+                _ => panic!("op {}", filter.code),
             }
             pc += 1;
         }

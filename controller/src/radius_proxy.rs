@@ -1,4 +1,3 @@
-#![allow(clippy::cast_possible_truncation)] // explicit range-bounded casts; keep conversions branch-free
 use crate::radius::{
     capture_pmk_from_accept_with_msk, extract_msk, replace_mppe_keys, sign_request_authenticator,
     sign_response_authenticator, verify_message_authenticator, verify_request_authenticator,
@@ -126,7 +125,6 @@ fn invalidate_stale_sessions(
     true
 }
 
-#[allow(clippy::too_many_lines)]
 pub async fn handle_packet(proxy: &RadiusProxy, data: &[u8]) -> Option<Vec<u8>> {
     let packet = Packet::parse(data).ok()?;
     match packet.code {
@@ -1025,7 +1023,6 @@ mod radsec_tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    #[allow(clippy::similar_names)]
     async fn radsec_roundtrip_via_handle_packet() {
         let tmp = std::env::temp_dir().join(format!("radsec-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
@@ -1118,7 +1115,6 @@ mod radsec_tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    #[allow(clippy::similar_names)]
     async fn radsec_multiple_frames_and_truncated_frame() {
         let tmp = std::env::temp_dir().join(format!("radsec-multi-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);

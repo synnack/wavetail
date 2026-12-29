@@ -9,7 +9,6 @@
 //! The PMK never reaches the AP. The agent and hostapd see nothing but
 //! ciphertext and relayed EAP frames.
 
-#![allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap, clippy::cast_precision_loss, clippy::cast_sign_loss)] // explicit range-bounded casts; keep conversions branch-free
 use crate::radius::{
     self, set_message_authenticator, sign_request_authenticator,
     Packet, ATTR_CALLED_STATION_ID, ATTR_CALLING_STATION_ID,
@@ -816,7 +815,6 @@ fn fail_reactor_slot(slots: &ReactorSlots, slot: usize, err: String) {
     }
 }
 
-#[allow(clippy::too_many_lines)]
 fn spawn_reactor(cfg: &EapRelayConfig) {
     use std::os::fd::FromRawFd;
     let upstream = cfg.upstream;
@@ -1028,7 +1026,6 @@ fn prepare_fused_eap_job(
     })
 }
 
-#[allow(clippy::items_after_statements, clippy::too_many_lines)]
 fn reactor_thread_main(inner: &Arc<ReactorQueue>, upstream: SocketAddr) {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     let mut sockets = Vec::with_capacity(REACTOR_SOCKETS_PER_WORKER);
@@ -1463,7 +1460,6 @@ fn reactor_send_batch(
     (added, earliest)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn reactor_drain_socket(
     fd: i32,
     sock_idx: usize,
@@ -1858,7 +1854,6 @@ fn called_station_bytes(bssid: impl std::borrow::Borrow<[u8; 6]>, ssid: &str) ->
 /// (RFC 3579: random Request Authenticator + mandatory Message-Authenticator;
 /// EAP-Message longer than 253 bytes is fragmented across attributes).
 /// Public for tests: `test_access_request` wraps it with a secret.
-#[allow(clippy::too_many_arguments)]
 fn build_access_request(
     client: impl std::borrow::Borrow<[u8; 6]>,
     bssid: impl std::borrow::Borrow<[u8; 6]>,
@@ -1950,7 +1945,6 @@ struct EapPrepared {
     handle_t0: u64,
 }
 
-#[allow(clippy::too_many_lines)]
 fn prepare_eap_response(
     store: &StateStore,
     ap_cn: &str,
@@ -2076,7 +2070,6 @@ fn prepare_eap_response(
         reactor_slot,
     ))
 }
-#[allow(clippy::similar_names, clippy::too_many_lines)]
 fn complete_eap_response(
     store: &StateStore,
     store_owned: Option<&Arc<StateStore>>,
@@ -2696,7 +2689,6 @@ pub fn warm_up() {
 /// # Panics
 ///
 /// Panics if an internal invariant is violated.
-#[allow(clippy::too_many_arguments)]
 #[must_use] pub fn test_access_request(
     client: &[u8; 6],
     bssid: &[u8; 6],
@@ -2731,7 +2723,6 @@ fn acct_key(client: &str) -> StateKey {
     StateKey::UserField { client: client.to_string(), field: "acct".into() }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_accounting_packet(
     cfg: &EapRelayConfig,
     client: impl std::borrow::Borrow<[u8; 6]>,
@@ -2863,7 +2854,6 @@ async fn send_acct(cfg: &EapRelayConfig, pkt: &Packet) -> bool {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn store_session(
     store: &StateStore,
     client: &str,
@@ -3143,7 +3133,6 @@ fn send_acct_encoded_nowait(cfg: &EapRelayConfig, encoded: &[u8]) -> bool {
 /// One accounting sweep over live keyed clients: Start for new sessions,
 /// Interim (timing + octet deltas) for live ones, Stop for dead ones.
 /// Returns the number of RADIUS packets sent.
-#[allow(clippy::items_after_statements, clippy::too_many_lines)]
 pub async fn accounting_tick(store: &StateStore, now: u64) -> usize {
     let Some(cfg) = configured() else { return 0 };
     let mut sent = 0;
@@ -3963,7 +3952,6 @@ pub(crate) mod eap_relay_tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::similar_names)]
     async fn access_reject_relays_eap_failure() {
         let _g = TEST_LOCK.lock().await;
         let srv = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -4304,7 +4292,6 @@ pub(crate) mod eap_relay_tests {
         }
     }
 
-    #[allow(clippy::items_after_statements, clippy::too_many_arguments, clippy::too_many_lines)]
     fn mock_radius_worker(
         sockets: impl AsRef<[std::net::UdpSocket]>,
         state: impl std::borrow::Borrow<std::sync::Arc<std::sync::Mutex<MockRadiusState>>>,
@@ -4537,7 +4524,6 @@ pub(crate) mod eap_relay_tests {
         sock.into()
     }
 
-    #[allow(clippy::similar_names)]
     pub(crate) fn spawn_concurrent_radius(
         sessions: usize,
         rounds_per_session: usize,
@@ -4777,7 +4763,6 @@ pub(crate) mod eap_relay_tests {
 
 
     #[tokio::test]
-    #[allow(clippy::items_after_statements, clippy::too_many_lines)]
     async fn accounting_storm_start_interim_stop_signed_and_complete() {
         let _g = TEST_LOCK.lock().await;
         const N: usize = 128;

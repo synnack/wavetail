@@ -520,7 +520,6 @@ fn agent_init_does_not_hardcode_vxlan_tunnel_mode() {
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
 fn agent_applies_multi_profile_bss_and_raw_bssids() {
     // Multi-SSID mode creates one wifi-iface per profile with stable ifnames,
     // disables stale sections, publishes generated runtime files, and tells
@@ -640,7 +639,6 @@ fn agent_applies_multi_profile_bss_and_raw_bssids() {
 }
 
 #[test]
-#[allow(clippy::similar_names)]
 fn controller_keyed_uci_layer_is_wired() {
     // The uci layer: desired-state `controller_keyed` -> UCI option -> mt76
     // keyed param list -> authorize channel. All pieces must stay connected.

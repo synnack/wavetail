@@ -468,7 +468,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn proto_round_trip_all_typed_values() {
         use crate::{AcctRecord, IdentityRecord, M1Record, PmkRecord, PmksaRecord, RadiusSessionRecord, Version};
         let now = now_ms();

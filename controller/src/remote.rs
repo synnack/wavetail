@@ -135,7 +135,6 @@ impl RemoteController {
         .map_err(|_| "controller request timed out".to_string())?
     }
 
-    #[allow(clippy::too_many_lines)]
     async fn send_request(
         &self,
         method: &str,
@@ -412,7 +411,6 @@ impl HttpClient {
             .map_err(|_| "HTTP request timed out".to_string())?
     }
 
-    #[allow(clippy::too_many_lines)]
     async fn request_inner(
         &self,
         method: &str,

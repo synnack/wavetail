@@ -13,7 +13,6 @@
 //! Both directions use `AF_PACKET` on the controller; no kernel crypto/XDP is
 //! required (the AES crate uses AES-NI on `x86_64`).
 
-#![allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap, clippy::cast_sign_loss)] // explicit range-bounded casts; keep conversions branch-free
 pub(crate) use crate::splitmac::WAVETAIL_ETH_P;
 use crate::splitmac;
 use crate::wire::{BROADCAST_MAC, ETH_ALEN, ETH_ETHERTYPE_OFFSET, ETH_HDR_LEN, ETH_P_IPV4, ETH_P_IPV6, ETH_TAGGED_HDR_LEN, FNV1A_OFFSET_BASIS, FNV1A_PRIME, MAC_MULTICAST_BIT, VLAN_TAG_LEN, VLAN_VID_MASK};
@@ -865,7 +864,6 @@ pub(crate) fn prepare_downlink_frame(
 /// account octets, and hand each plain Ethernet frame to `sink` (the TAP
 /// write in production, a mock sink in the perf test).
 #[inline]
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(crate) fn process_uplink_frame<F: FnMut(&[u8]), E: FnMut(&[u8]) -> Result<bool, String>>(
     shared: &Shared,
     frame: &[u8],
@@ -1183,7 +1181,6 @@ pub(crate) fn handle_raw_eapol_frame(
 /// # Panics
 ///
 /// Panics if an internal invariant is violated.
-#[allow(clippy::too_many_lines)]
 pub fn spawn(store: Arc<StateStore>) {
     let tap_fd = match create_tap() {
         Ok(fd) => fd,
@@ -1854,7 +1851,6 @@ mod tests {
 
 
     #[test]
-    #[allow(clippy::similar_names, clippy::too_many_lines)]
     fn dataplane_full_chain_meets_2_4ghz_line_rate() {
         use crate::bench::perf_tests::{
             best_cycles_per_byte, fast_cpu_candidates, gbps_at_2_4ghz, pin_to_cpu,

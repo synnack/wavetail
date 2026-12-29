@@ -1,4 +1,3 @@
-#![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss, clippy::cast_sign_loss)] // explicit range-bounded casts; keep conversions branch-free
 use crate::{StateKey, StateStore};
 use kdl::{KdlDocument, KdlEntry, KdlNode, KdlValue};
 use serde::{Deserialize, Serialize};
@@ -168,7 +167,6 @@ pub struct RadioProfileConfig {
 }
 
 #[derive(Debug, Clone)]
-#[allow(clippy::struct_excessive_bools)] // declarative radio feature flags
 pub struct SsidProfileConfig {
     pub ssid: String,
     pub encryption: String,
@@ -669,7 +667,6 @@ pub fn effective_country(fleet: &FleetConfig, ap: &ApConfig) -> Result<String, S
 /// # Panics
 ///
 /// Panics if an internal invariant is violated.
-#[allow(clippy::too_many_lines)]
 pub fn resolve_ap(
     fleet: &FleetConfig,
     ap: &ApConfig,
@@ -1405,7 +1402,6 @@ struct ParsedRadios {
     mdns_wireless_6g: Option<bool>,
 }
 
-#[allow(clippy::too_many_lines)]
 fn parse_radio_nodes(node: &KdlNode, owner: &str) -> Result<ParsedRadios, String> {
     let mut out = ParsedRadios {
         profiles_2g: None,
@@ -1764,7 +1760,6 @@ fn parse_client_role_node(node: &KdlNode) -> Result<(String, ClientRoleConfig), 
 /// # Errors
 ///
 /// Returns an error when the operation fails or input is invalid.
-#[allow(clippy::too_many_lines)]
 pub fn parse_kdl(text: &str) -> Result<FleetConfig, String> {
     let doc: KdlDocument = text.parse().map_err(|e| format!("KDL parse: {e}"))?;
     let mut sites: HashMap<String, Site> = HashMap::new();
@@ -2182,7 +2177,6 @@ fn push_stmt_bool(doc: &mut KdlDocument, name: &str, value: bool) {
 /// # Errors
 ///
 /// Returns an error when the operation fails or input is invalid.
-#[allow(clippy::too_many_lines)]
 pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
     let mut doc = KdlDocument::new();
     let mut site_names: Vec<&String> = fleet.sites.keys().collect();
@@ -2844,7 +2838,6 @@ fn effective_ap_settings(
 /// # Errors
 ///
 /// Returns an error when the operation fails or input is invalid.
-#[allow(clippy::too_many_lines)]
 pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, String> {
     {
         let now = crate::now_ms();
@@ -3796,7 +3789,6 @@ ap "a1" {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn radio_profiles_and_country_resolve_with_ap_overrides() {
         let kdl = r#"site "lab" {
 }
@@ -4981,7 +4973,6 @@ ap "ap1" {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn enterprise_profiles_cover_wpa2_wpa3_all_tunnel_modes() {
         let kdl = r#"site "lab" {
 }
@@ -5107,8 +5098,6 @@ ap "test-ap" {
     }
 
     #[test]
-    #[allow(clippy::similar_names)]
-    #[allow(clippy::too_many_lines)]
     fn dev_fleet_defines_modes_and_enterprise_per_radio() {
         let text = include_str!("../../tests/fixtures/fleet.kdl");
         let fleet: FleetConfig = parse_kdl(text).unwrap();

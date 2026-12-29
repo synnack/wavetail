@@ -1,4 +1,3 @@
-#![allow(clippy::cast_possible_truncation)] // explicit range-bounded casts; keep conversions branch-free
 use crate::fast_md5::Md5;
 use std::sync::Arc;
 use crate::{now_ms, StateKey, StateStore};
@@ -528,7 +527,6 @@ fn push_wire_attr(out: &mut Vec<u8>, typ: u8, value: &[u8]) {
 
 /// Build an Access-Request wire packet with its Message-Authenticator set,
 /// without allocating a Packet or attribute vectors.
-#[allow(clippy::items_after_statements, clippy::too_many_arguments)]
 #[must_use] pub fn encode_access_request(
     id: u8,
     authenticator: [u8; 16],
@@ -582,7 +580,6 @@ fn push_wire_attr(out: &mut Vec<u8>, typ: u8, value: &[u8]) {
 /// Build an Accounting-Request wire packet (RFC 2866): header authenticator
 /// is MD5(code+id+len+16 zeros+attrs+secret), avoiding Packet/attribute Vecs
 /// on the EAP accept accounting path.
-#[allow(clippy::too_many_arguments)]
 #[must_use] pub fn encode_accounting_request(
     id: u8,
     status_type: u32,
@@ -1247,7 +1244,6 @@ pub(crate) fn capture_pmk_from_accept_with_msk(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn capture_pmk_from_msk(
     recv: &[u8],
     send: &[u8],

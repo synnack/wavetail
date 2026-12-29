@@ -399,7 +399,6 @@ pub fn spawn(store: Arc<StateStore>, shards: usize) -> Result<(), String> {
 /// # Panics
 ///
 /// Panics if an internal invariant is violated.
-#[allow(clippy::too_many_lines)]
 pub fn spawn_with_socket(
     store: impl std::borrow::Borrow<Arc<StateStore>>,
     shards: usize,

@@ -7,7 +7,6 @@
 //! - assigned VLAN from the AP profile matching the SSID
 //! - association / first-IPv4 / first-IPv6 timing telemetry
 
-#![allow(clippy::cast_possible_truncation)] // explicit range-bounded casts; keep conversions branch-free
 use crate::StateKey;
 use crate::StateStore;
 use serde::Serialize;
@@ -463,7 +462,6 @@ fn session_associated(f: &HashMap<String, serde_json::Value>) -> bool {
     }
 }
 
-#[allow(clippy::items_after_statements, clippy::similar_names, clippy::too_many_lines)]
 pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
     let snap = store.snapshot(at_ms);
     let blacklisted: std::collections::HashSet<String> = snap
@@ -1396,7 +1394,6 @@ pub struct RoutedInterfaceIp {
 /// interface IPs are derived from `vlan:<vid>.config` exactly as
 /// `tunnel_state` assigns them (gateway = network+1 shared, internal =
 /// network + index + 2, index = position in ha.controllers).
-#[allow(clippy::similar_names, clippy::too_many_lines)]
 pub fn build_controllers(store: &StateStore, at_ms: u64) -> Vec<ControllerRow> {
     let snap = store.snapshot(at_ms);
     let mut ids: Vec<String> = Vec::new();

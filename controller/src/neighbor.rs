@@ -12,7 +12,6 @@
 //! neighbors within 20 m, adjacent storeys within 10 m (see
 //! `rf::ap_is_neighbor`).
 
-#![allow(clippy::cast_possible_truncation)] // explicit range-bounded casts; keep conversions branch-free
 use crate::{StateKey, StateStore};
 use serde::Serialize;
 use std::collections::HashMap;

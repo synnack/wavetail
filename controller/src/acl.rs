@@ -5,7 +5,6 @@
 //! in the controller data plane (split-MAC Rust path and, for routed/tunneled
 //! traffic, via generated nftables bridge rules).
 
-#![allow(clippy::cast_possible_truncation)] // explicit range-bounded casts; keep conversions branch-free
 use crate::wire::{DHCPV4_CLIENT_PORT, DHCPV4_SERVER_PORT, DHCPV6_CLIENT_PORT, DHCPV6_SERVER_PORT, ETH_ETHERTYPE_OFFSET, ETH_HDR_LEN, ETH_P_ARP, ETH_P_IPV4, ETH_P_IPV6, ICMPV4_TYPE_DEST_UNREACHABLE, ICMPV4_TYPE_ECHO_REPLY, ICMPV4_TYPE_PARAM_PROBLEM, ICMPV4_TYPE_TIME_EXCEEDED, ICMPV6_ND_TYPE_MAX, ICMPV6_ND_TYPE_MIN, ICMPV6_TYPE_DEST_UNREACHABLE, ICMPV6_TYPE_PARAM_PROBLEM, ICMP_HDR_LEN, IPPROTO_ICMP, IPPROTO_ICMPV6, IPPROTO_TCP, IPPROTO_UDP, IPV4_DST_OFFSET, IPV4_FRAG_OFFSET_MASK, IPV4_FRAG_OFFSET_OFFSET, IPV4_MIN_HDR_LEN, IPV4_PROTO_OFFSET, IPV4_SRC_OFFSET, IPV4_TOTAL_LEN_OFFSET, IPV4_VERSION, IPV6_ADDR_LEN, IPV6_DST_OFFSET, IPV6_HDR_LEN, IPV6_NEXT_HEADER_OFFSET, IPV6_PAYLOAD_LEN_OFFSET, IPV6_SRC_OFFSET, IPV6_VERSION, IPV6_VERSION_SHIFT, MDNS_PORT, TCP_FLAG_ACK, TCP_FLAG_SYN, TCP_HDR_LEN, UDP_HDR_LEN, VLAN_TAG_LEN, ipv4_ihl, is_vlan_ethertype};
 use crate::{StateKey, StateStore};
 use std::collections::{HashMap, HashSet};
@@ -159,7 +158,6 @@ impl CompiledAcl {
 }
 
 #[derive(Debug, Clone)]
-#[allow(clippy::struct_excessive_bools)] // packet classification flags, not a state machine
 pub struct PacketInfo {
     pub is_ip: bool,
     pub is_ipv6: bool,
@@ -176,7 +174,6 @@ pub struct PacketInfo {
 }
 
 impl PacketInfo {
-    #[allow(clippy::too_many_lines)]
     #[must_use] pub fn parse(frame: &[u8]) -> Option<Self> {
         const MAX_VLAN_TAGS: usize = 8;
         const ETH_P_QINQ_ALT: u16 = 0x9200;
@@ -315,7 +312,6 @@ impl PacketInfo {
     }
 }
 
-#[allow(clippy::items_after_statements)]
 fn parse_l4(proto: u8, frame: &[u8], l4: usize, end: usize, nonfirst_fragment: bool) -> (Option<u16>, Option<u16>, u8, Option<u8>, bool) {
     if nonfirst_fragment {
         return (None, None, 0, None, false);
@@ -750,7 +746,6 @@ pub fn client_tunnel_mode(store: &StateStore, client: &str, at: u64) -> Option<S
 /// Generate a bridge-family nftables ruleset for restricted clients.
 /// `ap_filter`: if set, only clients associated with that AP (for AP-side
 /// local-breakout enforcement); otherwise all non-split-MAC clients (controller).
-#[allow(clippy::items_after_statements, clippy::similar_names, clippy::too_many_lines)]
 pub fn nft_ruleset(store: &StateStore, at: u64, ap_filter: Option<&str>) -> Option<String> {
     let snap = store.snapshot(at);
     let mut roles: HashMap<String, crate::fleet::ClientRoleConfig> = HashMap::new();

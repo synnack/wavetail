@@ -7,7 +7,6 @@
 //! - Switch topology grouping and switch-down detection from AP LLDP data
 //!   and AP heartbeat (`last_contact`).
 
-#![allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap, clippy::cast_sign_loss)] // explicit range-bounded casts; keep conversions branch-free
 use crate::{now_ms, StateKey, StateStore};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
@@ -62,7 +61,6 @@ pub struct LldpNeighbor {
 
 /// Parse an Ethernet LLDP frame (ethertype 0x88cc). Returns None if the
 /// frame is not LLDP or has no useful identity TLVs.
-#[allow(clippy::similar_names)]
 #[must_use] pub fn parse_lldp_frame(frame: &[u8]) -> Option<LldpNeighbor> {
     if frame.len() < 14 || u16::from_be_bytes([frame[12], frame[13]]) != 0x88cc {
         return None;
@@ -316,7 +314,6 @@ fn skip_dns_name(buf: &[u8], mut off: usize) -> Option<usize> {
 /// Merge one probe result into `vlan:<vid>` field `probe`. Keeps the latest
 /// dhcp/dns/internet sub-result plus timestamp/source so the UI/API can see
 /// which path ran the check.
-#[allow(clippy::too_many_arguments)]
 pub fn record_vlan_probe(
     store: &StateStore,
     vlan: u16,
@@ -977,7 +974,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::similar_names)]
     fn dhcp_probe_builder_and_reply_parser() {
         let mac = [0x02, 0x57, 0x49, 0x46, 0, 5];
         let xid = 0x1234_5678;

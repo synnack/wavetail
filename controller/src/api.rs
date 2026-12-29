@@ -1,4 +1,3 @@
-#![allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // explicit range-bounded casts; keep conversions branch-free
 use crate::{config::ConfigManager, now_ms, StateKey, StateStore};
 use std::net::IpAddr;
 use std::str::FromStr;
@@ -474,13 +473,10 @@ fn hex_decode(s: &str, max_bytes: usize) -> Option<Vec<u8>> {
     Some(out)
 }
 
-#[allow(clippy::too_many_lines)]
 pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_admin: bool, client_cn: Option<&str>, peer_ip: Option<IpAddr>) -> Vec<u8> {
     route_inner(store, method, path, body, is_admin, client_cn, peer_ip, None).await
 }
 
-#[allow(clippy::similar_names)]
-#[allow(clippy::too_many_lines)]
 fn handle_agent_binding(
     store: &StateStore,
     req: impl std::borrow::Borrow<BindingRequest>,
@@ -665,7 +661,6 @@ fn handle_agent_binding(
         )
 }
 
-#[allow(clippy::too_many_lines)]
 fn handle_agent_client(
     store: &StateStore,
     req: ClientAssocRequest,
@@ -1355,7 +1350,6 @@ fn desired_profile_to_pb(v: &serde_json::Value) -> crate::agent_bus_pb::DesiredP
     }
 }
 
-#[allow(clippy::too_many_lines)]
 fn desired_value_to_pb(v: &serde_json::Value) -> crate::agent_bus_pb::DesiredState {
     let ob = |k: &str| v.get(k).and_then(serde_json::Value::as_bool);
     let oi = |k: &str| v.get(k).and_then(serde_json::Value::as_i64).map(|n| n as i32);
@@ -1462,8 +1456,6 @@ fn desired_value_to_pb(v: &serde_json::Value) -> crate::agent_bus_pb::DesiredSta
 /// Typed protobuf hot-path route used by agents on the bus (`body_format=1`).
 /// Unknown paths fall back to the legacy JSON route only when explicitly
 /// requested by an old agent; the typed handlers never parse JSON bodies.
-#[allow(clippy::too_many_lines)]
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn route_proto(
     store: &StateStore,
     method: &str,
@@ -1842,7 +1834,6 @@ fn handle_agent_disconnect(store: &StateStore, req: impl std::borrow::Borrow<Dis
         response("200 OK", &serde_json::json!({"ok": true}))
 }
 
-#[allow(clippy::similar_names)]
 fn handle_agent_bss(store: &StateStore, req: Vec<BssReport>, client_cn: Option<&str>, proto: bool) -> Vec<u8> {
     let Some(cn) = client_cn else {
         return error_response("403 Forbidden", "client certificate CN required");
@@ -2154,7 +2145,6 @@ fn handle_agent_bfd(store: &StateStore, req: impl std::borrow::Borrow<BfdReportR
         response("200 OK", &serde_json::json!({"ok": true}))
 }
 
-#[allow(clippy::too_many_lines)]
 fn handle_agent_pmksa_get(store: &StateStore, mac: String, iface: String, client_cn: Option<&str>, proto: bool) -> Vec<u8> {
     let Some(cn) = client_cn else {
         return error_response("403 Forbidden", "client certificate CN required");
@@ -2190,7 +2180,6 @@ fn handle_agent_pmksa_get(store: &StateStore, mac: String, iface: String, client
         )
 }
 
-#[allow(clippy::too_many_lines)]
 fn handle_agent_fingerprint(store: &StateStore, events: Vec<serde_json::Value>, client_cn: Option<&str>, proto: bool) -> Vec<u8> {
     let Some(cn) = client_cn else {
         return error_response("403 Forbidden", "client certificate CN required");
@@ -2340,7 +2329,6 @@ fn handle_agent_ap_info(store: &StateStore, value: serde_json::Value, client_cn:
         response("200 OK", &serde_json::json!({"ok": true}))
 }
 
-#[allow(clippy::too_many_lines)]
 fn strip_controller_keyed_secrets(v: &mut serde_json::Value) {
     let Some(obj) = v.as_object_mut() else { return };
     if !obj
@@ -2375,8 +2363,6 @@ fn strip_controller_keyed_secrets(v: &mut serde_json::Value) {
     }
 }
 
-#[allow(clippy::too_many_lines)]
-#[allow(clippy::items_after_statements)]
 fn build_desired_state(store: &StateStore, cn: &str) -> Vec<u8> {
         let client = format!("ap:{cn}");
         let at = now_ms();
@@ -2770,8 +2756,6 @@ fn build_desired_state(store: &StateStore, cn: &str) -> Vec<u8> {
             .unwrap_or_default()
 }
 
-#[allow(clippy::too_many_lines)]
-#[allow(clippy::too_many_arguments)]
 async fn route_inner(
     store: &StateStore,
     method: &str,
@@ -3236,7 +3220,6 @@ async fn route_inner(
 }
 
 #[cfg(test)]
-#[allow(clippy::too_many_lines)]
 fn route_config(
     cfg: &ConfigManager,
     method: &str,
@@ -3248,7 +3231,6 @@ fn route_config(
     route_config_inner(cfg, method, path, body, is_admin, actor, false)
 }
 
-#[allow(clippy::too_many_lines)]
 fn route_config_inner(
     cfg: &ConfigManager,
     method: &str,
@@ -3441,7 +3423,6 @@ fn query_requests_redaction(path: &str) -> bool {
 }
 
 /// Which routes a bearer API key may touch.
-#[allow(clippy::too_many_lines)]
 fn api_role_allows(role: crate::auth::Role, method: &str, path: &str) -> bool {
     let path = path_without_query(path);
     if path.starts_with("/v1/read/") {
@@ -3484,7 +3465,6 @@ fn api_role_allows(role: crate::auth::Role, method: &str, path: &str) -> bool {
 
 /// Read-only JSON state for API-key/MCP clients. Read-only by construction:
 /// no key material beyond what the UI already shows, bounded result sizes.
-#[allow(clippy::too_many_lines)]
 async fn route_read(
     store: &std::sync::Arc<StateStore>,
     cfg: &ConfigManager,
@@ -3625,7 +3605,6 @@ async fn route_read(
 /// Read-only routes are for operators (API keys / controller cert), not
 /// AP agents. APs push their observations through `/v1/agent/*` and pull
 /// only their own desired-state template.
-#[allow(clippy::too_many_arguments)]
 async fn handle_read_route(
     store: &Arc<StateStore>,
     config: &ConfigManager,
@@ -5528,7 +5507,6 @@ ap "a1" {
     }
 
     #[tokio::test]
-    #[allow(clippy::items_after_statements)]
     async fn desired_state_scopes_clients_actions_and_pmksa_to_this_ap() {
         let store = StateStore::new("ctl");
         for (ap, field, ssid, enc, ifname) in [
@@ -6102,7 +6080,6 @@ ap "ap1" {
     }
 
     #[tokio::test]
-    #[allow(clippy::items_after_statements)]
     async fn keyed_ft_tk_and_xxkey_routes_wire_target_bss_keys() {
         let store = StateStore::new("keyed-ft-api");
         let bss = r#"[{"ifname":"w2v5","mac":"02:00:00:00:20:01"}]"#;
@@ -6182,7 +6159,6 @@ ap "ap1" {
     }
 
     #[test]
-    #[allow(clippy::items_after_statements)]
     fn api_key_bearer_parsing_roles_and_read_routes() {
         let hdrs = vec![
             ("authorization".to_string(), "Bearer wfk_abc".to_string()),

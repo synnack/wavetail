@@ -4,7 +4,6 @@
 //! opened directly; admin-only configuration APIs still require a controller
 //! certificate.
 
-#![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)] // explicit range-bounded casts; keep conversions branch-free
 use crate::config::ConfigManager;
 use crate::rf::{self, ApPlacement, ApRfInput, Floorplan, Material, PlannedAp, Wall, WallProfile};
 use crate::floorplan_import::{self, ImportModel};
@@ -528,7 +527,6 @@ pub(crate) fn ap_placements_snapshot(
     ap_placements_with_fallback(&[], fleet_aps, &floors)
 }
 
-#[allow(clippy::too_many_lines)]
 fn gather_ap_inputs(store: &StateStore, floors: &[Floorplan], fleet: Option<&crate::fleet::FleetConfig>) -> Vec<ApRfInput> {
     let snap = store.snapshot(now_ms());
     let mut fleet_aps: HashMap<String, serde_json::Value> = HashMap::new();
@@ -744,7 +742,6 @@ pub async fn route_ui(
 }
 
 /// UI routes for an authenticated session; redacted roles get redacted diffs.
-#[allow(clippy::too_many_lines)]
 pub async fn route_ui_for_role(
     backend: &UiBackend<'_>,
     method: &str,
@@ -755,9 +752,6 @@ pub async fn route_ui_for_role(
     Box::pin(route_ui_mode(backend, method, path, body, redact_diffs)).await
 }
 
-#[allow(clippy::similar_names)]
-#[allow(clippy::items_after_statements)]
-#[allow(clippy::too_many_lines)]
 async fn route_ui_mode(
     backend: &UiBackend<'_>,
     method: &str,

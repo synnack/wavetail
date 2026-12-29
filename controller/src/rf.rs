@@ -8,7 +8,6 @@
 //! every layer contributes attenuation and reflection, and the remainder is
 //! transmittance.
 
-#![allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap, clippy::cast_precision_loss, clippy::cast_sign_loss)] // explicit range-bounded casts; keep conversions branch-free
 use crate::{StateKey, StateStore};
 use serde::{Deserialize, Serialize};
 use serde::de::Error as _;
@@ -20,7 +19,6 @@ const MM_PER_M: f64 = 1000.0;
 
 // Floorplan geometry is validated well inside i64 range; rounding to the
 // nearest millimetre is intentional.
-#[allow(clippy::cast_possible_truncation)]
 fn m_to_mm(value: f64) -> i64 {
     (value * MM_PER_M).round() as i64
 }
@@ -285,33 +283,32 @@ pub fn validate_profile(profile: &WallProfile, materials: &HashMap<String, Mater
 /// # Errors
 ///
 /// Returns an error when the operation fails or input is invalid.
-#[allow(clippy::many_single_char_names)]
-pub fn validate_material(m: &Material) -> Result<(), String> {
-    if m.id.trim().is_empty() {
+pub fn validate_material(material: &Material) -> Result<(), String> {
+    if material.id.trim().is_empty() {
         return Err("material id required".into());
     }
-    let itu_fields = [m.permittivity_a, m.permittivity_b, m.conductivity_c, m.conductivity_d];
+    let itu_fields = [material.permittivity_a, material.permittivity_b, material.conductivity_c, material.conductivity_d];
     if itu_fields.iter().any(std::option::Option::is_some) {
-        let a = m.permittivity_a.ok_or("permittivity_a required with ITU model")?;
-        let b = m.permittivity_b.ok_or("permittivity_b required with ITU model")?;
-        let c = m.conductivity_c.ok_or("conductivity_c required with ITU model")?;
-        let d = m.conductivity_d.ok_or("conductivity_d required with ITU model")?;
-        if !(a.is_finite() && (0.5..=100.0).contains(&a)) { return Err("permittivity_a out of range".into()); }
-        if !(b.is_finite() && (-10.0..=10.0).contains(&b)) { return Err("permittivity_b out of range".into()); }
-        if !(c.is_finite() && (0.0..=1e6).contains(&c)) { return Err("conductivity_c out of range".into()); }
-        if !(d.is_finite() && (-10.0..=10.0).contains(&d)) { return Err("conductivity_d out of range".into()); }
-    } else if m.refractive_index.is_some() || m.absorption_coefficient_np_per_m.is_some() {
-        let n = m.refractive_index.ok_or("refractive_index required with absorption coefficient")?;
-        let a = m.absorption_coefficient_np_per_m.ok_or("absorption_coefficient_np_per_m required with refractive index")?;
-        if !(n.is_finite() && (0.5..=200.0).contains(&n)) {
+        let permittivity_a = material.permittivity_a.ok_or("permittivity_a required with ITU model")?;
+        let permittivity_b = material.permittivity_b.ok_or("permittivity_b required with ITU model")?;
+        let conductivity_c = material.conductivity_c.ok_or("conductivity_c required with ITU model")?;
+        let conductivity_d = material.conductivity_d.ok_or("conductivity_d required with ITU model")?;
+        if !(permittivity_a.is_finite() && (0.5..=100.0).contains(&permittivity_a)) { return Err("permittivity_a out of range".into()); }
+        if !(permittivity_b.is_finite() && (-10.0..=10.0).contains(&permittivity_b)) { return Err("permittivity_b out of range".into()); }
+        if !(conductivity_c.is_finite() && (0.0..=1e6).contains(&conductivity_c)) { return Err("conductivity_c out of range".into()); }
+        if !(conductivity_d.is_finite() && (-10.0..=10.0).contains(&conductivity_d)) { return Err("conductivity_d out of range".into()); }
+    } else if material.refractive_index.is_some() || material.absorption_coefficient_np_per_m.is_some() {
+        let refractive_index = material.refractive_index.ok_or("refractive_index required with absorption coefficient")?;
+        let permittivity_a = material.absorption_coefficient_np_per_m.ok_or("absorption_coefficient_np_per_m required with refractive index")?;
+        if !(refractive_index.is_finite() && (0.5..=200.0).contains(&refractive_index)) {
             return Err("refractive_index out of range".into());
         }
-        if !(a.is_finite() && (0.0..=1e9).contains(&a)) {
+        if !(permittivity_a.is_finite() && (0.0..=1e9).contains(&permittivity_a)) {
             return Err("absorption_coefficient_np_per_m out of range".into());
         }
     } else {
-        let er = m.epsilon_r.ok_or("permittivity_a..d, refractive_index/absorption_coefficient or epsilon_r required")?;
-        let lt = m.loss_tangent.ok_or("loss_tangent required with epsilon_r")?;
+        let er = material.epsilon_r.ok_or("permittivity_a..d, refractive_index/absorption_coefficient or epsilon_r required")?;
+        let lt = material.loss_tangent.ok_or("loss_tangent required with epsilon_r")?;
         if !(er.is_finite() && (0.5..=100.0).contains(&er)) {
             return Err("epsilon_r out of range".into());
         }
@@ -319,7 +316,7 @@ pub fn validate_material(m: &Material) -> Result<(), String> {
             return Err("loss_tangent out of range".into());
         }
     }
-    if !(m.conductivity_s_per_m.is_finite() && (0.0..=1e9).contains(&m.conductivity_s_per_m)) {
+    if !(material.conductivity_s_per_m.is_finite() && (0.0..=1e9).contains(&material.conductivity_s_per_m)) {
         return Err("conductivity out of range".into());
     }
     Ok(())
@@ -327,48 +324,47 @@ pub fn validate_material(m: &Material) -> Result<(), String> {
 
 /// Evaluate a single series layer stack at one frequency using a multilayer
 /// transmission-line matrix.
-#[allow(clippy::many_single_char_names)]
 fn wall_response_layers(layers: &[WallLayer], materials: &HashMap<String, Material, impl std::hash::BuildHasher>, freq_hz: f64) -> WallResponse {
     let omega = 2.0 * PI * freq_hz;
     let k0 = omega / C0;
     // identity matrix
-    let mut a = Cx::new(1.0, 0.0);
-    let mut b = Cx::new(0.0, 0.0);
-    let mut c = Cx::new(0.0, 0.0);
-    let mut d = Cx::new(1.0, 0.0);
+    let mut matrix00 = Cx::new(1.0, 0.0);
+    let mut matrix01 = Cx::new(0.0, 0.0);
+    let mut matrix10 = Cx::new(0.0, 0.0);
+    let mut matrix11 = Cx::new(1.0, 0.0);
     for layer in layers {
         let Some(mat) = materials.get(&layer.material) else { continue };
         if layer.thickness_m <= 0.0 { continue; }
-        let n = complex_material_n(mat, freq_hz);
-        let phi = n.scale(k0 * layer.thickness_m);
+        let layer_n = complex_material_n(mat, freq_hz);
+        let phi = layer_n.scale(k0 * layer.thickness_m);
         let cs = phi.cos();
         let sn = phi.sin();
         // normalized characteristic impedance Z = 1/n, admittance Y = n
         // layer matrix: [[cos, -j sin / n], [-j n sin, cos]]
-        let j = Cx::new(0.0, 1.0);
+        let imaginary = Cx::new(0.0, 1.0);
         let la = cs;
-        let lb = j.mul(sn).div(n);
-        let lc = j.mul(sn).mul(n);
+        let lb = imaginary.mul(sn).div(layer_n);
+        let lc = imaginary.mul(sn).mul(layer_n);
         let ld = cs;
-        let na = a.mul(la).add(b.mul(lc));
-        let nb = a.mul(lb).add(b.mul(ld));
-        let nc = c.mul(la).add(d.mul(lc));
-        let nd = c.mul(lb).add(d.mul(ld));
-        a = na; b = nb; c = nc; d = nd;
+        let na = matrix00.mul(la).add(matrix01.mul(lc));
+        let nb = matrix00.mul(lb).add(matrix01.mul(ld));
+        let nc = matrix10.mul(la).add(matrix11.mul(lc));
+        let nd = matrix10.mul(lb).add(matrix11.mul(ld));
+        matrix00 = na; matrix01 = nb; matrix10 = nc; matrix11 = nd;
     }
-    let denom = a.add(b).add(c).add(d);
-    let t = if denom.abs2() > 0.0 { Cx::new(2.0, 0.0).div(denom) } else { Cx::new(0.0, 0.0) };
-    let r = a.add(b).sub(c).sub(d).div(denom);
-    let mut transmittance = t.abs2();
-    let mut reflectance = r.abs2();
+    let denom = matrix00.add(matrix01).add(matrix10).add(matrix11);
+    let t_coeff = if denom.abs2() > 0.0 { Cx::new(2.0, 0.0).div(denom) } else { Cx::new(0.0, 0.0) };
+    let r_coeff = matrix00.add(matrix01).sub(matrix10).sub(matrix11).div(denom);
+    let mut transmittance = t_coeff.abs2();
+    let mut reflectance = r_coeff.abs2();
     if !transmittance.is_finite() { transmittance = 0.0; }
     if !reflectance.is_finite() { reflectance = 0.0; }
     transmittance = transmittance.clamp(0.0, 1.0);
     reflectance = reflectance.clamp(0.0, 1.0);
     if transmittance + reflectance > 1.0 {
-        let s = transmittance + reflectance;
-        transmittance /= s;
-        reflectance /= s;
+        let sum_tr = transmittance + reflectance;
+        transmittance /= sum_tr;
+        reflectance /= sum_tr;
     }
     let absorption = (1.0 - transmittance - reflectance).max(0.0);
     let attenuation_db = -10.0 * transmittance.max(1e-12).log10();
@@ -1218,33 +1214,32 @@ fn parse_svg_unitless_px(s: &str) -> Option<f64> {
     t.parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0)
 }
 
-#[allow(clippy::many_single_char_names)]
-fn parse_svg_paint_luminance(s: &str) -> Option<f64> {
-    let t = s.trim().to_ascii_lowercase();
-    if t.is_empty() || t == "none" || t == "transparent" || t.starts_with("url(") { return None; }
-    if let Some(hex) = t.strip_prefix('#') {
-        let (r, g, b) = match hex.len() {
+fn parse_svg_paint_luminance(input: &str) -> Option<f64> {
+    let text = input.trim().to_ascii_lowercase();
+    if text.is_empty() || text == "none" || text == "transparent" || text.starts_with("url(") { return None; }
+    if let Some(hex) = text.strip_prefix('#') {
+        let (red, green, blue) = match hex.len() {
             3 => {
-                let p = |i: usize| u8::from_str_radix(&hex[i..=i].repeat(2), 16).ok().map(|v| f64::from(v) / 255.0);
-                (p(0)?, p(1)?, p(2)?)
+                let channel = |idx: usize| u8::from_str_radix(&hex[idx..=idx].repeat(2), 16).ok().map(|byte_value| f64::from(byte_value) / 255.0);
+                (channel(0)?, channel(1)?, channel(2)?)
             }
             6 => {
-                let p = |i: usize| u8::from_str_radix(&hex[i..i+2], 16).ok().map(|v| f64::from(v) / 255.0);
-                (p(0)?, p(2)?, p(4)?)
+                let channel = |idx: usize| u8::from_str_radix(&hex[idx..idx+2], 16).ok().map(|byte_value| f64::from(byte_value) / 255.0);
+                (channel(0)?, channel(2)?, channel(4)?)
             }
             _ => return None,
         };
-        return Some((r + g + b) / 3.0);
+        return Some((red + green + blue) / 3.0);
     }
-    if let Some(rest) = t.strip_prefix("rgb(").and_then(|r| r.strip_suffix(')')) {
-        let vals: Vec<f64> = rest.split(|c: char| c == ',' || c.is_whitespace())
-            .filter(|x| !x.is_empty())
-            .filter_map(|x| x.trim_end_matches('%').parse::<f64>().ok())
-            .map(|v| (v / 255.0).clamp(0.0, 1.0))
+    if let Some(rest) = text.strip_prefix("rgb(").and_then(|red| red.strip_suffix(')')) {
+        let vals: Vec<f64> = rest.split(|ch: char| ch == ',' || ch.is_whitespace())
+            .filter(|part| !part.is_empty())
+            .filter_map(|part| part.trim_end_matches('%').parse::<f64>().ok())
+            .map(|byte_value| (byte_value / 255.0).clamp(0.0, 1.0))
             .collect();
         if vals.len() == 3 { return Some((vals[0] + vals[1] + vals[2]) / 3.0); }
     }
-    match t.as_str() {
+    match text.as_str() {
         "black" => Some(0.0),
         "white" => Some(1.0),
         "gray" | "grey" => Some(0.5),
@@ -1266,23 +1261,22 @@ fn add_seg(out: &mut Vec<(Point2, Point2)>, a: Point2, b: Point2) {
     }
 }
 
-#[allow(clippy::many_single_char_names)]
-fn parse_path_d(d: &str) -> Vec<(Point2, Point2)> {
+fn parse_path_d(path_data: &str) -> Vec<(Point2, Point2)> {
     let mut segs = Vec::new();
-    let tokens: Vec<&str> = d
-        .split(|c: char| c.is_whitespace() || c == ',')
-        .filter(|t| !t.is_empty())
+    let tokens: Vec<&str> = path_data
+        .split(|ch: char| ch.is_whitespace() || ch == ',')
+        .filter(|token| !token.is_empty())
         .collect();
     let mut cur = Point2 { x: 0.0, y: 0.0 };
     let mut start = cur;
-    let mut i = 0usize;
+    let mut idx = 0usize;
     let mut cmd = 'M';
-    while i < tokens.len() {
-        let tok = tokens[i];
+    while idx < tokens.len() {
+        let tok = tokens[idx];
         let first = tok.chars().next().unwrap_or(' ');
         if first.is_ascii_alphabetic() {
             cmd = first;
-            i += 1;
+            idx += 1;
             if cmd == 'Z' || cmd == 'z' {
                 add_seg(&mut segs, cur, start);
                 cur = start;
@@ -1291,67 +1285,67 @@ fn parse_path_d(d: &str) -> Vec<(Point2, Point2)> {
         }
         let next_num = |idx: &mut usize| -> Option<f64> {
             if *idx < tokens.len() {
-                if let Ok(v) = tokens[*idx].parse::<f64>() {
+                if let Ok(value) = tokens[*idx].parse::<f64>() {
                     *idx += 1;
-                    return Some(v);
+                    return Some(value);
                 }
             }
             None
         };
         match cmd {
             'M' | 'm' => {
-                let Some(x) = next_num(&mut i) else { break };
-                let Some(y) = next_num(&mut i) else { break };
-                if cmd == 'm' { cur = Point2 { x: cur.x + x, y: cur.y + y }; }
-                else { cur = Point2 { x, y }; }
+                let Some(x_coord) = next_num(&mut idx) else { break };
+                let Some(y_coord) = next_num(&mut idx) else { break };
+                if cmd == 'm' { cur = Point2 { x: cur.x + x_coord, y: cur.y + y_coord }; }
+                else { cur = Point2 { x: x_coord, y: y_coord }; }
                 start = cur;
                 cmd = if cmd == 'm' { 'l' } else { 'L' };
             }
             'L' | 'l' => {
-                let Some(x) = next_num(&mut i) else { break };
-                let Some(y) = next_num(&mut i) else { break };
-                let n = if cmd == 'l' { Point2 { x: cur.x + x, y: cur.y + y } } else { Point2 { x, y } };
-                add_seg(&mut segs, cur, n);
-                cur = n;
+                let Some(x_coord) = next_num(&mut idx) else { break };
+                let Some(y_coord) = next_num(&mut idx) else { break };
+                let next_point = if cmd == 'l' { Point2 { x: cur.x + x_coord, y: cur.y + y_coord } } else { Point2 { x: x_coord, y: y_coord } };
+                add_seg(&mut segs, cur, next_point);
+                cur = next_point;
             }
             'H' | 'h' => {
-                let Some(x) = next_num(&mut i) else { break };
-                let n = Point2 { x: if cmd == 'h' { cur.x + x } else { x }, y: cur.y };
-                add_seg(&mut segs, cur, n);
-                cur = n;
+                let Some(x_coord) = next_num(&mut idx) else { break };
+                let next_point = Point2 { x: if cmd == 'h' { cur.x + x_coord } else { x_coord }, y: cur.y };
+                add_seg(&mut segs, cur, next_point);
+                cur = next_point;
             }
             'V' | 'v' => {
-                let Some(y) = next_num(&mut i) else { break };
-                let n = Point2 { x: cur.x, y: if cmd == 'v' { cur.y + y } else { y } };
-                add_seg(&mut segs, cur, n);
-                cur = n;
+                let Some(y_coord) = next_num(&mut idx) else { break };
+                let next_point = Point2 { x: cur.x, y: if cmd == 'v' { cur.y + y_coord } else { y_coord } };
+                add_seg(&mut segs, cur, next_point);
+                cur = next_point;
             }
             'C' | 'c' => {
-                let _ = next_num(&mut i); let _ = next_num(&mut i);
-                let _ = next_num(&mut i); let _ = next_num(&mut i);
-                let Some(x) = next_num(&mut i) else { break };
-                let Some(y) = next_num(&mut i) else { break };
-                let n = if cmd == 'c' { Point2 { x: cur.x + x, y: cur.y + y } } else { Point2 { x, y } };
-                add_seg(&mut segs, cur, n);
-                cur = n;
+                let _ = next_num(&mut idx); let _ = next_num(&mut idx);
+                let _ = next_num(&mut idx); let _ = next_num(&mut idx);
+                let Some(x_coord) = next_num(&mut idx) else { break };
+                let Some(y_coord) = next_num(&mut idx) else { break };
+                let next_point = if cmd == 'c' { Point2 { x: cur.x + x_coord, y: cur.y + y_coord } } else { Point2 { x: x_coord, y: y_coord } };
+                add_seg(&mut segs, cur, next_point);
+                cur = next_point;
             }
             'Q' | 'q' | 'S' | 's' | 'T' | 't' => {
-                let _ = next_num(&mut i); let _ = next_num(&mut i);
-                let Some(x) = next_num(&mut i) else { break };
-                let Some(y) = next_num(&mut i) else { break };
-                let n = if cmd.is_ascii_lowercase() { Point2 { x: cur.x + x, y: cur.y + y } } else { Point2 { x, y } };
-                add_seg(&mut segs, cur, n);
-                cur = n;
+                let _ = next_num(&mut idx); let _ = next_num(&mut idx);
+                let Some(x_coord) = next_num(&mut idx) else { break };
+                let Some(y_coord) = next_num(&mut idx) else { break };
+                let next_point = if cmd.is_ascii_lowercase() { Point2 { x: cur.x + x_coord, y: cur.y + y_coord } } else { Point2 { x: x_coord, y: y_coord } };
+                add_seg(&mut segs, cur, next_point);
+                cur = next_point;
             }
             'A' | 'a' => {
-                for _ in 0..5 { let _ = next_num(&mut i); }
-                let Some(x) = next_num(&mut i) else { break };
-                let Some(y) = next_num(&mut i) else { break };
-                let n = if cmd == 'a' { Point2 { x: cur.x + x, y: cur.y + y } } else { Point2 { x, y } };
-                add_seg(&mut segs, cur, n);
-                cur = n;
+                for _ in 0..5 { let _ = next_num(&mut idx); }
+                let Some(x_coord) = next_num(&mut idx) else { break };
+                let Some(y_coord) = next_num(&mut idx) else { break };
+                let next_point = if cmd == 'a' { Point2 { x: cur.x + x_coord, y: cur.y + y_coord } } else { Point2 { x: x_coord, y: y_coord } };
+                add_seg(&mut segs, cur, next_point);
+                cur = next_point;
             }
-            _ => { i += 1; }
+            _ => { idx += 1; }
         }
     }
     segs
@@ -1361,64 +1355,63 @@ fn parse_path_d(d: &str) -> Vec<(Point2, Point2)> {
 /// Many CAD exports draw walls as dark filled rectangles; use their long-axis
 /// centerline as the RF wall segment and ignore light furniture/annotation
 /// strokes. If no such wall blocks are present, fall back to line/path tracing.
-#[allow(clippy::many_single_char_names)]
 fn extract_svg_wall_segments(svg: &str, view: (f64, f64, f64, f64)) -> Vec<(Point2, Point2, f64)> {
     let mut filled: Vec<(Point2, Point2, f64)> = Vec::new();
     let mut fallback: Vec<(Point2, Point2)> = Vec::new();
-    let mut i = 0usize;
+    let mut pos = 0usize;
     let bytes = svg.as_bytes();
-    while let Some(rel) = svg[i..].find('<') {
-        let start = i + rel + 1;
+    while let Some(rel) = svg[pos..].find('<') {
+        let start = pos + rel + 1;
         let Some(end_rel) = svg[start..].find('>') else { break };
         let end = start + end_rel;
         let tag = &svg[start..end];
         if tag.trim_start().starts_with('/') || tag.trim_start().starts_with('?') || tag.trim_start().starts_with('!') {
-            i = end + 1;
-            if i >= bytes.len() { break; }
+            pos = end + 1;
+            if pos >= bytes.len() { break; }
             continue;
         }
         let name = tag.split_whitespace().next().unwrap_or("").trim_end_matches('/').to_ascii_lowercase();
         match name.as_str() {
             "rect" => {
-                if let (Some(x), Some(y), Some(w), Some(h)) = (
+                if let (Some(x_pos), Some(y_pos), Some(width), Some(height)) = (
                     parse_f(attr(tag, "x")).or(Some(0.0)), parse_f(attr(tag, "y")).or(Some(0.0)),
                     parse_f(attr(tag, "width")), parse_f(attr(tag, "height")),
                 ) {
-                    if w > 0.0 && h > 0.0 {
+                    if width > 0.0 && height > 0.0 {
                         let fill_lum = match attr(tag, "fill") {
                             None => Some(0.0), // SVG default fill is black
-                            Some(v) => parse_svg_paint_luminance(&v),
+                            Some(attr_value) => parse_svg_paint_luminance(&attr_value),
                         };
-                        let stroke_lum = attr(tag, "stroke").and_then(|v| parse_svg_paint_luminance(&v));
-                        let is_background = w >= view.2 * 0.98 && h >= view.3 * 0.98
-                            && fill_lum.is_some_and(|l| l > 0.85) && stroke_lum.is_none();
+                        let stroke_lum = attr(tag, "stroke").and_then(|attr_value| parse_svg_paint_luminance(&attr_value));
+                        let is_background = width >= view.2 * 0.98 && height >= view.3 * 0.98
+                            && fill_lum.is_some_and(|lum| lum > 0.85) && stroke_lum.is_none();
                         if !is_background {
-                            if let Some(l) = fill_lum {
-                                if l < 0.45 {
-                                    let (a, b) = if w >= h {
-                                        (Point2 { x, y: y + h / 2.0 }, Point2 { x: x + w, y: y + h / 2.0 })
+                            if let Some(lum) = fill_lum {
+                                if lum < 0.45 {
+                                    let (p_first, p_second) = if width >= height {
+                                        (Point2 { x: x_pos, y: y_pos + height / 2.0 }, Point2 { x: x_pos + width, y: y_pos + height / 2.0 })
                                     } else {
-                                        (Point2 { x: x + w / 2.0, y }, Point2 { x: x + w / 2.0, y: y + h })
+                                        (Point2 { x: x_pos + width / 2.0, y: y_pos }, Point2 { x: x_pos + width / 2.0, y: y_pos + height })
                                     };
-                                    let dx = a.x - b.x; let dy = a.y - b.y;
+                                    let dx = p_first.x - p_second.x; let dy = p_first.y - p_second.y;
                                     if dx * dx + dy * dy > 1e-9 {
-                                        filled.push((a, b, w.min(h)));
+                                        filled.push((p_first, p_second, width.min(height)));
                                     }
-                                    i = end + 1;
-                                    if i >= bytes.len() { break; }
+                                    pos = end + 1;
+                                    if pos >= bytes.len() { break; }
                                     continue;
                                 }
                             }
-                            if let Some(l) = stroke_lum {
-                                if l < 0.45 {
-                                    let a = Point2 { x, y };
-                                    let b = Point2 { x: x + w, y };
-                                    let c = Point2 { x: x + w, y: y + h };
-                                    let d = Point2 { x, y: y + h };
-                                    add_seg(&mut fallback, a, b);
-                                    add_seg(&mut fallback, b, c);
-                                    add_seg(&mut fallback, c, d);
-                                    add_seg(&mut fallback, d, a);
+                            if let Some(lum) = stroke_lum {
+                                if lum < 0.45 {
+                                    let p_first = Point2 { x: x_pos, y: y_pos };
+                                    let p_second = Point2 { x: x_pos + width, y: y_pos };
+                                    let p_third = Point2 { x: x_pos + width, y: y_pos + height };
+                                    let p_fourth = Point2 { x: x_pos, y: y_pos + height };
+                                    add_seg(&mut fallback, p_first, p_second);
+                                    add_seg(&mut fallback, p_second, p_third);
+                                    add_seg(&mut fallback, p_third, p_fourth);
+                                    add_seg(&mut fallback, p_fourth, p_first);
                                 }
                             }
                         }
@@ -1435,18 +1428,18 @@ fn extract_svg_wall_segments(svg: &str, view: (f64, f64, f64, f64)) -> Vec<(Poin
             }
             "polyline" | "polygon" => {
                 let pts = parse_svg_points_attr(tag);
-                for w in pts.windows(2) { add_seg(&mut fallback, w[0], w[1]); }
+                for width in pts.windows(2) { add_seg(&mut fallback, width[0], width[1]); }
                 if name == "polygon" && pts.len() > 2 {
                     add_seg(&mut fallback, pts[pts.len() - 1], pts[0]);
                 }
             }
             "path" => {
-                if let Some(d) = attr(tag, "d") { fallback.extend(parse_path_d(&d)); }
+                if let Some(path_data) = attr(tag, "d") { fallback.extend(parse_path_d(&path_data)); }
             }
             _ => {}
         }
-        i = end + 1;
-        if i >= bytes.len() { break; }
+        pos = end + 1;
+        if pos >= bytes.len() { break; }
     }
     if filled.len() >= 3 {
         // Keep each architectural wall panel distinct (assembly/thickness
@@ -1454,8 +1447,8 @@ fn extract_svg_wall_segments(svg: &str, view: (f64, f64, f64, f64)) -> Vec<(Poin
         filled
     } else {
         let mut combined: Vec<(Point2, Point2)> = fallback;
-        combined.extend(filled.into_iter().map(|(a, b, _)| (a, b)));
-        merge_collinear_segments(combined).into_iter().map(|(a, b)| (a, b, 0.0)).collect()
+        combined.extend(filled.into_iter().map(|(p_first, p_second, _)| (p_first, p_second)));
+        merge_collinear_segments(combined).into_iter().map(|(p_first, p_second)| (p_first, p_second, 0.0)).collect()
     }
 }
 
@@ -1564,7 +1557,6 @@ fn scan_dimension_text(svg: &str) -> Vec<f64> {
 /// # Errors
 ///
 /// Returns an error when the operation fails or input is invalid.
-#[allow(clippy::similar_names, clippy::too_many_lines)]
 pub fn trace_svg(svg: &str, explicit_scale: Option<f64>, explicit_width_m: Option<f64>, explicit_height_m: Option<f64>) -> Result<SvgTrace, String> {
     let vb = find_svg_viewbox(svg);
     let (view_min_x, view_min_y, view_w, view_h) = if let Some(v) = vb {
@@ -2064,7 +2056,6 @@ fn point_segment_distance(px: f64, py: f64, a: Point2, b: Point2) -> f64 {
     ((px - cx) * (px - cx) + (py - cy) * (py - cy)).sqrt()
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_eps_grid(
     cols: usize,
     rows: usize,
@@ -2115,7 +2106,6 @@ fn build_eps_grid(
 /// advanced together with the same source; their time-averaged energy ratio
 /// gives the excess propagation loss from reflections, diffraction and
 /// absorption. The source amplitude cancels in the ratio.
-#[allow(clippy::similar_names)]
 fn fdtd_signals_for_ap(
     wave: &WaveGrid,
     source: usize,
@@ -2189,7 +2179,6 @@ fn fdtd_signals_for_ap(
 /// # Errors
 ///
 /// Returns an error when the operation fails or input is invalid.
-#[allow(clippy::too_many_arguments)]
 pub fn simulate(
     floor: &str,
     band: &str,
@@ -2208,7 +2197,6 @@ pub fn simulate(
 /// # Errors
 ///
 /// Returns an error when the operation fails or input is invalid.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub fn simulate_with_filter(
     floor: &str,
     band: &str,
@@ -2366,7 +2354,6 @@ pub struct WaveGrid {
 /// # Errors
 ///
 /// Returns an error when the operation fails or input is invalid.
-#[allow(clippy::too_many_arguments)]
 pub fn build_wave_grid(
     floor: &str,
     band: &str,
@@ -2522,7 +2509,6 @@ fn regdb() -> &'static RegDb {
     DB.get_or_init(|| parse_regdb(include_str!("regdb/db.txt")))
 }
 
-#[allow(clippy::items_after_statements)]
 fn country_reg(country: Option<&str>) -> &'static CountryReg {
     let db = regdb();
     let code = country.unwrap_or("").trim().to_ascii_uppercase();
@@ -3105,7 +3091,6 @@ fn channel_regulatory_penalty(ap: &ApRfInput, ch: u32, width: u32) -> f64 {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn assign_channels_for_band(
     band_aps: &[usize],
     sim_aps: &[ApRfInput],
@@ -3203,7 +3188,6 @@ pub fn plan_channels_and_power(
 /// # Errors
 ///
 /// Returns an error when the operation fails or input is invalid.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub fn plan_channels_and_power_with_override(
     floorplans: &[Floorplan],
     profiles: &HashMap<String, WallProfile, impl std::hash::BuildHasher>,
@@ -3926,7 +3910,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::similar_names)]
     fn cross_floor_bleed_counts_slabs_and_uses_floor_holes() {
         let profs: HashMap<String, WallProfile> = default_profiles().into_iter().map(|p| (p.name.clone(), p)).collect();
         let mats: HashMap<String, Material> = default_materials().into_iter().map(|m| (m.id.clone(), m)).collect();
@@ -4292,7 +4275,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::many_single_char_names, clippy::similar_names)]
     fn fdtd_coverage_matches_helmholtz_solver() {
         let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/wavetail-stacked-offices");
         let svg = std::fs::read_to_string(base.join("svg/06-thin-frame.svg")).unwrap();
@@ -4308,31 +4290,31 @@ mod tests {
         ];
         let sim = simulate("6", "5g", 0.5, &[fp.clone()], &profs, &mats, &aps, -67.0).unwrap();
         let run = |wave: &WaveGrid, src: usize| -> Vec<f64> {
-            let n = wave.cols * wave.rows;
-            let mut e = vec![0.0f64; n]; let mut prev = vec![0.0f64; n]; let mut next = vec![0.0f64; n];
+            let cell_count = wave.cols * wave.rows;
+            let mut field = vec![0.0f64; cell_count]; let mut prev = vec![0.0f64; cell_count]; let mut next = vec![0.0f64; cell_count];
             let c0 = 0.299_792_458_f64;
             let c2 = (c0 * wave.dt_ns / wave.step_m).powi(2);
-            let coeff: Vec<f64> = wave.n2.iter().map(|v| c2 / f64::from(*v).max(0.25)).collect();
-            let damp: Vec<f64> = wave.damping.iter().map(|v| f64::from(*v).clamp(0.02, 1.0)).collect();
-            let mut sum = vec![0.0f64; n]; let mut cnt = 0usize;
+            let coeff: Vec<f64> = wave.n2.iter().map(|n2_value| c2 / f64::from(*n2_value).max(0.25)).collect();
+            let damp: Vec<f64> = wave.damping.iter().map(|damp_value| f64::from(*damp_value).clamp(0.02, 1.0)).collect();
+            let mut sum = vec![0.0f64; cell_count]; let mut cnt = 0usize;
             for step in 0..wave.max_steps {
-                let t = step as f64 * wave.dt_ns;
-                let src_amp = 0.5 * c2 * (wave.omega_rad_per_ns * t).sin() * (t / 2.0).min(1.0);
-                for r in 0..wave.rows { for c in 0..wave.cols {
-                    let i = r * wave.cols + c;
-                    let mut lap = -4.0 * e[i];
-                    if c > 0 { lap += e[i - 1]; }
-                    if c + 1 < wave.cols { lap += e[i + 1]; }
-                    if r > 0 { lap += e[i - wave.cols]; }
-                    if r + 1 < wave.rows { lap += e[i + wave.cols]; }
-                    let mut v = (2.0 * e[i] - prev[i] + coeff[i] * lap) * damp[i];
-                    if i == src { v += src_amp; }
-                    next[i] = v;
+                let time_ns = step as f64 * wave.dt_ns;
+                let src_amp = 0.5 * c2 * (wave.omega_rad_per_ns * time_ns).sin() * (time_ns / 2.0).min(1.0);
+                for row in 0..wave.rows { for col in 0..wave.cols {
+                    let cell = row * wave.cols + col;
+                    let mut lap = -4.0 * field[cell];
+                    if col > 0 { lap += field[cell - 1]; }
+                    if col + 1 < wave.cols { lap += field[cell + 1]; }
+                    if row > 0 { lap += field[cell - wave.cols]; }
+                    if row + 1 < wave.rows { lap += field[cell + wave.cols]; }
+                    let mut value = (2.0 * field[cell] - prev[cell] + coeff[cell] * lap) * damp[cell];
+                    if cell == src { value += src_amp; }
+                    next[cell] = value;
                 }}
-                std::mem::swap(&mut prev, &mut e);
-                std::mem::swap(&mut e, &mut next);
+                std::mem::swap(&mut prev, &mut field);
+                std::mem::swap(&mut field, &mut next);
                 if step * 5 >= wave.max_steps * 4 {
-                    for i in 0..n { sum[i] += e[i] * e[i]; }
+                    for cell in 0..cell_count { sum[cell] += field[cell] * field[cell]; }
                     cnt += 1;
                 }
             }
@@ -4345,25 +4327,25 @@ mod tests {
             let aw = run(&w_wall, w_wall.sources[ai]);
             let af = run(&w_free, w_free.sources[ai]);
             let eirp = ap.tx_power_dbm + ap.antenna_gain_dbi;
-            for (i, p) in sim.points.iter().enumerate() {
-                let ratio = (aw[i] / af[i].max(1e-12)).max(1e-6);
+            for (cell_idx, point) in sim.points.iter().enumerate() {
+                let ratio = (aw[cell_idx] / af[cell_idx].max(1e-12)).max(1e-6);
                 let excess = (-20.0 * ratio.log10()).clamp(-6.0, 120.0);
-                let dist = ((p.x - ap.x).powi(2) + (p.y - ap.y).powi(2) + (ap.height_m - 1.0).powi(2)).sqrt().max(0.5);
+                let dist = ((point.x - ap.x).powi(2) + (point.y - ap.y).powi(2) + (ap.height_m - 1.0).powi(2)).sqrt().max(0.5);
                 let sig = eirp - fspl_db(dist, 5.5e9) - excess;
-                if sig > best[i] { best[i] = sig; }
+                if sig > best[cell_idx] { best[cell_idx] = sig; }
             }
         }
         let mut diff_sum = 0.0; let mut cnt = 0; let mut corr_x = 0.0; let mut corr_y = 0.0; let mut corr_xx = 0.0; let mut corr_yy = 0.0; let mut corr_xy = 0.0;
-        for (i, p) in sim.points.iter().enumerate() {
-            if let Some(h) = p.signal_dbm {
-                let d = best[i] - h; diff_sum += d.abs(); cnt += 1;
-                corr_x += h; corr_y += best[i]; corr_xx += h*h; corr_yy += best[i]*best[i]; corr_xy += h*best[i];
+        for (cell_idx, point) in sim.points.iter().enumerate() {
+            if let Some(point_signal) = point.signal_dbm {
+                let delta = best[cell_idx] - point_signal; diff_sum += delta.abs(); cnt += 1;
+                corr_x += point_signal; corr_y += best[cell_idx]; corr_xx += point_signal*point_signal; corr_yy += best[cell_idx]*best[cell_idx]; corr_xy += point_signal*best[cell_idx];
             }
         }
-        let n = f64::from(cnt);
-        let r = (corr_xy - corr_x*corr_y/n) / (((corr_xx - corr_x*corr_x/n)*(corr_yy - corr_y*corr_y/n)).sqrt().max(1e-9));
-        assert!(r > 0.90, "FDTD coverage correlation with Helmholtz too low: {r:.3}");
-        assert!(diff_sum / n < 4.0, "FDTD coverage differs from Helmholtz by {:.2} dB average", diff_sum / n);
+        let count_f = f64::from(cnt);
+        let corr = (corr_xy - corr_x*corr_y/count_f) / (((corr_xx - corr_x*corr_x/count_f)*(corr_yy - corr_y*corr_y/count_f)).sqrt().max(1e-9));
+        assert!(corr > 0.90, "FDTD coverage correlation with Helmholtz too low: {corr:.3}");
+        assert!(diff_sum / count_f < 4.0, "FDTD coverage differs from Helmholtz by {:.2} dB average", diff_sum / count_f);
     }
 
     #[test]

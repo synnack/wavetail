@@ -7,7 +7,6 @@
 //! `wpa_derive_pmk_r1`, `wpa_pmk_r1_to_ptk`, `wpa_write_mdie`,
 //! `wpa_write_ftie`, and `rsn_pmkid`.
 
-#![allow(clippy::cast_possible_truncation)] // explicit range-bounded casts; keep conversions branch-free
 use ring::digest;
 
 pub const WPA_KEY_MGMT_IEEE8021X: u32 = 1 << 0;
@@ -389,7 +388,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[allow(clippy::similar_names)]
     fn ft_kdf_matches_hostapd_vectors() {
         // Vector computed from hostapd's wpa_derive_pmk_r0/r1/ptk with
         // XXKey = 0x11*32, SSID "ft-ssid", MD 0x1234, R0KH-ID "r0", S0KH 02:..:01.

@@ -1,4 +1,3 @@
-#![allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // explicit range-bounded casts; keep conversions branch-free
 use serde::{Deserialize, Serialize};
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -282,7 +281,6 @@ impl StateValue {
     /// # Panics
     ///
     /// Panics if an internal invariant is violated.
-    #[allow(clippy::too_many_lines)]
     pub fn from_value(key: &StateKey, value: serde_json::Value) -> StateValue {
         match key {
             StateKey::Pmk { .. } => {
@@ -1673,7 +1671,6 @@ impl StateStore {
         self.apply_stored_arc(key_arc, stored, expires_at_ms, queue, track)
     }
 
-    #[allow(clippy::too_many_lines)]
     fn apply_stored_arc(
         &self,
         key_arc: impl std::borrow::Borrow<Arc<StateKey>>,
@@ -1849,8 +1846,7 @@ impl StateStore {
             seq: self.seq.fetch_add(1, Ordering::SeqCst) + 1,
         });
         let mut applied = 0usize;
-        let mut queued = false;
-        let mut q = self.pending.lock().unwrap();
+        let mut pending_updates = Vec::new();
         for (key_arc, value, expires_at_ms) in deduped {
             let stored = StoredValue {
                 value: Arc::new(value),
@@ -1860,17 +1856,16 @@ impl StateStore {
             let value_arc = stored.value.clone();
             if self.apply_stored_arc(key_arc.clone(), stored, expires_at_ms, false, true) {
                 applied += 1;
-                q.push_back(PendingUpdate {
+                pending_updates.push(PendingUpdate {
                     key: key_arc,
                     value: value_arc,
                     version: version.clone(),
                     expires_at_ms,
                 });
-                queued = true;
             }
         }
-        drop(q);
-        if queued {
+        if !pending_updates.is_empty() {
+            self.pending.lock().unwrap().extend(pending_updates);
             self.pending_notify.notify_one();
         }
         applied
@@ -2503,7 +2498,6 @@ impl StateStore {
     /// entries targeting it. Orphaned AP PMKSA/EAPOL entries and GTKs for
     /// BSSIDs no longer present on any AP are pruned as well.
     /// Returns the number of keys removed.
-    #[allow(clippy::too_many_lines)]
     pub fn expire_stale_clients(&self, at_ms: u64, stale_ms: u64) -> usize {
         let mut activities: std::collections::HashMap<String, ClientActivity> = std::collections::HashMap::new();
         let mut assoc_at: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
@@ -3005,7 +2999,6 @@ mod state_tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn staged_batch_commits_once_dedups_and_indexes_reuse_keys() {
         let s = StateStore::new("batch");
         let now = now_ms();

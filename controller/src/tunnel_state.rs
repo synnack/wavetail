@@ -1,4 +1,3 @@
-#![allow(clippy::cast_possible_truncation)] // explicit range-bounded casts; keep conversions branch-free
 // Controller tunnel state machine - event-driven reconcile.
 // Triggered by wavetail reload (API POST /v1/admin/reload).
 // swanctl loads the generated IKE definitions; VICI terminates retired SAs.
@@ -1125,7 +1124,6 @@ fn reconcile_routed_interfaces(
     reconcile_service("radvd", !ra_ifaces.is_empty(), ra_changed, had_runtime);
 }
 
-#[allow(clippy::too_many_lines)]
 fn reconcile_vlans(
     store: &Arc<StateStore>,
     my_lan_ip: &str,
@@ -1353,7 +1351,6 @@ fn tune_neighbor_tables() {
     }
 }
 
-#[allow(clippy::too_many_lines)]
 fn reconcile_blocking(store: &Arc<StateStore>, my_lan_ip: &str) -> Result<(), String> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = LOCK.lock().map_err(|_| "tunnel reconcile lock")?;

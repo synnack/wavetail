@@ -95,7 +95,6 @@ pub(crate) async fn write_msg<W: AsyncWrite + Unpin>(w: &mut W, msg: &AgentBusMe
     w.flush().await
 }
 
-#[allow(clippy::items_after_statements)]
 pub(crate) async fn read_msg<R: AsyncRead + Unpin>(r: &mut R) -> std::io::Result<Option<AgentBusMessage>> {
     let mut len = 0usize;
     let mut shift = 0u32;
@@ -393,8 +392,6 @@ where
     serve_session_ctx(stream, store, cn, is_admin, None).await;
 }
 
-#[allow(clippy::too_many_lines)]
-#[allow(clippy::items_after_statements)]
 pub(crate) async fn serve_session_ctx<S>(
     mut stream: S,
     store: Arc<crate::StateStore>,

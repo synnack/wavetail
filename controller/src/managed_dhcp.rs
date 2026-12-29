@@ -7,7 +7,6 @@
 //! replicated `StateStore` so any controller can renew or reclaim them after a
 //! failover.
 
-#![allow(clippy::cast_possible_truncation)] // explicit range-bounded casts; keep conversions branch-free
 use crate::{StateKey, StateStore};
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
@@ -293,7 +292,6 @@ fn push_option(opts: &mut Vec<u8>, code: u8, val: &[u8]) {
     opts.extend_from_slice(val);
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_reply(
     req: &DhcpRequest,
     msg_type: u8,
@@ -690,7 +688,6 @@ impl ManagedDhcp {
     /// # Panics
     ///
     /// Panics if an internal invariant is violated.
-    #[allow(clippy::too_many_lines)]
     pub fn handle_request(
         &mut self,
         store: &Arc<StateStore>,
@@ -1132,7 +1129,6 @@ vlans {
     }
 
     #[test]
-    #[allow(clippy::similar_names)]
     fn discover_request_ack_and_release_use_managed_lease() {
         let store = Arc::new(StateStore::new("controller0"));
         seed_vlan(&store, Some("10.0.100.0/24"), Some("2001:db8:100::/64"), None);

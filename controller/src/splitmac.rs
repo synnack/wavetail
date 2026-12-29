@@ -5,7 +5,6 @@
 //! `WAVETAIL_ETH_P` whose payload is a complete 802.11 MPDU (header +
 //! CCMP/GCMP header + ciphertext + MIC). The AP does no pairwise crypto.
 
-#![allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // explicit range-bounded casts; keep conversions branch-free
 use crate::ptk;
 use crate::wire::{ETH_ALEN, ETH_ETHERTYPE_OFFSET, ETH_HDR_LEN, IPV4_MIN_HDR_LEN, IPV6_HDR_LEN, UDP_HDR_LEN};
 use crate::{StateKey, StateStore};
@@ -645,7 +644,6 @@ pub fn decrypt_uplink_frames_with_entry(
 /// # Panics
 ///
 /// Panics if an internal invariant is violated.
-#[allow(clippy::too_many_lines)]
 pub fn decrypt_uplink_frames_with_tk(
     raw: &[u8],
     tk: &[u8; 16],
@@ -1716,7 +1714,6 @@ mod tests {
         assert_eq!(open.aa, bssid);
         assert_eq!(list_clients_crypto(&store, now).len(), 1);
 
-        #[allow(clippy::items_after_statements)]
         fn unprotected(client: impl std::borrow::Borrow<[u8; 6]>, bssid: impl std::borrow::Borrow<[u8; 6]>, payload: &[u8]) -> Vec<u8> {
         let bssid = std::borrow::Borrow::<[u8; 6]>::borrow(&bssid);
         let client = std::borrow::Borrow::<[u8; 6]>::borrow(&client);

@@ -8,7 +8,6 @@
 //! dataplane sink). The client side is a small independent 802.11r/OKC peer
 //! that verifies the controller's M3 contents and derives its own TK.
 
-#![allow(clippy::cast_possible_truncation)] // explicit range-bounded casts; keep conversions branch-free
 use crate::ft_keys::*;
 use crate::ptk::{self, EapolKey};
 use crate::{StateKey, StateStore};
@@ -260,7 +259,6 @@ fn ft_key_material(
     )
 }
 
-#[allow(clippy::similar_names, clippy::too_many_arguments)]
 fn verify_m3(
     eapol: &[u8],
     kck: &[u8; 16],
@@ -332,7 +330,6 @@ fn place_aps(store: &StateStore) {
     crate::rf::save_floorplan(store, &fp).unwrap();
 }
 
-#[allow(clippy::similar_names)]
 async fn keyed_ft_initial(
     enc: &str,
     ft_akm: u8,
@@ -493,7 +490,6 @@ async fn emulated_keyed_ft_psk_roam_uses_target_tk_and_pmksa() {
 }
 
 #[tokio::test]
-#[allow(clippy::similar_names)]
 async fn emulated_keyed_ft_eap_roam_uses_msk_xxkey() {
     let _eap_lock = crate::eap_relay::test_lock().await;
     let pmk = [0x44u8; 32];
@@ -696,7 +692,6 @@ async fn emulated_keyed_okc_roam_reuses_pmk_with_target_pmkid() {
     assert_ne!(new_tk.tk, old_tk, "new target-BSS TK");
 }
 
-#[allow(clippy::too_many_lines)]
 async fn non_keyed_roam_for_mode(mode: &str) {
     let store = StateStore::new("roam-nonkeyed");
     set_profile(&store, AP1, "wpa2", "", true, true, false);
@@ -861,7 +856,6 @@ async fn emulated_non_keyed_ft_and_okc_roam() {
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)]
 async fn neighbor_key_distribution_is_limited_to_floorplan_neighbors() {
     let _eap_lock = crate::eap_relay::test_lock().await;
     let store = StateStore::new("roam-neighbors");
@@ -1152,7 +1146,6 @@ async fn on_demand_lookup_stays_under_5ms_at_fleet_scale() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[allow(clippy::items_after_statements)]
 async fn concurrent_okc_and_keyed_ft_pmksa_distribution_storm() {
     let _eap_lock = crate::eap_relay::test_lock().await;
     let now = crate::now_ms();

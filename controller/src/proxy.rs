@@ -148,7 +148,6 @@ impl ProxyEngine {
 
     /// Refresh bindings, controller topology, client ownership, and upstream
     /// Full resync from targeted field indexes (startup / rare topology change).
-    #[allow(clippy::too_many_lines)]
     pub fn sync_from_store(&mut self, store: &crate::StateStore) {
         let now = crate::now_ms();
         if let Some(v) = store.get(

@@ -7,7 +7,6 @@
 //!
 //! RCPI → dBm per IEEE 802.11: Level(dBm) = RCPI/2 − 110.
 
-#![allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap, clippy::cast_precision_loss, clippy::cast_sign_loss)] // explicit range-bounded casts; keep conversions branch-free
 use crate::{StateKey, StateStore};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -97,97 +96,96 @@ pub struct Anchor {
 /// Laterate from observations. `anchors` maps BSSID (lowercase) to
 /// (floor, x, y, `eirp_dbm`). Needs >= 2 anchors for a fix; the radius
 /// reflects residual fit (>= 3) or a distance-based heuristic (2).
-#[allow(clippy::many_single_char_names, clippy::similar_names, clippy::too_many_lines)]
 #[must_use] pub fn laterate(
     obs: &[Observation],
     anchors: &HashMap<String, (String, f64, f64, f64), impl std::hash::BuildHasher>,
 ) -> Option<Fix> {
     let mut pts: Vec<(f64, f64, f64, String)> = Vec::new(); // x, y, dist, bssid
     let mut floors: HashMap<&str, f64> = HashMap::new(); // floor -> weight
-    for o in obs {
-        let Some((floor, ax, ay, eirp)) = anchors.get(&o.bssid.to_ascii_lowercase()) else {
+    for obs_item in obs {
+        let Some((floor, ax, ay, eirp)) = anchors.get(&obs_item.bssid.to_ascii_lowercase()) else {
             continue;
         };
-        if o.rcpi == 0 {
+        if obs_item.rcpi == 0 {
             continue;
         }
-        let rx = rcpi_to_dbm(o.rcpi);
-        let loss = eirp - rx; // total path loss dB
+        let rx_dbm = rcpi_to_dbm(obs_item.rcpi);
+        let loss = eirp - rx_dbm; // total path loss dB
         if loss <= 0.0 {
             continue;
         }
-        let d = 10f64.powf((loss - PL_1M_DB) / (10.0 * PATH_LOSS_EXPONENT))
+        let dist = 10f64.powf((loss - PL_1M_DB) / (10.0 * PATH_LOSS_EXPONENT))
             .clamp(MIN_RANGE_M, MAX_RANGE_M);
-        *floors.entry(floor.as_str()).or_default() += 1.0 / (d * d);
-        pts.push((*ax, *ay, d, o.bssid.clone()));
+        *floors.entry(floor.as_str()).or_default() += 1.0 / (dist * dist);
+        pts.push((*ax, *ay, dist, obs_item.bssid.clone()));
     }
     if pts.len() < 2 {
         return None;
     }
     // Linearized lateration: subtract the reference (strongest) circle
     // equation from the others → linear system A·p = b, least squares.
-    pts.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal));
+    pts.sort_by(|left, rhs| left.2.partial_cmp(&rhs.2).unwrap_or(std::cmp::Ordering::Equal));
     let (rx0, ry0, d0, _) = pts[0];
     let (mut a11, mut a12, mut a22) = (0.0, 0.0, 0.0);
     let (mut b1, mut b2) = (0.0, 0.0);
-    for p in pts.iter().skip(1) {
+    for point in pts.iter().skip(1) {
         // p² - r² = 2(p-r)·x + |r|²... standard difference form:
         // 2(xr-xi)·x + 2(yr-yi)·y = dr² - di² + |p_i|² - |p_r|²
-        let ax = 2.0 * (rx0 - p.0);
-        let ay = 2.0 * (ry0 - p.1);
-        let b = d0 * d0 - p.2 * p.2
-            + (p.0 * p.0 + p.1 * p.1)
+        let ax = 2.0 * (rx0 - point.0);
+        let ay = 2.0 * (ry0 - point.1);
+        let rhs = d0 * d0 - point.2 * point.2
+            + (point.0 * point.0 + point.1 * point.1)
             - (rx0 * rx0 + ry0 * ry0);
-        let w = 1.0 / (p.2 * p.2);
-        a11 += ax * ax * w;
-        a12 += ax * ay * w;
-        a22 += ay * ay * w;
-        b1 += ax * b * w;
-        b2 += ay * b * w;
+        let weight = 1.0 / (point.2 * point.2);
+        a11 += ax * ax * weight;
+        a12 += ax * ay * weight;
+        a22 += ay * ay * weight;
+        b1 += ax * rhs * weight;
+        b2 += ay * rhs * weight;
     }
     let det = a11 * a22 - a12 * a12;
-    let (mut x, mut y) = if det.abs() > 1e-9 {
+    let (mut x_coord, mut y_coord) = if det.abs() > 1e-9 {
         ((a22 * b1 - a12 * b2) / det, (a11 * b2 - a12 * b1) / det)
     } else {
         // Degenerate (collinear anchors): weighted centroid fallback.
-        let wsum: f64 = pts.iter().map(|p| 1.0 / (p.2 * p.2)).sum();
+        let wsum: f64 = pts.iter().map(|point| 1.0 / (point.2 * point.2)).sum();
         (
-            pts.iter().map(|p| p.0 / (p.2 * p.2)).sum::<f64>() / wsum,
-            pts.iter().map(|p| p.1 / (p.2 * p.2)).sum::<f64>() / wsum,
+            pts.iter().map(|point| point.0 / (point.2 * point.2)).sum::<f64>() / wsum,
+            pts.iter().map(|point| point.1 / (point.2 * point.2)).sum::<f64>() / wsum,
         )
     };
     // Gauss-Newton refinement on the range residuals.
     for _ in 0..8 {
         let (mut gx, mut gy) = (0.0, 0.0);
         let (mut aa, mut ab, mut bb) = (0.0, 0.0, 0.0);
-        for p in &pts {
-            let dx = x - p.0;
-            let dy = y - p.1;
-            let d = (dx * dx + dy * dy).sqrt().max(1e-3);
-            let w = 1.0 / (p.2 * p.2);
-            let jx = dx / d;
-            let jy = dy / d;
-            aa += jx * jx * w;
-            ab += jx * jy * w;
-            bb += jy * jy * w;
-            let r = d - p.2;
-            gx += jx * w * r;
-            gy += jy * w * r;
+        for point in &pts {
+            let dx = x_coord - point.0;
+            let dy = y_coord - point.1;
+            let dist = (dx * dx + dy * dy).sqrt().max(1e-3);
+            let weight = 1.0 / (point.2 * point.2);
+            let jx = dx / dist;
+            let jy = dy / dist;
+            aa += jx * jx * weight;
+            ab += jx * jy * weight;
+            bb += jy * jy * weight;
+            let residual = dist - point.2;
+            gx += jx * weight * residual;
+            gy += jy * weight * residual;
         }
         let det = aa * bb - ab * ab;
         if det.abs() < 1e-12 {
             break;
         }
-        x -= (bb * gx - ab * gy) / det;
-        y -= (aa * gy - ab * gx) / det;
+        x_coord -= (bb * gx - ab * gy) / det;
+        y_coord -= (aa * gy - ab * gx) / det;
     }
     // Residual RMS → base certainty radius; with 2 anchors the solution is
     // weakly constrained along the connector axis, so widen it.
     let rms = (pts
         .iter()
-        .map(|p| {
-            let d = ((x - p.0).powi(2) + (y - p.1).powi(2)).sqrt();
-            (d - p.2).powi(2)
+        .map(|point| {
+            let dist = ((x_coord - point.0).powi(2) + (y_coord - point.1).powi(2)).sqrt();
+            (dist - point.2).powi(2)
         })
         .sum::<f64>()
         / pts.len() as f64)
@@ -201,17 +199,17 @@ pub struct Anchor {
     // on the certainty radius so clustered anchors honestly widen the ring.
     let rel_sigma = std::f64::consts::LN_10 / 10.0 * SHADOWING_DB / PATH_LOSS_EXPONENT;
     let (mut hxx, mut hxy, mut hyy) = (0.0_f64, 0.0_f64, 0.0_f64);
-    for p in &pts {
-        let dx = x - p.0;
-        let dy = y - p.1;
-        let d = (dx * dx + dy * dy).sqrt().max(1e-3);
-        let sigma = (p.2 * rel_sigma).max(1.0);
-        let w = 1.0 / (sigma * sigma);
-        let jx = dx / d;
-        let jy = dy / d;
-        hxx += jx * jx * w;
-        hxy += jx * jy * w;
-        hyy += jy * jy * w;
+    for point in &pts {
+        let dx = x_coord - point.0;
+        let dy = y_coord - point.1;
+        let dist = (dx * dx + dy * dy).sqrt().max(1e-3);
+        let sigma = (point.2 * rel_sigma).max(1.0);
+        let weight = 1.0 / (sigma * sigma);
+        let jx = dx / dist;
+        let jy = dy / dist;
+        hxx += jx * jx * weight;
+        hxy += jx * jy * weight;
+        hyy += jy * jy * weight;
     }
     let det = hxx * hyy - hxy * hxy;
     let geom_sigma = if det.abs() < 1e-12 {
@@ -231,16 +229,16 @@ pub struct Anchor {
     // Floor: weight by 1/d^2 of the strongest anchors on each floor.
     let floor = floors
         .iter()
-        .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
-        .map(|(f, _)| (*f).to_string())
+        .max_by(|left, rhs| left.1.partial_cmp(rhs.1).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|(floor_name, _)| (*floor_name).to_string())
         .unwrap_or_default();
-    pts.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal));
+    pts.sort_by(|left, rhs| left.2.partial_cmp(&rhs.2).unwrap_or(std::cmp::Ordering::Equal));
     Some(Fix {
         floor,
-        x,
-        y,
+        x: x_coord,
+        y: y_coord,
         radius_m: radius.min(40.0),
-        anchors: pts.into_iter().map(|p| p.3).collect(),
+        anchors: pts.into_iter().map(|point| point.3).collect(),
         region: Vec::new(),
         wall_aware: false,
     })
@@ -253,7 +251,6 @@ pub struct Anchor {
 /// AP→cell segment. The likelihood is compared with the measured RCPI; cells
 /// within Δχ² = 2.30 (≈1σ for 2D position) of the best fit form a non-circular
 /// uncertainty region constrained by the floorplan walls.
-#[allow(clippy::items_after_statements, clippy::too_many_lines)]
 pub fn localize(store: &StateStore, obs: &[Observation], at: u64) -> Option<Fix> {
     if obs.is_empty() {
         return None;

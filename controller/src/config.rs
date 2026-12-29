@@ -108,7 +108,6 @@ fn parse_fleet_text(text: &str) -> Result<FleetConfig, String> {
 /// # Errors
 ///
 /// Returns an error when the operation fails or input is invalid.
-#[allow(clippy::too_many_lines)]
 pub fn validate_fleet(fleet: &FleetConfig) -> Result<(), String> {
     if fleet.sites.is_empty() {
         return Err("site node required".into());
@@ -1193,7 +1192,6 @@ fn ensure_root_ap<'a>(doc: &'a mut KdlDocument, name: &str) -> &'a mut KdlNode {
     }).unwrap()
 }
 
-#[allow(clippy::too_many_lines)]
 fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Result<(), String> {
     let Some(first) = segs.first().map(std::string::String::as_str) else {
         return Err("empty path".into());
@@ -1863,7 +1861,6 @@ fn normalize_node_children(doc: &mut KdlDocument) {
     }
 }
 
-#[allow(clippy::too_many_lines)]
 fn delete_kdl_path_inner(doc: &mut KdlDocument, segs: &[String]) -> Result<(), String> {
     let Some(first) = segs.first().map(std::string::String::as_str) else {
         return Err("empty path".into());
@@ -2570,9 +2567,6 @@ pub fn render_config_section(text: &str, root: &str, tokens: &[String]) -> Resul
 /// # Errors
 ///
 /// Returns an error when the operation fails or input is invalid.
-#[allow(clippy::too_many_lines)]
-#[allow(clippy::many_single_char_names)]
-#[allow(clippy::items_after_statements)]
 pub fn render_set_commands(text: &str) -> Result<String, String> {
     let doc: KdlDocument = text.parse().map_err(|e| format!("config parse: {e}"))?;
     let mut out = String::new();
@@ -2810,21 +2804,18 @@ pub fn render_set_commands(text: &str) -> Result<String, String> {
     Ok(out)
 }
 
-#[allow(clippy::too_many_lines)]
-#[allow(clippy::many_single_char_names)]
-#[allow(clippy::items_after_statements)]
 #[must_use] pub fn unified_diff(old: &str, new: &str) -> String {
     let old_lines: Vec<&str> = old.lines().collect();
     let new_lines: Vec<&str> = new.lines().collect();
-    let n = old_lines.len();
-    let m = new_lines.len();
-    let mut lcs = vec![vec![0u32; m + 1]; n + 1];
-    for i in (0..n).rev() {
-        for j in (0..m).rev() {
-            lcs[i][j] = if old_lines[i] == new_lines[j] {
-                lcs[i + 1][j + 1] + 1
+    let old_len = old_lines.len();
+    let new_len = new_lines.len();
+    let mut lcs = vec![vec![0u32; new_len + 1]; old_len + 1];
+    for old_idx in (0..old_len).rev() {
+        for new_idx in (0..new_len).rev() {
+            lcs[old_idx][new_idx] = if old_lines[old_idx] == new_lines[new_idx] {
+                lcs[old_idx + 1][new_idx + 1] + 1
             } else {
-                lcs[i + 1][j].max(lcs[i][j + 1])
+                lcs[old_idx + 1][new_idx].max(lcs[old_idx][new_idx + 1])
             };
         }
     }
@@ -2835,33 +2826,33 @@ pub fn render_set_commands(text: &str) -> Result<String, String> {
         Ins(&'a str),
     }
     let mut ops: Vec<Op> = Vec::new();
-    let (mut i, mut j) = (0usize, 0usize);
-    while i < n && j < m {
-        if old_lines[i] == new_lines[j] {
-            ops.push(Op::Eq(old_lines[i]));
-            i += 1;
-            j += 1;
-        } else if lcs[i + 1][j] >= lcs[i][j + 1] {
-            ops.push(Op::Del(old_lines[i]));
-            i += 1;
+    let (mut old_idx, mut new_idx) = (0usize, 0usize);
+    while old_idx < old_len && new_idx < new_len {
+        if old_lines[old_idx] == new_lines[new_idx] {
+            ops.push(Op::Eq(old_lines[old_idx]));
+            old_idx += 1;
+            new_idx += 1;
+        } else if lcs[old_idx + 1][new_idx] >= lcs[old_idx][new_idx + 1] {
+            ops.push(Op::Del(old_lines[old_idx]));
+            old_idx += 1;
         } else {
-            ops.push(Op::Ins(new_lines[j]));
-            j += 1;
+            ops.push(Op::Ins(new_lines[new_idx]));
+            new_idx += 1;
         }
     }
-    while i < n {
-        ops.push(Op::Del(old_lines[i]));
-        i += 1;
+    while old_idx < old_len {
+        ops.push(Op::Del(old_lines[old_idx]));
+        old_idx += 1;
     }
-    while j < m {
-        ops.push(Op::Ins(new_lines[j]));
-        j += 1;
+    while new_idx < new_len {
+        ops.push(Op::Ins(new_lines[new_idx]));
+        new_idx += 1;
     }
     let changed: Vec<usize> = ops
         .iter()
         .enumerate()
         .filter(|(_, op)| !matches!(op, Op::Eq(_)))
-        .map(|(i, _)| i)
+        .map(|(old_idx, _)| old_idx)
         .collect();
     if changed.is_empty() {
         return String::new();
@@ -2882,9 +2873,9 @@ pub fn render_set_commands(text: &str) -> Result<String, String> {
     }
     let mut old_before = vec![0usize; ops.len() + 1];
     let mut new_before = vec![0usize; ops.len() + 1];
-    for (k, op) in ops.iter().enumerate() {
-        old_before[k + 1] = old_before[k] + usize::from(!matches!(op, Op::Ins(_)));
-        new_before[k + 1] = new_before[k] + usize::from(!matches!(op, Op::Del(_)));
+    for (op_idx, op) in ops.iter().enumerate() {
+        old_before[op_idx + 1] = old_before[op_idx] + usize::from(!matches!(op, Op::Ins(_)));
+        new_before[op_idx + 1] = new_before[op_idx] + usize::from(!matches!(op, Op::Del(_)));
     }
     let mut out = String::from("--- active\n+++ candidate\n");
     for (start, end) in ranges {
@@ -2897,19 +2888,19 @@ pub fn render_set_commands(text: &str) -> Result<String, String> {
         ));
         for op in &ops[start..end] {
             match op {
-                Op::Eq(l) => {
+                Op::Eq(line) => {
                     out.push(' ');
-                    out.push_str(l);
+                    out.push_str(line);
                     out.push('\n');
                 }
-                Op::Del(l) => {
+                Op::Del(line) => {
                     out.push('-');
-                    out.push_str(l);
+                    out.push_str(line);
                     out.push('\n');
                 }
-                Op::Ins(l) => {
+                Op::Ins(line) => {
                     out.push('+');
-                    out.push_str(l);
+                    out.push_str(line);
                     out.push('\n');
                 }
             }
@@ -3134,7 +3125,6 @@ impl ConfigManager {
         warnings
     }
 
-    #[allow(clippy::items_after_statements)]
     fn write_file_atomic(path: &Path, text: &str) -> Result<(), String> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -3955,7 +3945,6 @@ ap "ap1" {
     }
 
     #[test]
-    #[allow(clippy::items_after_statements)]
     fn write_file_atomic_replaces_content_with_private_permissions() {
         let (_mgr, dir) = manager("atomic", false);
         let path = dir.join("fleet.kdl");
@@ -4958,7 +4947,6 @@ mod blacklist_config_tests {
     }
 
     #[test]
-    #[allow(clippy::similar_names)]
     fn blacklist_paths_set_delete_render_and_validate() {
         let base = "site \"lab\" {\n}\n";
         let text = set_config_path(base, "blacklist.AA:BB:CC:DD:EE:FF.reason", "lost phone").unwrap();

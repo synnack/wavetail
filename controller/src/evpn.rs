@@ -137,7 +137,6 @@ fn choose_forwarding(
 /// `wired_macs` are unicast MACs currently learned on wired bridge ports;
 /// they are only used when a local client must be forwarded upstream through
 /// a healthy peer (`ForwardVia`).
-#[allow(clippy::too_many_lines)]
 pub fn plan_from_store(
     store: &StateStore,
     local_controller: &str,
@@ -384,7 +383,6 @@ pub fn local_route_present(store: &StateStore, local_controller: &str, mac: &str
 
 /// Apply many bridge/ip commands through one `-batch -` process. Avoids
 /// forking once per client at fleet scale.
-#[allow(clippy::items_after_statements)]
 fn run_batch(prog: &str, extra: &[&str], lines: &[String]) {
     if lines.is_empty() {
         return;

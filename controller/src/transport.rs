@@ -1,4 +1,3 @@
-#![allow(clippy::cast_possible_truncation)] // explicit range-bounded casts; keep conversions branch-free
 use crate::peer::{
     message_from_legacy_json, message_from_proto, message_to_legacy_json, message_to_proto,
     PeerMessage, PeerSync, PEER_PROTO_VERSION,
@@ -530,7 +529,6 @@ pub async fn run_peer_client(
     Ok(())
 }
 
-#[allow(clippy::too_many_lines)]
 async fn run_peer_client_conn(
     peer: &str,
     peer_name: &str,
@@ -596,7 +594,8 @@ async fn run_peer_client_conn(
             }
         };
         let _guard = PeerConnGuard::new();
-        joined.store(true, Ordering::SeqCst);
+        // swap sets the joined flag; the previous value is not needed here.
+        let _ = joined.swap(true, Ordering::SeqCst);
         let (mut reader, mut writer) = tokio::io::split(tls);
         let proto_mode = Arc::new(AtomicBool::new(false));
         let (tx, mut rx) = tokio::sync::mpsc::channel::<PeerMessage>(4096);
@@ -746,7 +745,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::similar_names)]
     async fn api_tls_accepts_client_without_certificate() {
         let tmp = tempfile_dir();
         let (ca, cert, key) = test_certs(&tmp);
@@ -779,7 +777,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::similar_names)]
     async fn controller_tls_requires_client_certificate() {
         let tmp = tempfile_dir();
         let (ca, cert, key) = test_certs(&tmp);
@@ -814,7 +811,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::similar_names, clippy::too_many_lines)]
     async fn peer_server_syncs_updates_between_two_stores() {
         let tmp = tempfile_dir();
         let (ca, cert, key) = test_certs(&tmp);

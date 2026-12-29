@@ -5,7 +5,6 @@
 //! shared state store, answers ProxyARP/ND for owned clients, snoops genuine
 //! RAs, and emits exact-copy unicast RAs on per-client timers.
 
-#![allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap, clippy::cast_sign_loss)] // explicit range-bounded casts; keep conversions branch-free
 use crate::ha;
 use crate::proxy::ProxyEngine;
 use crate::wire::{BROADCAST_MAC, DHCPV4_CLIENT_PORT, DHCPV4_SERVER_PORT, DHCPV6_CLIENT_PORT, DHCPV6_SERVER_PORT, ETH_ALEN, ETH_ETHERTYPE_OFFSET, ETH_HDR_LEN, ETH_P_8021Q, ETH_P_ARP, ETH_P_IPV4, ETH_P_IPV6, ETH_TAGGED_HDR_LEN, ICMPV6_TYPE_NA, ICMPV6_TYPE_NS, ICMPV6_TYPE_RA, ICMPV6_TYPE_RS, IPPROTO_ICMPV6, IPPROTO_UDP, IPV4_DST_OFFSET, IPV4_FRAGMENT_MASK, IPV4_MIN_HDR_LEN, IPV4_PROTO_OFFSET, IPV4_SRC_OFFSET, IPV4_VERSION, IPV6_ADDR_LEN, IPV6_DST_OFFSET, IPV6_HDR_LEN, IPV6_NEXT_HEADER_OFFSET, IPV6_PAYLOAD_LEN_OFFSET, IPV6_SRC_OFFSET, IPV6_VERSION, IPV6_VERSION_SHIFT, MAC_MULTICAST_BIT, MDNS_PORT, UDP_HDR_LEN, VLAN_TAG_LEN, VLAN_VID_MASK, ZERO_MAC, checksum_fold, checksum_sum, ipv4_header_checksum, ipv4_header_checksum_valid, ipv4_ihl, udp_checksum_v4, udp_checksum_v6};
@@ -1089,7 +1088,6 @@ fn adjust_v4_lengths(frame: &mut [u8], delta: i32) {
 /// the frame unchanged) when the frame is not a parseable DHCP request,
 /// the option would not fit, or a relay upstream already tagged it
 /// (RFC 3046 §2.1: never add a second).
-#[allow(clippy::similar_names)]
 fn insert_dhcpv4_option82(frame: &[u8], circuit_id: &str, remote_id: &str) -> Option<Vec<u8>> {
     if frame.len() < 14 + 20 + 8 + 240 {
         return None;
@@ -1211,7 +1209,6 @@ fn strip_dhcpv4_option82(frame: &[u8]) -> Option<Vec<u8>> {
 /// analogue — servers that don't consume it ignore unknown options
 /// harmlessly. Returns None for unparseable frames or if the message
 /// already carries one. `frame` must be un-VLAN-tagged.
-#[allow(clippy::similar_names)]
 fn insert_dhcpv6_interface_id(frame: &[u8], interface_id: &str) -> Option<Vec<u8>> {
     if frame.len() < 14 + 40 + 8 + 4 {
         return None;
@@ -1332,7 +1329,6 @@ fn record_tunnel_binding(
     }
 }
 
-#[allow(clippy::too_many_lines)]
 pub(crate) fn handle_tunnel_frame(
     iface: &str,
     vlan: u16,
@@ -1635,7 +1631,6 @@ pub(crate) fn handle_tunnel_frame(
     }
 }
 
-#[allow(clippy::too_many_lines)]
 pub(crate) fn handle_wired_frame(
     vlan: u16,
     frame: &[u8],

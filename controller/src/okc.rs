@@ -9,7 +9,6 @@
 //! handshake. The AP still owns the PTK/TK; the controller is only the key
 //! distributor.
 
-#![allow(clippy::cast_possible_truncation)] // explicit range-bounded casts; keep conversions branch-free
 use crate::{StateKey, StateStore};
 
 const PMKSA_PREFIX: &str = "pmksa:";
@@ -345,7 +344,6 @@ fn update_keyed_pmksa_inner(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn write_keyed_pmksa_targets(
     store: &StateStore,
     batch: &mut crate::StateBatch<'_>,
@@ -475,7 +473,6 @@ pub(crate) fn on_pmk_available_staged(
     update_keyed_pmksa_inner(store, batch, client_s, at, None, None);
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn on_pmk_available_with_keys_staged(
     store: &StateStore,
     batch: &mut crate::StateBatch<'_>,
@@ -535,7 +532,6 @@ pub(crate) fn on_pmk_available_with_keys_staged(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn update_keyed_pmksa_with_targets(
     store: &StateStore,
     batch: &mut crate::StateBatch<'_>,
@@ -821,7 +817,6 @@ mod tests {
         );
     }
 
-    #[allow(clippy::similar_names)]
     fn bss(store: &StateStore, ap: &str, iface: &str, mac: &str) {
         let key = StateKey::UserField { client: format!("ap:{ap}"), field: "bss_map".into() };
         let mut map = store

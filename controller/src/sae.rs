@@ -5,7 +5,6 @@
 //! derives the PWE/PMK and verifies Confirm. No SAE password or PMK is placed
 //! on the AP.
 
-#![allow(clippy::cast_possible_truncation)] // explicit range-bounded casts; keep conversions branch-free
 use crate::StateStore;
 use num_bigint::BigUint;
 use num_traits::{One, Zero};
@@ -157,34 +156,33 @@ fn jac_double(r: &Jac) -> Jac {
     let z3 = mod_mul(&BigUint::from(2u32), &mod_mul(&r.y, &r.z, p), p);
     Jac { x: x3, y: y3, z: z3 }
 }
-#[allow(clippy::many_single_char_names)]
-fn jac_add_mixed(r: &Jac, q: &Point) -> Jac {
-    if r.z.is_zero() {
-        return Jac { x: q.x.clone(), y: q.y.clone(), z: BigUint::one() };
+fn jac_add_mixed(jac: &Jac, point: &Point) -> Jac {
+    if jac.z.is_zero() {
+        return Jac { x: point.x.clone(), y: point.y.clone(), z: BigUint::one() };
     }
-    let p = p();
-    let z1_2 = mod_sq(&r.z, p);
-    let u2 = mod_mul(&q.x, &z1_2, p);
-    let z1_3 = mod_mul(&z1_2, &r.z, p);
-    let s2 = mod_mul(&q.y, &z1_3, p);
-    let h = mod_sub(&u2, &r.x, p);
-    let rr = mod_sub(&s2, &r.y, p);
-    if h.is_zero() {
+    let modulus = p();
+    let z1_2 = mod_sq(&jac.z, modulus);
+    let u2 = mod_mul(&point.x, &z1_2, modulus);
+    let z1_3 = mod_mul(&z1_2, &jac.z, modulus);
+    let s2 = mod_mul(&point.y, &z1_3, modulus);
+    let h_val = mod_sub(&u2, &jac.x, modulus);
+    let rr = mod_sub(&s2, &jac.y, modulus);
+    if h_val.is_zero() {
         if rr.is_zero() {
-            return jac_double(r);
+            return jac_double(jac);
         }
         return jac_inf();
     }
-    let hh = mod_sq(&h, p);
-    let hhh = mod_mul(&h, &hh, p);
-    let v = mod_mul(&r.x, &hh, p);
-    let x3 = mod_sub(&mod_sub(&mod_sq(&rr, p), &hhh, p), &mod_mul(&BigUint::from(2u32), &v, p), p);
+    let hh = mod_sq(&h_val, modulus);
+    let hhh = mod_mul(&h_val, &hh, modulus);
+    let v_val = mod_mul(&jac.x, &hh, modulus);
+    let x3 = mod_sub(&mod_sub(&mod_sq(&rr, modulus), &hhh, modulus), &mod_mul(&BigUint::from(2u32), &v_val, modulus), modulus);
     let y3 = mod_sub(
-        &mod_mul(&rr, &mod_sub(&v, &x3, p), p),
-        &mod_mul(&r.y, &hhh, p),
-        p,
+        &mod_mul(&rr, &mod_sub(&v_val, &x3, modulus), modulus),
+        &mod_mul(&jac.y, &hhh, modulus),
+        modulus,
     );
-    let z3 = mod_mul(&r.z, &h, p);
+    let z3 = mod_mul(&jac.z, &h_val, modulus);
     Jac { x: x3, y: y3, z: z3 }
 }
 fn jac_to_affine(r: &Jac) -> Option<Point> {
@@ -330,7 +328,6 @@ fn sha256_prf_bits(key: &[u8], label: &[u8], data: &[u8], out_bits: usize) -> Ve
     out
 }
 
-#[allow(clippy::many_single_char_names)]
 fn max_min_addrs(addr1: impl std::borrow::Borrow<[u8; 6]>, addr2: impl std::borrow::Borrow<[u8; 6]>) -> [u8; 12] {
         let addr2 = std::borrow::Borrow::<[u8; 6]>::borrow(&addr2);
         let addr1 = std::borrow::Borrow::<[u8; 6]>::borrow(&addr1);
@@ -345,40 +342,38 @@ fn max_min_addrs(addr1: impl std::borrow::Borrow<[u8; 6]>, addr2: impl std::borr
     out
 }
 
-#[allow(clippy::similar_names)]
-#[allow(clippy::many_single_char_names)]
-fn sswu(u: &BigUint) -> Option<Point> {
-    let p = p();
-    let a = a_coeff();
-    let b = b_coeff();
-    let z = mod_sub(p, &BigUint::from(10u32), p);
+fn sswu(input: &BigUint) -> Option<Point> {
+    let modulus = p();
+    let coeff_a = a_coeff();
+    let coeff_b = b_coeff();
+    let z_param = mod_sub(modulus, &BigUint::from(10u32), modulus);
     let one = BigUint::one();
     let three = BigUint::from(3u32);
-    let u2 = mod_sq(u, p);
-    let t1 = mod_mul(&z, &u2, p);
-    let t2 = mod_sq(&t1, p);
-    let m = mod_add(&t1, &t2, p);
-    let m_zero = m.is_zero();
-    let t = if m_zero { BigUint::zero() } else { mod_inv(&m, p) };
-    let x1a = mod_mul(b, &mod_inv(&mod_mul(&z, a, p), p), p);
-    let neg_b_over_a = mod_mul(&mod_sub(p, b, p), &mod_inv(a, p), p);
-    let x1b = mod_mul(&neg_b_over_a, &mod_add(&one, &t, p), p);
+    let u2 = mod_sq(input, modulus);
+    let t1 = mod_mul(&z_param, &u2, modulus);
+    let t2 = mod_sq(&t1, modulus);
+    let m_val = mod_add(&t1, &t2, modulus);
+    let m_zero = m_val.is_zero();
+    let t_val = if m_zero { BigUint::zero() } else { mod_inv(&m_val, modulus) };
+    let x1a = mod_mul(coeff_b, &mod_inv(&mod_mul(&z_param, coeff_a, modulus), modulus), modulus);
+    let neg_b_over_a = mod_mul(&mod_sub(modulus, coeff_b, modulus), &mod_inv(coeff_a, modulus), modulus);
+    let x1b = mod_mul(&neg_b_over_a, &mod_add(&one, &t_val, modulus), modulus);
     let x1 = if m_zero { x1a } else { x1b };
-    let gx1 = mod_add(&mod_add(&mod_pow(&x1, &three, p), &mod_mul(a, &x1, p), p), b, p);
-    let x2 = mod_mul(&mod_mul(&z, &u2, p), &x1, p);
-    let gx2 = mod_add(&mod_add(&mod_pow(&x2, &three, p), &mod_mul(a, &x2, p), p), b, p);
-    let e = (p - &one) >> 1;
-    let qr = mod_pow(&gx1, &e, p);
+    let gx1 = mod_add(&mod_add(&mod_pow(&x1, &three, modulus), &mod_mul(coeff_a, &x1, modulus), modulus), coeff_b, modulus);
+    let x2 = mod_mul(&mod_mul(&z_param, &u2, modulus), &x1, modulus);
+    let gx2 = mod_add(&mod_add(&mod_pow(&x2, &three, modulus), &mod_mul(coeff_a, &x2, modulus), modulus), coeff_b, modulus);
+    let exponent = (modulus - &one) >> 1;
+    let qr = mod_pow(&gx1, &exponent, modulus);
     let is_qr = qr.is_zero() || qr.is_one();
-    let v = if is_qr { gx1 } else { gx2 };
-    let x = if is_qr { x1 } else { x2 };
-    let y = sqrt_mod(&v)?;
-    let y = if (u.bit(0)) == (y.bit(0)) || y.is_zero() {
-        y
+    let v_val = if is_qr { gx1 } else { gx2 };
+    let x_coord = if is_qr { x1 } else { x2 };
+    let y_coord = sqrt_mod(&v_val)?;
+    let y_coord = if (input.bit(0)) == (y_coord.bit(0)) || y_coord.is_zero() {
+        y_coord
     } else {
-        mod_sub(p, &y, p)
+        mod_sub(modulus, &y_coord, modulus)
     };
-    let pt = Point { x, y };
+    let pt = Point { x: x_coord, y: y_coord };
     is_on_curve(&pt).then_some(pt)
 }
 
@@ -594,7 +589,6 @@ fn confirm_hmac(kck: &[u8; 32], sc: impl std::borrow::Borrow<[u8; 2]>, scalar1: 
     hmac_sha256(kck, &[sc, &s1, &e1, &s2, &e2])
 }
 
-#[allow(clippy::too_many_lines)]
 fn candidates_for(store: &StateStore, ap_cn: &str, iface: &str, client: impl std::borrow::Borrow<[u8; 6]>, at: u64) -> Result<(String, String, bool, bool, Vec<Candidate>), String> {
         let client = std::borrow::Borrow::<[u8; 6]>::borrow(&client);
     let Some((ssid, key, enc, psks)) = crate::ptk::find_ap_profile_details(store, ap_cn, Some(iface), at) else {
@@ -620,7 +614,6 @@ fn candidates_for(store: &StateStore, ap_cn: &str, iface: &str, client: impl std
 /// # Errors
 ///
 /// Returns an error when the operation fails or input is invalid.
-#[allow(clippy::too_many_lines)]
 pub fn handle_auth_frame(
     store: &StateStore,
     ap_cn: &str,

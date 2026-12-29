@@ -1,5 +1,4 @@
 #![recursion_limit = "256"]
-#![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)] // explicit range-bounded casts
 use serde::Deserialize;
 use std::error::Error;
 use std::io::{Read, Write};
@@ -648,7 +647,6 @@ fn value_options_with_context(root: &str, prop: &str, ctx: &CompletionContext) -
     value_options_for(root, prop).iter().map(|s| (*s).to_string()).collect()
 }
 
-#[allow(clippy::too_many_lines)]
 fn path_completion(rest: &[&str], ctx: &CompletionContext, with_values: bool) -> Vec<String> {
     if rest.is_empty() {
         return ROOTS.iter().map(|s| (*s).to_string()).collect();
@@ -980,7 +978,6 @@ fn command_description(cmd: &str) -> &'static str {
         _ => "Available option",
     }
 }
-#[allow(clippy::too_many_lines)]
 fn option_description(tokens: &[&str], opt: &str) -> &'static str {
     if let Some((root, prop)) = active_value_context(tokens) {
         if value_options_for(root, &prop).iter().any(|v| *v == opt) {
@@ -1914,7 +1911,6 @@ impl TimelineEvent {
 
 /// Keep the first second readable and show both endpoints and duration for
 /// each handshake phase, relative to association.
-#[allow(clippy::items_after_statements, clippy::too_many_lines)]
 fn user_detail_timeline(u: &serde_json::Value) -> Option<String> {
     let offset = |key: &str| timeline_offset(u, key);
     let mut events = vec![TimelineEvent::Point("assoc", 0)];
@@ -2130,41 +2126,40 @@ fn user_detail_fingerprint(u: &serde_json::Value) -> Vec<(String, String)> {
 /// renders a slice of, with every field laid out grouped by topic). `now_ms`
 /// is the controller's clock, from the API envelope, so "ago" strings use
 /// the same time base as the data.
-#[allow(clippy::many_single_char_names, clippy::similar_names, clippy::too_many_lines)]
-fn render_user_detail(u: &serde_json::Value, now_ms: u64) -> String {
-    let s = |k: &str| u.get(k).and_then(|v| v.as_str()).map(String::from);
-    let n = |k: &str| u.get(k).and_then(serde_json::Value::as_u64);
+fn render_user_detail(user: &serde_json::Value, now_ms: u64) -> String {
+    let text_field = |field: &str| user.get(field).and_then(|value| value.as_str()).map(String::from);
+    let number_field = |field: &str| user.get(field).and_then(serde_json::Value::as_u64);
     let dash = "-".to_string();
     let now = now_ms;
     let ago = |key: &str| -> Option<String> {
-        n(key).map(|t| fmt_ago(now, t))
+        number_field(key).map(|time_value| fmt_ago(now, time_value))
     };
-    let mut out = format!("STA {}\n", s("mac").unwrap_or_else(|| dash.clone()));
+    let mut out = format!("STA {}\n", text_field("mac").unwrap_or_else(|| dash.clone()));
     let line = |label: &str, value: String, out: &mut String| detail_line(out, label, value);
 
-    let blacklisted = u.get("blacklisted").and_then(serde_json::Value::as_bool).unwrap_or(false);
-    line("user", s("user").unwrap_or_else(|| dash.clone()), &mut out);
-    line("outer identity", s("outer_identity").unwrap_or_else(|| dash.clone()), &mut out);
-    line("owner", s("owner").unwrap_or_else(|| dash.clone()), &mut out);
+    let blacklisted = user.get("blacklisted").and_then(serde_json::Value::as_bool).unwrap_or(false);
+    line("user", text_field("user").unwrap_or_else(|| dash.clone()), &mut out);
+    line("outer identity", text_field("outer_identity").unwrap_or_else(|| dash.clone()), &mut out);
+    line("owner", text_field("owner").unwrap_or_else(|| dash.clone()), &mut out);
     line("blacklisted", if blacklisted { "yes".into() } else { "no".into() }, &mut out);
-    if let Some(role) = u.get("client_role").and_then(|v| v.as_str()) {
+    if let Some(role) = user.get("client_role").and_then(|value| value.as_str()) {
         line("client role", role.to_string(), &mut out);
     }
-    if let Some(r) = u.get("mac_randomized").and_then(serde_json::Value::as_bool) {
-        line("mac randomized", if r { "yes".into() } else { "no".into() }, &mut out);
+    if let Some(randomized) = user.get("mac_randomized").and_then(serde_json::Value::as_bool) {
+        line("mac randomized", if randomized { "yes".into() } else { "no".into() }, &mut out);
     }
     // OUI vendor (from the MAC prefix) and the fingerprint-DB vendor are
     // different sources; show both when they disagree.
-    let oui = s("vendor");
-    let db = s("device_vendor");
+    let oui = text_field("vendor");
+    let db = text_field("device_vendor");
     match (&oui, &db) {
-        (Some(o), Some(d)) if o == d => line("vendor", o.clone(), &mut out),
-        (Some(o), Some(d)) => {
-            line("vendor (oui)", o.clone(), &mut out);
-            line("vendor (db)", d.clone(), &mut out);
+        (Some(oui_text), Some(db_text)) if oui_text == db_text => line("vendor", oui_text.clone(), &mut out),
+        (Some(oui_text), Some(db_text)) => {
+            line("vendor (oui)", oui_text.clone(), &mut out);
+            line("vendor (db)", db_text.clone(), &mut out);
         }
-        (Some(o), None) => line("vendor", o.clone(), &mut out),
-        (None, Some(d)) => line("vendor (db)", d.clone(), &mut out),
+        (Some(oui_text), None) => line("vendor", oui_text.clone(), &mut out),
+        (None, Some(db_text)) => line("vendor (db)", db_text.clone(), &mut out),
         (None, None) => {}
     }
     if let Some(at) = ago("last_seen_ms") {
@@ -2172,12 +2167,12 @@ fn render_user_detail(u: &serde_json::Value, now_ms: u64) -> String {
     }
 
     // Device identity.
-    let ty = s("device_type").unwrap_or_else(|| dash.clone());
-    let model = s("device_model_name").or_else(|| s("device_model"));
+    let ty = text_field("device_type").unwrap_or_else(|| dash.clone());
+    let model = text_field("device_model_name").or_else(|| text_field("device_model"));
     line(
         "device",
         match model {
-            Some(m) => format!("{ty} ({m})"),
+            Some(model_name) => format!("{ty} ({model_name})"),
             None => ty,
         },
         &mut out,
@@ -2187,22 +2182,22 @@ fn render_user_detail(u: &serde_json::Value, now_ms: u64) -> String {
         ("device db", "device_db"),
         ("confidence", "device_confidence"),
     ] {
-        if let Some(v) = s(key) {
-            line(label, v, &mut out);
+        if let Some(value) = text_field(key) {
+            line(label, value, &mut out);
         }
     }
-    let evidence: Vec<String> = u
+    let evidence: Vec<String> = user
         .get("device_evidence")
-        .and_then(|v| v.as_array())
-        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .and_then(|value| value.as_array())
+        .map(|items| items.iter().filter_map(|item| item.as_str().map(String::from)).collect())
         .unwrap_or_default();
     if !evidence.is_empty() {
         line("evidence", evidence.join(", "), &mut out);
     }
-    let conflicts: Vec<String> = u
+    let conflicts: Vec<String> = user
         .get("device_conflicts")
-        .and_then(|v| v.as_array())
-        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .and_then(|value| value.as_array())
+        .map(|items| items.iter().filter_map(|item| item.as_str().map(String::from)).collect())
         .unwrap_or_default();
     if !conflicts.is_empty() {
         line("conflicts", conflicts.join(", "), &mut out);
@@ -2213,71 +2208,71 @@ fn render_user_detail(u: &serde_json::Value, now_ms: u64) -> String {
         "session",
         format!(
             "ssid={} ap={} vlan={}",
-            s("ssid").unwrap_or_else(|| dash.clone()),
-            s("ap").unwrap_or_else(|| dash.clone()),
-            n("vlan").map_or_else(|| dash.clone(), |v| v.to_string()),
+            text_field("ssid").unwrap_or_else(|| dash.clone()),
+            text_field("ap").unwrap_or_else(|| dash.clone()),
+            number_field("vlan").map_or_else(|| dash.clone(), |value| value.to_string()),
         ),
         &mut out,
     );
     line(
         "band",
-        fmt_band_chan(s("band").as_deref(), n("channel"), n("channel_width_mhz")),
+        fmt_band_chan(text_field("band").as_deref(), number_field("channel"), number_field("channel_width_mhz")),
         &mut out,
     );
     line(
         "addresses",
-        format!("{} · {}", s("ipv4").unwrap_or_else(|| dash.clone()), s("ipv6").unwrap_or_else(|| dash.clone())),
+        format!("{} · {}", text_field("ipv4").unwrap_or_else(|| dash.clone()), text_field("ipv6").unwrap_or_else(|| dash.clone())),
         &mut out,
     );
-    if let Some(suite) = s("suite") {
+    if let Some(suite) = text_field("suite") {
         line("pairwise suite", suite, &mut out);
     }
-    if let Some(tk) = s("tk") {
+    if let Some(tk) = text_field("tk") {
         line("tk", tk, &mut out);
     }
-    let auth_time = join_offset(u, "auth_at_ms").map(|t| format!("{t}ms to auth"))
-        .or_else(|| join_offset(u, "authorized_at_ms").map(|t| format!("{t}ms to port authorization")));
-    let auth = match (s("auth_method"), auth_time) {
-        (Some(m), Some(t)) => format!("{m}, {t}"),
-        (Some(m), None) => format!("{m}, initial timing unavailable"),
-        (None, Some(t)) => t,
+    let auth_time = join_offset(user, "auth_at_ms").map(|time_value| format!("{time_value}ms to auth"))
+        .or_else(|| join_offset(user, "authorized_at_ms").map(|time_value| format!("{time_value}ms to port authorization")));
+    let auth = match (text_field("auth_method"), auth_time) {
+        (Some(method), Some(timing)) => format!("{method}, {timing}"),
+        (Some(method), None) => format!("{method}, initial timing unavailable"),
+        (None, Some(timing)) => timing,
         (None, None) => "initial timing unavailable".into(),
     };
     line("auth", auth, &mut out);
-    if let Some(fail) = n("auth_failures") {
+    if let Some(fail) = number_field("auth_failures") {
         line("auth failures", fail.to_string(), &mut out);
     }
 
     // Trouble.
-    let trouble: Vec<String> = u
+    let trouble: Vec<String> = user
         .get("trouble")
-        .and_then(|v| v.as_array())
-        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .and_then(|value| value.as_array())
+        .map(|items| items.iter().filter_map(|item| item.as_str().map(String::from)).collect())
         .unwrap_or_default();
     line(
         "trouble",
         if trouble.is_empty() { dash.clone() } else { trouble.join(", ") },
         &mut out,
     );
-    let disconnects = match n("disconnect_count") {
-        Some(c) => match (n("last_disconnect_reason"), n("last_disconnect_ms")) {
-            (Some(r), Some(at)) => format!("{c} (last reason {r}, {})", fmt_ago(now, at)),
-            (Some(r), None) => format!("{c} (last reason {r})"),
-            _ => c.to_string(),
+    let disconnects = match number_field("disconnect_count") {
+        Some(count) => match (number_field("last_disconnect_reason"), number_field("last_disconnect_ms")) {
+            (Some(reason), Some(at)) => format!("{count} (last reason {reason}, {})", fmt_ago(now, at)),
+            (Some(reason), None) => format!("{count} (last reason {reason})"),
+            _ => count.to_string(),
         },
         None => dash.clone(),
     };
     line("disconnects", disconnects, &mut out);
-    if let Some(f) = n("fast_reconnects") {
-        line("fast reconnects", f.to_string(), &mut out);
+    if let Some(fast_count) = number_field("fast_reconnects") {
+        line("fast reconnects", fast_count.to_string(), &mut out);
     }
-    if let Some(at) = n("assoc_ms") {
+    if let Some(at) = number_field("assoc_ms") {
         line("associated", fmt_ago(now, at), &mut out);
     }
 
-    if let Some(tl) = user_detail_timeline(u) {
+    if let Some(tl) = user_detail_timeline(user) {
         out.push_str(&tl);
-    } else if n("assoc_ms").is_some() {
+    } else if number_field("assoc_ms").is_some() {
         line("initial setup", "no auth, DHCP or RS timing observed".into(), &mut out);
     } else {
         line("initial setup", "association time unavailable".into(), &mut out);
@@ -2290,9 +2285,9 @@ fn render_user_detail(u: &serde_json::Value, now_ms: u64) -> String {
         ("last ra", "ra_ms"),
         ("last auth", "auth_at_ms"),
     ] {
-        if let (Some(t), Some(a)) = (n(key), n("assoc_ms")) {
-            if t < a {
-                line(label, fmt_ago(now, t), &mut out);
+        if let (Some(time_value), Some(assoc_time)) = (number_field(key), number_field("assoc_ms")) {
+            if time_value < assoc_time {
+                line(label, fmt_ago(now, time_value), &mut out);
             }
         }
     }
@@ -2315,31 +2310,31 @@ fn render_user_detail(u: &serde_json::Value, now_ms: u64) -> String {
         ("ra delay", "ra_delay_ms", "rs_ms", Some("ra_ms")),
         ("rs to ra", "rs_to_ra_ms", "rs_ms", Some("ra_ms")),
     ] {
-        if let Some(v) = n(key) {
-            let Some(t) = join_offset(u, start) else { continue };
-            if end.is_some_and(|e| join_offset(u, e).is_none_or(|done| done < t)) {
+        if let Some(value) = number_field(key) {
+            let Some(time_value) = join_offset(user, start) else { continue };
+            if end.is_some_and(|end_key| join_offset(user, end_key).is_none_or(|done| done < time_value)) {
                 continue;
             }
             let is_count = key.ends_with("requests") || key == "rs_count";
-            if !is_count && v > CONNECT_WINDOW_MS {
+            if !is_count && value > CONNECT_WINDOW_MS {
                 continue;
             }
-            let txt = if is_count { v.to_string() } else { fmt_dur(v) };
+            let txt = if is_count { value.to_string() } else { fmt_dur(value) };
             timings.push((label.into(), txt));
         }
     }
     if !timings.is_empty() {
         out.push_str("  timings\n");
-        for (label, v) in timings {
-            out.push_str(&format!("    {label:<16} {v}\n"));
+        for (label, value) in timings {
+            out.push_str(&format!("    {label:<16} {value}\n"));
         }
     }
 
-    let fps = user_detail_fingerprint(u);
+    let fps = user_detail_fingerprint(user);
     if !fps.is_empty() {
         out.push_str("  fingerprints\n");
-        for (label, v) in fps {
-            out.push_str(&format!("    {label:<16} {v}\n"));
+        for (label, value) in fps {
+            out.push_str(&format!("    {label:<16} {value}\n"));
         }
     }
     out
@@ -2733,7 +2728,6 @@ impl Drop for CompiledRegex {
     }
 }
 
-#[allow(clippy::too_many_lines)]
 fn grep_text(text: &str, args: &[String]) -> Result<String, String> {
     let mut ignore_case = false;
     let mut invert = false;
@@ -2936,7 +2930,6 @@ async fn apply_pipeline(
     Ok(out)
 }
 
-#[allow(clippy::similar_names, clippy::too_many_lines)]
 async fn execute_main(cfg: &CliConfig, args: &[String]) -> Result<CommandOutput, Box<dyn Error>> {
     let cmd = args.first().map_or("", std::string::String::as_str);
     let rest = &args[1..];
@@ -3461,7 +3454,6 @@ fn read_byte() -> std::io::Result<Option<u8>> {
     }
 }
 
-#[allow(clippy::too_many_lines)]
 fn read_interactive_line(
     prompt: &str,
     history: &[String],
