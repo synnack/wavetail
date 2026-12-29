@@ -41,7 +41,7 @@ automatically on GitHub.
 - Flexible Traffic Forwarding: Supports both local breakout at the AP and centralized tunneling back to the controllers.
 - L2 and L3 Client Services: Controllers bridge client VLANs over EVPN/VXLAN/GRE and can also terminate them as routed interfaces with IPv4/IPv6 gateways, shared anycast gateway MAC/IP across the controller pair, managed DHCPv4 server or external DHCPv4 relay, DHCPv6 relay, and IPv6 router advertisements/RDNSS.
 - BGP EVPN/VXLAN Core: Controllers interconnect via EVPN/VXLAN using FRR, keeping the core scalable and synchronized.
-- Zero-Broadcast Edge Bridging: Eliminate broadcast storms over the air and across tunnels. Wavetail handles Proxy ARP, Proxy NDP, Proxy DHCP, and per-client unicast Router Advertisements (RA)—cloning the upstream RA with dedicated per-client timers. This allows simple Layer 2/Layer 3 VM bridging on the controller without exposing complex EVPN configurations to external networks.
+- Zero-Broadcast Edge Bridging: Eliminate broadcast storms over the air and across tunnels. Broadcast is always filtered — the controller answers for what it knows instead of flooding: Proxy ARP, Proxy NDP, Proxy DHCP, and per-client unicast Router Advertisements (RA)—cloning the upstream RA with dedicated per-client timers. This allows simple Layer 2/Layer 3 VM bridging on the controller without exposing complex EVPN configurations to external networks.
 - OpenWrt Native: Lightweight agent integration built specifically to unlock enterprise-grade capabilities on OpenWrt hardware.
 
 # Supported hardware
@@ -80,8 +80,13 @@ automatically on GitHub.
   AP groups, areas, radio profiles, SSID profiles, VLANs, per-AP radio overrides,
   planned (unprovisioned) APs and configuration history.
 - Device fingerprinting/classification and passive mDNS service inventory from
-  traffic already observed by the proxies, using the Huginn-Muninn datasets;
-  mDNS lookup policy is scoped per device lookup area.
+  traffic already observed by the proxies, using the Huginn-Muninn datasets.
+- mDNS is proxied, not flooded: announcements and lookups are answered
+  per-target as unicast instead of multicast over the air. mDNS devices can
+  be assigned to declared areas — AirPlay/sharing devices are only visible to
+  clients in their areas, which limits sharing noise and device range, so a
+  client cannot accidentally cast to the wrong conference room. The lookup
+  policy is scoped per device, service, and VLAN.
 - Web UI and CLI for live state, configuration editing/commit review, client
   lookup, telemetry dashboards and RF planning.
 - Bearer API keys (`api-key` in fleet config, plaintext token, read-only
