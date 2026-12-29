@@ -2422,6 +2422,10 @@ const ANSI_RED: &str = "\x1b[31m";
 const ANSI_GREEN: &str = "\x1b[32m";
 const ANSI_YELLOW: &str = "\x1b[33m";
 const ANSI_CYAN: &str = "\x1b[36m";
+const ANSI_BOLD_CYAN: &str = "\x1b[1;36m";
+const ANSI_BOLD_YELLOW: &str = "\x1b[1;33m";
+const DETAIL_LABEL_WIDTH: usize = 18;
+const DETAIL_VALUE_COLUMN: usize = 2 + DETAIL_LABEL_WIDTH + 1;
 
 fn colors_enabled() -> bool {
     std::env::var_os("NO_COLOR").is_none()
@@ -2486,6 +2490,214 @@ fn colorize_commit_history(text: &str) -> String {
         } else {
             out.push_str(body);
         }
+        out.push_str(nl);
+    }
+    out
+}
+
+fn colorize_diff(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + text.len() / 4);
+    for line in text.split_inclusive('\n') {
+        let (body, nl) = match line.strip_suffix('\n') {
+            Some(body) => (body, "\n"),
+            None => (line, ""),
+        };
+        let color = if body.starts_with("diff --git ")
+            || body.starts_with("--- ")
+            || body.starts_with("+++ ")
+        {
+            Some(ANSI_BOLD)
+        } else if body.starts_with("@@") {
+            Some(ANSI_CYAN)
+        } else if body.starts_with('+') {
+            Some(ANSI_GREEN)
+        } else if body.starts_with('-') {
+            Some(ANSI_RED)
+        } else {
+            None
+        };
+        if let Some(color) = color {
+            out.push_str(color);
+            out.push_str(body);
+            out.push_str(ANSI_RESET);
+        } else {
+            out.push_str(body);
+        }
+        out.push_str(nl);
+    }
+    out
+}
+
+fn status_color(value: &str) -> Option<&'static str> {
+    let lower = value.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let has = |word: &str| tokens.iter().any(|t| *t == word);
+    if has("down") || has("offline") || has("fail") || has("failed")
+        || has("failures") || has("error") || has("unreachable") || has("timeout")
+    {
+        Some(ANSI_RED)
+    } else if has("healthy") || has("online") || has("up") || has("ok") {
+        Some(ANSI_GREEN)
+    } else if has("warning") || has("degraded") || has("unknown") || has("trouble") {
+        Some(ANSI_YELLOW)
+    } else {
+        None
+    }
+}
+
+fn colorize_detail(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + text.len() / 4);
+    for (idx, line) in text.split_inclusive('\n').enumerate() {
+        let (body, nl) = match line.strip_suffix('\n') {
+            Some(body) => (body, "\n"),
+            None => (line, ""),
+        };
+        if body.is_empty() {
+            out.push_str(nl);
+            continue;
+        }
+        if idx == 0 {
+            out.push_str(ANSI_BOLD_CYAN);
+            out.push_str(body);
+            out.push_str(ANSI_RESET);
+            out.push_str(nl);
+            continue;
+        }
+        if body.starts_with("  ")
+            && !body.starts_with("    ")
+            && body.len() > DETAIL_VALUE_COLUMN
+            && body.as_bytes()[DETAIL_VALUE_COLUMN - 1] == b' '
+        {
+            let label = body[2..2 + DETAIL_LABEL_WIDTH].trim_end();
+            let value = &body[DETAIL_VALUE_COLUMN..];
+            out.push_str("  ");
+            out.push_str(ANSI_CYAN);
+            out.push_str(label);
+            out.push_str(ANSI_RESET);
+            for _ in label.len()..DETAIL_LABEL_WIDTH {
+                out.push(' ');
+            }
+            out.push(' ');
+            let value_color = match label {
+                "blacklisted" if value == "yes" => Some(ANSI_RED),
+                "trouble" if value != "-" => Some(ANSI_YELLOW),
+                "auth failures" if value != "0" => Some(ANSI_RED),
+                "reasons" => Some(ANSI_YELLOW),
+                _ => status_color(value),
+            };
+            if let Some(color) = value_color {
+                out.push_str(color);
+                out.push_str(value);
+                out.push_str(ANSI_RESET);
+            } else {
+                out.push_str(value);
+            }
+            out.push_str(nl);
+            continue;
+        }
+        if body.starts_with("  ") && !body.starts_with("    ") {
+            if let Some(colon) = body.find(':') {
+                let (label, rest) = body.split_at(colon + 1);
+                let rest_trim = rest.trim();
+                if rest_trim.is_empty() {
+                    out.push_str(ANSI_BOLD_CYAN);
+                    out.push_str(body);
+                    out.push_str(ANSI_RESET);
+                } else {
+                    out.push_str(ANSI_CYAN);
+                    out.push_str(label);
+                    out.push_str(ANSI_RESET);
+                    if let Some(color) = status_color(rest_trim) {
+                        out.push_str(color);
+                        out.push_str(rest);
+                        out.push_str(ANSI_RESET);
+                    } else {
+                        out.push_str(rest);
+                    }
+                }
+            } else {
+                out.push_str(ANSI_BOLD_CYAN);
+                out.push_str(body);
+                out.push_str(ANSI_RESET);
+            }
+            out.push_str(nl);
+            continue;
+        }
+        if body.starts_with("    ") && (body.contains('●') || body.contains('▶')) {
+            let color = if body.contains("(late)") {
+                ANSI_RED
+            } else if body.contains("(>=1s)") {
+                ANSI_YELLOW
+            } else {
+                ANSI_GREEN
+            };
+            out.push_str(color);
+            out.push_str(body);
+            out.push_str(ANSI_RESET);
+            out.push_str(nl);
+            continue;
+        }
+        out.push_str(body);
+        out.push_str(nl);
+    }
+    out
+}
+
+fn colorize_help(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + text.len() / 4);
+    for line in text.split_inclusive('\n') {
+        let (body, nl) = match line.strip_suffix('\n') {
+            Some(body) => (body, "\n"),
+            None => (line, ""),
+        };
+        if body.starts_with("Commands:")
+            || body.starts_with("Options for ")
+            || body.starts_with("Arguments for ")
+            || (body.ends_with(':') && !body.starts_with(' '))
+        {
+            out.push_str(ANSI_BOLD_CYAN);
+            out.push_str(body);
+            out.push_str(ANSI_RESET);
+            out.push_str(nl);
+            continue;
+        }
+        if let Some(rest) = body.strip_prefix("Value for ") {
+            if let Some((label, desc)) = rest.split_once(": ") {
+                out.push_str(ANSI_BOLD_CYAN);
+                out.push_str("Value for ");
+                out.push_str(label);
+                out.push_str(": ");
+                out.push_str(ANSI_RESET);
+                out.push_str(desc);
+            } else {
+                out.push_str(ANSI_BOLD_CYAN);
+                out.push_str(body);
+                out.push_str(ANSI_RESET);
+            }
+            out.push_str(nl);
+            continue;
+        }
+        if let Some(rest) = body.strip_prefix("  ") {
+            let sep = rest.find("  ").or_else(|| rest.find(' '));
+            if let Some(pos) = sep {
+                let label = &rest[..pos];
+                let tail = &rest[pos..];
+                out.push_str("  ");
+                out.push_str(ANSI_BOLD_YELLOW);
+                out.push_str(label);
+                out.push_str(ANSI_RESET);
+                out.push_str(tail);
+                out.push_str(nl);
+                continue;
+            }
+        }
+        out.push_str(body);
         out.push_str(nl);
     }
     out
@@ -2728,7 +2940,9 @@ async fn execute_main(cfg: &CliConfig, args: &[String]) -> Result<CommandOutput,
     match cmd {
         "help" | "?" => {
             let ctx = fetch_completion_context(cfg).await;
-            Ok(CommandOutput::plain(format!("{}\n", help_text(&rest.join(" "), &ctx))))
+            let text = help_text(&rest.join(" "), &ctx);
+            let text = if colors_enabled() { colorize_help(&text) } else { text };
+            Ok(CommandOutput::plain(format!("{text}\n")))
         }
         "show" => {
             match rest {
@@ -2754,7 +2968,10 @@ async fn execute_main(cfg: &CliConfig, args: &[String]) -> Result<CommandOutput,
                 [a] if a == "diff" => {
                     let v = api_json(cfg, "GET", "/v1/config/compare", None).await?;
                     match v["diff"].as_str() {
-                        Some(diff) if !diff.is_empty() => Ok(CommandOutput::plain(diff.to_string())),
+                        Some(diff) if !diff.is_empty() => {
+                            let text = if colors_enabled() { colorize_diff(diff) } else { diff.to_string() };
+                            Ok(CommandOutput::plain(text))
+                        }
                         _ => Ok(CommandOutput::plain("no pending configuration changes\n")),
                     }
                 }
@@ -2773,18 +2990,27 @@ async fn execute_main(cfg: &CliConfig, args: &[String]) -> Result<CommandOutput,
                 [a, ..] if a == "commit" => Err("usage: show commit log|history".into()),
                 [a, tail @ ..] if a == "clients" => {
                     let view = parse_users_args(tail)?;
-                    Ok(CommandOutput::plain(users_view(cfg, view).await?))
+                    let detail_view = matches!(view, UsersView::Sta(_) | UsersView::Username(_));
+                    let text = users_view(cfg, view).await?;
+                    let text = if colors_enabled() && detail_view { colorize_detail(&text) } else { text };
+                    Ok(CommandOutput::plain(text))
                 }
                 [a, tail @ ..] if a == "aps" => {
                     if tail.len() > 1 {
                         return Err("usage: show aps [<ap-name>]".into());
                     }
-                    Ok(CommandOutput::plain(aps_view(cfg, tail.first().map(|s| s.as_str())).await?))
+                    let text = aps_view(cfg, tail.first().map(|s| s.as_str())).await?;
+                    let text = if colors_enabled() && tail.len() == 1 { colorize_detail(&text) } else { text };
+                    Ok(CommandOutput::plain(text))
                 }
                 [a, t @ ..] if a == "controllers" => {
                     match t {
                         [] => Ok(CommandOutput::plain(controllers_table(cfg).await?)),
-                        [d] if d == "detail" => Ok(CommandOutput::plain(controllers_detail(cfg).await?)),
+                        [d] if d == "detail" => {
+                            let text = controllers_detail(cfg).await?;
+                            let text = if colors_enabled() { colorize_detail(&text) } else { text };
+                            Ok(CommandOutput::plain(text))
+                        }
                         _ => Err("usage: show controllers [detail]".into()),
                     }
                 }
@@ -3306,7 +3532,9 @@ fn read_interactive_line(
             }
             b'?' if ed.is_empty() || ed.text().ends_with(' ') => {
                 println!();
-                println!("{}", help_text(&ed.text(), &ctx));
+                let text = help_text(&ed.text(), &ctx);
+                let text = if colors_enabled() { colorize_help(&text) } else { text };
+                println!("{text}");
                 redraw(prompt, &ed.text(), ed.cursor);
             }
             27 => {
@@ -3579,7 +3807,9 @@ async fn interactive(cfg: &CliConfig) -> Result<(), Box<dyn Error>> {
         }
         history.push(trimmed.to_string());
         if trimmed == "?" || trimmed.ends_with(" ?") {
-            println!("{}", help_text(trimmed.trim_end_matches(" ?").trim_end_matches('?'), &ctx));
+            let text = help_text(trimmed.trim_end_matches(" ?").trim_end_matches('?'), &ctx);
+            let text = if colors_enabled() { colorize_help(&text) } else { text };
+            println!("{text}");
             continue;
         }
         let args = split_args(trimmed);
@@ -3682,6 +3912,31 @@ mod tests {
         assert!(colored.contains(&format!("{ANSI_RED}-old{ANSI_RESET}\n")));
         assert!(colored.contains(&format!("{ANSI_GREEN}+new{ANSI_RESET}\n")));
         assert!(colored.contains("Author: A\n"));
+    }
+
+    #[test]
+    fn diff_detail_and_help_views_are_colored() {
+        let diff = "--- active\n+++ candidate\n@@ -1 +1 @@\n-old\n+new\n";
+        let colored = colorize_diff(diff);
+        assert!(colored.contains(&format!("{ANSI_BOLD}--- active{ANSI_RESET}\n")));
+        assert!(colored.contains(&format!("{ANSI_BOLD}+++ candidate{ANSI_RESET}\n")));
+        assert!(colored.contains(&format!("{ANSI_CYAN}@@ -1 +1 @@{ANSI_RESET}\n")));
+        assert!(colored.contains(&format!("{ANSI_RED}-old{ANSI_RESET}\n")));
+        assert!(colored.contains(&format!("{ANSI_GREEN}+new{ANSI_RESET}\n")));
+
+        let detail = "AP ap1\n  status             online\n  BFD                controller0=up, controller1=down\n  interfaces\n    phy0: band=2g\n";
+        let colored = colorize_detail(detail);
+        assert!(colored.contains(&format!("{ANSI_BOLD_CYAN}AP ap1{ANSI_RESET}\n")));
+        assert!(colored.contains(&format!("{ANSI_CYAN}status{ANSI_RESET}")));
+        assert!(colored.contains(&format!("{ANSI_GREEN}online{ANSI_RESET}")));
+        assert!(colored.contains(&format!("{ANSI_RED}controller0=up, controller1=down{ANSI_RESET}")));
+        assert!(colored.contains(&format!("{ANSI_BOLD_CYAN}  interfaces{ANSI_RESET}\n")));
+
+        let ctx = CompletionContext::default();
+        let colored = colorize_help(&help_text("show", &ctx));
+        assert!(colored.contains(ANSI_BOLD_CYAN));
+        assert!(colored.contains(ANSI_BOLD_YELLOW));
+        assert!(!help_text("show", &ctx).contains(ANSI_RESET), "plain help must stay plain");
     }
 
     #[test]
