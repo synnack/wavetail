@@ -467,8 +467,53 @@ struct ReactorSlots {
     states: Vec<Mutex<ReactorSlotState>>,
 }
 
+enum EapCompletion {
+    InjectRaw([u8; 6]),
+    Oneshot(tokio::sync::oneshot::Sender<Vec<Vec<u8>>>),
+}
+
+struct FusedEapJob {
+    store: Arc<StateStore>,
+    ap_cn: String,
+    iface: String,
+    client: [u8; 6],
+    bssid: [u8; 6],
+    eap: Vec<u8>,
+    completion: EapCompletion,
+}
+
+struct FusedEapPending {
+    store: Arc<StateStore>,
+    cfg: Arc<EapRelayConfig>,
+    ap_cn: String,
+    iface: String,
+    prep: EapPrepared,
+    completion: EapCompletion,
+    #[cfg(test)]
+    ex_t0: std::time::Instant,
+}
+
+fn deliver_eap_completion(completion: EapCompletion, frames: Vec<Vec<u8>>) {
+    match completion {
+        EapCompletion::InjectRaw(client) => {
+            for frame in frames {
+                crate::dataplane::send_raw_client_frame(frame);
+            }
+            if let Some(inflight) = ASYNC_INFLIGHT.get() {
+                if let Ok(mut set) = inflight.lock() {
+                    set.remove(&client);
+                }
+            }
+        }
+        EapCompletion::Oneshot(tx) => {
+            let _ = tx.send(frames);
+        }
+    }
+}
+
 struct ReactorQueue {
     queue: Mutex<Vec<ReactorQueued>>,
+    eap_queue: Mutex<Vec<FusedEapJob>>,
     slots: Arc<ReactorSlots>,
     wake_pending: std::sync::atomic::AtomicBool,
     shutdown: std::sync::atomic::AtomicBool,
@@ -595,6 +640,23 @@ fn wake_reactor(inner: &ReactorQueue) {
     }
 }
 
+fn enqueue_fused_eap(job: FusedEapJob) -> bool {
+    let Ok(guard) = REACTOR.lock() else { return false };
+    let Some(handle) = guard.as_ref() else { return false };
+    if handle.inner.shutdown.load(std::sync::atomic::Ordering::SeqCst) {
+        return false;
+    }
+    let inner = handle.inner.clone();
+    drop(guard);
+    inner
+        .eap_queue
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(job);
+    wake_reactor(&inner);
+    true
+}
+
 fn fail_reactor_slot(slots: &ReactorSlots, slot: usize, err: String) {
     let mut st = slots.states[slot]
         .lock()
@@ -628,6 +690,7 @@ fn spawn_reactor(cfg: &EapRelayConfig) {
     });
     let inner = Arc::new(ReactorQueue {
         queue: Mutex::new(Vec::new()),
+        eap_queue: Mutex::new(Vec::new()),
         slots,
         wake_pending: std::sync::atomic::AtomicBool::new(false),
         shutdown: std::sync::atomic::AtomicBool::new(false),
@@ -689,6 +752,7 @@ struct ReactorSendScratch {
     slots: Vec<usize>,
     iovecs: Vec<libc::iovec>,
     msgs: Vec<libc::mmsghdr>,
+    failed: Vec<usize>,
 }
 
 struct ReactorRecvScratch {
@@ -697,6 +761,72 @@ struct ReactorRecvScratch {
 }
 
 const REACTOR_EVENTFD_TOKEN: u64 = REACTOR_SOCKETS as u64;
+
+fn prepare_fused_eap_job(
+    inner: &Arc<ReactorQueue>,
+    deadlines: &mut [Option<std::time::Instant>],
+    eap_pending: &mut [Option<FusedEapPending>],
+    job: FusedEapJob,
+) -> Option<ReactorQueued> {
+    let Some((cfg, mut prep, slot_opt)) =
+        prepare_eap_response(&job.store, &job.ap_cn, &job.iface, job.client, job.bssid, &job.eap)
+    else {
+        deliver_eap_completion(job.completion, Vec::new());
+        return None;
+    };
+    let Some(slot) = slot_opt else {
+        // Replay / no reactor slot: fall back to the async exchange path.
+        #[cfg(test)]
+        REACTOR_FALLBACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let Some(handle) = runtime_handle() else {
+            deliver_eap_completion(job.completion, Vec::new());
+            return None;
+        };
+        handle.spawn(async move {
+            let mut prep = prep;
+            let resp = radius_exchange(&cfg, &prep.client, &prep.encoded).await;
+            let frames = complete_eap_response(
+                &job.store,
+                Some(&job.store),
+                &cfg,
+                &job.ap_cn,
+                &job.iface,
+                prep,
+                resp,
+            );
+            deliver_eap_completion(job.completion, frames);
+        });
+        return None;
+    };
+    #[cfg(test)]
+    REACTOR_USED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let slot_idx = slot.0 * REACTOR_IDS + slot.1 as usize;
+    {
+        let mut st = inner.slots.states[slot_idx]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        st.result = None;
+        st.waker = None;
+        st.request = std::mem::take(&mut prep.encoded);
+    }
+    let deadline = std::time::Instant::now() + cfg.timeout;
+    deadlines[slot_idx] = Some(deadline);
+    eap_pending[slot_idx] = Some(FusedEapPending {
+        store: job.store,
+        cfg,
+        ap_cn: job.ap_cn,
+        iface: job.iface,
+        prep,
+        completion: job.completion,
+        #[cfg(test)]
+        ex_t0: std::time::Instant::now(),
+    });
+    Some(ReactorQueued {
+        sock: slot.0 as u16,
+        id: slot.1,
+        deadline,
+    })
+}
 
 fn reactor_thread_main(inner: &Arc<ReactorQueue>, upstream: SocketAddr) {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -760,7 +890,10 @@ fn reactor_thread_main(inner: &Arc<ReactorQueue>, upstream: SocketAddr) {
         slots: Vec::new(),
         iovecs: Vec::new(),
         msgs: Vec::new(),
+        failed: Vec::new(),
     };
+    let mut eap_pending: Vec<Option<FusedEapPending>> =
+        (0..REACTOR_SOCKETS * REACTOR_IDS).map(|_| None).collect();
     let mut recv_scratch = {
         let mut recv_iovecs: Vec<libc::iovec> = recv_bufs
             .iter_mut()
@@ -788,6 +921,20 @@ fn reactor_thread_main(inner: &Arc<ReactorQueue>, upstream: SocketAddr) {
             let mut q = inner.queue.lock().unwrap_or_else(|e| e.into_inner());
             std::mem::take(&mut *q)
         };
+        let eap_jobs = {
+            let mut q = inner.eap_queue.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *q)
+        };
+        for job in eap_jobs {
+            if let Some(q) = prepare_fused_eap_job(
+                inner,
+                &mut deadlines,
+                &mut eap_pending,
+                job,
+            ) {
+                batch.push(q);
+            }
+        }
         if !batch.is_empty() && batch.len() < 2000 {
             let started = std::time::Instant::now();
             let max_wait = std::time::Duration::from_millis(2);
@@ -822,6 +969,19 @@ fn reactor_thread_main(inner: &Arc<ReactorQueue>, upstream: SocketAddr) {
                     Some(d) => d.min(earliest),
                     None => earliest,
                 });
+            }
+            for slot in send_scratch.failed.drain(..) {
+                if let Some(job) = eap_pending[slot].take() {
+                    deadlines[slot] = None;
+                    finish_fused_eap(
+                        &inner.slots,
+                        slot,
+                        slot / REACTOR_IDS,
+                        (slot % REACTOR_IDS) as u8,
+                        job,
+                        Err("send failed".into()),
+                    );
+                }
             }
             #[cfg(test)]
             REACTOR_IO_NS.fetch_add(
@@ -870,7 +1030,18 @@ fn reactor_thread_main(inner: &Arc<ReactorQueue>, upstream: SocketAddr) {
                 let Some(d) = *deadline else { continue };
                 if d <= now {
                     *deadline = None;
-                    fail_reactor_slot(&inner.slots, slot, "timeout".into());
+                    if let Some(job) = eap_pending[slot].take() {
+                        finish_fused_eap(
+                            &inner.slots,
+                            slot,
+                            slot / REACTOR_IDS,
+                            (slot % REACTOR_IDS) as u8,
+                            job,
+                            Err("timeout".into()),
+                        );
+                    } else {
+                        fail_reactor_slot(&inner.slots, slot, "timeout".into());
+                    }
                     expired += 1;
                 } else {
                     earliest = Some(match earliest {
@@ -908,6 +1079,7 @@ fn reactor_thread_main(inner: &Arc<ReactorQueue>, upstream: SocketAddr) {
                 sock_idx,
                 &inner.slots,
                 &mut deadlines,
+                &mut eap_pending,
                 &mut recv_bufs,
                 &mut recv_scratch,
             );
@@ -922,6 +1094,43 @@ fn reactor_thread_main(inner: &Arc<ReactorQueue>, upstream: SocketAddr) {
             }
         }
     }
+}
+
+fn finish_fused_eap(
+    slots: &ReactorSlots,
+    slot_idx: usize,
+    sock_idx: usize,
+    id: u8,
+    job: FusedEapPending,
+    resp: Result<Vec<u8>, String>,
+) {
+    let mut prep = job.prep;
+    {
+        let mut st = slots.states[slot_idx]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        prep.encoded = std::mem::take(&mut st.request);
+        st.result = None;
+        st.waker = None;
+    }
+    release_reactor_slot(sock_idx, id);
+    #[cfg(test)]
+    {
+        HANDLE_EXCHANGE_NS.fetch_add(
+            job.ex_t0.elapsed().as_nanos() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+    let frames = complete_eap_response(
+        &job.store,
+        Some(&job.store),
+        &job.cfg,
+        &job.ap_cn,
+        &job.iface,
+        prep,
+        resp,
+    );
+    deliver_eap_completion(job.completion, frames);
 }
 
 fn reactor_send_batch(
@@ -939,6 +1148,7 @@ fn reactor_send_batch(
     for q in by_socket.iter_mut() {
         q.clear();
     }
+    scratch.failed.clear();
     for req in batch {
         let idx = req.sock as usize;
         if idx < REACTOR_SOCKETS {
@@ -1000,6 +1210,7 @@ fn reactor_send_batch(
             if r < 0 {
                 let err = std::io::Error::last_os_error().to_string();
                 deadlines[slot] = None;
+                scratch.failed.push(slot);
                 fail_reactor_slot(slots, slot, err);
                 added = added.saturating_sub(1);
             }
@@ -1013,6 +1224,7 @@ fn reactor_drain_socket(
     sock_idx: usize,
     slots: &ReactorSlots,
     deadlines: &mut [Option<std::time::Instant>],
+    eap_pending: &mut [Option<FusedEapPending>],
     recv_bufs: &mut [[u8; 4096]],
     scratch: &mut ReactorRecvScratch,
 ) -> usize {
@@ -1052,6 +1264,18 @@ fn reactor_drain_socket(
                 continue;
             }
             deadlines[slot] = None;
+            if let Some(job) = eap_pending[slot].take() {
+                finish_fused_eap(
+                    slots,
+                    slot,
+                    sock_idx,
+                    id as u8,
+                    job,
+                    Ok(recv_bufs[i][..len].to_vec()),
+                );
+                drained += 1;
+                continue;
+            }
             let waker = {
                 let mut st = slots.states[slot]
                     .lock()
@@ -1467,17 +1691,33 @@ pub async fn handle_eap_response(
     handle_eap_response_inner(store, None, ap_cn, iface, client, bssid, eap).await
 }
 
-async fn handle_eap_response_inner(
+struct EapPrepared {
+    client: [u8; 6],
+    bssid: [u8; 6],
+    eap: Vec<u8>,
+    eap_hash: u64,
+    gen_before: u64,
+    session: Option<Arc<EapSession>>,
+    ssid: String,
+    user_name: String,
+    encoded: Vec<u8>,
+    req_auth: [u8; 16],
+    now: u64,
+    #[cfg(test)]
+    handle_t0: u64,
+}
+
+fn prepare_eap_response(
     store: &StateStore,
-    store_owned: Option<&Arc<StateStore>>,
     ap_cn: &str,
     iface: &str,
     client: [u8; 6],
     bssid: [u8; 6],
     eap: &[u8],
-) -> Vec<Vec<u8>> {
+) -> Option<(Arc<EapRelayConfig>, EapPrepared, Option<(usize, u8)>)> {
+
     let Some(cfg) = configured() else {
-        return Vec::new();
+        return None;
     };
     #[cfg(test)]
     let handle_t0 = thread_cpu_ns();
@@ -1493,7 +1733,7 @@ async fn handle_eap_response_inner(
             .unwrap_or(false)
     };
     if blacklisted_now(now) {
-        return Vec::new();
+        return None;
     }
     let gen_before = generation_of(&client);
 
@@ -1566,33 +1806,69 @@ async fn handle_eap_response_inner(
         ENCODE_REQ_NS.fetch_add(end.saturating_sub(handle_t0), std::sync::atomic::Ordering::Relaxed);
         HANDLE_BUILD_NS.fetch_add(end.saturating_sub(handle_t0), std::sync::atomic::Ordering::Relaxed);
     }
+    let ssid_owned = ssid.to_string();
+    let user_name_owned = user_name.to_string();
+    Some((
+        cfg,
+        EapPrepared {
+            client,
+            bssid,
+            eap: eap.to_vec(),
+            eap_hash,
+            gen_before,
+            session,
+            ssid: ssid_owned,
+            user_name: user_name_owned,
+            encoded,
+            req_auth,
+            now,
+            #[cfg(test)]
+            handle_t0,
+        },
+        reactor_slot,
+    ))
+}
+fn complete_eap_response(
+    store: &StateStore,
+    store_owned: Option<&Arc<StateStore>>,
+    cfg: &EapRelayConfig,
+    ap_cn: &str,
+    iface: &str,
+    prep: EapPrepared,
+    resp_result: Result<Vec<u8>, String>,
+) -> Vec<Vec<u8>> {
     #[cfg(test)]
-    let ex_t0 = std::time::Instant::now();
-    let resp = match reactor_slot {
-        Some(slot) => {
-            #[cfg(test)]
-            REACTOR_USED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let r = radius_exchange_reactor(&cfg, slot, &mut encoded).await;
-            release_reactor_slot(slot.0, slot.1);
-            r
-        }
-        None => {
-            #[cfg(test)]
-            REACTOR_FALLBACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            radius_exchange(&cfg, &client, &encoded).await
-        }
+    let handle_t0 = prep.handle_t0;
+    let EapPrepared {
+        client,
+        bssid,
+        eap,
+        eap_hash,
+        gen_before,
+        session,
+        ssid,
+        user_name,
+        encoded,
+        req_auth,
+        now,
+        ..
+    } = prep;
+    let mut client_s_buf = [0u8; 17];
+    write_mac_colon_array(&mut client_s_buf, &client);
+    let client_s = std::str::from_utf8(&client_s_buf).expect("mac ascii");
+    let blacklisted_now = |at: u64| {
+        store
+            .control_field("blacklist", client_s, at)
+            .map(|v| !v.is_null())
+            .unwrap_or(false)
     };
-    let resp = match resp {
+    let resp = match resp_result {
         Ok(r) => r,
         Err(e) => {
             eprintln!("eap-relay: upstream exchange failed: {e}");
             return Vec::new();
         }
     };
-    #[cfg(test)]
-    {
-        HANDLE_EXCHANGE_NS.fetch_add(ex_t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-    }
     #[cfg(test)]
     let ver_t0 = thread_cpu_ns();
     if resp.len() < 20 {
@@ -1941,6 +2217,43 @@ async fn handle_eap_response_inner(
     ret
 }
 
+async fn handle_eap_response_inner(
+    store: &StateStore,
+    store_owned: Option<&Arc<StateStore>>,
+    ap_cn: &str,
+    iface: &str,
+    client: [u8; 6],
+    bssid: [u8; 6],
+    eap: &[u8],
+) -> Vec<Vec<u8>> {
+    let Some((cfg, mut prep, reactor_slot)) =
+        prepare_eap_response(store, ap_cn, iface, client, bssid, eap)
+    else {
+        return Vec::new();
+    };
+    #[cfg(test)]
+    let ex_t0 = std::time::Instant::now();
+    let resp = match reactor_slot {
+        Some(slot) => {
+            #[cfg(test)]
+            REACTOR_USED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let r = radius_exchange_reactor(&cfg, slot, &mut prep.encoded).await;
+            release_reactor_slot(slot.0, slot.1);
+            r
+        }
+        None => {
+            #[cfg(test)]
+            REACTOR_FALLBACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            radius_exchange(&cfg, &prep.client, &prep.encoded).await
+        }
+    };
+    #[cfg(test)]
+    {
+        HANDLE_EXCHANGE_NS.fetch_add(ex_t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+    complete_eap_response(store, store_owned, &cfg, ap_cn, iface, prep, resp)
+}
+
 /// Answer an EAPOL-Start from a keyed client with EAP-Request/Identity
 /// (RFC 3748 §5.1): the supplicant sends EAPOL-Start right after
 /// association and times out within seconds if no request follows.
@@ -1972,6 +2285,18 @@ pub async fn submit_owned(
     bssid: [u8; 6],
     eap: Vec<u8>,
 ) -> Vec<Vec<u8>> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    if enqueue_fused_eap(FusedEapJob {
+        store: store.clone(),
+        ap_cn: ap_cn.to_string(),
+        iface: iface.to_string(),
+        client,
+        bssid,
+        eap: eap.clone(),
+        completion: EapCompletion::Oneshot(tx),
+    }) {
+        return rx.await.unwrap_or_default();
+    }
     handle_eap_response_inner(&store, Some(&store), ap_cn, iface, client, bssid, &eap).await
 }
 
@@ -2013,6 +2338,17 @@ pub fn submit_async(
             return true;
         }
         set.insert(client);
+    }
+    if enqueue_fused_eap(FusedEapJob {
+        store: store.clone(),
+        ap_cn: ap_cn.clone(),
+        iface: iface.clone(),
+        client,
+        bssid,
+        eap: eap.clone(),
+        completion: EapCompletion::InjectRaw(client),
+    }) {
+        return true;
     }
     let Some(handle) = runtime_handle() else {
         if let Ok(mut set) = inflight.lock() {
@@ -3242,6 +3578,66 @@ pub(crate) mod eap_relay_tests {
         // Session closed on Accept
         assert!(test_sessions().lock().unwrap().get(&CLIENT).is_none());
         let _ = cfg;
+    }
+
+    #[tokio::test]
+    async fn fused_owned_submit_completes_on_reactor_and_returns_frames() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (srv, addr) = spawn_mock_radius();
+        install_cfg(addr);
+        let store = store();
+        store.set_local(
+            crate::StateKey::UserField {
+                client: "ap:ap2".into(),
+                field: "keyed_bss".into(),
+            },
+            serde_json::json!({"w2v5": crate::splitmac::mac_str(&BSSID)}),
+            None,
+        );
+        store.set_local(
+            crate::StateKey::UserField {
+                client: "ap:ap2".into(),
+                field: "profile:default_radio0".into(),
+            },
+            serde_json::json!({"ifaces": "default_radio0", "ifname": "w2v5",
+                               "ssid": "wifictl-eap", "encryption": "wpa2", "key": ""}),
+            None,
+        );
+        let out = submit_owned(
+            store.clone(),
+            "ap2",
+            "w2v5",
+            CLIENT,
+            BSSID,
+            eap_identity_resp(1, "walter"),
+        )
+        .await;
+        assert_eq!(out.len(), 1, "challenge relayed from fused reactor");
+        let out2 = submit_owned(
+            store.clone(),
+            "ap2",
+            "w2v5",
+            CLIENT,
+            BSSID,
+            vec![2, 2, 0, 10, 4, 16, 1, 2, 3, 4],
+        )
+        .await;
+        srv.join().unwrap();
+        assert_eq!(out2.len(), 2, "EAP-Success + M1 from fused reactor");
+        assert_eq!(out2[1][33], 3, "M1 follows EAP-Success");
+        let pmk = store
+            .get(
+                &crate::StateKey::Pmk {
+                    client: crate::splitmac::mac_str(&CLIENT),
+                    pmkid: "wifictl-eap".into(),
+                },
+                crate::now_ms(),
+            )
+            .expect("pmk captured from fused Access-Accept");
+        assert_eq!(
+            pmk.get("pmk").and_then(|v| v.as_str()).map(str::len),
+            Some(64)
+        );
     }
 
     #[tokio::test]
