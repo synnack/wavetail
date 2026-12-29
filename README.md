@@ -258,7 +258,9 @@ other referenced documents are also kept in `docs/spec`.
 
 ## To investigate
 
-- Airtime fairness.
+- Airtime fairness impact
+- CSI phase / attenuation for adding angle to user position
+- Spectral scan feature, because it's fun
 
 ## License
 
@@ -274,8 +276,8 @@ shipped. Third-party notices are collected in the `NOTICE` file.
 - **6 GHz / Wi-Fi 6E / Wi-Fi 7:** 6 GHz AP targets, RNR in Beacon/Probe
   Response, MLO/EHT link management and validated 6 GHz regulatory behaviour
   are not yet implemented end-to-end.
-- **Captive portal and advanced client policy:** guest/captive portals, PPSK,
-  dynamic role assignment, ACLs, QoS and per-client rate limits.
+- **Captive portal:** guest/captive portals
+- **Voice / Streaming optimization**: QoS DSCP set for Voice queue
 - **WIDS/WIPS and spectrum analysis:** not planned; rogue/evil-twin detection
   and dedicated spectrum monitoring add little at the target scale, and
   serving APs do not perform continuous off-channel scans. Probe/telemetry
