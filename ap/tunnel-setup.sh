@@ -91,15 +91,6 @@ overlay_prefix() {
             return
         fi
     fi
-    if [ -r /etc/wavetail/vlans.runtime ]; then
-        local subnet
-        subnet=$(awk 'NF >= 5 && $5 != "-" { print $5; exit }' /etc/wavetail/vlans.runtime)
-        if [ -n "$subnet" ]; then
-            subnet="${subnet%/*}"
-            echo "${subnet%.*}"
-            return
-        fi
-    fi
     echo ""
 }
 
@@ -317,18 +308,6 @@ cleanup_extras() {
     esac
 }
 
-
-vlan_host_ip() {
-    # subnet e.g. <network>/24, host last octet from MYIP
-    local subnet="$1"
-    local net="${subnet%/*}"
-    local pfx="${subnet#*/}"
-    local last="${MYIP##*.}"
-    case "$pfx" in
-        24) echo "${net%.*}.${last}/24" ;;
-        *) echo "" ;;
-    esac
-}
 
 bridge_port_vlan() {
     local port="$1" vid="$2"
@@ -882,8 +861,8 @@ case "$1" in
             done
         fi
 
-        # Per-VLAN tunnel devices and controller-side gateway addresses.
-        while read -r vid mode vni tagged subnet; do
+        # Per-VLAN tunnel devices.
+        while read -r vid mode vni tagged; do
             [ -n "$vid" ] || continue
             case "$mode" in
                 vxlan)
@@ -986,16 +965,6 @@ case "$1" in
                 local-breakout|local_breakout)
                     ;;
             esac
-            if [ "$subnet" != "-" ] && [ -n "$subnet" ]; then
-                ipaddr=$(vlan_host_ip "$subnet")
-                if [ -n "$ipaddr" ]; then
-                    vif="br100.${vid}"
-                    ip link show "$vif" >/dev/null 2>&1 || \
-                        ip link add link br100 name "$vif" type vlan id "$vid"
-                    ip link set "$vif" up
-                    ip addr replace "$ipaddr" dev "$vif"
-                fi
-            fi
         done < /etc/wavetail/vlans.runtime
 
         # Attach each BSS netdev to its VLAN/bridge (split-MAC BSS stays
@@ -1026,7 +995,7 @@ case "$1" in
             [ -e "$d" ] || continue
             name=$(basename "$d")
             keep=0
-            while read -r vid mode vni tagged subnet; do
+            while read -r vid mode vni tagged; do
                 case "$mode" in
                     vxlan) { [ "$name" = "vxlan${vid}" ] || [ "$name" = "l2tun${vid}" ]; } && keep=1 ;;
                     gre-raw-crypted|gre|gre-decrypted|gre-plain) { [ "$name" = "gre${vid}" ] || [ "$name" = "l2tun${vid}" ]; } && keep=1 ;;

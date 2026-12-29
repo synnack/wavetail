@@ -783,9 +783,12 @@ fn tunnel_setup_multi_is_vlan_aware() {
     assert!(multi.contains("/etc/wavetail/vlans.runtime"), "VLAN runtime input missing");
     assert!(multi.contains("/etc/wavetail/bss.runtime"), "BSS runtime input missing");
     assert!(script.contains("bridge_port_vlan()"), "per-port VLAN helper missing");
+    assert!(!script.contains("vlan_host_ip"), "AP must not assign per-VLAN L3 addresses");
+    assert!(!multi.contains("subnet"), "AP VLAN runtime must not carry subnet");
+    let agent = include_str!("../../ap/agent/src/agent.c");
     assert!(
-        multi.contains(r#"ip link add link br100 name "$vif" type vlan id "$vid""#),
-        "per-VLAN gateway interface missing"
+        !agent.contains("\"subnet\"") && !agent.contains("value.subnet"),
+        "AP desired VLAN payload must not carry subnet"
     );
     assert!(
         multi.contains(r#"ip link add "$dev" type gretap local "$UNDERLAY_IP" remote "$CTL1" ikey "$vid" okey "$vid""#),

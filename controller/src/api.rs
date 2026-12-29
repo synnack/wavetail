@@ -1385,7 +1385,6 @@ fn desired_value_to_pb(v: &serde_json::Value) -> crate::agent_bus_pb::DesiredSta
                 key: k.clone(),
                 value: Some(crate::agent_bus_pb::DesiredVlan {
                     tunnel_mode: o.get("tunnel_mode").and_then(|y| y.as_str()).unwrap_or("").to_string(),
-                    subnet: o.get("subnet").and_then(|y| y.as_str()).unwrap_or("").to_string(),
                     vni: o.get("vni").and_then(|y| y.as_i64()).map(|n| n as i32),
                     tagged: o.get("tagged").and_then(|y| y.as_bool()),
                 }),

@@ -600,8 +600,6 @@ pub struct DesiredProfile {
 pub struct DesiredVlan {
     #[prost(string, tag = "1")]
     pub tunnel_mode: ::prost::alloc::string::String,
-    #[prost(string, tag = "2")]
-    pub subnet: ::prost::alloc::string::String,
     #[prost(int32, optional, tag = "3")]
     pub vni: ::core::option::Option<i32>,
     #[prost(bool, optional, tag = "4")]

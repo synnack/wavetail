@@ -375,7 +375,7 @@ message DesiredProfile {
 
 message DesiredVlan {
   string tunnel_mode = 1;
-  string subnet = 2;
+  reserved 2;
   optional int32 vni = 3;
   optional bool tagged = 4;
 }

@@ -4472,7 +4472,6 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 	if (fv) {
 		json_object_object_foreach(vlans_obj, vkey, vval) {
 			const char *tm = json_get_string(vval, "tunnel_mode");
-			const char *sub = json_get_string(vval, "subnet");
 			json_object *vni_o = NULL, *tag_o = NULL;
 			int vni = -1;
 			if (json_object_object_get_ex(vval, "vni", &vni_o) && vni_o)
@@ -4480,8 +4479,8 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 			int tagged = 0;
 			if (json_object_object_get_ex(vval, "tagged", &tag_o) && tag_o)
 				tagged = json_object_get_boolean(tag_o) ? 1 : 0;
-			if (tm && safe_value(tm) && (!sub || safe_value(sub)))
-				fprintf(fv, "%s %s %d %d %s\n", vkey, tm, vni, tagged, (sub && *sub) ? sub : "-");
+			if (tm && safe_value(tm))
+				fprintf(fv, "%s %s %d %d\n", vkey, tm, vni, tagged);
 		}
 		fclose(fv);
 	}
@@ -6444,7 +6443,6 @@ static json_object *desired_pb_to_json(const wavetail_DesiredState *m)
 		const wavetail_DesiredVlanEntry *ve = &m->vlans[i];
 		json_object *v = json_object_new_object();
 		pb_obj_add_str(v, "tunnel_mode", ve->value.tunnel_mode, false);
-		pb_obj_add_str(v, "subnet", ve->value.subnet, false);
 		if (ve->value.has_vni) json_object_object_add(v, "vni", json_object_new_int(ve->value.vni));
 		if (ve->value.has_tagged) json_object_object_add(v, "tagged", json_object_new_boolean(ve->value.tagged));
 		json_object_object_add(vlans, ve->key, v);

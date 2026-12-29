@@ -143,7 +143,6 @@ wavetail.DesiredProfile.dtim_period max_size:8
 wavetail.DesiredProfile.private_psks max_count:256
 wavetail.DesiredProfile.band max_size:8
 wavetail.DesiredVlan.tunnel_mode max_size:24
-wavetail.DesiredVlan.subnet max_size:64
 wavetail.DesiredVlanEntry.key max_size:16
 wavetail.DesiredNeighbor.bssid max_size:18
 wavetail.DesiredNeighbor.ssid max_size:33
