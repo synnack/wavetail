@@ -228,9 +228,8 @@ pub fn validate_fleet(fleet: &FleetConfig) -> Result<(), String> {
                 .map_err(|e| format!("mdns-device '{name}': {e}"))?;
         }
         // One entry per (MAC, VLAN): the same MAC on two VLANs is two
-        // separate mDNS identities, so the key includes the bound VLAN. A
-        // legacy entry (no vlan) claims the MAC for every VLAN and may not
-        // coexist with any other entry for it.
+        // separate mDNS identities, so the key includes the bound VLAN.
+        // Entries without a VLAN are rejected by the parser.
         let key = match d.vlan {
             Some(v) => format!("{}@{v}", d.mac.to_ascii_lowercase()),
             None => d.mac.to_ascii_lowercase(),
@@ -275,15 +274,6 @@ pub fn validate_fleet(fleet: &FleetConfig) -> Result<(), String> {
         if let Some(vni) = vc.vni {
             if vni == 0 || vni > 0xff_ffff {
                 return Err(format!("vlan '{vlan_name}': vni {vni} out of range"));
-            }
-        }
-        if let Some(subnet) = &vc.legacy_subnet {
-            let ok = subnet.split_once('/').is_some_and(|(a, p)| {
-                a.parse::<std::net::Ipv4Addr>().is_ok()
-                    && p.parse::<u8>().map(|n| n <= 32).unwrap_or(false)
-            });
-            if !ok {
-                return Err(format!("vlan '{vlan_name}': invalid subnet '{subnet}'"));
             }
         }
         for cp in &vc.controller_ports {
