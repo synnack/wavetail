@@ -2900,6 +2900,7 @@ mod tests {
                     ssid: "six".into(),
                     op_class: 134,
                     channel: 49,
+                    ftm_responder: false,
                 },
                 crate::neighbor::BssEntry {
                     iface: "w5v5".into(),
@@ -2907,6 +2908,7 @@ mod tests {
                     ssid: "five".into(),
                     op_class: 128,
                     channel: 36,
+                    ftm_responder: false,
                 },
                 crate::neighbor::BssEntry {
                     iface: "w2v5".into(),
@@ -2914,6 +2916,7 @@ mod tests {
                     ssid: "two".into(),
                     op_class: 81,
                     channel: 6,
+                    ftm_responder: false,
                 },
             ],
         );

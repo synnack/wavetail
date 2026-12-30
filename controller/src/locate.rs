@@ -34,6 +34,11 @@ const RCPI_PER_DBM: f64 = 2.0;
 const RCPI_DBM_OFFSET: f64 = 110.0;
 const OBS_TTL_MS: u64 = 600_000;
 const OBS_STORE_TTL_MS: u64 = 700_000;
+/// Fallback range sigma when the measurement reports no error bound.
+const RANGE_UNKNOWN_SIGMA_M: f64 = 3.0;
+const RANGE_MIN_SIGMA_M: f64 = 0.5;
+const RANGE_MAX_DISTANCE_M: f64 = 4096.0;
+const RANGE_ALLOWED_METHODS: [&str; 2] = ["ftm", "ngp"];
 
 /// Convert RCPI to dBm (802.11-2020 §9.4.2.37: RCPI/2 - 110, saturated at 220).
 #[must_use] pub fn rcpi_to_dbm(rcpi: u32) -> f64 {
@@ -67,6 +72,33 @@ const OBS_STORE_TTL_MS: u64 = 700_000;
 pub struct Observation {
     pub bssid: String,
     pub rcpi: u32,
+}
+
+/// One ranging observation: 802.11mc FTM or 802.11az NGP range to a BSS.
+/// `distance_m` is the reported range and `error_m` the reported upper bound
+/// (0 when the measurement did not provide one). `method` is "ftm" or "ngp".
+#[derive(Debug, Clone, PartialEq)]
+pub struct RangeObservation {
+    pub bssid: String,
+    pub distance_m: f64,
+    pub error_m: f64,
+    pub method: String,
+}
+
+/// Normalize a range method name to the wire vocabulary. Empty defaults to
+/// 802.11mc FTM for older/plain agents; unknown methods are rejected.
+#[must_use] pub fn normalize_range_method(method: &str) -> Option<String> {
+    let m = method.trim().to_ascii_lowercase();
+    if m.is_empty() || m == "ftm" || m == "11mc" || m == "802.11mc" {
+        return Some("ftm".into());
+    }
+    if m == "ngp" || m == "11az" || m == "802.11az" {
+        return Some("ngp".into());
+    }
+    if RANGE_ALLOWED_METHODS.contains(&m.as_str()) {
+        return Some(m);
+    }
+    None
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -251,13 +283,30 @@ pub struct Anchor {
 ///
 /// For each candidate grid cell on a floor, predict RSSI from every observed
 /// anchor using free-space path loss plus wall attenuation along the straight
-/// AP→cell segment. The likelihood is compared with the measured RCPI; cells
-/// within Δχ² = 2.30 (≈1σ for 2D position) of the best fit form a non-circular
-/// uncertainty region constrained by the floorplan walls.
-/// Wall-aware localization from beacon-report RCPI observations
-/// (802.11-2020 §11.10.9.1 Beacon report, §9.4.2.37 RCPI).
+/// AP→cell segment. The likelihood is compared with the measured RCPI and,
+/// when available, with 802.11mc FTM / 802.11az NGP range observations. Both
+/// measurement types are fused in the same chi-square grid; ranging is never
+/// used only as a fallback for missing RRM reports and RRM is never used only
+/// as a fallback for missing ranges.
+///
+/// RCPI conversion: 802.11-2020 §9.4.2.37/Table 9-176 (Level(dBm) = RCPI/2 −
+/// 110); beacon reports §11.10.9.1 and §9.4.2.21.7; FTM range reports
+/// §11.10.9.11 and §9.4.2.21.18.
 pub fn localize(store: &StateStore, obs: &[Observation], at: u64) -> Option<Fix> {
-    if obs.is_empty() {
+    localize_with_ranges(store, obs, &[], at)
+}
+
+/// Fused RRM + ranging localization. `obs` are 802.11k beacon-report RCPI
+/// observations; `ranges` are 802.11mc/802.11az ranges. Either source may be
+/// empty, but when both are present every term contributes to the same
+/// likelihood.
+pub fn localize_with_ranges(
+    store: &StateStore,
+    obs: &[Observation],
+    ranges: &[RangeObservation],
+    at: u64,
+) -> Option<Fix> {
+    if obs.is_empty() && ranges.is_empty() {
         return None;
     }
     let anchors = anchor_table(store, at);
@@ -287,6 +336,14 @@ pub fn localize(store: &StateStore, obs: &[Observation], at: u64) -> Option<Fix>
         freq_hz: f64,
         rssi_dbm: f64,
     }
+    struct RangeMeasured<'a> {
+        bssid: &'a str,
+        floor: &'a str,
+        ax: f64,
+        ay: f64,
+        distance_m: f64,
+        sigma_m: f64,
+    }
     let mut measured = Vec::new();
     for o in obs {
         if o.rcpi == 0 {
@@ -308,7 +365,31 @@ pub fn localize(store: &StateStore, obs: &[Observation], at: u64) -> Option<Fix>
             rssi_dbm: rcpi_to_dbm(o.rcpi),
         });
     }
-    if measured.is_empty() {
+    let mut range_measured = Vec::new();
+    for r in ranges {
+        if !r.distance_m.is_finite()
+            || r.distance_m <= 0.0
+            || r.distance_m > RANGE_MAX_DISTANCE_M
+        {
+            continue;
+        }
+        let key = r.bssid.to_ascii_lowercase();
+        let Some((floor, ax, ay, _eirp)) = anchors.get(&key) else { continue };
+        let sigma_m = if r.error_m.is_finite() && r.error_m > 0.0 {
+            r.error_m.max(RANGE_MIN_SIGMA_M)
+        } else {
+            RANGE_UNKNOWN_SIGMA_M
+        };
+        range_measured.push(RangeMeasured {
+            bssid: &r.bssid,
+            floor: floor.as_str(),
+            ax: *ax,
+            ay: *ay,
+            distance_m: r.distance_m,
+            sigma_m,
+        });
+    }
+    if measured.is_empty() && range_measured.is_empty() {
         return None;
     }
 
@@ -326,8 +407,10 @@ pub fn localize(store: &StateStore, obs: &[Observation], at: u64) -> Option<Fix>
     }
     let mut best_grid: Option<Grid> = None;
     for (fi, fp) in floors.iter().enumerate() {
-        let on_floor: Vec<&Measured> = measured.iter().filter(|m| m.floor == fp.floor).collect();
-        if on_floor.is_empty() {
+        let on_floor_rssi: Vec<&Measured> = measured.iter().filter(|m| m.floor == fp.floor).collect();
+        let on_floor_range: Vec<&RangeMeasured> =
+            range_measured.iter().filter(|m| m.floor == fp.floor).collect();
+        if on_floor_rssi.is_empty() && on_floor_range.is_empty() {
             continue;
         }
         let cols = (fp.width_m / STEP_M).ceil().max(1.0) as usize;
@@ -339,7 +422,7 @@ pub fn localize(store: &StateStore, obs: &[Observation], at: u64) -> Option<Fix>
             for c in 0..cols {
                 let x = (c as f64 + 0.5) * STEP_M;
                 let mut sum = 0.0_f64;
-                for m in &on_floor {
+                for m in &on_floor_rssi {
                     let d = ((x - m.ax).powi(2) + (y - m.ay).powi(2)).sqrt().max(0.25);
                     let wall_db = crate::rf::path_wall_loss_db(
                         fp,
@@ -351,6 +434,11 @@ pub fn localize(store: &StateStore, obs: &[Observation], at: u64) -> Option<Fix>
                     );
                     let predicted = m.eirp - (pl_1m(m.freq_hz) + 10.0 * PATH_LOSS_EXPONENT * d.log10()) - wall_db;
                     let diff = (predicted - m.rssi_dbm) / SIGMA_DB;
+                    sum += diff * diff;
+                }
+                for m in &on_floor_range {
+                    let d = ((x - m.ax).powi(2) + (y - m.ay).powi(2)).sqrt().max(0.25);
+                    let diff = (d - m.distance_m) / m.sigma_m;
                     sum += diff * diff;
                 }
                 let idx = r * cols + c;
@@ -454,12 +542,19 @@ pub fn localize(store: &StateStore, obs: &[Observation], at: u64) -> Option<Fix>
             region.push(simplified);
         }
     }
+    let mut anchors_used: Vec<String> = measured
+        .iter()
+        .map(|m| m.bssid.to_string())
+        .chain(range_measured.iter().map(|m| m.bssid.to_string()))
+        .collect();
+    anchors_used.sort();
+    anchors_used.dedup();
     Some(Fix {
         floor: fp.floor.clone(),
         x,
         y,
         radius_m: max_r.clamp(1.0, 40.0),
-        anchors: measured.iter().map(|m| m.bssid.to_string()).collect(),
+        anchors: anchors_used,
         region,
         wall_aware: true,
     })
@@ -509,6 +604,84 @@ pub fn client_observations(store: &StateStore, client: &str, at: u64) -> Vec<Obs
             Some(Observation {
                 bssid: bssid.clone(),
                 rcpi: e.get("rcpi").and_then(serde_json::Value::as_u64).unwrap_or(0) as u32,
+            })
+        })
+        .collect()
+}
+
+/// Record one ranging observation batch for a client. `at_ms` now; entries
+/// live 10 minutes, matching beacon observations so stale ranges cannot
+/// dominate a later fix.
+pub fn record_range_observations(store: &StateStore, client: &str, obs: &[RangeObservation]) {
+    if obs.is_empty() {
+        return;
+    }
+    let now = crate::now_ms();
+    let key = StateKey::UserField { client: client.to_string(), field: "range_obs".into() };
+    let mut map = store
+        .get(&key, now)
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    for o in obs {
+        if !o.distance_m.is_finite()
+            || o.distance_m <= 0.0
+            || o.distance_m > RANGE_MAX_DISTANCE_M
+            || !o.error_m.is_finite()
+            || o.error_m < 0.0
+        {
+            continue;
+        }
+        let Some(method) = normalize_range_method(&o.method) else { continue };
+        map.insert(
+            o.bssid.to_ascii_lowercase(),
+            serde_json::json!({
+                "distance_m": o.distance_m,
+                "error_m": o.error_m,
+                "method": method,
+                "at_ms": now,
+            }),
+        );
+    }
+    let cutoff = now.saturating_sub(OBS_TTL_MS);
+    map.retain(|_, v| v.get("at_ms").and_then(serde_json::Value::as_u64).unwrap_or(0) >= cutoff);
+    let ttl = Some(now + OBS_STORE_TTL_MS);
+    store.set_local(key, serde_json::Value::Object(map), ttl);
+}
+
+/// The stored, unexpired ranging observations of a client.
+pub fn client_range_observations(store: &StateStore, client: &str, at: u64) -> Vec<RangeObservation> {
+    let Some(v) = store.get(
+        &StateKey::UserField { client: client.to_string(), field: "range_obs".into() },
+        at,
+    ) else {
+        return Vec::new();
+    };
+    let Some(obj) = v.as_object() else { return Vec::new() };
+    let cutoff = at.saturating_sub(OBS_TTL_MS);
+    obj.iter()
+        .filter_map(|(bssid, e)| {
+            let at_ms = e.get("at_ms").and_then(serde_json::Value::as_u64)?;
+            if at_ms < cutoff {
+                return None;
+            }
+            let distance_m = e.get("distance_m").and_then(serde_json::Value::as_f64)?;
+            let error_m = e.get("error_m").and_then(serde_json::Value::as_f64).unwrap_or(0.0);
+            let method = normalize_range_method(
+                e.get("method").and_then(serde_json::Value::as_str).unwrap_or("ftm"),
+            )?;
+            if !distance_m.is_finite()
+                || distance_m <= 0.0
+                || distance_m > RANGE_MAX_DISTANCE_M
+                || !error_m.is_finite()
+                || error_m < 0.0
+            {
+                return None;
+            }
+            Some(RangeObservation {
+                bssid: bssid.clone(),
+                distance_m,
+                error_m,
+                method,
             })
         })
         .collect()
@@ -573,6 +746,74 @@ mod tests {
             .collect()
     }
 
+    fn three_anchor_store() -> StateStore {
+        use crate::rf::{ApPlacement, Floorplan};
+        let store = StateStore::new("locate-fusion");
+        let fp = Floorplan {
+            floor: "0".into(), site: String::new(), holes: vec![], name: "Lab".into(),
+            width_m: 20.0, height_m: 20.0, image_svg: None, scale_m_per_unit: 1.0,
+            scale_source: "test".into(), scale_confidence: 1.0,
+            walls: Vec::new(),
+            ap_placements: vec![
+                ApPlacement {
+                    ap: "ap1".into(), x: 1.0, y: 1.0, height_m: 3.0,
+                    facing_deg: None, azimuth_deg: None, elevation_deg: Some(-90.0),
+                    tx_power_dbm: Some(20.0), antenna_gain_dbi: Some(3.0), antenna_profile: None,
+                },
+                ApPlacement {
+                    ap: "ap2".into(), x: 19.0, y: 1.0, height_m: 3.0,
+                    facing_deg: None, azimuth_deg: None, elevation_deg: Some(-90.0),
+                    tx_power_dbm: Some(20.0), antenna_gain_dbi: Some(3.0), antenna_profile: None,
+                },
+                ApPlacement {
+                    ap: "ap3".into(), x: 1.0, y: 19.0, height_m: 3.0,
+                    facing_deg: None, azimuth_deg: None, elevation_deg: Some(-90.0),
+                    tx_power_dbm: Some(20.0), antenna_gain_dbi: Some(3.0), antenna_profile: None,
+                },
+            ],
+            areas: Vec::new(),
+            default_wall_profile: None, default_wall_attenuation_db: 3.0,
+            floor_attenuation_db: 12.0, z_m: Some(0.0),
+        };
+        crate::rf::save_floorplan(&store, &fp).unwrap();
+        for (ap, bssid) in [
+            ("ap1", "02:00:00:00:00:01"),
+            ("ap2", "02:00:00:00:00:02"),
+            ("ap3", "02:00:00:00:00:03"),
+        ] {
+            crate::neighbor::set_ap_bss(&store, ap, &[crate::neighbor::BssEntry {
+                iface: "w2v5".into(), bssid: bssid.into(), ssid: "net".into(),
+                op_class: 81, channel: 1, ftm_responder: true,
+            }]);
+        }
+        store
+    }
+
+    fn rcpi_observations_at(anchors: &HashMap<String, (String, f64, f64, f64)>, x: f64, y: f64) -> Vec<Observation> {
+        let pl1m = 20.0 * 2437.0_f64.log10() - 27.55;
+        anchors.iter().map(|(bssid, (_, ax, ay, eirp))| {
+            let d = ((x - ax).powi(2) + (y - ay).powi(2)).sqrt().max(0.25);
+            let rx = eirp - (pl1m + 10.0 * PATH_LOSS_EXPONENT * d.log10());
+            Observation {
+                bssid: bssid.clone(),
+                rcpi: ((rx + 110.0) * 2.0).round().clamp(0.0, 220.0) as u32,
+            }
+        }).collect()
+    }
+
+    fn range_observations_at(anchors: &HashMap<String, (String, f64, f64, f64)>, x: f64, y: f64) -> Vec<RangeObservation> {
+        anchors.iter().map(|(bssid, (_, ax, ay, _))| RangeObservation {
+            bssid: bssid.clone(),
+            distance_m: ((x - ax).powi(2) + (y - ay).powi(2)).sqrt(),
+            error_m: 0.5,
+            method: "ftm".into(),
+        }).collect()
+    }
+
+    fn distance_to(fix: &Fix, x: f64, y: f64) -> f64 {
+        ((fix.x - x).powi(2) + (fix.y - y).powi(2)).sqrt()
+    }
+
     #[test]
     fn rcpi_conversion() {
         crate::assert_f64_eq!(rcpi_to_dbm(0), -110.0);
@@ -620,6 +861,7 @@ mod tests {
         crate::neighbor::set_ap_bss(&store, "ap1", &[crate::neighbor::BssEntry {
             iface: "w2v102".into(), bssid: "02:00:00:00:00:01".into(),
             ssid: "net".into(), op_class: 83, channel: 1,
+            ftm_responder: false,
         }]);
         // Client at (3, 5): 4.47 m from the AP, on the AP side of the wall.
         let d = ((3.0_f64 - 1.0).powi(2) + (5.0_f64 - 1.0).powi(2)).sqrt();
@@ -689,6 +931,77 @@ mod tests {
         assert_eq!(obs[0].rcpi, 120);
         // far future: expired
         assert!(client_observations(&store, "02:00:00:00:00:01", now + 700_000).is_empty());
+    }
+
+    #[test]
+    fn range_observations_expire_and_roundtrip() {
+        let store = StateStore::new("t");
+        record_range_observations(
+            &store,
+            "02:00:00:00:00:01",
+            &[
+                RangeObservation {
+                    bssid: "AA:AA:AA:AA:AA:01".into(),
+                    distance_m: 4.5,
+                    error_m: 1.0,
+                    method: "11az".into(),
+                },
+                RangeObservation {
+                    bssid: "aa:aa:aa:aa:aa:02".into(),
+                    distance_m: 0.0,
+                    error_m: 1.0,
+                    method: "ftm".into(),
+                },
+            ],
+        );
+        let now = crate::now_ms();
+        let ranges = client_range_observations(&store, "02:00:00:00:00:01", now);
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(ranges[0].bssid, "aa:aa:aa:aa:aa:01");
+        assert_eq!(ranges[0].method, "ngp");
+        assert!((ranges[0].distance_m - 4.5).abs() < 1e-9);
+        assert!(client_range_observations(&store, "02:00:00:00:00:01", now + 700_000).is_empty());
+    }
+
+    #[test]
+    fn fused_rrm_and_ranges_use_both_sources() {
+        let store = three_anchor_store();
+        let now = crate::now_ms();
+        let anchors = anchor_table(&store, now);
+        let truth = (7.0, 9.0);
+        let wrong = (15.0, 15.0);
+
+        let ranges_truth = range_observations_at(&anchors, truth.0, truth.1);
+        let ranges_wrong = range_observations_at(&anchors, wrong.0, wrong.1);
+        let rcpi_truth = rcpi_observations_at(&anchors, truth.0, truth.1);
+        let rcpi_wrong = rcpi_observations_at(&anchors, wrong.0, wrong.1);
+
+        // Ranging alone produces a tight fix.
+        let range_only = localize_with_ranges(&store, &[], &ranges_truth, now)
+            .expect("range-only fix");
+        assert!(distance_to(&range_only, truth.0, truth.1) < 1.5, "range-only {range_only:?}");
+
+        // Ranging present: RRM still contributes (not a fallback).
+        let range_wrong = localize_with_ranges(&store, &[], &ranges_wrong, now)
+            .expect("wrong range fix");
+        let fused_rrm = localize_with_ranges(&store, &rcpi_truth, &ranges_wrong, now)
+            .expect("fused RRM + range fix");
+        assert!(
+            distance_to(&fused_rrm, truth.0, truth.1)
+                < distance_to(&range_wrong, truth.0, truth.1),
+            "RRM must pull the range-only fix toward the RRM position: fused={fused_rrm:?} range={range_wrong:?}"
+        );
+
+        // RRM present: ranging still contributes (not a fallback).
+        let rrm_wrong = localize_with_ranges(&store, &rcpi_wrong, &[], now)
+            .expect("wrong RRM fix");
+        let fused_range = localize_with_ranges(&store, &rcpi_wrong, &ranges_truth, now)
+            .expect("fused RRM + range fix");
+        assert!(
+            distance_to(&fused_range, truth.0, truth.1)
+                < distance_to(&rrm_wrong, truth.0, truth.1),
+            "ranges must pull the RRM-only fix toward the range position: fused={fused_range:?} rrm={rrm_wrong:?}"
+        );
     }
 }
 

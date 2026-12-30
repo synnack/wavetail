@@ -180,6 +180,8 @@ struct BssInventoryReport {
     op_class: u32,
     #[serde(default)]
     channel: u32,
+    #[serde(default)]
+    ftm_responder: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -198,6 +200,28 @@ struct BeaconReportEntry {
     #[serde(default)]
     #[allow(dead_code)]
     rsni: u32,
+}
+
+#[derive(Debug, Deserialize)]
+struct RangeReportRequest {
+    #[allow(dead_code)]
+    iface: String,
+    client: String,
+    #[serde(default)]
+    ranges: Vec<RangeReportEntry>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    report_mode: u32,
+}
+
+#[derive(Debug, Deserialize)]
+struct RangeReportEntry {
+    bssid: String,
+    distance_mm: u32,
+    #[serde(default)]
+    error_mm: u32,
+    #[serde(default)]
+    method: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1435,6 +1459,7 @@ fn desired_profile_to_pb(v: &serde_json::Value) -> crate::agent_bus_pb::DesiredP
             })
         }).collect()).unwrap_or_default(),
         band: s("band"),
+        ftm_responder: ob("ftm_responder"),
     }
 }
 
@@ -1512,6 +1537,12 @@ fn desired_value_to_pb(v: &serde_json::Value) -> crate::agent_bus_pb::DesiredSta
                 mac: o.get("mac").and_then(|y| y.as_str()).unwrap_or("").to_string(),
                 seq: o.get("seq").and_then(serde_json::Value::as_u64).unwrap_or(0),
                 iface: o.get("iface").and_then(|y| y.as_str()).unwrap_or("").to_string(),
+                range_responders: o.get("range_responders").and_then(|y| y.as_array())
+                    .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                    .unwrap_or_default(),
+                min_range_responders: o.get("min_range_responders").and_then(serde_json::Value::as_u64).unwrap_or(0) as u32,
+                request_ranging: o.get("request_ranging").and_then(serde_json::Value::as_bool).unwrap_or(false),
+                request_beacon: o.get("request_beacon").and_then(serde_json::Value::as_bool).unwrap_or(true),
             })
         }),
         blacklist: arr("blacklist").map(|a| a.iter().filter_map(|e| {
@@ -1755,6 +1786,24 @@ async fn route_proto_impl(
             };
             handle_agent_beacon(store, conv, client_cn, true)
         }
+        ("POST", "/v1/agent/range-report") => {
+            let req = match crate::agent_bus_pb::RangeReport::decode(body) {
+                Ok(r) => r,
+                Err(e) => return error_response("400 Bad Request", e.to_string()),
+            };
+            let conv = RangeReportRequest {
+                iface: req.iface,
+                client: req.client,
+                ranges: req.ranges.into_iter().map(|r| RangeReportEntry {
+                    bssid: r.bssid,
+                    distance_mm: r.distance_mm,
+                    error_mm: r.error_mm,
+                    method: r.method,
+                }).collect(),
+                report_mode: req.report_mode,
+            };
+            handle_agent_range(store, conv, client_cn, true)
+        }
         ("POST", "/v1/agent/keyed") => {
             let req = match crate::agent_bus_pb::KeyedBssList::decode(body) {
                 Ok(r) => r,
@@ -1788,6 +1837,7 @@ async fn route_proto_impl(
                 ssid: e.ssid,
                 op_class: e.op_class,
                 channel: e.channel,
+                ftm_responder: e.ftm_responder,
             }).collect();
             handle_agent_bss_inventory(store, conv, client_cn, true)
         }
@@ -2026,6 +2076,7 @@ fn handle_agent_bss_inventory(store: &StateStore, req: Vec<BssInventoryReport>, 
                 ssid: b.ssid,
                 op_class: b.op_class.min(u32::from(u8::MAX)),
                 channel: b.channel.min(u32::from(u8::MAX)),
+                ftm_responder: b.ftm_responder,
             });
         }
         let count = entries.len();
@@ -2065,6 +2116,38 @@ fn handle_agent_beacon(store: &StateStore, req: impl std::borrow::Borrow<BeaconR
             return response_bytes("200 OK", &prost::Message::encode_to_vec(&msg));
         }
         response("200 OK", &serde_json::json!({"ok": true, "obs": n}))
+}
+
+fn handle_agent_range(store: &StateStore, req: impl std::borrow::Borrow<RangeReportRequest>, client_cn: Option<&str>, proto: bool) -> Vec<u8> {
+    let req = req.borrow();
+    let Some(_cn) = client_cn else {
+        return error_response("403 Forbidden", "client certificate CN required");
+    };
+    let Ok(client) = crate::ha::parse_mac(&req.client) else {
+        return error_response("400 Bad Request", "invalid client mac");
+    };
+    let client_s = crate::splitmac::mac_str(&client);
+    let mut obs = Vec::new();
+    for r in &req.ranges {
+        let Ok(bssid) = crate::ha::parse_mac(&r.bssid) else { continue };
+        let Some(method) = crate::locate::normalize_range_method(&r.method) else { continue };
+        if r.distance_mm == 0 || r.distance_mm > 4_096_000 {
+            continue;
+        }
+        obs.push(crate::locate::RangeObservation {
+            bssid: crate::splitmac::mac_str(&bssid),
+            distance_m: f64::from(r.distance_mm) / 1000.0,
+            error_m: f64::from(r.error_mm) / 1000.0,
+            method,
+        });
+    }
+    let n = obs.len();
+    crate::locate::record_range_observations(store, &client_s, &obs);
+    if proto {
+        let msg = crate::agent_bus_pb::GenericResponse { ok: true, ignored: String::new(), count: n as u32, m1_sent: false };
+        return response_bytes("200 OK", &prost::Message::encode_to_vec(&msg));
+    }
+    response("200 OK", &serde_json::json!({"ok": true, "ranges": n}))
 }
 
 fn handle_agent_tk(store: &StateStore, req: impl std::borrow::Borrow<KeyedTkReport>, client_cn: Option<&str>, proto: bool) -> Vec<u8> {
@@ -2710,6 +2793,21 @@ fn build_desired_state(store: &StateStore, cn: &str) -> Vec<u8> {
                 profiles.push(v);
             }
         }
+        // Per-BSS FTM/NGP responder enablement follows the phy capability the
+        // agent reported in its BSS inventory. The agent applies the UCI
+        // ftm_responder option only on capable BSSes, so mt76 APs stay quiet.
+        let ftm_ifaces: std::collections::HashSet<String> = crate::neighbor::ap_bss(store, cn, at)
+            .into_iter()
+            .filter(|b| b.ftm_responder)
+            .map(|b| b.iface)
+            .collect();
+        for p in &mut profiles {
+            if let Some(o) = p.as_object_mut() {
+                let enabled = o.get("ifname").and_then(|v| v.as_str())
+                    .is_some_and(|iface| ftm_ifaces.contains(iface));
+                o.insert("ftm_responder".into(), serde_json::json!(enabled));
+            }
+        }
         if let Some(v) = store.get(
             &StateKey::UserField { client: client.clone(), field: "ap_info".into() },
             at,
@@ -2970,6 +3068,7 @@ fn build_desired_state(store: &StateStore, cn: &str) -> Vec<u8> {
                     channel: b.channel,
                     mode: crate::neighbor::mode_from_htmode(ht),
                     htmode: ht.clone(),
+                    ftm_responder: b.ftm_responder,
                 };
                 candidates.push(BtmCandidate {
                     bssid: key.clone(),
@@ -3444,6 +3543,15 @@ async fn route_inner(
             };
             handle_agent_beacon(store, req, client_cn, false)
         }
+        ("POST", "/v1/agent/range-report") => {
+            // 802.11mc FTM / 802.11az NGP ranges measured by the client to
+            // the APs listed in the locate request. Fused with 11k RCPI.
+            let req: RangeReportRequest = match serde_json::from_slice(body) {
+                Ok(r) => r,
+                Err(e) => return error_response("400 Bad Request", e.to_string()),
+            };
+            handle_agent_range(store, req, client_cn, false)
+        }
         ("POST", "/v1/agent/tk") => {
             // Controller-keyed FT: hostapd derived the target-BSS PTK/TK
             // during FT reassociation; the agent reports it so the controller
@@ -3890,8 +3998,9 @@ async fn route_read(
             let canonical = crate::splitmac::mac_str(&crate::ha::parse_mac(&mac).unwrap());
             let at = now_ms();
             let obs = crate::locate::client_observations(store, &canonical, at);
+            let ranges = crate::locate::client_range_observations(store, &canonical, at);
             let anchors = crate::locate::anchor_table(store, at);
-            let fix = crate::locate::localize(store, &obs, at)
+            let fix = crate::locate::localize_with_ranges(store, &obs, &ranges, at)
                 .or_else(|| crate::locate::laterate(&obs, &anchors));
             let map_svg = fix.as_ref().and_then(|f| locate_map_svg(store, f, at));
             response(
@@ -3899,6 +4008,7 @@ async fn route_read(
                 &serde_json::json!({
                     "mac": canonical,
                     "observed": obs.len(),
+                    "ranges": ranges.len(),
                     "fix": fix,
                     // Schematic floor plan with the position and its certainty
                     // circle drawn on top (none when unfixed / no floor model).
@@ -4841,6 +4951,26 @@ ap "a1" {
         let body = String::from_utf8_lossy(&resp);
         for needle in ["net1", "psk2", "hunter2", "default_radio0", "enabled"] {
             assert!(body.contains(needle), "missing {needle} in {body}");        }
+    }
+
+    #[tokio::test]
+    async fn desired_profile_enables_ftm_responder_only_for_capable_bss() {
+        let store = StateStore::new("ctl-ftm");
+        store.set_local(
+            StateKey::UserField { client: "ap:dev1".into(), field: "profile:w6v5".into() },
+            serde_json::json!({"ifaces": "w6v5", "ifname": "w6v5", "ssid": "net", "encryption": "psk2", "key": "hunter2"}),
+            None,
+        );
+        let inv = serde_json::json!([{
+            "ifname": "w6v5", "bssid": "02:00:00:00:00:01", "ssid": "net",
+            "op_class": 134, "channel": 5, "ftm_responder": true,
+        }]).to_string();
+        let r = route(&store, "POST", "/v1/agent/bss-inventory", inv.as_bytes(), false, Some("dev1"), None).await;
+        assert!(r.starts_with(b"HTTP/1.1 200"));
+        let resp = route(&store, "GET", "/v1/agent/desired", b"", false, Some("dev1"), None).await;
+        let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let desired: serde_json::Value = serde_json::from_slice(&resp[split + 4..]).unwrap();
+        assert_eq!(desired["profiles"][0]["ftm_responder"], true, "{desired}");
     }
 
     /// Steer environment: two same-SSID 5 GHz APs 5 m apart on one floor,
@@ -7480,5 +7610,49 @@ mod private_psk_api_tests {
             assert_eq!(ppsk["vlan"], 105, "{prof}");
             assert_eq!(ppsk["client_role"], "iot", "{prof}");
         }
+    }
+
+    #[tokio::test]
+    async fn agent_range_report_records_ranges_and_read_locate_exposes_count() {
+        let store = std::sync::Arc::new(StateStore::new("range-api"));
+        let dir = std::env::temp_dir().join(format!("wavetail-range-api-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = std::sync::Arc::new(ConfigManager::new(
+            std::sync::Arc::new(StateStore::new("controller0")),
+            dir.join("fleet.kdl"),
+            crate::config::GitConfig {
+                dir: Some(dir.join("git")),
+                mode: crate::config::GitMode::Local,
+                remote: None,
+                branch: "main".into(),
+                push: false,
+                poll_s: 60,
+            },
+        ));
+        std::fs::write(&cfg.fleet_path, "site \"s\" {}\n").unwrap();
+        cfg.startup().unwrap();
+        let mac = "02:00:00:00:00:01";
+        let body = serde_json::json!({
+            "iface": "w6v5",
+            "client": mac,
+            "report_mode": 0,
+            "ranges": [
+                {"bssid": "02:00:00:00:00:02", "distance_mm": 4500, "error_mm": 1000, "method": "ftm"},
+                {"bssid": "02:00:00:00:00:03", "distance_mm": 2500, "error_mm": 500, "method": "11az"},
+                {"bssid": "not-a-mac", "distance_mm": 1000, "error_mm": 0, "method": "ftm"},
+            ],
+        }).to_string();
+        let resp = route(&store, "POST", "/v1/agent/range-report", body.as_bytes(), false, Some("ap1"), None).await;
+        assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200"), "{}", String::from_utf8_lossy(&resp));
+        let now = crate::now_ms();
+        let ranges = crate::locate::client_range_observations(&store, mac, now);
+        assert_eq!(ranges.len(), 2, "invalid BSSID must be dropped");
+        assert!(ranges.iter().any(|r| r.method == "ngp" && (r.distance_m - 2.5).abs() < 1e-9));
+        assert!(ranges.iter().any(|r| r.method == "ftm" && (r.distance_m - 4.5).abs() < 1e-9));
+        let resp = route_read(&store, &cfg, &format!("/v1/read/locate?mac={mac}"), false).await;
+        let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&resp[split + 4..]).unwrap();
+        assert_eq!(v["ranges"], 2);
     }
 }

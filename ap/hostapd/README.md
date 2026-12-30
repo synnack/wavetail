@@ -1,4 +1,20 @@
-# hostapd controller-handshake BSS patch (wavetail)
+# wavetail hostapd patches
+
+## 701-wavetail-rrm-range.patch
+
+Adds server-side 802.11mc FTM Range Report plumbing:
+
+- `rrm_range_req` ubus method on the BSS object: takes `addr`,
+  `random_interval`, `min_ap`, and a `responders` MAC array; calls
+  `hostapd_send_range_req()` (802.11-2020 §11.10.9.11).
+- `range-report` ubus notification: parses the Measurement Report's Range
+  Entries/Error Entries (§9.4.2.21.18, Figures 9-281/9-282/9-283) and emits
+  normalized range entries for the agent.
+- Sets the Neighbor Report FTM bit (`NEI_REP_BSSID_INFO_FTM`, bit 13) in
+  hostapd's own Neighbor Report when the BSS is configured as an FTM
+  responder.
+
+## 700-wavetail-controller-handshake.patch
 
 Per-BSS mode where the **central controller is the authenticator**: the AP
 process holds no MSK, no PMK, no PTK, no GTK.

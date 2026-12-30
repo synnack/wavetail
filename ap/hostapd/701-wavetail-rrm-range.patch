@@ -1,0 +1,232 @@
+diff --git a/src/ap/rrm.c b/src/ap/rrm.c
+--- a/src/ap/rrm.c
++++ b/src/ap/rrm.c
+@@ -211,7 +211,8 @@
+ 	return 0;
+ }
+ 
+-static void hostapd_handle_range_report(struct hostapd_data *hapd, u8 token,
++static void hostapd_handle_range_report(struct hostapd_data *hapd,
++					const u8 *addr, u8 token, u8 rep_mode,
+ 					const u8 *pos, size_t len)
+ {
+ 	if (!hapd->range_req_active || hapd->range_req_token != token) {
+@@ -222,7 +223,13 @@
+ 
+ 	hapd->range_req_active = 0;
+ 	eloop_cancel_timeout(hostapd_range_rep_timeout_handler, hapd, NULL);
+-	wpa_printf(MSG_DEBUG, "Range report token %u len %zu", token, len);
++	wpa_printf(MSG_DEBUG, "Range report token %u mode 0x%x len %zu from "
++		   MACSTR, token, rep_mode, len, MAC2STR(addr));
++	if (len < 3)
++		return;
++	/* 802.11-2020 §9.4.2.21/Figure 9-222: token, mode, type, report. */
++	hostapd_ubus_notify_range_report(hapd, addr, token, rep_mode,
++					 pos + 3, len - 3);
+ }
+ 
+ 
+@@ -281,7 +288,8 @@
+ 			hostapd_handle_lci_report(hapd, token, ie + 2, ie[1]);
+ 			break;
+ 		case MEASURE_TYPE_FTM_RANGE:
+-			hostapd_handle_range_report(hapd, token, ie + 2, ie[1]);
++			hostapd_handle_range_report(hapd, mgmt->sa, token, rep_mode,
++						     ie + 2, ie[1]);
+ 			break;
+ 		case MEASURE_TYPE_BEACON:
+ 			hostapd_handle_beacon_report(hapd, mgmt->sa, token,
+diff --git a/src/ap/ubus.c b/src/ap/ubus.c
+--- a/src/ap/ubus.c
++++ b/src/ap/ubus.c
+@@ -1251,6 +1251,71 @@
+ }
+ 
+ enum {
++	RANGE_REQ_ADDR,
++	RANGE_REQ_RANDOM_INTERVAL,
++	RANGE_REQ_MIN_AP,
++	RANGE_REQ_RESPONDERS,
++	__RANGE_REQ_MAX,
++};
++
++static const struct blobmsg_policy range_req_policy[__RANGE_REQ_MAX] = {
++	[RANGE_REQ_ADDR] = { "addr", BLOBMSG_TYPE_STRING },
++	[RANGE_REQ_RANDOM_INTERVAL] = { "random_interval", BLOBMSG_TYPE_INT32 },
++	[RANGE_REQ_MIN_AP] = { "min_ap", BLOBMSG_TYPE_INT32 },
++	[RANGE_REQ_RESPONDERS] = { "responders", BLOBMSG_TYPE_ARRAY },
++};
++
++static int
++hostapd_rrm_range_req(struct ubus_context *ctx, struct ubus_object *obj,
++		      struct ubus_request_data *ureq, const char *method,
++		      struct blob_attr *msg)
++{
++	struct hostapd_data *hapd = container_of(obj, struct hostapd_data, ubus.obj);
++	struct blob_attr *tb[__RANGE_REQ_MAX] = {0};
++	struct blob_attr *cur;
++	u8 addr[ETH_ALEN];
++	u8 responders[RRM_RANGE_REQ_MAX_RESPONDERS * ETH_ALEN];
++	unsigned int n = 0;
++	int rem;
++
++	blobmsg_parse(range_req_policy, __RANGE_REQ_MAX, tb,
++		      blob_data(msg), blob_len(msg));
++	if (!tb[RANGE_REQ_ADDR] || !tb[RANGE_REQ_MIN_AP] ||
++	    !tb[RANGE_REQ_RESPONDERS])
++		return UBUS_STATUS_INVALID_ARGUMENT;
++	if (hwaddr_aton(blobmsg_get_string(tb[RANGE_REQ_ADDR]), addr))
++		return UBUS_STATUS_INVALID_ARGUMENT;
++
++	unsigned int min_ap = blobmsg_get_u32(tb[RANGE_REQ_MIN_AP]);
++	unsigned int random_interval = tb[RANGE_REQ_RANDOM_INTERVAL]
++		? blobmsg_get_u32(tb[RANGE_REQ_RANDOM_INTERVAL]) : 0;
++	if (!min_ap || min_ap > WLAN_RRM_RANGE_REQ_MAX_MIN_AP ||
++	    random_interval > 0xffff)
++		return UBUS_STATUS_INVALID_ARGUMENT;
++	if (blobmsg_type(tb[RANGE_REQ_RESPONDERS]) != BLOBMSG_TYPE_ARRAY)
++		return UBUS_STATUS_INVALID_ARGUMENT;
++
++	blobmsg_for_each_attr(cur, tb[RANGE_REQ_RESPONDERS], rem) {
++		if (blobmsg_type(cur) != BLOBMSG_TYPE_STRING)
++			return UBUS_STATUS_INVALID_ARGUMENT;
++		if (n >= RRM_RANGE_REQ_MAX_RESPONDERS)
++			return UBUS_STATUS_INVALID_ARGUMENT;
++		if (hwaddr_aton(blobmsg_get_string(cur),
++				responders + n * ETH_ALEN))
++			return UBUS_STATUS_INVALID_ARGUMENT;
++		n++;
++	}
++	if (!n || min_ap > n)
++		return UBUS_STATUS_INVALID_ARGUMENT;
++
++	int ret = hostapd_send_range_req(hapd, addr, (u16)random_interval,
++					 (u8)min_ap, responders, n);
++	if (ret < 0)
++		return UBUS_STATUS_UNKNOWN_ERROR;
++	return 0;
++}
++
++enum {
+ 	LM_REQ_ADDR,
+ 	LM_REQ_TX_POWER_USED,
+ 	LM_REQ_TX_POWER_MAX,
+@@ -2168,6 +2233,7 @@
+ 	UBUS_METHOD_NOARG("rrm_nr_list", hostapd_rrm_nr_list),
+ 	UBUS_METHOD("rrm_nr_set", hostapd_rrm_nr_set, nr_set_policy),
+ 	UBUS_METHOD("rrm_beacon_req", hostapd_rrm_beacon_req, beacon_req_policy),
++	UBUS_METHOD("rrm_range_req", hostapd_rrm_range_req, range_req_policy),
+ 	UBUS_METHOD("link_measurement_req", hostapd_rrm_lm_req, lm_req_policy),
+ #ifdef CONFIG_WNM_AP
+ 	UBUS_METHOD("wnm_disassoc_imminent", hostapd_wnm_disassoc_imminent, wnm_disassoc_policy),
+@@ -2470,6 +2536,61 @@
+ 	ubus_notify(ctx, &hapd->ubus.obj, "beacon-report", b.head, -1);
+ }
+ 
++void hostapd_ubus_notify_range_report(
++	struct hostapd_data *hapd, const u8 *addr, u8 token, u8 rep_mode,
++	const u8 *report, size_t len)
++{
++	if (!hapd->ubus.obj.has_subscribers)
++		return;
++	if (!addr || !report)
++		return;
++
++	blob_buf_init(&b, 0);
++	blobmsg_add_macaddr(&b, "address", addr);
++	blobmsg_add_u16(&b, "token", token);
++	blobmsg_add_u16(&b, "rep-mode", rep_mode);
++
++	/* 802.11-2020 §9.4.2.21.18/Figure 9-281: Range Entry Count,
++	 * M x 15-byte Range Entry, Error Entry Count, N x 11-byte Error Entry. */
++	if (len >= 1) {
++		u8 count = report[0];
++		size_t off = 1;
++		if (len >= off + (size_t)count * 15 + 1) {
++			void *ranges = blobmsg_open_array(&b, "ranges");
++			for (size_t i = 0; i < count; i++) {
++				const u8 *e = report + off + i * 15;
++				u32 start = WPA_GET_LE32(e);
++				u32 range = (u32)e[10] | ((u32)e[11] << 8) |
++					    ((u32)e[12] << 16);
++				void *t = blobmsg_open_table(&b, NULL);
++				blobmsg_add_macaddr(&b, "bssid", e + 4);
++				blobmsg_add_u32(&b, "start-time", start);
++				blobmsg_add_u32(&b, "range", range);
++				blobmsg_add_u32(&b, "max-error-exp", e[13]);
++				blobmsg_close_table(&b, t);
++			}
++			blobmsg_close_array(&b, ranges);
++			off += (size_t)count * 15;
++			u8 errors_count = report[off++];
++			if (len >= off + (size_t)errors_count * 11) {
++				void *errors = blobmsg_open_array(&b, "errors");
++				for (size_t i = 0; i < errors_count; i++) {
++					const u8 *e = report + off + i * 11;
++					u32 start = WPA_GET_LE32(e);
++					void *t = blobmsg_open_table(&b, NULL);
++					blobmsg_add_macaddr(&b, "bssid", e + 4);
++					blobmsg_add_u32(&b, "start-time", start);
++					blobmsg_add_u32(&b, "error-code", e[10]);
++					blobmsg_close_table(&b, t);
++				}
++				blobmsg_close_array(&b, errors);
++			}
++		}
++	}
++
++	ubus_notify(ctx, &hapd->ubus.obj, "range-report", b.head, -1);
++}
++
+ void hostapd_ubus_notify_radar_detected(struct hostapd_iface *iface, int frequency,
+ 					int chan_width, int cf1, int cf2)
+ {
+diff --git a/src/ap/ubus.h b/src/ap/ubus.h
+--- a/src/ap/ubus.h
++++ b/src/ap/ubus.h
+@@ -57,6 +57,9 @@
+ 				       const u8 *addr, u8 token, u8 rep_mode,
+ 				       struct rrm_measurement_beacon_report *rep,
+ 				       size_t len);
++void hostapd_ubus_notify_range_report(struct hostapd_data *hapd,
++				      const u8 *addr, u8 token, u8 rep_mode,
++				      const u8 *report, size_t len);
+ void hostapd_ubus_notify_radar_detected(struct hostapd_iface *iface, int frequency,
+ 					int chan_width, int cf1, int cf2);
+ void hostapd_ubus_notify_rssi(struct hostapd_data *hapd, const char *type,
+@@ -133,6 +136,12 @@
+ 						     size_t len)
+ {
+ }
++static inline void hostapd_ubus_notify_range_report(struct hostapd_data *hapd,
++						    const u8 *addr, u8 token,
++						    u8 rep_mode,
++						    const u8 *report, size_t len)
++{
++}
+ static inline void hostapd_ubus_notify_radar_detected(struct hostapd_iface *iface, int frequency,
+ 						      int chan_width, int cf1, int cf2)
+ {
+diff --git a/src/ap/neighbor_db.c b/src/ap/neighbor_db.c
+--- a/src/ap/neighbor_db.c
++++ b/src/ap/neighbor_db.c
+@@ -294,6 +294,9 @@
+ 		bssid_info |= NEI_REP_BSSID_INFO_HE;
+ 	if (eht)
+ 		bssid_info |= NEI_REP_BSSID_INFO_EHT;
++	if (hapd->conf->ftm_responder &&
++	    (hapd->iface->drv_flags & WPA_DRIVER_FLAGS_FTM_RESPONDER))
++		bssid_info |= NEI_REP_BSSID_INFO_FTM;
+ 	/* TODO: Set NEI_REP_BSSID_INFO_MOBILITY_DOMAIN if MDE is set */
+ 
+ 	if (ieee80211_freq_to_channel_ext(hapd->iface->freq,
+@@ -398,6 +401,9 @@
+ 		bssid_info |= NEI_REP_BSSID_INFO_HE;
+ 	if (eht)
+ 		bssid_info |= NEI_REP_BSSID_INFO_EHT;
++	if (hapd->conf->ftm_responder &&
++	    (hapd->iface->drv_flags & WPA_DRIVER_FLAGS_FTM_RESPONDER))
++		bssid_info |= NEI_REP_BSSID_INFO_FTM;
+ 	/* TODO: Set NEI_REP_BSSID_INFO_MOBILITY_DOMAIN if MDE is set */
+ 
+ 	if (ieee80211_freq_to_channel_ext(hapd->iface->freq,

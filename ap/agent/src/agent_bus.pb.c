@@ -94,6 +94,12 @@ PB_BIND(wavetail_BeaconObs, wavetail_BeaconObs, AUTO)
 PB_BIND(wavetail_BeaconReport, wavetail_BeaconReport, 2)
 
 
+PB_BIND(wavetail_RangeObs, wavetail_RangeObs, AUTO)
+
+
+PB_BIND(wavetail_RangeReport, wavetail_RangeReport, 2)
+
+
 PB_BIND(wavetail_FingerprintEvent, wavetail_FingerprintEvent, 2)
 
 
@@ -175,7 +181,7 @@ PB_BIND(wavetail_DesiredNeighborList, wavetail_DesiredNeighborList, 4)
 PB_BIND(wavetail_DesiredBtm, wavetail_DesiredBtm, 2)
 
 
-PB_BIND(wavetail_DesiredLocReq, wavetail_DesiredLocReq, AUTO)
+PB_BIND(wavetail_DesiredLocReq, wavetail_DesiredLocReq, 2)
 
 
 PB_BIND(wavetail_DesiredBlacklist, wavetail_DesiredBlacklist, AUTO)

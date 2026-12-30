@@ -59,6 +59,11 @@ wavetail.BeaconObs.bssid max_size:18
 wavetail.BeaconReport.iface max_size:32
 wavetail.BeaconReport.client max_size:18
 wavetail.BeaconReport.reports max_count:32
+wavetail.RangeObs.bssid max_size:18
+wavetail.RangeObs.method max_size:8
+wavetail.RangeReport.iface max_size:32
+wavetail.RangeReport.client max_size:18
+wavetail.RangeReport.ranges max_count:16
 wavetail.FingerprintEvent.type max_size:16
 wavetail.FingerprintEvent.frame max_size:2048
 wavetail.FingerprintReport.events max_count:16
@@ -153,6 +158,7 @@ wavetail.DesiredBtm.neighbor_report max_size:256
 wavetail.DesiredBtm.neighbor_reports max_count:8 max_size:256
 wavetail.DesiredLocReq.mac max_size:18
 wavetail.DesiredLocReq.iface max_size:32
+wavetail.DesiredLocReq.range_responders max_count:16 max_size:18
 wavetail.DesiredBlacklist.mac max_size:18
 wavetail.DesiredClientAction.mac max_size:18
 wavetail.DesiredClientAction.action max_size:16

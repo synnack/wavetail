@@ -100,6 +100,7 @@ Two parts:
   implemented for enterprise SSIDs with a declared VLAN allowlist.
 - **Closed-loop TX-power tuning**: planner produces reviewed plans only.
 - **6 GHz / Wi-Fi 6E/7**: Zyxel NWA130BE (`zyxel-00`, `ath12k_wifi7`) validated for AP-mode 6 GHz EHT160, RNR and NL LPI regulatory limits; MLO link management not implemented end-to-end.
+- **FTM/11az client localization**: 802.11mc FTM Range Report plumbing (hostapd ubus range request/report, agent forwarding, controller fused RRM+ranging estimator) implemented; live end-to-end validation needs an FTM Range Report-capable client. mt76 APs lack FTM responder support; 802.11az NGP is generic wire/estimator plumbing only until hostapd/ath12k support exists.
 - **Safe client-forwarding path via the registry port**: registry is
   local-only today.
 - **RADIUS session ↔ DHCP/EVPN-binding timeline correlation**: pending.

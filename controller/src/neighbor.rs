@@ -28,6 +28,8 @@ pub struct BssEntry {
     pub ssid: String,
     pub op_class: u32,
     pub channel: u32,
+    /// The BSS's phy advertises 802.11mc/11az ranging responder support.
+    pub ftm_responder: bool,
 }
 
 /// One desired neighbor-report entry for a BSS.
@@ -43,6 +45,9 @@ pub struct NeighborEntry {
     /// Raw htmode of the neighbor ("HE80", "VHT40", ...), for the wide
     /// bandwidth subelement. Empty when unknown.
     pub htmode: String,
+    /// Neighbor advertises FTM/NGP responder support (Neighbor Report
+    /// BSSID Information bit 13, 802.11-2020 §9.4.2.36 Figure 9-337).
+    pub ftm_responder: bool,
 }
 
 /// Store the BSS inventory an AP reported about itself. Replaces the
@@ -58,6 +63,7 @@ pub fn set_ap_bss(store: &StateStore, ap: &str, bsses: &[BssEntry]) {
                 "ssid": b.ssid,
                 "op_class": b.op_class,
                 "channel": b.channel,
+                "ftm_responder": b.ftm_responder,
             }),
         );
     }
@@ -86,6 +92,7 @@ fn parse_bss_map(v: &serde_json::Value) -> Vec<BssEntry> {
                 ssid: e.get("ssid").and_then(|v| v.as_str()).unwrap_or("").to_string(),
                 op_class: e.get("op_class").and_then(serde_json::Value::as_u64).unwrap_or(0) as u32,
                 channel: e.get("channel").and_then(serde_json::Value::as_u64).unwrap_or(0) as u32,
+                ftm_responder: e.get("ftm_responder").and_then(serde_json::Value::as_bool).unwrap_or(false),
             })
         })
         .collect()
@@ -253,6 +260,7 @@ pub fn desired_neighbors(
                     channel: b.channel,
                     mode: mode_from_htmode(&ht),
                     htmode: ht,
+                    ftm_responder: b.ftm_responder,
                 });
             }
         }
@@ -282,6 +290,7 @@ pub fn desired_neighbors(
                 channel: b.channel,
                 mode: mode_from_htmode(&ht),
                 htmode: ht,
+                ftm_responder: b.ftm_responder,
             });
         }
         if let Some(others) = other_by_ssid.get(&mine.ssid) {
@@ -323,6 +332,7 @@ pub fn desired_neighbors_json(
                         "channel": e.channel,
                         "mode": e.mode,
                         "htmode": e.htmode,
+                        "ftm_responder": e.ftm_responder,
                         "neighbor_report": report,
                     })
                 })
@@ -330,6 +340,46 @@ pub fn desired_neighbors_json(
             (iface, entries)
         })
         .collect()
+}
+
+/// Maximum responders in one 802.11k FTM Range Request. Hostapd's
+/// `RRM_RANGE_REQ_MAX_RESPONDERS` is 16 and the minimum-AP field caps at 15.
+pub const MAX_RANGE_RESPONDERS: usize = 15;
+
+/// FTM/NGP responders to include in a locate request for one BSS: the BSS
+/// itself (if its phy supports responder mode) followed by same-SSID
+/// neighbor BSSes that advertise responder support. The order is stable and
+/// capped at [`MAX_RANGE_RESPONDERS`].
+pub fn range_responders_for(
+    store: &StateStore,
+    ap: &str,
+    iface: &str,
+    positions: &HashMap<String, (String, f64, f64), impl std::hash::BuildHasher>,
+    floor_z: &HashMap<String, f64, impl std::hash::BuildHasher>,
+    at: u64,
+) -> Vec<String> {
+    if iface.is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<String> = Vec::new();
+    if let Some(own) = ap_bss(store, ap, at)
+        .into_iter()
+        .find(|b| b.iface == iface && b.ftm_responder && !b.bssid.is_empty())
+    {
+        out.push(own.bssid);
+    }
+    if let Some(list) = desired_neighbors(store, ap, positions, floor_z, at).get(iface) {
+        for entry in list {
+            if !entry.ftm_responder || entry.bssid.is_empty() {
+                continue;
+            }
+            if !out.iter().any(|b| b.eq_ignore_ascii_case(&entry.bssid)) {
+                out.push(entry.bssid.clone());
+            }
+        }
+    }
+    out.truncate(MAX_RANGE_RESPONDERS);
+    out
 }
 
 /// htmode suffix → NR chan-width enum (hostapd `enum nr_chan_width`).
@@ -466,6 +516,9 @@ fn phy_type_and_info(e: &NeighborEntry) -> (u8, u32) {
     if he {
         info |= 1 << 14;
     }
+    if e.ftm_responder {
+        info |= 1 << 13;
+    }
     if eht {
         info |= 1 << 21;
     }
@@ -551,6 +604,7 @@ mod tests {
                 ssid: "net".into(),
                 op_class: 128,
                 channel: 36,
+                ftm_responder: false,
             }],
         );
         set_ap_bss(
@@ -562,6 +616,7 @@ mod tests {
                 ssid: "net".into(),
                 op_class: 128,
                 channel: 100,
+                ftm_responder: false,
             }],
         );
         set_ap_bss(
@@ -573,6 +628,7 @@ mod tests {
                 ssid: "net".into(),
                 op_class: 128,
                 channel: 36,
+                ftm_responder: false,
             }],
         );
         store
@@ -632,6 +688,7 @@ mod tests {
                     ssid: "net".into(),
                     op_class: 81,
                     channel: 6,
+                    ftm_responder: false,
                 },
                 BssEntry {
                     iface: "w5".into(),
@@ -639,6 +696,7 @@ mod tests {
                     ssid: "net".into(),
                     op_class: 128,
                     channel: 36,
+                    ftm_responder: false,
                 },
                 BssEntry {
                     iface: "w6".into(),
@@ -646,6 +704,7 @@ mod tests {
                     ssid: "net".into(),
                     op_class: 134,
                     channel: 49,
+                    ftm_responder: false,
                 },
                 BssEntry {
                     iface: "wg".into(),
@@ -653,6 +712,7 @@ mod tests {
                     ssid: "guest".into(),
                     op_class: 81,
                     channel: 11,
+                    ftm_responder: false,
                 },
             ],
         );
@@ -670,7 +730,7 @@ mod tests {
         assert_eq!(w5, vec!["02:00:00:00:00:11", "02:00:00:00:00:13"]);
         let w6: Vec<&str> = n.get("w6").unwrap().iter().map(|e| e.bssid.as_str()).collect();
         assert_eq!(w6, vec!["02:00:00:00:00:11", "02:00:00:00:00:12"]);
-        assert!(n.get("wg").is_none(), "no same-SSID neighbor for guest");
+        assert!(!n.contains_key("wg"), "no same-SSID neighbor for guest");
         // The reporting BSS never reports itself.
         for (iface, entries) in &n {
             let self_bssid = match iface.as_str() {
@@ -741,6 +801,7 @@ mod tests {
         let e = NeighborEntry {
             bssid: "not-a-mac".into(), ssid: "x".into(), op_class: 128, channel: 36,
             mode: "ax".into(), htmode: "HE80".into(),
+            ftm_responder: false,
         };
         assert!(neighbor_report_hex(&e).is_empty());
     }
@@ -770,6 +831,7 @@ mod tests {
             channel: 36,
             mode: "ax".into(),
             htmode: "HE80".into(),
+            ftm_responder: false,
         };
         // 02..02 | info le32 | 128 | 36 | phy | wide-bw subelem
         let hex = neighbor_report_hex(&e);
@@ -791,13 +853,13 @@ mod tests {
         assert_eq!(hex.len() % 2, 0);
 
         // 5 GHz channel 132 is the 80 MHz center of 132..144 (channel 138).
-        let e132 = NeighborEntry { channel: 132, op_class: 128, mode: "ax".into(), htmode: "HE80".into(), ..e.clone() };
+        let e132 = NeighborEntry { channel: 132, op_class: 128, mode: "ax".into(), htmode: "HE80".into(), ftm_responder: false, ..e.clone() };
         let b132 = hex_bytes(&neighbor_report_hex(&e132));
         assert_eq!(b132[16], 138, "80 MHz center channel for 132..144 must be 138");
 
         // 2.4 GHz HE: HT + HE (no VHT on 2.4 GHz), HT phy, 20 MHz wide-bw
         // subelement (width 0, center 0) as hostapd emits for its own BSS.
-        let e24 = NeighborEntry { channel: 6, op_class: 81, mode: "ax".into(), htmode: "HE20".into(), ..e.clone() };
+        let e24 = NeighborEntry { channel: 6, op_class: 81, mode: "ax".into(), htmode: "HE20".into(), ftm_responder: false, ..e.clone() };
         let b24 = hex_bytes(&neighbor_report_hex(&e24));
         assert_eq!(b24.len(), 18);
         assert_eq!(b24[12], 7);
@@ -809,16 +871,16 @@ mod tests {
 
         // 2.4 GHz 40 MHz center honours explicit HT40+/HT40- signs.
         let e24_40m = NeighborEntry {
-            channel: 5, op_class: 83, mode: "n".into(), htmode: "HT40-".into(), ..e.clone()
+            channel: 5, op_class: 83, mode: "n".into(), htmode: "HT40-".into(), ftm_responder: false, ..e.clone()
         };
         let b40m = hex_bytes(&neighbor_report_hex(&e24_40m));
         assert_eq!(&b40m[13..], &[6, 3, 1, 3, 0]);
-        let e24_40p = NeighborEntry { htmode: "HT40+".into(), ..e24_40m.clone() };
+        let e24_40p = NeighborEntry { htmode: "HT40+".into(), ftm_responder: false, ..e24_40m.clone() };
         let b40p = hex_bytes(&neighbor_report_hex(&e24_40p));
         assert_eq!(&b40p[13..], &[6, 3, 1, 7, 0]);
 
         // plain VHT gets phy 9 + VHT capability bit
-        let vac = NeighborEntry { channel: 36, mode: "ac".into(), htmode: "VHT80".into(), ..e.clone() };
+        let vac = NeighborEntry { channel: 36, mode: "ac".into(), htmode: "VHT80".into(), ftm_responder: false, ..e.clone() };
         let bac = hex_bytes(&neighbor_report_hex(&vac));
         assert_eq!(bac[12], 9);
         let iac = u32::from_le_bytes([bac[6], bac[7], bac[8], bac[9]]);
@@ -841,6 +903,7 @@ mod tests {
             channel: 49,
             mode: "be".into(),
             htmode: "EHT160".into(),
+            ftm_responder: false,
         };
         let bytes = hex_bytes(&neighbor_report_hex(&base));
         let info = u32::from_le_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]);
@@ -855,7 +918,7 @@ mod tests {
         assert_eq!(&bytes[13..], &[6, 3, 3, 47, 0]);
 
         // HE160 (no EHT) on 6 GHz keeps HE only.
-        let he160 = NeighborEntry { mode: "ax".into(), htmode: "HE160".into(), ..base.clone() };
+        let he160 = NeighborEntry { mode: "ax".into(), htmode: "HE160".into(), ftm_responder: false, ..base.clone() };
         let b = hex_bytes(&neighbor_report_hex(&he160));
         let i = u32::from_le_bytes([b[6], b[7], b[8], b[9]]);
         assert_eq!(i & 0x4000, 0x4000);
@@ -869,7 +932,7 @@ mod tests {
             op_class: 131,
             mode: "ax".into(),
             htmode: "HE20".into(),
-            ..base.clone()
+            ftm_responder: false, ..base.clone()
         };
         let b5 = hex_bytes(&neighbor_report_hex(&ch5));
         assert_eq!(b5[12], 4);
@@ -879,7 +942,7 @@ mod tests {
         assert_eq!(&b5[13..], &[6, 3, 0, 0, 0]);
 
         // EHT20 on 6 GHz carries HE+EHT and no HT/VHT capability bits.
-        let eht20 = NeighborEntry { mode: "be".into(), htmode: "EHT20".into(), ..ch5 };
+        let eht20 = NeighborEntry { mode: "be".into(), htmode: "EHT20".into(), ftm_responder: false, ..ch5 };
         let b20 = hex_bytes(&neighbor_report_hex(&eht20));
         assert_eq!(b20[12], 4);
         let i20 = u32::from_le_bytes([b20[6], b20[7], b20[8], b20[9]]);
@@ -890,7 +953,7 @@ mod tests {
         assert_eq!(&b20[13..], &[6, 3, 0, 0, 0]);
 
         // 6 GHz 80 MHz block 49..61 center 55.
-        let e80 = NeighborEntry { op_class: 133, channel: 49, mode: "be".into(), htmode: "EHT80".into(), ..base };
+        let e80 = NeighborEntry { op_class: 133, channel: 49, mode: "be".into(), htmode: "EHT80".into(), ftm_responder: false, ..base };
         let b80 = hex_bytes(&neighbor_report_hex(&e80));
         assert_eq!(&b80[13..], &[6, 3, 2, 55, 0]);
     }
@@ -909,6 +972,7 @@ mod desired_json_tests {
             ssid: "net".into(),
             op_class: 128,
             channel: 36,
+            ftm_responder: false,
         }]);
         set_ap_bss(&store, "b", &[BssEntry {
             iface: "wlan1".into(),
@@ -916,6 +980,7 @@ mod desired_json_tests {
             ssid: "net".into(),
             op_class: 128,
             channel: 100,
+            ftm_responder: false,
         }]);
         let mut pos = HashMap::new();
         pos.insert("a".into(), ("0".into(), 0.0, 0.0));
@@ -928,5 +993,39 @@ mod desired_json_tests {
         assert!(report.len() >= 26 && report.len() % 2 == 0, "{report}");
         assert!(report.starts_with("020000000002"), "{report}");
         assert_eq!(list[0]["bssid"], "02:00:00:00:00:02");
+    }
+
+    #[test]
+    fn ftm_responder_sets_neighbor_bit_and_filters_range_responders() {
+        let store = StateStore::new("t");
+        set_ap_bss(&store, "a", &[BssEntry {
+            iface: "w6v5".into(), bssid: "02:00:00:00:00:01".into(), ssid: "net".into(),
+            op_class: 134, channel: 5, ftm_responder: true,
+        }]);
+        set_ap_bss(&store, "b", &[BssEntry {
+            iface: "w6v5".into(), bssid: "02:00:00:00:00:02".into(), ssid: "net".into(),
+            op_class: 134, channel: 5, ftm_responder: true,
+        }]);
+        set_ap_bss(&store, "c", &[BssEntry {
+            iface: "w6v5".into(), bssid: "02:00:00:00:00:03".into(), ssid: "net".into(),
+            op_class: 134, channel: 5, ftm_responder: false,
+        }]);
+        let mut pos = HashMap::new();
+        pos.insert("a".into(), ("0".into(), 0.0, 0.0));
+        pos.insert("b".into(), ("0".into(), 1.0, 0.0));
+        pos.insert("c".into(), ("0".into(), 2.0, 0.0));
+        let z = HashMap::new();
+        let now = crate::now_ms();
+        let responders = range_responders_for(&store, "a", "w6v5", &pos, &z, now);
+        assert_eq!(responders, vec!["02:00:00:00:00:01", "02:00:00:00:00:02"]);
+        let e = NeighborEntry {
+            bssid: "02:00:00:00:00:02".into(), ssid: "net".into(), op_class: 134,
+            channel: 5, mode: "be".into(), htmode: "EHT160".into(), ftm_responder: true,
+        };
+        let bytes = neighbor_report_hex(&e);
+        let b: Vec<u8> = (0..bytes.len()).step_by(2)
+            .map(|i| u8::from_str_radix(&bytes[i..i + 2], 16).unwrap()).collect();
+        let info = u32::from_le_bytes([b[6], b[7], b[8], b[9]]);
+        assert_eq!(info & (1 << 13), 1 << 13, "FTM bit 13 set: {info:#x}");
     }
 }

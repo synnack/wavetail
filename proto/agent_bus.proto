@@ -3,7 +3,7 @@ syntax = "proto3";
 package wavetail;
 
 // Framed agent bus envelope. Wire framing remains 4-byte big-endian length
-// followed by one encoded AgentBusMessage.
+// followed by one encoded `AgentBusMessage`.
 message Hello {
   string ap = 1;
   uint32 proto = 2;
@@ -46,7 +46,7 @@ message AgentBusMessage {
   }
 }
 
-// Typed hot-path agent API payloads (body_format = 1).
+// Typed hot-path agent API payloads (`body_format` = 1).
 message EapolReport {
   string src = 1;
   string dst = 2;
@@ -130,7 +130,7 @@ message AuthResponse {
   bytes frame = 2;
 }
 
-// Remaining fixed agent API payloads (body_format = 1).
+// Remaining fixed agent API payloads (`body_format` = 1).
 message PmksaGetRequest {
   string mac = 1;
   string iface = 2;
@@ -189,6 +189,23 @@ message BeaconReport {
   repeated BeaconObs reports = 3;
 }
 
+// 802.11mc FTM / 802.11az NGP ranging observations. Distances and errors are
+// normalized to millimetres so the wire format is independent of the
+// measurement method's native units.
+message RangeObs {
+  string bssid = 1;
+  uint32 distance_mm = 2;
+  uint32 error_mm = 3;
+  string method = 4; // "ftm" (802.11mc) or "ngp" (802.11az)
+}
+
+message RangeReport {
+  string iface = 1;
+  string client = 2;
+  repeated RangeObs ranges = 3;
+  uint32 report_mode = 4;
+}
+
 message FingerprintEvent {
   string type = 1;
   uint32 vlan = 2;
@@ -219,6 +236,7 @@ message BssInventoryEntry {
   string ssid = 3;
   uint32 op_class = 4;
   uint32 channel = 5;
+  bool ftm_responder = 6;
 }
 
 message BssInventoryList {
@@ -370,6 +388,7 @@ message DesiredProfile {
   optional int32 beacon_interval = 41;
   repeated DesiredPrivatePsk private_psks = 42;
   string band = 43;
+  optional bool ftm_responder = 44;
 }
 
 message DesiredVlan {
@@ -408,6 +427,12 @@ message DesiredLocReq {
   string mac = 1;
   uint64 seq = 2;
   string iface = 3;
+  // FTM-capable same-SSID neighbor BSSIDs for an 802.11mc/802.11az range
+  // report. Both RRM beacon reports and ranging are requested together.
+  repeated string range_responders = 4;
+  uint32 min_range_responders = 5;
+  bool request_ranging = 6;
+  bool request_beacon = 7;
 }
 
 message DesiredBlacklist {

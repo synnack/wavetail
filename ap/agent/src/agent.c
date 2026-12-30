@@ -52,6 +52,7 @@
 #include "beacon_policy.h"
 #include "beacon_obs.h"
 #include "locate_req.h"
+#include "range_obs.h"
 #include "profile_opts.h"
 #include "steer.h"
 #include "iface_cache.h"
@@ -1267,6 +1268,74 @@ static int notify_cb(struct ubus_context *ctx, struct ubus_object *obj,
 						 (int)blobmsg_get_u16(tb[BR_RCPI]),
 						 tb[BR_RSNI] ? (int)blobmsg_get_u16(tb[BR_RSNI]) : 0);
 		}
+	}
+	if (!strcmp(method, "range-report")) {
+		enum { RR_ADDR, RR_REP_MODE, RR_RANGES, __RR_MAX };
+		static const struct blobmsg_policy p[__RR_MAX] = {
+			[RR_ADDR] = { .name = "address", .type = BLOBMSG_TYPE_STRING },
+			[RR_REP_MODE] = { .name = "rep-mode", .type = BLOBMSG_TYPE_INT16 },
+			[RR_RANGES] = { .name = "ranges", .type = BLOBMSG_TYPE_ARRAY },
+		};
+		struct blob_attr *tb[__RR_MAX] = {0};
+		blobmsg_parse(p, __RR_MAX, tb, blobmsg_data(msg), blobmsg_len(msg));
+		if (!tb[RR_ADDR])
+			return 0;
+		char cmac[18];
+		if (!bss_obs_mac(blobmsg_get_string(tb[RR_ADDR]), cmac))
+			return 0;
+		const char *rep_if = NULL;
+		struct client_state *cs = find_client(cmac, false);
+		if (cs && cs->iface[0])
+			rep_if = cs->iface;
+		else if (g_iface_count)
+			rep_if = g_ifaces[0].name;
+		wavetail_RangeReport rmsg = wavetail_RangeReport_init_zero;
+		copy_str(rmsg.client, sizeof(rmsg.client), cmac);
+		if (rep_if)
+			copy_str(rmsg.iface, sizeof(rmsg.iface), rep_if);
+		rmsg.report_mode = tb[RR_REP_MODE] ? blobmsg_get_u16(tb[RR_REP_MODE]) : 0;
+		if (tb[RR_RANGES] && blobmsg_type(tb[RR_RANGES]) == BLOBMSG_TYPE_ARRAY) {
+			struct blob_attr *cur;
+			int rem;
+			blobmsg_for_each_attr(cur, tb[RR_RANGES], rem) {
+				if (blobmsg_type(cur) != BLOBMSG_TYPE_TABLE)
+					continue;
+				enum { RG_BSSID, RG_RANGE, RG_EXP, __RG_MAX };
+				static const struct blobmsg_policy rp[__RG_MAX] = {
+					[RG_BSSID] = { .name = "bssid", .type = BLOBMSG_TYPE_STRING },
+					[RG_RANGE] = { .name = "range", .type = BLOBMSG_TYPE_INT32 },
+					[RG_EXP] = { .name = "max-error-exp", .type = BLOBMSG_TYPE_INT32 },
+				};
+				struct blob_attr *rt[__RG_MAX] = {0};
+				blobmsg_parse(rp, __RG_MAX, rt, blobmsg_data(cur),
+					      blobmsg_data_len(cur));
+				if (!rt[RG_BSSID] || !rt[RG_RANGE])
+					continue;
+				char bssid[18];
+				if (!bss_obs_mac(blobmsg_get_string(rt[RG_BSSID]), bssid))
+					continue;
+				uint32_t distance_mm =
+					range_raw_to_mm(blobmsg_get_u32(rt[RG_RANGE]));
+				uint32_t error_mm = rt[RG_EXP]
+					? range_error_exp_to_mm(blobmsg_get_u32(rt[RG_EXP])) : 0;
+				if (!range_obs_valid(distance_mm, error_mm))
+					continue;
+				if (rmsg.ranges_count >= (pb_size_t)(sizeof(rmsg.ranges) /
+								    sizeof(rmsg.ranges[0])))
+					break;
+				wavetail_RangeObs *o = &rmsg.ranges[rmsg.ranges_count++];
+				copy_str(o->bssid, sizeof(o->bssid), bssid);
+				o->distance_mm = distance_mm;
+				o->error_mm = error_mm;
+				copy_str(o->method, sizeof(o->method), "ftm");
+			}
+		}
+		if (rmsg.ranges_count == 0 && rmsg.report_mode == 0)
+			return 0;
+		for (int ci = 0; ci < g_cfg.controller_count; ci++)
+			agent_bus_request_pb_to(ci, "POST", "/v1/agent/range-report",
+						&rmsg, wavetail_RangeReport_fields,
+						NULL, NULL);
 	}
 	return 0;
 }
@@ -2725,6 +2794,7 @@ static int apply_profile(const char *ifaces, const char *ssid, const char *encry
 	char old_psk_file[32][160], old_sae_file[32][160], old_sae_track[32][16];
 	bool old_psk_bak[32], old_sae_bak[32];
 	bool controller_handshake = pf && json_get_bool_or(pf, "controller_handshake", false);
+	bool ftm_responder = pf && json_get_bool_or(pf, "ftm_responder", false);
 	const char *effective_key = key;
 	if (controller_handshake && (enc_is_psk(encryption) || enc_is_sae(encryption)))
 		effective_key = "";
@@ -2784,6 +2854,15 @@ static int apply_profile(const char *ifaces, const char *ssid, const char *encry
 			"uci set wireless.%s.ieee80211k='1' && "
 			"uci set wireless.%s.bss_transition='1'",
 			old_iface[i], old_iface[i]);
+		if (system(cmd) != 0)
+			goto rollback;
+		if (ftm_responder) {
+			fmt_buf(cmd, sizeof(cmd),
+				"uci set wireless.%s.ftm_responder='1'", old_iface[i]);
+		} else {
+			fmt_buf(cmd, sizeof(cmd),
+				"uci -q delete wireless.%s.ftm_responder", old_iface[i]);
+		}
 		if (system(cmd) != 0)
 			goto rollback;
 		apply_profile_dtim(old_iface[i], pf);
@@ -5230,6 +5309,7 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 		if (json_object_object_get_ex(pf, "vlan", &vlan_o) && vlan_o)
 			vlan = json_object_get_int(vlan_o);
 		bool controller_handshake = json_get_bool_or(pf, "controller_handshake", false);
+		bool ftm_responder = json_get_bool_or(pf, "ftm_responder", false);
 		bool dynamic_vlan = json_get_bool_or(pf, "dynamic_vlan", false);
 		json_object *dv_arr = NULL;
 		bool have_dv = json_object_object_get_ex(pf, "dynamic_vlans", &dv_arr) &&
@@ -5494,6 +5574,14 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 			sec, sec);
 		if (system(cmd) != 0)
 			fprintf(stderr, "multi profile %s rrm apply failed\n", sec);
+		if (ftm_responder) {
+			fmt_buf(cmd, sizeof(cmd),
+				"uci set wireless.%s.ftm_responder='1'", sec);
+		} else {
+			fmt_buf(cmd, sizeof(cmd),
+				"uci -q delete wireless.%s.ftm_responder", sec);
+		}
+		(void)system(cmd);
 		apply_profile_dtim(sec, pf);
 		if (owe_transition_ifname && *owe_transition_ifname &&
 		    safe_ifaces(owe_transition_ifname)) {
@@ -6175,6 +6263,52 @@ static void apply_desired_neighbors(json_object *root)
 	(void)keep;
 }
 
+/* Whether the phy behind an interface advertises FTM/NGP responder support.
+ * Cached by interface name: phy capability is static for the life of the
+ * hardware, and the inventory path runs on every poll tick. */
+static bool iface_ftm_responder(const char *iface)
+{
+	static struct { char iface[64]; bool supported; } cache[MAX_IFACES];
+	static int cache_n;
+	if (!iface || !safe_ft_token(iface))
+		return false;
+	for (int i = 0; i < cache_n; i++) {
+		if (!strcmp(cache[i].iface, iface))
+			return cache[i].supported;
+	}
+	char path[160], link[256], phy[64];
+	snprintf(path, sizeof(path), "/sys/class/net/%.15s/phy80211", iface);
+	ssize_t ln = readlink(path, link, sizeof(link) - 1);
+	bool supported = false;
+	if (ln > 0) {
+		link[ln] = '\0';
+		const char *base = strrchr(link, '/');
+		base = base ? base + 1 : link;
+		if (strncmp(base, "phy", 3) == 0 && safe_ft_token(base)) {
+			copy_str(phy, sizeof(phy), base);
+			char cmd[128];
+			snprintf(cmd, sizeof(cmd), "iw phy %s info 2>/dev/null", phy);
+			FILE *p = popen(cmd, "r");
+			if (p) {
+				char line[512];
+				while (fgets(line, sizeof(line), p)) {
+					if (strstr(line, "ENABLE_FTM_RESPONDER")) {
+						supported = true;
+						break;
+					}
+				}
+				pclose(p);
+			}
+		}
+	}
+	if (cache_n < (int)(sizeof(cache) / sizeof(cache[0]))) {
+		copy_str(cache[cache_n].iface, sizeof(cache[cache_n].iface), iface);
+		cache[cache_n].supported = supported;
+		cache_n++;
+	}
+	return supported;
+}
+
 /* Report our full BSS inventory (ifname/BSSID/SSID/op-class/channel) so the
  * controller can compute 11k neighbor reports. Change-detected: hosted
  * ifaces only change on profile/radio applies. */
@@ -6204,11 +6338,13 @@ static void maybe_report_bss_inventory(void)
 		copy_str(out->ssid, sizeof(out->ssid), e->ssid);
 		out->op_class = e->op_class;
 		out->channel = e->channel;
+		out->ftm_responder = iface_ftm_responder(e->name);
 		h = fnv1a_mix(h, out->ifname, strlen(out->ifname) + 1);
 		h = fnv1a_mix(h, out->bssid, strlen(out->bssid) + 1);
 		h = fnv1a_mix(h, out->ssid, strlen(out->ssid) + 1);
 		h = fnv1a_mix(h, &out->op_class, sizeof(out->op_class));
 		h = fnv1a_mix(h, &out->channel, sizeof(out->channel));
+		h = fnv1a_mix(h, &out->ftm_responder, sizeof(out->ftm_responder));
 	}
 	if (!msg.entries_count)
 		return;
@@ -6277,11 +6413,16 @@ static void flush_beacon_obs(void)
 }
 
 /* Locate request from desired:
- * {"loc_req":{"mac":..,"seq":..,"iface":"w2v102"}}.
- * Runs an 802.11k beacon report measurement. Beacon table mode (2) reports
- * every BSS in the client cache without off-channel tuning; clients that do
- * not advertise table support fall back to active mode (1) on the serving
- * channel. Reports flow back through beacon-report notifications. */
+ * {"loc_req":{"mac":..,"seq":..,"iface":"w2v102",
+ *             "request_beacon":true,"request_ranging":true,
+ *             "min_range_responders":3,
+ *             "range_responders":["aa:..","bb:..",..]}}.
+ * Always requests both the 802.11k beacon report and, when the controller
+ * supplied FTM/NGP responders, the 802.11k FTM Range Report. Beacon table
+ * mode (2) reports every BSS in the client cache without off-channel tuning;
+ * clients that do not advertise table support fall back to active mode (1)
+ * on the serving channel. Reports flow back through beacon-report and
+ * range-report notifications. */
 static void run_loc_req(json_object *root)
 {
 	json_object *o;
@@ -6312,6 +6453,35 @@ static void run_loc_req(json_object *root)
 		return;
 	snprintf(cmac, sizeof(cmac), "%02x:%02x:%02x:%02x:%02x:%02x",
 		 m[0], m[1], m[2], m[3], m[4], m[5]);
+	bool request_beacon = json_get_bool_or(o, "request_beacon", true);
+	bool request_ranging = json_get_bool_or(o, "request_ranging", false);
+	uint32_t min_ap = 0;
+	json_object *v = NULL;
+	if (json_object_object_get_ex(o, "min_range_responders", &v) && v)
+		min_ap = (uint32_t)json_object_get_int(v);
+	char responders[16][18];
+	int nresp = 0;
+	json_object *ra = NULL;
+	if (json_object_object_get_ex(o, "range_responders", &ra) && ra &&
+	    json_object_get_type(ra) == json_type_array) {
+		size_t rn = json_object_array_length(ra);
+		for (size_t i = 0; i < rn && nresp < 16; i++) {
+			json_object *e = json_object_array_get_idx(ra, i);
+			if (!e || json_object_get_type(e) != json_type_string)
+				continue;
+			char bssid[18];
+			if (!bss_obs_mac(json_object_get_string(e), bssid))
+				continue;
+			copy_str(responders[nresp], sizeof(responders[nresp]), bssid);
+			nresp++;
+		}
+	}
+	if (nresp == 0)
+		request_ranging = false;
+	if (min_ap == 0 || min_ap > (uint32_t)nresp || min_ap > 15)
+		min_ap = (uint32_t)(nresp > 15 ? 15 : nresp);
+	if (!request_beacon && !request_ranging)
+		return;
 	char key[128];
 	snprintf(key, sizeof(key), "%s|%lld|%s", cmac, seq,
 		 want_iface ? want_iface : "");
@@ -6325,27 +6495,59 @@ static void run_loc_req(json_object *root)
 		if (!g_ifaces[i].channel || !g_ifaces[i].op_class)
 			continue; /* status not yet polled */
 		matched = true;
-		for (int attempt = 0; attempt < locate_req_attempts(); attempt++) {
-			int mode = locate_req_mode(attempt);
+		bool any_ok = false;
+		if (request_beacon) {
+			for (int attempt = 0; attempt < locate_req_attempts(); attempt++) {
+				int mode = locate_req_mode(attempt);
+				struct blob_buf b = {0};
+				blob_buf_init(&b, 0);
+				blobmsg_add_string(&b, "addr", cmac);
+				blobmsg_add_u32(&b, "mode", (uint32_t)mode);
+				blobmsg_add_u32(&b, "op_class", g_ifaces[i].op_class);
+				blobmsg_add_u32(&b, "channel", g_ifaces[i].channel);
+				blobmsg_add_u32(&b, "duration",
+						(uint32_t)locate_req_duration(mode));
+				int ret = ubus_invoke(g_ubus, g_ifaces[i].id,
+						      "rrm_beacon_req", b.head, NULL,
+						      NULL, 500);
+				blob_buf_free(&b);
+				if (ret == 0) {
+					any_ok = true;
+					fprintf(stderr,
+						"locate %s: beacon report mode %d via %s\n",
+						cmac, mode, g_ifaces[i].name);
+					break;
+				}
+			}
+		}
+		if (request_ranging) {
 			struct blob_buf b = {0};
 			blob_buf_init(&b, 0);
 			blobmsg_add_string(&b, "addr", cmac);
-			blobmsg_add_u32(&b, "mode", (uint32_t)mode);
-			blobmsg_add_u32(&b, "op_class", g_ifaces[i].op_class);
-			blobmsg_add_u32(&b, "channel", g_ifaces[i].channel);
-			blobmsg_add_u32(&b, "duration",
-					(uint32_t)locate_req_duration(mode));
+			blobmsg_add_u32(&b, "random_interval", 0);
+			blobmsg_add_u32(&b, "min_ap", min_ap);
+			void *list = blobmsg_open_array(&b, "responders");
+			for (int r = 0; r < nresp; r++)
+				blobmsg_add_string(&b, NULL, responders[r]);
+			blobmsg_close_array(&b, list);
 			int ret = ubus_invoke(g_ubus, g_ifaces[i].id,
-					      "rrm_beacon_req", b.head, NULL,
+					      "rrm_range_req", b.head, NULL,
 					      NULL, 500);
 			blob_buf_free(&b);
 			if (ret == 0) {
-				copy_str(last_key, sizeof(last_key), key);
+				any_ok = true;
 				fprintf(stderr,
-					"locate %s: beacon report mode %d via %s\n",
-					cmac, mode, g_ifaces[i].name);
-				return;
+					"locate %s: range report request via %s (%d responders)\n",
+					cmac, g_ifaces[i].name, nresp);
+			} else {
+				fprintf(stderr,
+					"locate %s: range request failed via %s: %d\n",
+					cmac, g_ifaces[i].name, ret);
 			}
+		}
+		if (any_ok) {
+			copy_str(last_key, sizeof(last_key), key);
+			return;
 		}
 		fprintf(stderr, "locate %s: request failed via %s\n",
 			cmac, g_ifaces[i].name);
@@ -7212,6 +7414,7 @@ static json_object *desired_profile_to_json(const wavetail_DesiredProfile *p)
 		json_object_object_add(o, "dynamic_vlans", a);
 	}
 	if (p->has_controller_handshake) json_object_object_add(o, "controller_handshake", json_object_new_boolean(p->controller_handshake));
+	if (p->has_ftm_responder) json_object_object_add(o, "ftm_responder", json_object_new_boolean(p->ftm_responder));
 	if (p->has_client_isolation) json_object_object_add(o, "client_isolation", json_object_new_boolean(p->client_isolation));
 	if (p->has_ft) json_object_object_add(o, "ft", json_object_new_boolean(p->ft));
 	if (p->has_okc) json_object_object_add(o, "okc", json_object_new_boolean(p->okc));
@@ -7340,6 +7543,19 @@ static json_object *desired_pb_to_json(const wavetail_DesiredState *m)
 		pb_obj_add_str(e, "mac", m->loc_req.mac, true);
 		json_object_object_add(e, "seq", json_object_new_int64((int64_t)m->loc_req.seq));
 		pb_obj_add_str(e, "iface", m->loc_req.iface, false);
+		json_object_object_add(e, "request_beacon",
+			json_object_new_boolean(m->loc_req.request_beacon));
+		json_object_object_add(e, "request_ranging",
+			json_object_new_boolean(m->loc_req.request_ranging));
+		json_object_object_add(e, "min_range_responders",
+			json_object_new_int((int)m->loc_req.min_range_responders));
+		if (m->loc_req.range_responders_count) {
+			json_object *ra = json_object_new_array();
+			for (pb_size_t i = 0; i < m->loc_req.range_responders_count; i++)
+				json_object_array_add(ra,
+					json_object_new_string(m->loc_req.range_responders[i]));
+			json_object_object_add(e, "range_responders", ra);
+		}
 		json_object_object_add(root, "loc_req", e);
 	}
 	arr = json_object_new_array();

@@ -38,8 +38,8 @@ Status: lab implementation in progress; see `docs/implementation-status.md`.
   channel-width/airtime planning is the real problem anyway. Triple-band IPsec
   acceptance target is practical 1 GbE line rate (~940 Mbps), with radio-sum
   ~1,050 Mbps as the upper bound.
-- **11k scope:** neighbor reports and client beacon reports only; no raw beacon
-  frames.
+- **11k/FTM scope:** neighbor reports, client beacon reports, and FTM/NGP
+  range reports only; no raw beacon frames.
 - **Tunneling is per WLAN profile**, not global.
 - **Underlay:** any IPv4 or IPv6 network, routed/NAT/L2; controllers must be
   reachable over either family with an outer MTU of at least 1492.
@@ -671,8 +671,8 @@ controller or that it pushes keys to APs by itself.
   ~10-20 GiB. If full-resolution 30-day data is required, external ClickHouse/S3.
 - ClickHouse tuning: single node, low memory limit, short TTL, no
   uncompressed cache, small mark cache, rollups; cap journald and Vector buffer.
-- 802.11k scope is **neighbor reports and client beacon reports only; no raw
-  beacon frames**:
+- 802.11k/FTM scope is **neighbor reports, client beacon reports, and
+  FTM/NGP range reports only; no raw beacon frames**:
   - **Neighbor reports + RNR:** controller computes the direct-neighbor graph
     and pushes BSSID/SSID/op-class/channel/co-located/6 GHz parameters to each
     AP; hostapd/ubus generates 11k Neighbor Reports and RNR. Do not rely on
@@ -690,6 +690,16 @@ controller or that it pushes keys to APs by itself.
     `hostapd.<iface>.rrm_beacon_req` (`addr`, `mode`, `op_class`, `channel`,
     `duration`, etc.); hostapd already parses the management action frames.
     No libnl raw action-frame registration or Prometheus scrape needed.
+  - **FTM/NGP range reports:** the locate path requests the 802.11k FTM
+    Range Report (`hostapd.<iface>.rrm_range_req` with the FTM-capable
+    same-SSID responder BSSIDs) together with the beacon request, never as a
+    fallback. Hostapd emits a `range-report` ubus notification with the
+    parsed Range Entries; the agent normalizes 1/4096 m and the error
+    exponent to millimetres and posts `/v1/agent/range-report`. The
+    controller fuses RCPI and range terms in the same wall-aware grid. The
+    wire/estimator path accepts `method="ngp"` (802.11az) as well as `"ftm"`
+    (802.11mc); current hostapd/ath12k only implements the 802.11mc responder
+    path.
   - **Beacon-report policy (control agent/controller):** for every associated
     client with low SNR, request a report at most every 15 minutes if the client
     advertises support; if a client produces no usable report three times (no
@@ -968,12 +978,21 @@ not precise multilateration; report confidence, not fake meters.
 - Client beacon reports (RCPI to multiple BSSIDs) requested via hostapd
   `REQ_BEACON`/`BEACON-RESP-RX`; neighbor reports are AP-to-AP topology, not a
   client fix.
+- 802.11mc FTM Range Reports (802.11-2020 §11.10.9.11) requested via hostapd
+  `rrm_range_req`/`range-report` ubus notification. Ranging and RRM beacon
+  reports are always requested together for a locate request and fused in the
+  same wall-aware chi-square grid; neither is only a fallback for the other.
+  802.11az NGP uses the same controller wire/estimator path (`method="ngp"`),
+  but hostapd v2.12/ath12k currently only implements the 802.11mc responder
+  path; mt76 APs do not advertise FTM responder support.
 - Associated-AP station stats (RSSI/SNR/rates/retries) and, optionally, AP
   probe-request hearing maps. Neighbor APs cannot hear associated client data
   unless monitoring/probing; do not assume multi-AP AP-side RSSI for free.
 - At least 3 non-collinear APs with fresh reports for a 2D fix; otherwise fall
   back to a cell/zone/nearest-AP estimate. Reject stale/outlier reports and
-  downweight table-mode/unknown-age reports.
+  downweight table-mode/unknown-age reports. FTM/NGP ranges carry their
+  reported maximum error into the likelihood; cross-floor range geometry is
+  not yet modelled separately.
 
 **Sampling and scale**
 
@@ -1172,7 +1191,8 @@ Captured decisions:
 - 6 GHz required; no current OpenWrt 6 GHz AP. Future 6 GHz target is still to
   be selected; 6 GHz AP mode/RNR and ~1 GbE practical triple-band IPsec
   validation are open.
-- 11k = neighbor reports + client beacon reports only, no raw frames.
+- 11k/FTM = neighbor reports + client beacon reports + FTM/NGP range reports,
+  no raw frames.
 - Tunneling per WLAN profile.
 - RADIUS/IdP: support upstream variants; RadSec where available.
 - Scale: 400 dual-radio APs, 100 clients/radio. Raw 11k 15 min prod / 7 days
@@ -1252,11 +1272,13 @@ Remaining to validate/decide:
 - **Old 16 MB APs are a full-feature design target:** lightweight agent + BUM/RA
   + telemetry + BFD + 11k/v/r must fit/perform; validate on real hardware.
   Recovery is serial/TFTP; spares are out of scope.
-- **Beacon-report positioning:** collect it to evaluate usefulness; client
-  support is inconsistent (many table-mode or empty), and RSSI lateration needs
-  calibration/3+ APs, so accuracy will be coarse. Auto-tune Tx power at most
-  once/day; event-driven exceptions for batch upgrades/AP failure. Start in
-  shadow mode to measure usefulness.
+- **Beacon-report positioning:** RRM RCPI and 802.11mc FTM ranges are fused
+  whenever both arrive; client support is inconsistent (many table-mode or
+  empty; FTM Range Report is less common), and RSSI lateration needs
+  calibration/3+ APs, so accuracy can be coarse. 802.11az NGP is represented
+  on the wire but not yet available in the current hostapd/ath12k build.
+  Auto-tune Tx power at most once/day; event-driven exceptions for batch
+  upgrades/AP failure. Start in shadow mode to measure usefulness.
 - **Association/IP timeline is diagnostic, not perfect:** hostapd may not expose
   separate auth/assoc timestamps; use time to first EVPN Type-2 IPv4 and IPv6
   binding as a proxy for DHCP/SLAAC assignment. Mark unknown rather than

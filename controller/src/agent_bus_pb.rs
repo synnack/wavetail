@@ -294,6 +294,32 @@ pub struct BeaconReport {
     #[prost(message, repeated, tag = "3")]
     pub reports: ::prost::alloc::vec::Vec<BeaconObs>,
 }
+/// 802.11mc FTM / 802.11az NGP ranging observations. Distances and errors are
+/// normalized to millimetres so the wire format is independent of the
+/// measurement method's native units.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RangeObs {
+    #[prost(string, tag = "1")]
+    pub bssid: ::prost::alloc::string::String,
+    #[prost(uint32, tag = "2")]
+    pub distance_mm: u32,
+    #[prost(uint32, tag = "3")]
+    pub error_mm: u32,
+    /// "ftm" (802.11mc) or "ngp" (802.11az)
+    #[prost(string, tag = "4")]
+    pub method: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RangeReport {
+    #[prost(string, tag = "1")]
+    pub iface: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub client: ::prost::alloc::string::String,
+    #[prost(message, repeated, tag = "3")]
+    pub ranges: ::prost::alloc::vec::Vec<RangeObs>,
+    #[prost(uint32, tag = "4")]
+    pub report_mode: u32,
+}
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct FingerprintEvent {
     #[prost(string, tag = "1")]
@@ -339,6 +365,8 @@ pub struct BssInventoryEntry {
     pub op_class: u32,
     #[prost(uint32, tag = "5")]
     pub channel: u32,
+    #[prost(bool, tag = "6")]
+    pub ftm_responder: bool,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct BssInventoryList {
@@ -591,6 +619,8 @@ pub struct DesiredProfile {
     pub private_psks: ::prost::alloc::vec::Vec<DesiredPrivatePsk>,
     #[prost(string, tag = "43")]
     pub band: ::prost::alloc::string::String,
+    #[prost(bool, optional, tag = "44")]
+    pub ftm_responder: ::core::option::Option<bool>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct DesiredVlan {
@@ -628,8 +658,11 @@ pub struct DesiredBtm {
     pub mac: ::prost::alloc::string::String,
     #[prost(string, tag = "2")]
     pub target: ::prost::alloc::string::String,
+    /// Legacy single candidate (most preferred), kept for older agents.
     #[prost(string, tag = "3")]
     pub neighbor_report: ::prost::alloc::string::String,
+    /// Full candidate list in descending preference order; each entry carries
+    /// its BSS Transition Candidate Preference subelement.
     #[prost(string, repeated, tag = "4")]
     pub neighbor_reports: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
@@ -641,6 +674,16 @@ pub struct DesiredLocReq {
     pub seq: u64,
     #[prost(string, tag = "3")]
     pub iface: ::prost::alloc::string::String,
+    /// FTM-capable same-SSID neighbor BSSIDs for an 802.11mc/802.11az range
+    /// report. Both RRM beacon reports and ranging are requested together.
+    #[prost(string, repeated, tag = "4")]
+    pub range_responders: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(uint32, tag = "5")]
+    pub min_range_responders: u32,
+    #[prost(bool, tag = "6")]
+    pub request_ranging: bool,
+    #[prost(bool, tag = "7")]
+    pub request_beacon: bool,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct DesiredBlacklist {

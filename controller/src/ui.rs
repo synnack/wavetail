@@ -842,7 +842,29 @@ async fn route_ui_mode(
                     now_ms(),
                 )
                 .and_then(|v| v.as_str().map(String::from));
-            let mut req = serde_json::json!({"mac": canonical, "seq": now_ms()});
+            let now = now_ms();
+            let placements = crate::ui::ap_placements_snapshot(store, now);
+            let positions: std::collections::HashMap<String, (String, f64, f64)> = placements
+                .iter()
+                .map(|(name, (floor, p))| (name.clone(), (floor.clone(), p.x, p.y)))
+                .collect();
+            let floor_z: std::collections::HashMap<String, f64> = crate::rf::load_floorplans(store, now)
+                .iter()
+                .map(|f| (f.floor.clone(), crate::rf::floor_number(f)))
+                .collect();
+            let responders = iface
+                .as_deref()
+                .map(|ifname| crate::neighbor::range_responders_for(
+                    store, &ap, ifname, &positions, &floor_z, now))
+                .unwrap_or_default();
+            let mut req = serde_json::json!({
+                "mac": canonical,
+                "seq": now,
+                "request_beacon": true,
+                "request_ranging": !responders.is_empty(),
+                "min_range_responders": responders.len().min(crate::neighbor::MAX_RANGE_RESPONDERS),
+                "range_responders": responders,
+            });
             if let Some(iface) = iface {
                 req["iface"] = serde_json::json!(iface);
             }
@@ -857,8 +879,9 @@ async fn route_ui_mode(
             let canonical = crate::splitmac::mac_str(&m);
             let now = now_ms();
             let obs = crate::locate::client_observations(store, &canonical, now);
+            let ranges = crate::locate::client_range_observations(store, &canonical, now);
             let anchors = crate::locate::anchor_table(store, now);
-            let mut fix = crate::locate::localize(store, &obs, now)
+            let mut fix = crate::locate::localize_with_ranges(store, &obs, &ranges, now)
                 .or_else(|| crate::locate::laterate(&obs, &anchors));
             let mut coarse = false;
             if fix.is_none() {
@@ -927,6 +950,7 @@ async fn route_ui_mode(
                 &serde_json::json!({
                     "mac": canonical,
                     "observed": obs.len(),
+                    "ranges": ranges.len(),
                     "fix": fix,
                     "coarse": coarse,
                 }),
@@ -2015,6 +2039,9 @@ ap "ap1" {
         assert_eq!(req["mac"], mac);
         assert_eq!(req["iface"], "w2v5");
         assert!(req["seq"].as_u64().is_some());
+        assert_eq!(req["request_beacon"], true);
+        assert_eq!(req["request_ranging"], false);
+        assert!(req["range_responders"].as_array().unwrap().is_empty());
 
         crate::locate::record_observations(
             &store,
@@ -2056,6 +2083,63 @@ ap "ap1" {
         assert_eq!(v["fix"]["x"], 2.0);
         assert_eq!(v["fix"]["y"], 5.0);
         assert_eq!(v["fix"]["radius_m"], 20.0);
+    }
+
+    #[tokio::test]
+    async fn locate_request_always_combines_rrm_and_ranging_for_ftm_responders() {
+        let (mgr, _dir) = manager("locate-ftm");
+        let store = Arc::new(StateStore::new("controller0"));
+        let fp = crate::rf::Floorplan {
+            floor: "1".into(), site: "s".into(), holes: vec![], name: "F".into(),
+            width_m: 20.0, height_m: 20.0, image_svg: None, scale_m_per_unit: 1.0,
+            scale_source: String::new(), scale_confidence: 1.0, walls: vec![],
+            ap_placements: vec![
+                crate::rf::ApPlacement {
+                    ap: "ap1".into(), x: 2.0, y: 2.0, height_m: 3.0,
+                    facing_deg: None, azimuth_deg: None, elevation_deg: Some(-90.0),
+                    tx_power_dbm: Some(20.0), antenna_gain_dbi: Some(3.0), antenna_profile: None,
+                },
+                crate::rf::ApPlacement {
+                    ap: "ap2".into(), x: 8.0, y: 2.0, height_m: 3.0,
+                    facing_deg: None, azimuth_deg: None, elevation_deg: Some(-90.0),
+                    tx_power_dbm: Some(20.0), antenna_gain_dbi: Some(3.0), antenna_profile: None,
+                },
+            ],
+            areas: Vec::new(),
+            default_wall_profile: None, default_wall_attenuation_db: 3.0,
+            floor_attenuation_db: 12.0, z_m: Some(0.0),
+        };
+        crate::rf::save_floorplan(&store, &fp).unwrap();
+        crate::neighbor::set_ap_bss(&store, "ap1", &[crate::neighbor::BssEntry {
+            iface: "w6v5".into(), bssid: "02:00:00:00:00:01".into(), ssid: "net".into(),
+            op_class: 134, channel: 5, ftm_responder: true,
+        }]);
+        crate::neighbor::set_ap_bss(&store, "ap2", &[crate::neighbor::BssEntry {
+            iface: "w6v5".into(), bssid: "02:00:00:00:00:02".into(), ssid: "net".into(),
+            op_class: 134, channel: 5, ftm_responder: true,
+        }]);
+        let mac = "02:00:00:00:00:81";
+        store.set_local(
+            StateKey::UserField { client: mac.into(), field: "ap".into() },
+            serde_json::json!("ap1"), None,
+        );
+        store.set_local(
+            StateKey::UserField { client: mac.into(), field: "iface".into() },
+            serde_json::json!("w6v5"), None,
+        );
+        let backend = UiBackend::Local { store: &store, config: &mgr };
+        let r = route_ui(&backend, "POST", &format!("/v1/ui/locate/{mac}"), b"{}").await;
+        assert!(String::from_utf8_lossy(&r).starts_with("HTTP/1.1 200"));
+        let req = store
+            .get(&StateKey::UserField { client: "ap:ap1".into(), field: "loc_req".into() }, now_ms())
+            .expect("loc_req queued");
+        assert_eq!(req["request_beacon"], true);
+        assert_eq!(req["request_ranging"], true);
+        let responders = req["range_responders"].as_array().unwrap();
+        assert_eq!(responders.len(), 2, "own + neighbor FTM responder: {req}");
+        assert!(responders.iter().any(|v| v == "02:00:00:00:00:01"));
+        assert!(responders.iter().any(|v| v == "02:00:00:00:00:02"));
+        assert_eq!(req["min_range_responders"], 2);
     }
 
     #[tokio::test]

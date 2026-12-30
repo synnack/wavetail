@@ -77,6 +77,20 @@ trap 'rm -f "$lb_tmp" "$arp_tmp" "$bp_tmp" "$bo_tmp"' EXIT
 cc $cflags -Iap/agent/src $bp_flags -o "$bo_tmp" \
   ap/agent/tests/beacon_obs_test.c $bp_libs
 "$bo_tmp"
+echo "== Hostapd FTM range-report patch =="
+hp_patch=ap/hostapd/701-wavetail-rrm-range.patch
+for sym in hostapd_ubus_notify_range_report hostapd_rrm_range_req \
+           MEASURE_TYPE_FTM_RANGE NEI_REP_BSSID_INFO_FTM; do
+  grep -q "$sym" "$hp_patch" || {
+    echo "FAIL: hostapd range patch missing $sym" >&2
+    exit 1
+  }
+done
+echo "== Agent range observation conversion =="
+ro_tmp="/tmp/opencode/wavetail-range-obs-test.$$"
+trap 'rm -f "$lb_tmp" "$arp_tmp" "$bp_tmp" "$bo_tmp" "$ro_tmp"' EXIT
+cc $cflags -Iap/agent/src -o "$ro_tmp" ap/agent/tests/range_obs_test.c
+"$ro_tmp"
 echo "== Agent profile option helpers =="
 po_tmp="/tmp/opencode/wavetail-profile-opts-test.$$"
 trap 'rm -f "$lb_tmp" "$arp_tmp" "$bp_tmp" "$bo_tmp" "$po_tmp" "$lr_tmp"' EXIT
