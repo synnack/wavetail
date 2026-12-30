@@ -3912,12 +3912,14 @@ pub fn bss_is_keyed(store: &StateStore, ap_cn: &str, bssid: &[u8; 6], at: u64) -
 /// PMK (PSK profiles immediately; EAP profiles need the RADIUS-captured
 /// PMK), pick a fresh `ANonce`, record the M1 state the M2 path expects,
 /// and return the raw 802.11 MPDU to inject. None = not keyed / no PMK.
-/// Clear a client's previous handshake state (TK and M1) so a new
-/// association/EAP session cannot be authorized or decrypted with the
-/// previous session's keys. The tombstone TK has `kck_verified=false` and a
-/// short TTL; the m1 tombstone has `at_ms=0` so the next `handle_assoc_keyed`
-/// generates a fresh `ANonce`.
-pub fn invalidate_client_handshake(store: &StateStore, client: &str) {
+/// Clear the PTKSA and the current 4-way-handshake M1 state without touching
+/// PMK/PMKSA caches. 802.11-2020 11.3.5.2 and 11.3.5.3 l) delete the old
+/// PTKSA on association/reassociation, while 11.3.5.3 p) starts a new
+/// 4-way handshake; the PMK is not deleted by association.
+/// 802.11-2020 12.7.6.4/12.7.6.5: M1/M2/M3/M4 derive/install the new PTK around M4.
+/// The tombstone TK has `kck_verified=false`; the M1 tombstone has `at_ms=0`
+/// so the next `handle_assoc_keyed` generates a fresh `ANonce`.
+fn invalidate_client_tk_and_m1(store: &StateStore, client: &str) {
     let now = crate::now_ms();
     store.set_local(
         StateKey::UserField { client: client.to_string(), field: "tk".into() },
@@ -3933,6 +3935,28 @@ pub fn invalidate_client_handshake(store: &StateStore, client: &str) {
         serde_json::json!({"at_ms": 0, "rc": prev_rc}),
         None,
     );
+}
+
+/// Invalidate the PTKSA/M1 state while preserving every PMK/PMKSA cache
+/// entry. Used when an association event must start a fresh 4-way handshake
+/// (802.11-2020 11.3.5.3 l)/p)) without discarding the PMK hierarchy.
+pub fn invalidate_client_tk(store: &StateStore, client: &str) {
+    invalidate_client_tk_and_m1(store, client);
+}
+
+/// Clear a client's previous handshake state (TK and M1) so a new
+/// association/EAP session cannot be authorized or decrypted with the
+/// previous session's keys. The tombstone TK has `kck_verified=false` and a
+/// short TTL; the m1 tombstone has `at_ms=0` so the next `handle_assoc_keyed`
+/// generates a fresh `ANonce`.
+///
+/// 802.11-2020 11.3.5.3 l) deletes the old PTKSA on association success;
+/// 11.3.5.3 p) starts a new 4-way handshake. Cached RADIUS PMKs are dropped
+/// here only for the full-EAP fallback path (11.3.5.2); association itself
+/// must preserve the PMK (see `invalidate_client_tk`).
+pub fn invalidate_client_handshake(store: &StateStore, client: &str) {
+    let now = crate::now_ms();
+    invalidate_client_tk_and_m1(store, client);
     // A new association starts a new EAP exchange. Drop cached RADIUS PMKs
     // for this client so handle_assoc_keyed doesn't send M1 with the
     // previous session's PMK before the new EAP-Success arrives.
@@ -3949,26 +3973,15 @@ pub fn invalidate_client_handshake(store: &StateStore, client: &str) {
 /// matching `ssid` (or an empty-SSID record) so controller-handshake OKC can send
 /// an M1 with PMKID and accept M2 from a client using its cached PMKSA.
 /// A full EAP fallback (EAPOL-Start) still uses the clearing variant.
+/// 802.11-2020 11.3.5.3 l)/p): association deletes the old PTKSA and starts
+/// the 4-way handshake, but does not delete the PMK.
 pub fn invalidate_client_handshake_keep_pmk(
     store: &StateStore,
     client: &str,
     ssid: Option<&str>,
 ) {
     let now = crate::now_ms();
-    store.set_local(
-        StateKey::UserField { client: client.to_string(), field: "tk".into() },
-        serde_json::json!({"kck_verified": false, "at_ms": now}),
-        None,
-    );
-    let prev_rc = store
-        .get_hot_user_field("eapol:m1", client, now)
-        .and_then(|v| v.get("rc").and_then(serde_json::Value::as_u64))
-        .unwrap_or(0);
-    store.set_local(
-        StateKey::UserField { client: format!("eapol:{client}"), field: "m1".into() },
-        serde_json::json!({"at_ms": 0, "rc": prev_rc}),
-        None,
-    );
+    invalidate_client_tk_and_m1(store, client);
     for key in store.pmk_keys_for_client(client, now) {
         let StateKey::Pmk { pmkid, .. } = &key else { continue };
         let keep = ssid.is_some_and(|s| pmkid == s || pmkid.is_empty());
@@ -5230,6 +5243,10 @@ mod tests {
         ]
     }
 
+    // 802.11-2020 11.3.5.2: the STA deletes its PTKSA before association;
+    // 11.3.5.3 l)/p): the AP deletes the old PTKSA on association success and
+    // starts a new 4-way handshake. The full-EAP fallback additionally drops
+    // cached PMKs (11.3.5.2), while association itself must preserve them.
     #[test]
     fn invalidate_client_handshake_clears_pmk_tk_and_m1() {
         let store = StateStore::new("invalidate-test");
@@ -5250,10 +5267,41 @@ mod tests {
         assert!(lookup_radius_pmk(&store, client, "wavetail-keyed-eap-2g", now).is_some());
         invalidate_client_handshake(&store, client);
         assert!(lookup_radius_pmk(&store, client, "wavetail-keyed-eap-2g", now).is_none(),
-                "cached PMK must be invalidated on new association");
+                "full-EAP fallback must invalidate cached PMK");
         assert!(store.get(&StateKey::UserField { client: client.into(), field: "tk".into() }, now)
                 .is_some_and(|v| v["kck_verified"] == false));
         assert_eq!(m1_at_ms(&store, client, now), 0);
+    }
+
+    // 802.11-2020 11.3.5.3 l)/p): association success deletes the old PTKSA
+    // and starts a new 4-way handshake, but the PMK is not deleted. 12.7.6.5
+    // installs the new PTK after M4 (Authenticator) / after sending M4
+    // (Supplicant).
+    #[test]
+    fn invalidate_client_tk_preserves_pmk_and_clears_tk_m1() {
+        let store = StateStore::new("invalidate-tk-test");
+        let client = "02:00:00:00:00:31";
+        let now = crate::now_ms();
+        store.set_local(
+            StateKey::Pmk { client: client.into(), pmkid: "wavetail-keyed-eap-2g".into() },
+            serde_json::json!({"pmk": "11".repeat(32)}),
+            None,
+        );
+        store_tk(&store, client, "76:63:f8:51:d9:51", "wavetail-keyed-eap-2g",
+                 true, &[0x22; 16], &[0x33; 16], "ccmp");
+        store.set_local(
+            StateKey::UserField { client: format!("eapol:{client}"), field: "m1".into() },
+            serde_json::json!({"anonce": "44".repeat(32), "rc": 1, "at_ms": now}),
+            None,
+        );
+        invalidate_client_tk(&store, client);
+        assert!(lookup_radius_pmk(&store, client, "wavetail-keyed-eap-2g", now).is_some(),
+                "association must preserve the PMK");
+        assert!(store.get(&StateKey::UserField { client: client.into(), field: "tk".into() }, now)
+                .is_some_and(|v| v["kck_verified"] == false),
+                "old PTKSA must be invalidated");
+        assert_eq!(m1_at_ms(&store, client, now), 0,
+                "M1 must be invalidated so a fresh ANonce is generated");
     }
 
     #[test]

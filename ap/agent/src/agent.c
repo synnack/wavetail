@@ -26,6 +26,7 @@
 #include <sys/socket.h>
 #include <sys/select.h>
 #include <sys/wait.h>
+#include <signal.h>
 #include <sys/stat.h>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -73,6 +74,84 @@ static void copy_str(char *dst, size_t dstsz, const char *src)
 	memcpy(dst, src, n);
 	dst[n] = '\0';
 }
+
+static uint64_t now_ms(void);
+
+static void agent_wait_ms(int ms)
+{
+	if (ms <= 0)
+		return;
+	uint64_t deadline = now_ms() + (uint64_t)ms;
+	for (;;) {
+		uint64_t now = now_ms();
+		if (now >= deadline)
+			break;
+		uint64_t remain = deadline - now;
+		uloop_run_timeout(remain > 50 ? 50 : (int)remain);
+	}
+}
+
+struct agent_async_cmd {
+	struct uloop_process proc;
+	bool done;
+	int status;
+};
+
+static void agent_async_cmd_cb(struct uloop_process *p, int ret)
+{
+	struct agent_async_cmd *c = container_of(p, struct agent_async_cmd, proc);
+	c->done = true;
+	c->status = WIFEXITED(ret) ? WEXITSTATUS(ret) : -1;
+}
+
+/* Wait for a child while continuing to service the uloop. The agent must
+ * never stop listening for ubus/agent-bus messages. */
+static int wait_child_async(pid_t pid, int timeout_ms)
+{
+	struct agent_async_cmd c = {
+		.proc = { .cb = agent_async_cmd_cb, .pid = pid },
+		.done = false,
+		.status = -1,
+	};
+	if (uloop_process_add(&c.proc) < 0) {
+		kill(pid, SIGKILL);
+		waitpid(pid, NULL, 0);
+		return -1;
+	}
+	uint64_t deadline = now_ms() + (uint64_t)timeout_ms;
+	while (!c.done) {
+		uint64_t now = now_ms();
+		if (now >= deadline)
+			break;
+		uint64_t remain = deadline - now;
+		uloop_run_timeout(remain > 50 ? 50 : (int)remain);
+	}
+	if (!c.done) {
+		uloop_process_delete(&c.proc);
+		kill(pid, SIGKILL);
+		waitpid(pid, NULL, 0);
+		return -1;
+	}
+	return c.status;
+}
+
+/* Run a shell command in a child while continuing to service the uloop. */
+static int run_command_async(const char *cmd, int timeout_ms)
+{
+	if (!cmd)
+		return -1;
+	pid_t pid = fork();
+	if (pid < 0)
+		return -1;
+	if (pid == 0) {
+		execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
+		_exit(127);
+	}
+	return wait_child_async(pid, timeout_ms);
+}
+
+/* Every shell helper in the agent must keep the event loop running. */
+#define system(cmd) run_command_async((cmd), 30000)
 
 static int fmt_buf(char *dst, size_t dstsz, const char *fmt, ...)
 	__attribute__((format(printf, 3, 4)));
@@ -770,8 +849,11 @@ static const char *agent_ap_name(void)
 	return host[0] ? host : "unknown";
 }
 static char g_active_tunnel_mode[32] = "local-breakout";
-static const char *g_protection = "none";
+static char g_protection_store[16] = "none";
+static const char *g_protection = g_protection_store;
 static char g_transport_ip[2][INET6_ADDRSTRLEN];
+static bool g_transport_configured;
+static bool g_tunnel_ready;
 
 static const char *canonical_tunnel_mode(const char *mode)
 {
@@ -782,6 +864,7 @@ static const char *canonical_tunnel_mode(const char *mode)
 	return mode;
 }
 static struct ubus_subscriber g_sub;
+static struct ubus_event_handler g_obj_ev;
 static struct iface_entry g_ifaces[MAX_IFACES];
 static int g_iface_count;
 static struct client_state g_clients[MAX_CLIENTS];
@@ -1170,11 +1253,89 @@ static int notify_cb(struct ubus_context *ctx, struct ubus_object *obj,
 	return 0;
 }
 
-static bool new_obj_cb(struct ubus_context *ctx, struct ubus_subscriber *sub, const char *path)
+/* hostapd BSS objects are recreated on wireless apply. The agent is
+ * single-threaded; track subscriptions explicitly so a busy uloop or a
+ * missed ubus.object.add event cannot leave a BSS unsubscribed. */
+#define MAX_HOSTAPD_SUBS 64
+static uint32_t g_hostapd_subs[MAX_HOSTAPD_SUBS];
+static int g_hostapd_subs_n;
+
+static bool hostapd_sub_known(uint32_t id)
+{
+	for (int i = 0; i < g_hostapd_subs_n; i++)
+		if (g_hostapd_subs[i] == id)
+			return true;
+	return false;
+}
+
+static void hostapd_sub_add(uint32_t id)
+{
+	if (hostapd_sub_known(id) || g_hostapd_subs_n >= MAX_HOSTAPD_SUBS)
+		return;
+	g_hostapd_subs[g_hostapd_subs_n++] = id;
+}
+
+static void hostapd_sub_forget(uint32_t id)
+{
+	for (int i = 0; i < g_hostapd_subs_n; i++) {
+		if (g_hostapd_subs[i] == id) {
+			g_hostapd_subs[i] = g_hostapd_subs[--g_hostapd_subs_n];
+			return;
+		}
+	}
+}
+
+static void hostapd_sub_lookup_cb(struct ubus_context *ctx,
+				  struct ubus_object_data *obj, void *priv)
 {
 	(void)ctx;
-	(void)sub;
-	return strncmp(path, "hostapd.", 8) == 0 && path[8] != '\0';
+	(void)priv;
+	if (!obj || !obj->path || strncmp(obj->path, "hostapd.", 8) != 0)
+		return;
+	if (hostapd_sub_known(obj->id))
+		return;
+	if (ubus_subscribe(g_ubus, &g_sub, obj->id) == 0)
+		hostapd_sub_add(obj->id);
+}
+
+static void hostapd_sub_rescan(void)
+{
+	if (!g_ubus)
+		return;
+	ubus_lookup(g_ubus, NULL, hostapd_sub_lookup_cb, NULL);
+}
+
+static void hostapd_sub_event_cb(struct ubus_context *ctx,
+				 struct ubus_event_handler *ev,
+				 const char *type, struct blob_attr *msg)
+{
+	(void)ctx;
+	(void)ev;
+	enum { EV_ID, EV_PATH, __EV_MAX };
+	static const struct blobmsg_policy p[__EV_MAX] = {
+		[EV_ID] = { .name = "id", .type = BLOBMSG_TYPE_INT32 },
+		[EV_PATH] = { .name = "path", .type = BLOBMSG_TYPE_STRING },
+	};
+	struct blob_attr *tb[__EV_MAX] = {0};
+	if (!msg || !type)
+		return;
+	blobmsg_parse(p, __EV_MAX, tb, blobmsg_data(msg), blobmsg_len(msg));
+	if (!tb[EV_ID])
+		return;
+	uint32_t id = blobmsg_get_u32(tb[EV_ID]);
+	if (!strcmp(type, "ubus.object.add")) {
+		if (!tb[EV_PATH])
+			return;
+		const char *path = blobmsg_get_string(tb[EV_PATH]);
+		if (!path || strncmp(path, "hostapd.", 8) != 0 || !path[8])
+			return;
+		if (hostapd_sub_known(id))
+			return;
+		if (ubus_subscribe(g_ubus, &g_sub, id) == 0)
+			hostapd_sub_add(id);
+	} else if (!strcmp(type, "ubus.object.remove")) {
+		hostapd_sub_forget(id);
+	}
 }
 
 struct status_ctx {
@@ -1257,11 +1418,12 @@ static void clients_cb(struct ubus_request *req, int type, struct blob_attr *msg
 	if (!tb[CL_CLIENTS])
 		return;
 
-	enum { C_SIGNAL, C_RRM, C_AUTHORIZED, __C_MAX };
+	enum { C_SIGNAL, C_RRM, C_AUTHORIZED, C_ASSOC, __C_MAX };
 	static const struct blobmsg_policy cp[__C_MAX] = {
 		[C_SIGNAL] = { .name = "signal", .type = BLOBMSG_TYPE_INT32 },
 		[C_RRM] = { .name = "rrm", .type = BLOBMSG_TYPE_ARRAY },
 		[C_AUTHORIZED] = { .name = "authorized", .type = BLOBMSG_TYPE_BOOL },
+		[C_ASSOC] = { .name = "assoc", .type = BLOBMSG_TYPE_BOOL },
 	};
 	struct blob_attr *cattr;
 	int rem;
@@ -1272,6 +1434,7 @@ static void clients_cb(struct ubus_request *req, int type, struct blob_attr *msg
 	struct polled_client {
 		char mac[18];
 		bool authorized;
+		bool assoc;
 		bool has_signal;
 		int32_t signal;
 		bool rrm;
@@ -1291,12 +1454,20 @@ static void clients_cb(struct ubus_request *req, int type, struct blob_attr *msg
 		struct blob_attr *c[__C_MAX] = {0};
 		blobmsg_parse(cp, __C_MAX, c, blobmsg_data(cattr), blobmsg_len(cattr));
 		pc->authorized = c[C_AUTHORIZED] ? blobmsg_get_bool(c[C_AUTHORIZED]) : false;
+		pc->assoc = !c[C_ASSOC] || blobmsg_get_bool(c[C_ASSOC]);
 		pc->has_signal = c[C_SIGNAL] != NULL;
 		pc->signal = pc->has_signal ? (int32_t)blobmsg_get_u32(c[C_SIGNAL]) : 0;
 		pc->rrm = client_rrm_capable(c[C_RRM]);
 	}
 	for (int pi = 0; pi < polled_n; pi++) {
 		struct polled_client *pc = &polled[pi];
+		/* Only associated stations can receive an injected M1;
+		 * 802.11-2020 11.3.5.3 p) starts the 4-way handshake after
+		 * association success, and an authenticated-but-unassociated
+		 * STA would be dropped by the driver before the kernel station
+		 * exists. */
+		if (!pc->assoc)
+			continue;
 		post_assoc(cc->iface, pc->mac, pc->authorized, false, false, false, 0, 0);
 		struct client_state *st = find_client(pc->mac, pc->rrm);
 		if (st) {
@@ -2693,7 +2864,7 @@ static int apply_profile(const char *ifaces, const char *ssid, const char *encry
 	fmt_buf(cmd, sizeof(cmd), "uci set wireless.radio0.ieee80211w='%s' && uci set wireless.radio1.ieee80211w='%s'", pmf, pmf);
 	if (system(cmd) != 0)
 		goto rollback;
-	if (system("uci commit wireless && wifi reconf") != 0)
+	if (run_command_async("uci commit wireless && ubus call network reload && ubus call network.wireless reconf", 60000) != 0)
 		goto rollback;
 	for (int i = 0; i < count; i++) {
 		char bak[200];
@@ -2777,7 +2948,7 @@ rollback:
 		if (auth_server && *auth_server)
 			(void)system("true"); /* old values already captured above via uci_get; re-read not needed since apply failed before commit */
 	}
-	(void)system("uci commit wireless && wifi reconf");
+	(void)run_command_async("uci commit wireless && ubus call network reload && ubus call network.wireless reconf", 60000);
 	policy_on_iface_reconf();
 	return -1;
 }
@@ -3099,9 +3270,12 @@ static void post_keyed_tk(const char *ifname, const char *mac, const char *tk,
 	if (tlen < 0)
 		return;
 	msg.tk.size = (pb_size_t)tlen;
-	if (!agent_bus_request_pb("POST", "/v1/agent/tk", &msg,
-				  wavetail_TkReport_fields, NULL, NULL))
-		fprintf(stderr, "keyed tk bus enqueue failed for %s on %s\n", mac, ifname);
+	/* Active/active HA: both controllers keep the client's verified TK. */
+	for (int i = 0; i < g_cfg.controller_count; i++) {
+		if (!agent_bus_request_pb_to(i, "POST", "/v1/agent/tk", &msg,
+					     wavetail_TkReport_fields, NULL, NULL))
+			fprintf(stderr, "keyed tk bus enqueue failed for %s on %s\n", mac, ifname);
+	}
 }
 
 static bool sta_key_info(const char *iface, const char *mac, bool *ft, unsigned *akm,
@@ -3192,8 +3366,12 @@ static void post_disconnect(const char *ifname, const char *mac, unsigned reason
 	copy_str(msg.mac, sizeof(msg.mac), cmac);
 	copy_str(msg.iface, sizeof(msg.iface), ifname);
 	msg.reason = reason;
-	agent_bus_request_pb("POST", "/v1/agent/disconnect", &msg,
-			     wavetail_DisconnectReport_fields, NULL, NULL);
+	/* Both controllers need the disconnect so active/active owner state and
+	 * cached PTKSA/M1 are consistent; 802.11-2020 4.10.3.5 and 11.3.4.4-5
+	 * delete the PTKSA on disassociation/deauthentication. */
+	for (int i = 0; i < g_cfg.controller_count; i++)
+		agent_bus_request_pb_to(i, "POST", "/v1/agent/disconnect", &msg,
+					wavetail_DisconnectReport_fields, NULL, NULL);
 }
 
 static void post_assoc(const char *ifname, const char *mac, bool authorized,
@@ -3328,6 +3506,16 @@ static void controller_host_from_url(const char *url, char *out, size_t outlen)
 	out[n] = 0;
 }
 
+/* Persist the active tunnel mode for load_runtime_state() on restart. */
+static void save_tunnel_mode(void)
+{
+	FILE *f = fopen("/etc/wavetail/tunnel.mode", "w");
+	if (!f)
+		return;
+	fprintf(f, "%s\n", g_active_tunnel_mode);
+	fclose(f);
+}
+
 /// Build the controller IP list and run tunnel-setup for the mode.
 /// teardown_first: only on a real mode change (destroys existing tunnels).
 static int tunnel_setup_for_mode(const char *mode, bool teardown_first)
@@ -3375,8 +3563,11 @@ static int tunnel_setup_for_mode(const char *mode, bool teardown_first)
 		if (system(cmd) != 0) return -1;
 	}
 
-	if (mode != g_active_tunnel_mode)
+	if (mode != g_active_tunnel_mode) {
 		copy_str(g_active_tunnel_mode, sizeof(g_active_tunnel_mode), mode);
+		save_tunnel_mode();
+	}
+	g_tunnel_ready = true;
 	// Re-apply BFD/uplink health to the l2tun peer active bits after every
 	// tunnel reconcile: a config rewrite resets the peers to their script
 	// defaults, while the BFD session state only rewrites on transitions.
@@ -3483,19 +3674,68 @@ static int transport_exchange(bool wg, char addresses[2][INET6_ADDRSTRLEN])
 		_exit(127);
 	}
 	if (child > 0) {
-		int status;
-		pid_t pid;
-		do { pid = waitpid(child, &status, 0); } while (pid < 0 && errno == EINTR);
-		if (pid == child && WIFEXITED(status)) rc = WEXITSTATUS(status);
+		int status = wait_child_async(child, 30000);
+		if (status >= 0) rc = status;
 	}
 out:
 	close(fd);
 	return rc;
 }
 
+/* Persist the applied protection mode and peer endpoints for restart. */
+static void save_transport_state(void)
+{
+	FILE *f = fopen("/etc/wavetail/transport.state", "w");
+	if (!f)
+		return;
+	fprintf(f, "%s\n%s\n%s\n", g_protection,
+		g_transport_ip[0], g_transport_ip[1]);
+	fclose(f);
+}
+
+/* Restore the last applied tunnel mode and transport state so an agent
+ * restart does not tear down healthy tunnels; the desired-state hash and
+ * profile_runtime_matches() decide whether a wireless apply is needed. */
+static void load_runtime_state(void)
+{
+	char buf[128];
+	FILE *f = fopen("/etc/wavetail/tunnel.mode", "r");
+	if (f) {
+		if (fgets(buf, sizeof(buf), f)) {
+			char *t = trim(buf);
+			if (t[0] && safe_value(t))
+				copy_str(g_active_tunnel_mode,
+					 sizeof(g_active_tunnel_mode), t);
+		}
+		fclose(f);
+	}
+	f = fopen("/etc/wavetail/transport.state", "r");
+	if (f) {
+		char prot[16] = "", p0[INET6_ADDRSTRLEN] = "", p1[INET6_ADDRSTRLEN] = "";
+		if (fgets(prot, sizeof(prot), f) &&
+		    fgets(p0, sizeof(p0), f) &&
+		    fgets(p1, sizeof(p1), f)) {
+			char *tp = trim(prot);
+			char *t0 = trim(p0);
+			char *t1 = trim(p1);
+			if (!strcmp(tp, "none") || !strcmp(tp, "ipsec") ||
+			    !strcmp(tp, "wireguard")) {
+				copy_str(g_protection_store,
+					 sizeof(g_protection_store), tp);
+				g_protection = g_protection_store;
+				copy_str(g_transport_ip[0],
+					 sizeof(g_transport_ip[0]), t0);
+				copy_str(g_transport_ip[1],
+					 sizeof(g_transport_ip[1]), t1);
+				g_transport_configured = true;
+			}
+		}
+		fclose(f);
+	}
+}
+
 static int apply_transport(json_object *root)
 {
-	static bool configured;
 	json_object *a = NULL, *b = NULL;
 	if (!json_object_object_get_ex(root, "ap_ipsec", &a) || !json_object_is_type(a, json_type_boolean))
 		return -1;
@@ -3506,10 +3746,11 @@ static int apply_transport(json_object *root)
 		return -1;
 	bool wg = have_wg && json_object_get_boolean(b);
 	const char *next = wg ? "wireguard" : ipsec ? "ipsec" : "none";
-	bool change = !configured || strcmp(next, g_protection);
+	bool change = !g_transport_configured || strcmp(next, g_protection);
 	if (change || (wg && ipsec)) {
 		OPENSSL_cleanse(transport_cache, sizeof(transport_cache));
-		configured = false;
+		g_transport_configured = false;
+		g_tunnel_ready = false;
 		g_profile_checked = false;
 		g_active_tunnel_mode[0] = 0;
 		if (system("/usr/sbin/tunnel-setup teardown") || (wg && ipsec))
@@ -3523,8 +3764,10 @@ static int apply_transport(json_object *root)
 	if (memcmp(g_transport_ip, peers, sizeof(peers)))
 		g_profile_checked = false;
 	memcpy(g_transport_ip, peers, sizeof(peers));
-	g_protection = next;
-	configured = true;
+	copy_str(g_protection_store, sizeof(g_protection_store), next);
+	g_protection = g_protection_store;
+	g_transport_configured = true;
+	save_transport_state();
 	if (change) fprintf(stderr, "tunnel protection: %s\n", next);
 	return 0;
 }
@@ -3738,6 +3981,106 @@ static int g_snoop_announced;
 static char g_local_macs[SNOOP_MAX_LOCAL_MACS][18];
 static const char *g_local_mac_ptrs[SNOOP_MAX_LOCAL_MACS];
 static int g_local_macs_n;
+static int read_iface_mac(const char *ifname, char *out, size_t outlen);
+
+/* Rebuild the local keyed-BSS map from the last applied runtime file so
+ * authorize/assoc handling works immediately after an agent restart without
+ * waiting for a wireless apply. The controller side persists/peer-syncs the
+ * same map; this is local AP state only. */
+static void populate_keyed_map_from_runtime(void)
+{
+	g_keyed_n = 0;
+	FILE *f = fopen("/etc/wavetail/bss.runtime", "r");
+	if (!f)
+		return;
+	char line[512];
+	while (fgets(line, sizeof(line), f)) {
+		char ifname[64], tm[64], sec[128];
+		int vlan, splitmac, ctrl_hs;
+		if (sscanf(line, "%63s %d %63s %127s %d %d",
+			   ifname, &vlan, tm, sec, &splitmac, &ctrl_hs) != 6)
+			continue;
+		if (!ctrl_hs)
+			continue;
+		char mac[32];
+		if (read_iface_mac(ifname, mac, sizeof(mac)) != 0)
+			continue;
+		unsigned int m[6];
+		char extra[2];
+		if (sscanf(mac, "%2x:%2x:%2x:%2x:%2x:%2x%1s",
+			   &m[0], &m[1], &m[2], &m[3], &m[4], &m[5], extra) != 6)
+			continue;
+		if (g_keyed_n >= (int)(sizeof(g_keyed_map) / sizeof(g_keyed_map[0])))
+			break;
+		copy_str(g_keyed_map[g_keyed_n].mac,
+			 sizeof(g_keyed_map[g_keyed_n].mac), mac);
+		copy_str(g_keyed_map[g_keyed_n].ifname,
+			 sizeof(g_keyed_map[g_keyed_n].ifname), ifname);
+		g_keyed_n++;
+	}
+	fclose(f);
+}
+
+/* Controllers persist and peer-sync these maps, but an update missed while
+ * a controller was down would remain stale; re-posting is idempotent. */
+static void post_keyed_and_bss_lists(void)
+{
+	if (!g_cfg.controller_count)
+		return;
+	if (g_keyed_n == 0)
+		populate_keyed_map_from_runtime();
+	{
+		wavetail_KeyedBssList msg = wavetail_KeyedBssList_init_zero;
+		for (int j = 0; j < g_keyed_n &&
+		     msg.entries_count < (pb_size_t)(sizeof(msg.entries) / sizeof(msg.entries[0])); j++) {
+			wavetail_KeyedBssEntry *e = &msg.entries[msg.entries_count++];
+			copy_str(e->ifname, sizeof(e->ifname), g_keyed_map[j].ifname);
+			copy_str(e->mac, sizeof(e->mac), g_keyed_map[j].mac);
+		}
+		if (msg.entries_count) {
+			for (int c = 0; c < g_cfg.controller_count; c++)
+				agent_bus_request_pb_to(c, "POST", "/v1/agent/keyed",
+							&msg, wavetail_KeyedBssList_fields,
+							NULL, NULL);
+		}
+	}
+	{
+		wavetail_BssList msg = wavetail_BssList_init_zero;
+		FILE *f = fopen("/etc/wavetail/bss.runtime", "r");
+		if (f) {
+			char line[512];
+			while (fgets(line, sizeof(line), f)) {
+				char ifname[64], tm[64], sec[128];
+				int vlan, splitmac, ctrl_hs;
+				if (sscanf(line, "%63s %d %63s %127s %d %d",
+					   ifname, &vlan, tm, sec, &splitmac, &ctrl_hs) != 6)
+					continue;
+				if (msg.entries_count >= (pb_size_t)(sizeof(msg.entries) / sizeof(msg.entries[0])))
+					break;
+				char mac[32];
+				if (read_iface_mac(ifname, mac, sizeof(mac)) != 0)
+					continue;
+				unsigned int m[6];
+				char extra[2];
+				if (sscanf(mac, "%2x:%2x:%2x:%2x:%2x:%2x%1s",
+					   &m[0], &m[1], &m[2], &m[3], &m[4], &m[5], extra) != 6)
+					continue;
+				wavetail_KeyedBssEntry *e = &msg.entries[msg.entries_count++];
+				copy_str(e->ifname, sizeof(e->ifname), ifname);
+				snprintf(e->mac, sizeof(e->mac), "%02x:%02x:%02x:%02x:%02x:%02x",
+					 m[0], m[1], m[2], m[3], m[4], m[5]);
+			}
+			fclose(f);
+		}
+		if (msg.entries_count) {
+			for (int c = 0; c < g_cfg.controller_count; c++)
+				agent_bus_request_pb_to(c, "POST", "/v1/agent/bss",
+							&msg, wavetail_BssList_fields,
+							NULL, NULL);
+		}
+	}
+}
+
 static void snoop_local_macs_refresh(void);
 
 /* Cap binding-report work per 30s cycle while keeping the steady-state
@@ -4620,6 +4963,87 @@ static FILE *open_wavetail_param(const char *const *paths, size_t count)
 	return NULL;
 }
 
+static bool wait_bss_ifaces_present(char gre_ifnames[64][32], int ngre,
+				    char keyed_ifnames[64][32], int nkeyed,
+				    int timeout_ms)
+{
+	for (int waited = 0; waited <= timeout_ms; waited += 200) {
+		bool all = true;
+		for (int j = 0; j < ngre && all; j++) {
+			char mac[32];
+			if (read_iface_mac(gre_ifnames[j], mac, sizeof(mac)) != 0)
+				all = false;
+		}
+		for (int j = 0; j < nkeyed && all; j++) {
+			char mac[32];
+			if (read_iface_mac(keyed_ifnames[j], mac, sizeof(mac)) != 0)
+				all = false;
+		}
+		if (all)
+			return true;
+		agent_wait_ms(200);
+	}
+	return false;
+}
+
+/* Seed the driver's raw/keyed BSSID module params from the currently
+ * present BSS netdevs before wifi reconf. The driver reads these lists when
+ * starting each vdev, so per-BSS HW-crypto disable flags for raw BSSes are
+ * only applied if the list is already populated before vdev start. The
+ * post-reconf write refreshes the lists with the final MACs. */
+static bool write_bss_params_if_present(char gre_ifnames[64][32], int ngre,
+					char keyed_ifnames[64][32], int nkeyed)
+{
+	if (ngre <= 0)
+		return false;
+	char raw[2048] = "";
+	char keyed[2048] = "";
+	for (int j = 0; j < ngre; j++) {
+		char mac[32];
+		if (read_iface_mac(gre_ifnames[j], mac, sizeof(mac)) != 0)
+			return false;
+		if (raw[0])
+			strncat(raw, ",", sizeof(raw) - strlen(raw) - 1);
+		strncat(raw, mac, sizeof(raw) - strlen(raw) - 1);
+	}
+	for (int j = 0; j < nkeyed; j++) {
+		char mac[32];
+		if (read_iface_mac(keyed_ifnames[j], mac, sizeof(mac)) != 0)
+			return false;
+		if (!strstr(raw, mac)) {
+			if (raw[0])
+				strncat(raw, ",", sizeof(raw) - strlen(raw) - 1);
+			strncat(raw, mac, sizeof(raw) - strlen(raw) - 1);
+		}
+		if (keyed[0])
+			strncat(keyed, ",", sizeof(keyed) - strlen(keyed) - 1);
+		strncat(keyed, mac, sizeof(keyed) - strlen(keyed) - 1);
+	}
+	static const char *const raw_param_paths[] = {
+		"/sys/module/mt76/parameters/wavetail_raw_bssids",
+		"/sys/module/ath12k/parameters/wavetail_raw_bssids",
+		"/sys/module/ath12k_wifi7/parameters/wavetail_raw_bssids",
+	};
+	static const char *const keyed_param_paths[] = {
+		"/sys/module/mt76/parameters/wavetail_keyed_bssids",
+		"/sys/module/ath12k/parameters/wavetail_keyed_bssids",
+		"/sys/module/ath12k_wifi7/parameters/wavetail_keyed_bssids",
+	};
+	FILE *fr = open_wavetail_param(raw_param_paths,
+				       sizeof(raw_param_paths) / sizeof(raw_param_paths[0]));
+	if (fr) {
+		if (fputs(raw, fr) == EOF || fputc('\n', fr) == EOF || fclose(fr) != 0)
+			fprintf(stderr, "ERROR: pre-reconf wavetail_raw_bssids param write rejected\n");
+	}
+	fr = open_wavetail_param(keyed_param_paths,
+				 sizeof(keyed_param_paths) / sizeof(keyed_param_paths[0]));
+	if (fr) {
+		if (fputs(keyed, fr) == EOF || fputc('\n', fr) == EOF || fclose(fr) != 0)
+			fprintf(stderr, "ERROR: pre-reconf wavetail_keyed_bssids param write rejected\n");
+	}
+	return true;
+}
+
 struct hostapd_bss_map {
 	char ifname[IFNAMSIZ];
 	char bssid[18];
@@ -5245,12 +5669,21 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 	 * tunnel-setup multi reconciles its tunnel/VLAN ports below. */
 	(void)system("ip link show br100 >/dev/null 2>&1 || "
 		     "{ ip link add br100 type bridge && ip link set br100 up; }");
+	if (!wait_bss_ifaces_present(gre_ifnames, ngre, keyed_ifnames, nkeyed, 60000))
+		fprintf(stderr, "WARN: pre-reconf BSS wait timed out; vdev crypto flags may be stale until next reconf\n");
+	(void)write_bss_params_if_present(gre_ifnames, ngre, keyed_ifnames, nkeyed);
 	struct timespec reconf_start;
 	clock_gettime(CLOCK_REALTIME, &reconf_start);
-	if (system("uci commit wireless && wifi reconf") != 0) {
+	if (run_command_async("uci commit wireless && ubus call network reload && ubus call network.wireless reconf", 60000) != 0) {
 		fprintf(stderr, "multi wifi reload failed\n");
 		return -1;
 	}
+	/* The apply reloads hostapd objects while this event loop keeps
+	 * running; queued ubus.object.add events can still be lost or delayed.
+	 * Reset and rescan explicitly so every new BSS object is subscribed
+	 * before associations arrive. */
+	g_hostapd_subs_n = 0;
+	hostapd_sub_rescan();
 	policy_on_iface_reconf();
 	/* hostapd restarts on wifi reconf and loses all PMKSA cache entries. */
 	g_pmksa_applied_n = 0;
@@ -5306,15 +5739,18 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 		} else {
 			stable_polls = 0;
 		}
-		usleep(200000);
+		agent_wait_ms(200);
 	}
 	if (!all_ready)
 		fprintf(stderr, "ERROR: BSS MAC wait timed out; raw/keyed BSSID lists may be incomplete\n");
+	/* Subscribe to any hostapd objects that appeared during the wait
+	 * (IDs already subscribed above are skipped). */
+	hostapd_sub_rescan();
 	write_bss_identity(profiles_arr);
 	/* fw4 resolves flowtable devices at load time; BSS netdevs created
 	 * after boot (custom mt76 modules loaded late) must be in the flowtable.
 	 * Give netifd/ubus a moment to register the new devices first. */
-	sleep(1);
+	agent_wait_ms(1000);
 	(void)system("/etc/init.d/firewall reload 2>/dev/null");
 	g_ft_n = 0;
 	for (int j = 0; j < nft; j++) {
@@ -5413,56 +5849,7 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 	} else {
 		fprintf(stderr, "ERROR: cannot open wavetail_keyed_bssids param (keyed hostapd patch/driver missing?)\n");
 	}
-	/* Tell the controller which BSSes are controller-handshake (ifname -> BSS
-	 * MAC): it triggers M1 on association and builds M3 on verified M2.
-	 * One POST with the full list: the server replaces the whole per-AP
-	 * map, so per-BSS posts would leave only the last BSS registered. */
-	{
-		wavetail_KeyedBssList msg = wavetail_KeyedBssList_init_zero;
-		for (int j = 0; j < nkeyed &&
-		     msg.entries_count < (pb_size_t)(sizeof(msg.entries) / sizeof(msg.entries[0])); j++) {
-			char mac[32];
-			if (read_iface_mac(keyed_ifnames[j], mac, sizeof(mac)) != 0)
-				continue;
-			wavetail_KeyedBssEntry *e = &msg.entries[msg.entries_count++];
-			copy_str(e->ifname, sizeof(e->ifname), keyed_ifnames[j]);
-			copy_str(e->mac, sizeof(e->mac), mac);
-		}
-		if (msg.entries_count) {
-			/* Active/active HA: both controllers must know the keyed
-			 * BSS map so whichever owns a client can build M1/M3. */
-			for (int c = 0; c < g_cfg.controller_count; c++)
-				agent_bus_request_pb_to(c, "POST", "/v1/agent/keyed",
-							&msg, wavetail_KeyedBssList_fields,
-							NULL, NULL);
-		}
-	}
-	/* Report every BSS netdev MAC to the controller so 802.11r can build
-	 * hostapd R0KH/R1KH peer lists for floorplan neighbors. */
-	{
-		wavetail_BssList msg = wavetail_BssList_init_zero;
-		for (int j = 0; j < nwait &&
-		     msg.entries_count < (pb_size_t)(sizeof(msg.entries) / sizeof(msg.entries[0])); j++) {
-			char mac[32];
-			if (read_iface_mac(wait_ifnames[j], mac, sizeof(mac)) != 0)
-				continue;
-			unsigned int m[6];
-			char extra[2];
-			if (sscanf(mac, "%2x:%2x:%2x:%2x:%2x:%2x%1s",
-				   &m[0], &m[1], &m[2], &m[3], &m[4], &m[5], extra) != 6)
-				continue;
-			wavetail_KeyedBssEntry *e = &msg.entries[msg.entries_count++];
-			copy_str(e->ifname, sizeof(e->ifname), wait_ifnames[j]);
-			snprintf(e->mac, sizeof(e->mac), "%02x:%02x:%02x:%02x:%02x:%02x",
-				 m[0], m[1], m[2], m[3], m[4], m[5]);
-		}
-		if (msg.entries_count) {
-			for (int c = 0; c < g_cfg.controller_count; c++)
-				agent_bus_request_pb_to(c, "POST", "/v1/agent/bss",
-							&msg, wavetail_BssList_fields,
-							NULL, NULL);
-		}
-	}
+	post_keyed_and_bss_lists();
 	fprintf(stderr, "multi profile applied: %d BSS, raw_bssids=%s keyed=%s\n",
 		ndes, raw, keyed);
 	return 0;
@@ -5502,6 +5889,128 @@ static uint64_t desired_profile_hash(const char *body)
 	json_object_put(copy);
 	json_object_put(root);
 	return h;
+}
+
+static bool read_text_file(const char *path, char *out, size_t outlen)
+{
+	if (!path || !out || outlen == 0)
+		return false;
+	FILE *f = fopen(path, "r");
+	if (!f)
+		return false;
+	if (!fgets(out, (int)outlen, f)) {
+		fclose(f);
+		return false;
+	}
+	fclose(f);
+	char *nl = strchr(out, '\n');
+	if (nl)
+		*nl = 0;
+	char *cr = strchr(out, '\r');
+	if (cr)
+		*cr = 0;
+	return true;
+}
+
+static bool read_param_first(const char *const *paths, size_t n,
+			     char *out, size_t outlen)
+{
+	for (size_t i = 0; i < n; i++) {
+		if (!read_text_file(paths[i], out, outlen))
+			continue;
+		char *t = trim(out);
+		if (t != out)
+			memmove(out, t, strlen(t) + 1);
+		return true;
+	}
+	return false;
+}
+
+/* Persist the applied profile hash so an unchanged agent restart can skip
+ * the disruptive wireless apply; boot still forces apply because the driver
+ * raw/keyed BSSID params are empty. */
+static uint64_t read_profile_hash(void)
+{
+	char buf[32];
+	if (!read_text_file("/etc/wavetail/profile.hash", buf, sizeof(buf)))
+		return 0;
+	return strtoull(buf, NULL, 16);
+}
+
+static void write_profile_hash(uint64_t h)
+{
+	FILE *f = fopen("/etc/wavetail/profile.hash", "w");
+	if (!f)
+		return;
+	fprintf(f, "%016llx\n", (unsigned long long)h);
+	fclose(f);
+}
+
+/* True when the running BSSes and the driver raw/keyed lists already match
+ * the previously applied profile generation. This lets an unchanged agent
+ * restart skip the disruptive wireless apply; on boot the driver params are
+ * empty, so the check fails and the first apply still seeds them. */
+static bool profile_runtime_matches(void)
+{
+	FILE *f = fopen("/etc/wavetail/bss.runtime", "r");
+	if (!f)
+		return false;
+	char raw[2048] = "";
+	char keyed[2048] = "";
+	char line[512];
+	bool any = false;
+	while (fgets(line, sizeof(line), f)) {
+		char ifname[64], tm[64], sec[128];
+		int vlan, splitmac, ctrl_hs;
+		if (sscanf(line, "%63s %d %63s %127s %d %d",
+			   ifname, &vlan, tm, sec, &splitmac, &ctrl_hs) != 6)
+			continue;
+		if (!ifname[0] || !tm[0])
+			continue;
+		char path[128], mac[32];
+		snprintf(path, sizeof(path), "/sys/class/net/%.15s/address", ifname);
+		if (!read_text_file(path, mac, sizeof(mac)))
+			return false;
+		if (strlen(mac) != 17)
+			return false;
+		if (!strcmp(tm, "gre-raw-crypted")) {
+			if (raw[0])
+				strncat(raw, ",", sizeof(raw) - strlen(raw) - 1);
+			strncat(raw, mac, sizeof(raw) - strlen(raw) - 1);
+			any = true;
+		}
+		if (ctrl_hs) {
+			if (!strstr(raw, mac)) {
+				if (raw[0])
+					strncat(raw, ",", sizeof(raw) - strlen(raw) - 1);
+				strncat(raw, mac, sizeof(raw) - strlen(raw) - 1);
+			}
+			if (keyed[0])
+				strncat(keyed, ",", sizeof(keyed) - strlen(keyed) - 1);
+			strncat(keyed, mac, sizeof(keyed) - strlen(keyed) - 1);
+			any = true;
+		}
+	}
+	fclose(f);
+	if (!any)
+		return false;
+	static const char *const raw_paths[] = {
+		"/sys/module/ath12k/parameters/wavetail_raw_bssids",
+		"/sys/module/mt76/parameters/wavetail_raw_bssids",
+		"/sys/module/ath12k_wifi7/parameters/wavetail_raw_bssids",
+	};
+	static const char *const keyed_paths[] = {
+		"/sys/module/ath12k/parameters/wavetail_keyed_bssids",
+		"/sys/module/mt76/parameters/wavetail_keyed_bssids",
+		"/sys/module/ath12k_wifi7/parameters/wavetail_keyed_bssids",
+	};
+	char actual_raw[2048] = "", actual_keyed[2048] = "";
+	if (!read_param_first(raw_paths, sizeof(raw_paths) / sizeof(raw_paths[0]),
+			      actual_raw, sizeof(actual_raw)) ||
+	    !read_param_first(keyed_paths, sizeof(keyed_paths) / sizeof(keyed_paths[0]),
+			      actual_keyed, sizeof(actual_keyed)))
+		return false;
+	return !strcmp(raw, actual_raw) && !strcmp(keyed, actual_keyed);
 }
 
 /* Fleet-managed 11k beacon-report policy: applied from the desired state on
@@ -6839,8 +7348,13 @@ static json_object *desired_pb_to_json(const wavetail_DesiredState *m)
 
 static void poll_desired(void)
 {
+	static bool profile_hash_loaded;
 	if (!g_cfg.controller_count)
 		return;
+	if (!profile_hash_loaded) {
+		profile_hash_loaded = true;
+		g_last_profile_hash = read_profile_hash();
+	}
 	for (int i = 0; i < g_cfg.controller_count; i++) {
 		wavetail_DesiredState *req = calloc(1, sizeof(*req));
 		wavetail_DesiredState *resp = calloc(1, sizeof(*resp));
@@ -6884,7 +7398,19 @@ static void poll_desired(void)
 			}
 			json_object_put(desired);
 		}
+		if (!g_profile_checked && hash == g_last_profile_hash &&
+		    profile_runtime_matches()) {
+			g_profile_checked = true;
+			g_bss_map_ready = true;
+			populate_keyed_map_from_runtime();
+		}
 		if (g_profile_checked && hash == g_last_profile_hash) {
+			/* Controllers persist and peer-sync these maps, but an
+			 * update missed while a controller was down would stay
+			 * stale; re-post them idempotently on every desired poll. */
+			post_keyed_and_bss_lists();
+			if (!g_tunnel_ready && g_active_tunnel_mode[0])
+				reassert_tunnel_mode();
 			/* Authorize actions ride every desired poll so a
 			 * controller-side M3 completion reaches the AP fast
 			 * even when nothing else in the desired state changed. */
@@ -6926,6 +7452,7 @@ static void poll_desired(void)
 		if (!g_cfg.apply_profile) {
 			g_last_profile_hash = hash;
 			g_profile_checked = true;
+			write_profile_hash(hash);
 			json_object_put(root);
 			return;
 		}
@@ -7048,6 +7575,7 @@ static void poll_desired(void)
 		if (rc == 0 && tunnel_ok && g_bss_map_ready) {
 			g_last_profile_hash = hash;
 			g_profile_checked = true;
+			write_profile_hash(hash);
 		}
 		return;
 	}
@@ -7486,13 +8014,21 @@ int main(int argc, char **argv)
 		g_cfg.controller_count,
 		g_cfg.bfd_enabled);
 	apply_flow_offloading();
+	load_runtime_state();
+	populate_keyed_map_from_runtime();
 	ubus_add_uloop(g_ubus);
 	memset(&g_sub, 0, sizeof(g_sub));
 	g_sub.cb = notify_cb;
-	g_sub.new_obj_cb = new_obj_cb;
 	g_sub.obj.name = "wavetail-agent";
 	if (ubus_register_subscriber(g_ubus, &g_sub) < 0)
 		fprintf(stderr, "failed to register ubus subscriber\n");
+	memset(&g_obj_ev, 0, sizeof(g_obj_ev));
+	g_obj_ev.cb = hostapd_sub_event_cb;
+	if (ubus_register_event_handler(g_ubus, &g_obj_ev, "ubus.object.add") < 0)
+		fprintf(stderr, "failed to register ubus object.add handler\n");
+	if (ubus_register_event_handler(g_ubus, &g_obj_ev, "ubus.object.remove") < 0)
+		fprintf(stderr, "failed to register ubus object.remove handler\n");
+	hostapd_sub_rescan();
 
 	/* Non-blocking mTLS agent bus to each controller. */
 	agent_bus_set_push_handler(agent_push_cb);

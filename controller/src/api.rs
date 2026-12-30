@@ -16,6 +16,13 @@ const MAX_BODY: usize = 64 * 1024 * 1024;
 /// Default TTL for client-session state written via the API, and the
 /// default validity of API-issued keys (12 h in seconds).
 const DEFAULT_TTL_MS: u64 = 3_600_000;
+/// A verified TK younger than this suppresses periodic-poll M1 rotation
+/// while the AP-side authorize is still in flight, and protects a live
+/// handshake from a delayed association report. 802.11-2020 11.3.5.3 l)/p)
+/// and 802.11-2020 12.7.6.4/12.7.6.5: association deletes the old PTKSA and
+/// starts the 4-way handshake; the new PTK is installed around M4. Older TKs
+/// are stale session state and must not block a fresh handshake.
+const FRESH_TK_MS: u64 = 10_000;
 const DEFAULT_KEY_EXPIRES_S: u64 = 43200;
 /// Dashboard time-series window: default 1 h, clamped to 24 h.
 const DEFAULT_DASHBOARD_MINUTES: u64 = 60;
@@ -324,7 +331,7 @@ fn dedupe_btm(list: &[serde_json::Value]) -> Vec<serde_json::Value> {
     out
 }
 
-fn normalize_endpoint_ip(ip: IpAddr) -> String {
+pub(crate) fn normalize_endpoint_ip(ip: IpAddr) -> String {
     match ip {
         IpAddr::V6(v6) => v6
             .to_ipv4_mapped()
@@ -904,6 +911,7 @@ fn handle_agent_client(
             // AP-side authorize is still pending.
             let mut fresh_tk = false;
             let mut tk_age_ms = u64::MAX;
+            let mut tk_at = 0u64;
             if let Some(bssid) = bssid {
                 let bssid_s = crate::splitmac::mac_str(&bssid);
                 let tk_state = store.with_hot_user_field("tk", &req.mac, now, |tk| {
@@ -913,27 +921,45 @@ fn handle_agent_client(
                         .is_some_and(|a| a.eq_ignore_ascii_case(&bssid_s));
                     (kck && aa_ok, tk.get_u64("at_ms").unwrap_or(0))
                 });
-                if let Some((kck_aa_ok, tk_at)) = tk_state {
+                if let Some((kck_aa_ok, at)) = tk_state {
                     let m1_at = store
                         .user_field_u64(&req.mac, "eapol:m1", "at_ms", now)
                         .unwrap_or(0);
-                    if kck_aa_ok && (m1_at == 0 || tk_at >= m1_at) {
+                    if kck_aa_ok && (m1_at == 0 || at >= m1_at) {
                         fresh_tk = true;
-                        tk_age_ms = now.saturating_sub(tk_at);
+                        tk_age_ms = now.saturating_sub(at);
+                        tk_at = at;
                     }
                 }
             }
+            // A TK verified after the most recent disconnect belongs to the
+            // current connection. 802.11-2020 11.3.5.3 l)/p) deletes the old
+            // PTKSA on association success and starts a new 4-way handshake;
+            // a late/duplicate new_assoc report for an association whose
+            // handshake already completed must not delete that fresh PTKSA.
+            let last_disconnect_at = store
+                .user_field_u64(&req.mac, "last_disconnect", "at_ms", assoc_now)
+                .unwrap_or(0);
+            let fresh_tk_same_assoc =
+                fresh_tk && tk_age_ms < FRESH_TK_MS && tk_at > last_disconnect_at;
             let eap_active = crate::eap_relay::session_active(&client_mac);
             let assoc_ft = req.ft.unwrap_or(false);
             let mut skip_m1 = false;
             if req.new_assoc {
                 if is_keyed && is_psk {
-                    // Keyed PSK: the client waits for M1; discard the old
-                    // session and start a fresh 4-way handshake.
-                    crate::ptk::invalidate_client_handshake(store, &req.mac);
-                    crate::eap_relay::reset_session(&client_mac);
-                    crate::users::clear_client_role(store, &req.mac);
-                    crate::users::apply_radius_vlan(store, &req.mac, profile_policy.as_ref(), None, assoc_now);
+                    if fresh_tk_same_assoc {
+                        // Delayed/duplicate new_assoc report for a handshake
+                        // that already completed: keep the live TK.
+                        skip_m1 = true;
+                    } else {
+                        // Keyed PSK: the client waits for M1. 802.11-2020
+                        // 11.3.5.3 l)/p) deletes the old PTKSA and starts a
+                        // new 4-way handshake; preserve the PMK (11.3.5.2).
+                        crate::ptk::invalidate_client_tk(store, &req.mac);
+                        crate::eap_relay::reset_session(&client_mac);
+                        crate::users::clear_client_role(store, &req.mac);
+                        crate::users::apply_radius_vlan(store, &req.mac, profile_policy.as_ref(), None, assoc_now);
+                    }
                 } else if is_keyed {
                     // Keyed EAP/SAE: EAPOL-Start normally already started
                     // the exchange. Only clear stale state and send an
@@ -943,14 +969,20 @@ fn handle_agent_client(
                     // FT initial associations run EAP/SAE fresh; non-FT
                     // EAP keeps a same-SSID cached RADIUS PMK so OKC
                     // clients can complete M1/M2 without re-running EAP.
-                    if eap_active || (fresh_tk && tk_age_ms < 1000) {
+                    if eap_active || fresh_tk_same_assoc {
                         skip_m1 = true;
                     } else if assoc_ft {
-                        crate::ptk::invalidate_client_handshake(store, &req.mac);
+                        // 802.11-2020 11.3.5.4/11.3.5.5 j),n): FT skips the
+                        // normal PTKSA deletion, but the initial FT 4-way
+                        // handshake still replaces the TK; keep the PMK.
+                        crate::ptk::invalidate_client_tk(store, &req.mac);
                         crate::eap_relay::reset_session(&client_mac);
                         crate::users::clear_client_role(store, &req.mac);
                         crate::users::apply_radius_vlan(store, &req.mac, profile_policy.as_ref(), None, assoc_now);
                     } else {
+                        // Non-FT EAP/SAE: preserve the same-SSID RADIUS PMK
+                        // (802.11-2020 11.3.5.3 p) handshake; PMK is not
+                        // deleted by association) so OKC can complete M1/M2.
                         let ssid = profile.as_ref().map(|p| p.ssid.clone());
                         crate::ptk::invalidate_client_handshake_keep_pmk(
                             store, &req.mac, ssid.as_deref(),
@@ -960,7 +992,7 @@ fn handle_agent_client(
                         crate::users::apply_radius_vlan(store, &req.mac, profile_policy.as_ref(), None, assoc_now);
                     }
                 }
-            } else if fresh_tk {
+            } else if fresh_tk_same_assoc {
                 // Periodic poll while the AP-side authorize is pending.
                 skip_m1 = true;
             }
@@ -1459,6 +1491,7 @@ fn desired_value_to_pb(v: &serde_json::Value) -> crate::agent_bus_pb::DesiredSta
 /// Typed protobuf hot-path route used by agents on the bus (`body_format=1`).
 /// Unknown paths fall back to the legacy JSON route only when explicitly
 /// requested by an old agent; the typed handlers never parse JSON bodies.
+#[cfg(test)]
 pub(crate) async fn route_proto(
     store: &StateStore,
     method: &str,
@@ -1468,6 +1501,39 @@ pub(crate) async fn route_proto(
     client_cn: Option<&str>,
     peer_ip: Option<IpAddr>,
     local_ip: Option<IpAddr>,
+) -> Vec<u8> {
+    route_proto_changed(store, method, path, body, is_admin, client_cn, peer_ip, local_ip).await.0
+}
+
+/// Same as [`route_proto`], also returning whether the request changed
+/// controller transport state that requires a tunnel reconcile.
+pub(crate) async fn route_proto_changed(
+    store: &StateStore,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    is_admin: bool,
+    client_cn: Option<&str>,
+    peer_ip: Option<IpAddr>,
+    local_ip: Option<IpAddr>,
+) -> (Vec<u8>, bool) {
+    let mut changed = false;
+    let out = route_proto_impl(
+        store, method, path, body, is_admin, client_cn, peer_ip, local_ip, &mut changed,
+    ).await;
+    (out, changed)
+}
+
+async fn route_proto_impl(
+    store: &StateStore,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    is_admin: bool,
+    client_cn: Option<&str>,
+    peer_ip: Option<IpAddr>,
+    local_ip: Option<IpAddr>,
+    changed: &mut bool,
 ) -> Vec<u8> {
     use prost::Message as _;
     match (method, path) {
@@ -1767,7 +1833,10 @@ pub(crate) async fn route_proto(
                 return error_response("503 Service Unavailable", "transport unavailable");
             };
             match crate::ap_transport::exchange_pb(store, cn, &req, local) {
-                Ok((resp, _)) => response_bytes("200 OK", &prost::Message::encode_to_vec(&resp)),
+                Ok((resp, updated)) => {
+                    *changed = updated;
+                    response_bytes("200 OK", &prost::Message::encode_to_vec(&resp))
+                }
                 Err(e) => {
                     eprintln!("agent transport: {e}");
                     error_response("403 Forbidden", "transport unavailable")
@@ -4062,6 +4131,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn proto_transport_reports_wireguard_key_change_for_reconcile() {
+        use prost::Message as _;
+        let store = StateStore::new("controller0");
+        store.set_local(
+            StateKey::UserField { client: "ap:ap1".into(), field: "fleet".into() },
+            serde_json::json!({"ap_wireguard": true}),
+            None,
+        );
+        let root = std::env::temp_dir().join(format!("wavetail-proto-transport-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let bin = root.join("bin");
+        let key_dir = root.join("transport");
+        std::fs::create_dir_all(&bin).unwrap();
+        let wg = bin.join("wg");
+        let genkey = format!("{}E=", "A".repeat(42));
+        let pubkey = format!("{}E=", "B".repeat(42));
+        std::fs::write(
+            &wg,
+            format!(
+                "#!/bin/sh\ncase \"$1\" in\n  genkey) printf '%s\\n' '{genkey}' ;;\n  pubkey) printf '%s\\n' '{pubkey}' ;;\n  *) exit 0 ;;\nesac\n",
+            ),
+        ).unwrap();
+        std::fs::set_permissions(&wg, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        struct PathGuard(Option<std::ffi::OsString>);
+        impl Drop for PathGuard {
+            fn drop(&mut self) {
+                if let Some(p) = self.0.take() {
+                    std::env::set_var("PATH", p);
+                }
+            }
+        }
+        let old_path = std::env::var_os("PATH");
+        let mut paths = vec![bin.clone()];
+        paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
+        std::env::set_var("PATH", std::env::join_paths(paths).unwrap());
+        let _path_guard = PathGuard(old_path);
+        let _dir_guard = crate::ap_transport::TestTransportDirGuard::new(key_dir);
+        let ap_key = format!("{}E=", "C".repeat(42));
+        let encode = |key: &str| crate::agent_bus_pb::TransportRequest {
+            mode: "wireguard".into(),
+            public_key: key.into(),
+        }.encode_to_vec();
+        let local: IpAddr = "10.0.0.44".parse().unwrap();
+        let (resp, changed) = route_proto_changed(
+            &store, "POST", "/v1/agent/transport", &encode(&ap_key),
+            false, Some("ap1"), None, Some(local),
+        ).await;
+        assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200"), "{}", String::from_utf8_lossy(&resp));
+        assert!(changed, "first AP WireGuard key must trigger tunnel reconcile");
+        let stored = store.get(
+            &StateKey::UserField { client: "ap:ap1".into(), field: "wireguard_public_key".into() },
+            now_ms(),
+        );
+        assert_eq!(stored.as_ref().and_then(|v| v.as_str()), Some(ap_key.as_str()));
+        let (_, changed_again) = route_proto_changed(
+            &store, "POST", "/v1/agent/transport", &encode(&ap_key),
+            false, Some("ap1"), None, Some(local),
+        ).await;
+        assert!(!changed_again, "unchanged key must not reconcile again");
+        let rotated = format!("{}E=", "D".repeat(42));
+        let (_, changed_rotated) = route_proto_changed(
+            &store, "POST", "/v1/agent/transport", &encode(&rotated),
+            false, Some("ap1"), None, Some(local),
+        ).await;
+        assert!(changed_rotated, "rotated key must trigger tunnel reconcile");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
     async fn pmksa_get_rejects_open_profile_on_ap() {
         let store = StateStore::new("controller0");
         store.set_local(
@@ -5284,7 +5422,13 @@ ap "a1" {
         let json: serde_json::Value = serde_json::from_slice(&resp[split + 4..]).unwrap();
         assert_eq!(json["m1_sent"], false, "fresh TK must suppress poll M1 rotation: {json}");
         // New association: a previous session's TK is invalidated and a
-        // fresh M1 is sent even though the old TK was KCK-verified.
+        // fresh M1 is sent even though the old TK was KCK-verified. The
+        // disconnect event is newer than the old TK.
+        store.set_local(
+            StateKey::UserField { client: "02:00:00:00:00:01".into(), field: "last_disconnect".into() },
+            serde_json::json!({"at_ms": m1_at + 2}),
+            None,
+        );
         let body = br#"{"mac":"02:00:00:00:00:01","vlan":100,"band":"2g","iface":"phy0-ap0","new_assoc":true}"#;
         let resp = route(&store, "POST", "/v1/agent/client", body, false, Some("ap2"), None).await;
         let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
@@ -5307,6 +5451,101 @@ ap "a1" {
         let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
         let json: serde_json::Value = serde_json::from_slice(&resp[split + 4..]).unwrap();
         assert_eq!(json["m1_sent"], false);
+    }
+
+    // 802.11-2020 11.3.5.3 l)/p): association success deletes the old PTKSA
+    // and starts a new 4-way handshake; 12.7.6.5 installs the new PTK on M4.
+    // A delayed association report for an already-completed handshake must
+    // not delete the fresh PTKSA.
+    #[tokio::test]
+    async fn delayed_new_assoc_preserves_fresh_verified_tk() {
+        let store = StateStore::new("delayed-assoc-tk");
+        let keyed = br#"[{"ifname":"phy0-ap0","mac":"02:00:00:00:00:02"}]"#;
+        let resp = route(&store, "POST", "/v1/agent/keyed", keyed, false, Some("ap2"), None).await;
+        assert!(resp.starts_with(b"HTTP/1.1 200"));
+        store.set_local(
+            StateKey::UserField { client: "ap:ap2".into(), field: "profile:default_radio0".into() },
+            serde_json::json!({"ifaces": "default_radio0", "ifname": "phy0-ap0",
+                               "ssid": "wavetail-keyed", "encryption": "psk2", "key": "hunter2"}),
+            None,
+        );
+        let now = crate::now_ms();
+        store.set_local(
+            StateKey::UserField { client: "02:00:00:00:00:01".into(), field: "tk".into() },
+            serde_json::json!({"tk": "00".repeat(16), "aa": "02:00:00:00:00:02",
+                               "kck_verified": true, "suite": "ccmp", "at_ms": now}),
+            None,
+        );
+        store.set_local(
+            StateKey::UserField { client: "eapol:02:00:00:00:00:01".into(), field: "m1".into() },
+            serde_json::json!({"at_ms": now.saturating_sub(100), "rc": 1}),
+            None,
+        );
+        store.set_local(
+            StateKey::UserField { client: "02:00:00:00:00:01".into(), field: "last_disconnect".into() },
+            serde_json::json!({"at_ms": now.saturating_sub(2_000)}),
+            None,
+        );
+        let body = br#"{"mac":"02:00:00:00:00:01","vlan":100,"band":"2g","iface":"phy0-ap0","new_assoc":true}"#;
+        let resp = route(&store, "POST", "/v1/agent/client", body, false, Some("ap2"), None).await;
+        let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&resp[split + 4..]).unwrap();
+        assert_eq!(json["m1_sent"], false, "delayed new_assoc must keep live TK: {json}");
+        let tk = store.get(
+            &StateKey::UserField { client: "02:00:00:00:00:01".into(), field: "tk".into() },
+            crate::now_ms(),
+        ).expect("tk kept");
+        assert_eq!(tk["kck_verified"], true, "live TK must remain verified: {tk}");
+    }
+
+    // 802.11-2020 12.7.6.4/12.7.6.5: M1/M2/M3/M4 establish a new PTK; a stale
+    // verified TK from a previous session must not suppress a fresh M1.
+    #[tokio::test]
+    async fn stale_verified_tk_does_not_suppress_poll_m1() {
+        let store = StateStore::new("stale-tk-poll");
+        let keyed = br#"[{"ifname":"phy0-ap0","mac":"02:00:00:00:00:02"}]"#;
+        let resp = route(&store, "POST", "/v1/agent/keyed", keyed, false, Some("ap2"), None).await;
+        assert!(resp.starts_with(b"HTTP/1.1 200"));
+        store.set_local(
+            StateKey::UserField { client: "ap:ap2".into(), field: "profile:default_radio0".into() },
+            serde_json::json!({"ifaces": "default_radio0", "ifname": "phy0-ap0",
+                               "ssid": "wavetail-keyed", "encryption": "psk2", "key": "hunter2"}),
+            None,
+        );
+        let poll = br#"{"mac":"02:00:00:00:00:01","vlan":100,"band":"2g","iface":"phy0-ap0"}"#;
+        // A verified TK left over from an earlier session, with no recorded
+        // M1, must not suppress M1 on a periodic poll.
+        store.set_local(
+            StateKey::UserField { client: "02:00:00:00:00:01".into(), field: "tk".into() },
+            serde_json::json!({"tk": "00".repeat(16), "aa": "02:00:00:00:00:02",
+                               "kck_verified": true, "suite": "ccmp",
+                               "at_ms": crate::now_ms().saturating_sub(FRESH_TK_MS * 10)}),
+            None,
+        );
+        let resp = route(&store, "POST", "/v1/agent/client", poll, false, Some("ap2"), None).await;
+        let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&resp[split + 4..]).unwrap();
+        assert_eq!(json["m1_sent"], true, "stale verified TK must not suppress poll M1: {json}");
+        // A just-completed handshake still suppresses M1 rotation while the
+        // AP-side authorize is pending.
+        let m1_at = store
+            .get(
+                &StateKey::UserField { client: "eapol:02:00:00:00:00:01".into(), field: "m1".into() },
+                crate::now_ms(),
+            )
+            .expect("m1 recorded")["at_ms"]
+            .as_u64()
+            .expect("m1 timestamp");
+        store.set_local(
+            StateKey::UserField { client: "02:00:00:00:00:01".into(), field: "tk".into() },
+            serde_json::json!({"tk": "00".repeat(16), "aa": "02:00:00:00:00:02",
+                               "kck_verified": true, "suite": "ccmp", "at_ms": m1_at + 1}),
+            None,
+        );
+        let resp = route(&store, "POST", "/v1/agent/client", poll, false, Some("ap2"), None).await;
+        let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&resp[split + 4..]).unwrap();
+        assert_eq!(json["m1_sent"], false, "fresh TK must suppress poll M1 rotation: {json}");
     }
 
     #[tokio::test]

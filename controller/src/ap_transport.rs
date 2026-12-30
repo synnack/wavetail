@@ -83,11 +83,40 @@ pub(crate) fn atomic_secret(path: &Path, text: &str) -> Result<(), String> {
     save().map_err(|e| format!("saving {}: {e}", path.display()))
 }
 
+#[cfg(test)]
+static TEST_DIR_OVERRIDE: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
+
+fn transport_dir() -> std::path::PathBuf {
+    #[cfg(test)]
+    if let Some(dir) = TEST_DIR_OVERRIDE.lock().ok().and_then(|g| g.clone()) {
+        return dir;
+    }
+    Path::new(DIR).to_path_buf()
+}
+
+#[cfg(test)]
+pub(crate) struct TestTransportDirGuard(Option<std::path::PathBuf>);
+
+#[cfg(test)]
+impl TestTransportDirGuard {
+    pub(crate) fn new(path: std::path::PathBuf) -> Self {
+        Self(TEST_DIR_OVERRIDE.lock().unwrap().replace(path))
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestTransportDirGuard {
+    fn drop(&mut self) {
+        *TEST_DIR_OVERRIDE.lock().unwrap() = self.0.take();
+    }
+}
+
 fn credential(name: &str, generate: impl FnOnce() -> Result<String, String>) -> Result<String, String> {
     let _guard = CREDENTIALS.lock().map_err(|_| "credential lock")?;
-    fs::create_dir_all(DIR).map_err(|e| e.to_string())?;
-    fs::set_permissions(DIR, fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
-    let path = Path::new(DIR).join(name);
+    let dir = transport_dir();
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
+    let path = dir.join(name);
     match fs::read_to_string(&path) {
         Ok(v) => Ok(v),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -110,6 +139,10 @@ fn private_key() -> Result<String, String> {
 pub(crate) fn exchange(store: &StateStore, cn: &str, body: &[u8], local: IpAddr)
     -> Result<(Value, bool), String>
 {
+    // The listener binds [::], so IPv4 peers arrive as IPv4-mapped IPv6
+    // (::ffff:a.b.c.d); normalize to the numeric IPv4 endpoint the AP's
+    // controller-URL match expects.
+    let local = crate::api::normalize_endpoint_ip(local);
     let client = format!("ap:{cn}");
     let fleet = store.get(&field(&client, "fleet"), now_ms()).ok_or("unknown AP")?;
     let req: Value = serde_json::from_slice(body).map_err(|_| "bad transport request")?;
@@ -150,7 +183,8 @@ pub(crate) fn exchange_pb(
     if !crate::tunnel_state::safe_ipsec_name(cn) || ipsec == wg {
         return Err("no enabled AP transport".into());
     }
-    let endpoint = local.to_string();
+    // See exchange(): the [::] listener reports IPv4 peers as IPv4-mapped IPv6.
+    let endpoint = crate::api::normalize_endpoint_ip(local);
     if ipsec && req.mode == "ipsec" {
         let id = controller_cert_cn()?;
         return Ok((
@@ -379,6 +413,14 @@ mod tests {
         assert_eq!(controller_cert_cn_from_pem(&pem).unwrap(), "controller-test");
         assert!(controller_cert_cn_from_pem(b"not a certificate").is_err());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ipv4_mapped_endpoint_normalizes_to_v4() {
+        let mapped: IpAddr = "::ffff:10.255.5.44".parse().unwrap();
+        assert_eq!(crate::api::normalize_endpoint_ip(mapped), "10.255.5.44");
+        let v6: IpAddr = "2001:db8::1".parse().unwrap();
+        assert_eq!(crate::api::normalize_endpoint_ip(v6), "2001:db8::1");
     }
 
     #[test]

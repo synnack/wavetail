@@ -555,12 +555,19 @@ pub(crate) async fn serve_session_ctx<S>(
                 let cn = ap.clone();
                 let inflight = inflight.clone();
                 tokio::spawn(async move {
-                    let out = crate::api::route_proto(
+                    let (out, changed) = crate::api::route_proto_changed(
                         &store, &method, &path, &body, is_admin, Some(&cn), None, local_ip,
                     ).await;
                     let (status, body) = split_status(&out);
                     inflight.fetch_sub(1, Ordering::AcqRel);
                     let _ = tx.send(AgentBusMessage::Response { id, status, body }).await;
+                    if changed {
+                        if let Some(ip) = local_ip {
+                            if let Err(e) = crate::tunnel_state::reconcile(&store, &ip.to_string()).await {
+                                eprintln!("agent bus tunnel reconcile failed: {e}");
+                            }
+                        }
+                    }
                 });
             }
             // Frames only the agent sends from its side or that we never

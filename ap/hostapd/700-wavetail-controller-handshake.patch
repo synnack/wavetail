@@ -58,9 +58,9 @@ diff --git a/src/ap/ap_config.h b/src/ap/ap_config.h
  	int wds_sta;
  	int isolate;
 +
-+	/* wavetail: the central controller is the authenticator for this BSS.
-+	 * hostapd skips its own EAP/4-way-handshake state machine and the
-+	 * agent authorizes stations on the controller's behalf. */
++	/* wavetail: the central controller is the authenticator for this BSS
++	 * (802.11-2020 12.7.6; 11.3.5.3 p)). hostapd skips its own EAP/4-way
++	 * state machine; the agent authorizes on the controller's behalf. */
 +	int wavetail_controller_handshake;
  	int start_disabled;
  
@@ -188,7 +188,7 @@ diff --git a/src/ap/ubus.c b/src/ap/ubus.c
  #include "ubus.h"
  #include "ap_drv_ops.h"
  #include "beacon.h"
-@@ -1670,9 +1676,466 @@
+@@ -1670,9 +1676,470 @@
  #endif
  
  
@@ -217,6 +217,12 @@ diff --git a/src/ap/ubus.c b/src/ap/ubus.c
 +	sta = ap_get_sta(hapd, addr);
 +	if (!sta)
 +		return UBUS_STATUS_NOT_FOUND;
++
++	/* 802.11-2020 12.7.6.5 installs the PTK after M4; the controller
++	 * re-sends authorize on polls/M2/M4, so only the first transition
++	 * should touch accounting/driver state (avoid sta-authorized floods). */
++	if (sta->flags & WLAN_STA_AUTHORIZED)
++		return 0;
 +
 +	/* Port control: identical to what wpa_auth does after a successful
 +	 * 4-way handshake (sets the driver authorized flag and emits the
@@ -655,7 +661,7 @@ diff --git a/src/ap/ubus.c b/src/ap/ubus.c
  #ifdef CONFIG_TAXONOMY
  	UBUS_METHOD("get_sta_ies", hostapd_bss_get_sta_ies, addr_policy),
  #endif
-@@ -1832,6 +2295,11 @@
+@@ -1832,6 +2299,11 @@
  	if (ban)
  		return WLAN_STATUS_AP_UNABLE_TO_HANDLE_NEW_STA;
  
@@ -737,6 +743,13 @@ diff --git a/src/ap/ieee802_11.c b/src/ap/ieee802_11.c
  	sta->added_unassoc = 0;
  
  	return 0;
+@@ -8185,4 +8208,6 @@
+ 	else
+ 		wpa_auth_sm_event(sta->wpa_sm, WPA_ASSOC);
+ 	hapd->new_assoc_sta_cb(hapd, sta, !new_assoc);
++	if (hapd->conf->wavetail_controller_handshake)
++		hostapd_ubus_notify(hapd, "assoc", sta->addr);
+ 	ieee802_1x_notify_port_enabled(sta->eapol_sm, 1);
 diff --git a/src/ap/sta_info.c b/src/ap/sta_info.c
 --- a/src/ap/sta_info.c
 +++ b/src/ap/sta_info.c

@@ -1,0 +1,62 @@
+diff --git a/drivers/net/wireless/ath/ath12k/wmi.h b/drivers/net/wireless/ath/ath12k/wmi.h
+--- a/drivers/net/wireless/ath/ath12k/wmi.h
++++ b/drivers/net/wireless/ath/ath12k/wmi.h
+@@ -3586,6 +3586,7 @@
+ 	bool disable_hw_ack;
+ 	bool hidden_ssid;
+ 	bool pmf_enabled;
++	bool hw_crypto_disabled;
+ 	u32 he_ops;
+ 	u32 cac_duration_ms;
+ 	u32 regdomain;
+@@ -4626,6 +4627,7 @@
+ 	u32 tx_max_mcs_nss;
+ 	u32 peer_bw_rxnss_override;
+ 	bool is_pmf_enabled;
++	bool hw_crypto_disabled;
+ 	bool is_wme_set;
+ 	bool qos_flag;
+ 	bool apsd_flag;
+diff --git a/drivers/net/wireless/ath/ath12k/mac.c b/drivers/net/wireless/ath/ath12k/mac.c
+--- a/drivers/net/wireless/ath/ath12k/mac.c
++++ b/drivers/net/wireless/ath/ath12k/mac.c
+@@ -4681,6 +4681,8 @@
+ 
+ 	memset(arg, 0, sizeof(*arg));
+ 
++	arg->hw_crypto_disabled = ath12k_wavetail_bssid_is_raw(arvif->bssid);
++
+ 	reinit_completion(&ar->peer_assoc_done);
+ 
+ 	arg->peer_new_assoc = !reassoc;
+@@ -17971,6 +17973,7 @@
+ 	arg.punct_bitmap = ~punct_bitmap;
+ 	arg.pref_tx_streams = ar->num_tx_chains;
+ 	arg.pref_rx_streams = ar->num_rx_chains;
++	arg.hw_crypto_disabled = ath12k_wavetail_bssid_is_raw(arvif->bssid);
+ 
+ 	if (is_bridge_vdev)
+ 		arg.mbssid_flags = 0;
+diff --git a/drivers/net/wireless/ath/ath12k/wmi.c b/drivers/net/wireless/ath/ath12k/wmi.c
+--- a/drivers/net/wireless/ath/ath12k/wmi.c
++++ b/drivers/net/wireless/ath/ath12k/wmi.c
+@@ -1581,7 +1581,8 @@
+ 	}
+ 
+ 	cmd->flags |= cpu_to_le32(WMI_VDEV_START_LDPC_RX_ENABLED);
+-	if (test_bit(ATH12K_GROUP_FLAG_HW_CRYPTO_DISABLED, &ag->flags))
++	if (test_bit(ATH12K_GROUP_FLAG_HW_CRYPTO_DISABLED, &ag->flags) ||
++	    arg->hw_crypto_disabled)
+ 		cmd->flags |= cpu_to_le32(WMI_VDEV_START_HW_ENCRYPTION_DISABLED);
+ 
+ 	ptr = skb->data + sizeof(*cmd);
+@@ -3208,7 +3209,8 @@
+ 
+ 	ath12k_wmi_copy_peer_flags(cmd, arg,
+ 				   test_bit(ATH12K_GROUP_FLAG_HW_CRYPTO_DISABLED,
+-					    &ar->ab->ag->flags));
++					    &ar->ab->ag->flags) ||
++				   arg->hw_crypto_disabled);
+ 
+ 	ether_addr_copy(cmd->peer_macaddr.addr, arg->peer_mac);
+ 

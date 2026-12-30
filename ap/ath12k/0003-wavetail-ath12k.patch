@@ -1,0 +1,758 @@
+diff --git a/drivers/net/wireless/ath/ath12k/Makefile b/drivers/net/wireless/ath/ath12k/Makefile
+--- a/drivers/net/wireless/ath/ath12k/Makefile
++++ b/drivers/net/wireless/ath/ath12k/Makefile
+@@ -37,7 +37,8 @@
+ 	    erp.o \
+ 	    vendor_services.o \
+ 	    pktlog.o \
+-	    ce_stats.o
++	    ce_stats.o \
++	    wavetail.o
+ 
+ ath12k-$(CPTCFG_ATHDEBUG) += athdbg_if.o
+ ath12k-$(CPTCFG_ATH12K_AHB) += ahb.o
+diff --git a/drivers/net/wireless/ath/ath12k/core.h b/drivers/net/wireless/ath/ath12k/core.h
+--- a/drivers/net/wireless/ath/ath12k/core.h
++++ b/drivers/net/wireless/ath/ath12k/core.h
+@@ -1486,6 +1486,8 @@
+ struct ath12k_hw {
+ 	struct ieee80211_hw *hw;
+ 	struct device *dev;
++	struct net_device *wavetail_netdev;
++	atomic_t wavetail_frag_id;
+ 
+ 	/* Protect the write operation of the hardware state ath12k_hw::state
+ 	 * between hardware start<=>reconfigure<=>stop transitions.
+diff --git a/drivers/net/wireless/ath/ath12k/dp_rx.c b/drivers/net/wireless/ath/ath12k/dp_rx.c
+--- a/drivers/net/wireless/ath/ath12k/dp_rx.c
++++ b/drivers/net/wireless/ath/ath12k/dp_rx.c
+@@ -17,6 +17,7 @@
+ #include "hw.h"
+ #include "dp_rx.h"
+ #include "dp_tx.h"
++#include "wavetail.h"
+ #include "peer.h"
+ #include "dp_mon.h"
+ #include "debugfs_htt_stats.h"
+@@ -1060,6 +1061,10 @@
+ 
+ 	rcu_read_unlock();
+ 
++	if (test_bit(ATH12K_GROUP_FLAG_RAW_MODE, &dp_pdev->ar->ab->ag->flags) &&
++	    ath12k_wavetail_rx(dp_pdev->ar->ah, msdu, status))
++		return;
++
+ 	ath12k_dbg(ab, ATH12K_DBG_DATA,
+ 		   "rx skb %p len %u peer %pM %d %s %s%s%s%s%s%s%s%s%s%s rate_idx %u vht_nss %u freq %u band %u flag 0x%x fcs-err %i mic-err %i amsdu-more %i\n",
+ 		   msdu,
+diff --git a/drivers/net/wireless/ath/ath12k/mac.c b/drivers/net/wireless/ath/ath12k/mac.c
+--- a/drivers/net/wireless/ath/ath12k/mac.c
++++ b/drivers/net/wireless/ath/ath12k/mac.c
+@@ -15,6 +15,7 @@
+ 
+ #include "mac.h"
+ #include "core.h"
++#include "wavetail.h"
+ #include "debug.h"
+ #include "wmi.h"
+ #include "hw.h"
+@@ -9072,6 +9073,12 @@
+ 
+ 	lockdep_assert_wiphy(hw->wiphy);
+ 
++	/* wavetail raw split-MAC BSSes keep keys in mac80211 so the firmware
++	 * leaves protected data undecrypted for the controller to process.
++	 */
++	if (ath12k_wavetail_bssid_is_raw(vif->addr))
++		return 1;
++
+ 	/* IGTK needs to be done in host software */
+ 	if (key->keyidx == 4 || key->keyidx == 5)
+ 		return 1;
+@@ -22716,6 +22723,7 @@
+ 		ath12k_debugfs_unregister(ar);
+ 	}
+ 
++	ath12k_wavetail_unregister(ah);
+ 	ieee80211_unregister_hw(hw);
+ 
+ 	for_each_ar(ah, ar, i)
+@@ -23240,6 +23248,11 @@
+ 				ar->freq_range.end_freq, ar->num_channels);
+ 	}
+ 
++	ret = ath12k_wavetail_register(ah);
++	if (ret)
++		ath12k_warn(ab, "failed to register wavetail raw netdev: %d\n",
++			    ret);
++
+ 	return 0;
+ 
+ err_unregister_hw:
+diff --git a/drivers/net/wireless/ath/ath12k/wavetail.c b/drivers/net/wireless/ath/ath12k/wavetail.c
+--- a/drivers/net/wireless/ath/ath12k/wavetail.c
++++ b/drivers/net/wireless/ath/ath12k/wavetail.c
+@@ -0,0 +1,588 @@
++// SPDX-License-Identifier: BSD-3-Clause-Clear
++/*
++ * ath12k wavetail split-MAC raw path.
++ *
++ * Exposes the driver's raw 802.11 RX/TX path as a netdev (wavetail0) and
++ * optional direct gretap uplink, mirroring the mt76 wavetail contract used by
++ * the controller and l2tun fast path.
++ */
++
++#include <linux/etherdevice.h>
++#include <linux/module.h>
++#include <linux/netdevice.h>
++#include <linux/random.h>
++#include <linux/rtnetlink.h>
++#include <linux/skbuff.h>
++#include <net/net_namespace.h>
++#include <net/mac80211.h>
++
++#include "core.h"
++#include "debug.h"
++#include "wavetail.h"
++
++char wavetail_uplink_iface[IFNAMSIZ] = "";
++module_param_string(wavetail_uplink_iface, wavetail_uplink_iface,
++		    sizeof(wavetail_uplink_iface), 0644);
++MODULE_PARM_DESC(wavetail_uplink_iface,
++		 "wavetail: raw split-MAC uplink gretap/l2tun netdev (bypasses bridge)");
++
++unsigned int wavetail_frag_size = ATH12K_WAVETAIL_FRAG_SIZE_MAX;
++module_param(wavetail_frag_size, uint, 0644);
++MODULE_PARM_DESC(wavetail_frag_size,
++		 "wavetail: raw split-MAC chunk payload size (default 1900)");
++
++char wavetail_raw_bssids[4096] = "";
++module_param_string(wavetail_raw_bssids, wavetail_raw_bssids,
++		    sizeof(wavetail_raw_bssids), 0644);
++MODULE_PARM_DESC(wavetail_raw_bssids,
++		 "wavetail: comma-separated BSSIDs using raw split-MAC forwarding");
++
++char wavetail_keyed_bssids[4096] = "";
++module_param_string(wavetail_keyed_bssids, wavetail_keyed_bssids,
++		    sizeof(wavetail_keyed_bssids), 0644);
++MODULE_PARM_DESC(wavetail_keyed_bssids,
++		 "wavetail: comma-separated controller-keyed BSSIDs (controller is the authenticator; EAPoL + group frames go up raw)");
++
++static int wavetail_hexval(char c)
++{
++	if (c >= '0' && c <= '9')
++		return c - '0';
++	if (c >= 'a' && c <= 'f')
++		return c - 'a' + 10;
++	if (c >= 'A' && c <= 'F')
++		return c - 'A' + 10;
++	return -1;
++}
++
++static bool wavetail_list_has_bssid(const char *list, const u8 *addr)
++{
++	const char *p = list;
++
++	while (*p) {
++		u8 m[6];
++		int i;
++		bool ok = true;
++
++		while (*p == ',' || *p == ' ' || *p == '\n' || *p == '\t')
++			p++;
++		for (i = 0; i < 6; i++) {
++			int hi, lo;
++
++			if (!p[0] || !p[1]) {
++				ok = false;
++				break;
++			}
++			hi = wavetail_hexval(p[0]);
++			lo = wavetail_hexval(p[1]);
++			if (hi < 0 || lo < 0) {
++				ok = false;
++				break;
++			}
++			m[i] = (hi << 4) | lo;
++			p += 2;
++			if (i < 5) {
++				if (*p != ':') {
++					ok = false;
++					break;
++				}
++				p++;
++			}
++		}
++		if (ok && ether_addr_equal(m, addr))
++			return true;
++		while (*p && *p != ',')
++			p++;
++		if (*p == ',')
++			p++;
++	}
++	return false;
++}
++
++bool ath12k_wavetail_bssid_is_raw(const u8 *addr)
++{
++	return wavetail_list_has_bssid(wavetail_raw_bssids, addr);
++}
++EXPORT_SYMBOL_GPL(ath12k_wavetail_bssid_is_raw);
++
++bool ath12k_wavetail_bssid_is_keyed(const u8 *addr)
++{
++	return wavetail_list_has_bssid(wavetail_keyed_bssids, addr);
++}
++
++static struct ath12k_hw *wavetail_hw_from_ndev(struct net_device *ndev)
++{
++	return *(struct ath12k_hw **)netdev_priv(ndev);
++}
++
++static void wavetail_deliver(struct ath12k_hw *ah, struct net_device *ndev,
++			     struct net_device *tun, struct sk_buff *skb)
++{
++	if (tun) {
++		skb->dev = tun;
++		skb->protocol = htons(ATH12K_WAVETAIL_ETH_P);
++		skb_reset_mac_header(skb);
++		skb_reset_network_header(skb);
++		dev_queue_xmit(skb);
++		return;
++	}
++
++	skb->dev = ndev;
++	eth_type_trans(skb, ndev);
++	netif_receive_skb(skb);
++}
++
++static struct sk_buff *wavetail_alloc_frame(struct net_device *ndev,
++					    const u8 *src, unsigned int len)
++{
++	struct sk_buff *skb;
++	struct ethhdr *eth;
++
++	skb = netdev_alloc_skb(ndev, ETH_HLEN + len + NET_IP_ALIGN);
++	if (!skb)
++		return NULL;
++	skb_reserve(skb, NET_IP_ALIGN);
++	eth = skb_put(skb, ETH_HLEN + len);
++	eth_broadcast_addr(eth->h_dest);
++	ether_addr_copy(eth->h_source, src);
++	eth->h_proto = htons(ATH12K_WAVETAIL_ETH_P);
++	skb->ip_summed = CHECKSUM_NONE;
++	skb->csum = 0;
++	return skb;
++}
++
++static bool wavetail_rx_frame(struct ath12k_hw *ah, struct sk_buff *msdu,
++			      struct ieee80211_rx_status *status)
++{
++	struct net_device *ndev = ah->wavetail_netdev;
++	struct net_device *tun = NULL;
++	struct ieee80211_hdr *hdr;
++	struct ethhdr *eth;
++	const u8 *src, *fm = NULL;
++	unsigned int frag_size, len, pos, chunk;
++	u16 id = 0;
++	u16 flow = 0;
++	u32 h;
++	int i;
++
++	if (!ndev || !netif_running(ndev))
++		return false;
++	if (status->flag & RX_FLAG_8023)
++		return false;
++	if (msdu->len < sizeof(*hdr))
++		return false;
++	hdr = (struct ieee80211_hdr *)msdu->data;
++	if (!ieee80211_is_data(hdr->frame_control))
++		return false;
++	if (!ath12k_wavetail_bssid_is_raw(hdr->addr1))
++		return false;
++	if (!ieee80211_has_protected(hdr->frame_control) &&
++	    !ath12k_wavetail_bssid_is_keyed(hdr->addr1))
++		return false;
++
++	src = hdr->addr2;
++	len = msdu->len;
++
++	if (wavetail_uplink_iface[0]) {
++		char ifname[IFNAMSIZ];
++		const char *p = wavetail_uplink_iface;
++		int n = 0;
++
++		while (*p && *p != '\n' && *p != ' ' && *p != '\t' &&
++		       n < (int)sizeof(ifname) - 1)
++			ifname[n++] = *p++;
++		ifname[n] = 0;
++		if (ifname[0])
++			tun = dev_get_by_name(&init_net, ifname);
++		if (tun && !netif_running(tun)) {
++			dev_put(tun);
++			tun = NULL;
++		}
++	}
++
++	frag_size = READ_ONCE(wavetail_frag_size);
++	if (unlikely(frag_size < 128))
++		frag_size = 128;
++	if (unlikely(frag_size > ATH12K_WAVETAIL_FRAG_SIZE_MAX))
++		frag_size = ATH12K_WAVETAIL_FRAG_SIZE_MAX;
++
++	/* Fast path: reuse the driver RX skb in place. */
++	if (len <= frag_size && !skb_cloned(msdu) && !skb_shared(msdu) &&
++	    skb_shinfo(msdu)->nr_frags == 0 && !skb_shinfo(msdu)->frag_list &&
++	    skb_headroom(msdu) >= ETH_HLEN) {
++		eth = skb_push(msdu, ETH_HLEN);
++		eth_broadcast_addr(eth->h_dest);
++		ether_addr_copy(eth->h_source, src);
++		eth->h_proto = htons(ATH12K_WAVETAIL_ETH_P);
++		msdu->ip_summed = CHECKSUM_NONE;
++		msdu->csum = 0;
++		msdu->priority = 0;
++		msdu->mark = 0;
++		wavetail_deliver(ah, ndev, tun, msdu);
++		if (tun)
++			dev_put(tun);
++		return true;
++	}
++
++	if (len <= frag_size) {
++		struct sk_buff *nskb;
++
++		nskb = wavetail_alloc_frame(ndev, src, len);
++		if (!nskb)
++			goto drop;
++		/* Copy the raw 802.11 MPDU after the Ethernet header. */
++		if (skb_copy_bits(msdu, 0, nskb->data + ETH_HLEN, len)) {
++			dev_kfree_skb_any(nskb);
++			goto drop;
++		}
++		wavetail_deliver(ah, ndev, tun, nskb);
++		dev_kfree_skb_any(msdu);
++		if (tun)
++			dev_put(tun);
++		return true;
++	}
++
++	if (ieee80211_has_tods(hdr->frame_control))
++		fm = hdr->addr2;
++	else if (ieee80211_has_fromds(hdr->frame_control))
++		fm = hdr->addr1;
++	if (fm) {
++		u32 a = ((u32)fm[0] << 24) | ((u32)fm[1] << 16) |
++			((u32)fm[2] << 8) | fm[3];
++		u32 b = ((u32)fm[4] << 8) | fm[5];
++		h = (a ^ b) * 0x01000193u;
++		h ^= h >> 16;
++		flow = (u16)(h & 0xffff);
++	}
++
++	id = atomic_inc_return(&ah->wavetail_frag_id) & 0xffff;
++	for (pos = 0; pos < len; pos += frag_size) {
++		struct sk_buff *nskb;
++		u8 *p;
++
++		chunk = min_t(unsigned int, frag_size, len - pos);
++		nskb = wavetail_alloc_frame(ndev, src,
++					    ATH12K_WAVETAIL_FRAG_HDR_LEN + chunk);
++		if (!nskb)
++			break;
++		p = nskb->data + ETH_HLEN;
++		p[0] = 0x57;
++		p[1] = 0x43;
++		p[2] = id >> 8;
++		p[3] = id & 0xff;
++		p[4] = flow >> 8;
++		p[5] = flow & 0xff;
++		p[6] = pos >> 8;
++		p[7] = pos & 0xff;
++		p[8] = len >> 8;
++		p[9] = len & 0xff;
++		if (skb_copy_bits(msdu, pos, p + ATH12K_WAVETAIL_FRAG_HDR_LEN,
++				  chunk)) {
++			dev_kfree_skb_any(nskb);
++			break;
++		}
++		wavetail_deliver(ah, ndev, tun, nskb);
++	}
++	dev_kfree_skb_any(msdu);
++	if (tun)
++		dev_put(tun);
++	return true;
++
++drop:
++	dev_kfree_skb_any(msdu);
++	if (tun)
++		dev_put(tun);
++	return true;
++}
++
++bool ath12k_wavetail_rx(struct ath12k_hw *ah, struct sk_buff *msdu,
++			struct ieee80211_rx_status *status)
++{
++	if (!ah || !ah->wavetail_netdev)
++		return false;
++	return wavetail_rx_frame(ah, msdu, status);
++}
++
++struct wavetail_vif_arg {
++	const u8 *bssid;
++	struct ieee80211_vif *vif;
++};
++
++static void wavetail_find_vif(void *data, u8 *mac, struct ieee80211_vif *vif)
++{
++	struct wavetail_vif_arg *arg = data;
++
++	if (!arg->vif && ether_addr_equal(mac, arg->bssid))
++		arg->vif = vif;
++}
++
++static int wavetail_tid_to_ac(u8 tid)
++{
++	switch (tid) {
++	case 1:
++	case 2:
++		return IEEE80211_AC_BK;
++	case 4:
++	case 5:
++		return IEEE80211_AC_VI;
++	case 6:
++	case 7:
++		return IEEE80211_AC_VO;
++	default:
++		return IEEE80211_AC_BE;
++	}
++}
++
++static bool wavetail_inject_frame(struct ath12k_hw *ah, struct sk_buff *skb)
++{
++	struct ieee80211_hw *hw = ah->hw;
++	struct ieee80211_tx_info *info;
++	struct ieee80211_tx_control control = {};
++	struct ieee80211_vif *vif = NULL;
++	struct ieee80211_sta *sta = NULL;
++	struct wavetail_vif_arg arg = {};
++	struct ieee80211_hdr *hdr;
++	struct ath12k_base *ab;
++	u8 tid = 0;
++	int hdrlen;
++
++	if (skb_linearize(skb))
++		goto drop;
++	if (skb->len < sizeof(*hdr))
++		goto drop;
++	hdr = (struct ieee80211_hdr *)skb->data;
++	hdrlen = ieee80211_hdrlen(hdr->frame_control);
++	if (skb->len < hdrlen || !ieee80211_is_data(hdr->frame_control))
++		goto drop;
++	if (!ath12k_wavetail_bssid_is_raw(hdr->addr2))
++		goto drop;
++	if (!ieee80211_has_protected(hdr->frame_control) &&
++	    !ath12k_wavetail_bssid_is_keyed(hdr->addr2))
++		goto drop;
++
++	if (ieee80211_is_data_qos(hdr->frame_control))
++		tid = ieee80211_get_qos_ctl(hdr)[0] &
++		      IEEE80211_QOS_CTL_TID_MASK;
++
++	rcu_read_lock();
++	arg.bssid = hdr->addr2;
++	ieee80211_iterate_active_interfaces_atomic(hw,
++						   IEEE80211_IFACE_ITER_NORMAL,
++						   wavetail_find_vif, &arg);
++	vif = arg.vif;
++	if (!vif)
++		goto unlock_drop;
++	if (!is_multicast_ether_addr(hdr->addr1)) {
++		sta = ieee80211_find_sta_by_ifaddr(hw, hdr->addr1, vif->addr);
++		if (!sta)
++			goto unlock_drop;
++	}
++
++	ab = ath12k_ah_to_ar(ah, 0)->ab;
++	if (!ab || !ab->ath12k_ops || !ab->ath12k_ops->tx)
++		goto unlock_drop;
++
++	skb->priority = tid;
++	skb_set_queue_mapping(skb, wavetail_tid_to_ac(tid));
++	skb->mark = 0;
++	info = IEEE80211_SKB_CB(skb);
++	memset(info, 0, sizeof(*info));
++	info->flags = IEEE80211_TX_CTL_INJECTED;
++	info->control.vif = vif;
++	info->band = 0;
++	control.sta = sta;
++	ab->ath12k_ops->tx(hw, &control, skb);
++	rcu_read_unlock();
++	return true;
++
++unlock_drop:
++	rcu_read_unlock();
++drop:
++	dev_kfree_skb_any(skb);
++	return true;
++}
++
++static netdev_tx_t wavetail_ndo_start_xmit(struct sk_buff *skb,
++					   struct net_device *ndev)
++{
++	struct ath12k_hw *ah = wavetail_hw_from_ndev(ndev);
++	struct ethhdr *eth;
++
++	if (skb->len < ETH_HLEN)
++		goto drop;
++	eth = (struct ethhdr *)skb->data;
++	if (eth->h_proto != htons(ATH12K_WAVETAIL_ETH_P))
++		goto drop;
++	skb_pull(skb, ETH_HLEN);
++	skb_reset_mac_header(skb);
++	wavetail_inject_frame(ah, skb);
++	return NETDEV_TX_OK;
++
++drop:
++	dev_kfree_skb_any(skb);
++	return NETDEV_TX_OK;
++}
++
++static int wavetail_ndo_open(struct net_device *ndev)
++{
++	return 0;
++}
++
++static int wavetail_ndo_stop(struct net_device *ndev)
++{
++	return 0;
++}
++
++static const struct net_device_ops wavetail_netdev_ops = {
++	.ndo_open = wavetail_ndo_open,
++	.ndo_stop = wavetail_ndo_stop,
++	.ndo_start_xmit = wavetail_ndo_start_xmit,
++};
++
++static rx_handler_result_t wavetail_rx_handler(struct sk_buff **pskb)
++{
++	struct sk_buff *skb = *pskb;
++	struct ath12k_hw *ah = rcu_dereference(skb->dev->rx_handler_data);
++	struct ethhdr *eth = eth_hdr(skb);
++
++	if (!ah || !eth || eth->h_proto != htons(ATH12K_WAVETAIL_ETH_P))
++		return RX_HANDLER_PASS;
++	if (!ah->wavetail_netdev ||
++	    skb->len < sizeof(struct ieee80211_hdr)) {
++		dev_kfree_skb_any(skb);
++		return RX_HANDLER_CONSUMED;
++	}
++	skb->dev = ah->wavetail_netdev;
++	wavetail_inject_frame(ah, skb);
++	return RX_HANDLER_CONSUMED;
++}
++
++static DEFINE_MUTEX(wavetail_tunnel_lock);
++static char wavetail_tunnel_name[IFNAMSIZ];
++static struct net_device *wavetail_tunnel_ndev;
++static struct net_device *wavetail_owner_ndev;
++
++static void __wavetail_tunnel_clear(void)
++{
++	if (wavetail_tunnel_ndev) {
++		rtnl_lock();
++		netdev_rx_handler_unregister(wavetail_tunnel_ndev);
++		rtnl_unlock();
++		dev_put(wavetail_tunnel_ndev);
++		wavetail_tunnel_ndev = NULL;
++	}
++	if (wavetail_owner_ndev) {
++		dev_put(wavetail_owner_ndev);
++		wavetail_owner_ndev = NULL;
++	}
++	wavetail_tunnel_name[0] = 0;
++}
++
++static void wavetail_tunnel_clear(void)
++{
++	mutex_lock(&wavetail_tunnel_lock);
++	__wavetail_tunnel_clear();
++	mutex_unlock(&wavetail_tunnel_lock);
++}
++
++static int wavetail_tunnel_set(const char *val,
++			       const struct kernel_param *kp)
++{
++	char name[IFNAMSIZ];
++	struct net_device *wn, *tun;
++	struct ath12k_hw *ah;
++	int n = 0, ret;
++
++	if (val) {
++		while (*val && *val != '\n' && *val != ' ' && *val != '\t' &&
++		       n < (int)sizeof(name) - 1)
++			name[n++] = *val++;
++	}
++	name[n] = 0;
++
++	mutex_lock(&wavetail_tunnel_lock);
++	__wavetail_tunnel_clear();
++	if (!name[0] || !strcmp(name, "none")) {
++		mutex_unlock(&wavetail_tunnel_lock);
++		return 0;
++	}
++
++	wn = dev_get_by_name(&init_net, "wavetail0");
++	if (!wn) {
++		mutex_unlock(&wavetail_tunnel_lock);
++		return -ENODEV;
++	}
++	ah = wavetail_hw_from_ndev(wn);
++	tun = dev_get_by_name(&init_net, name);
++	if (!tun) {
++		dev_put(wn);
++		mutex_unlock(&wavetail_tunnel_lock);
++		return -ENODEV;
++	}
++	rtnl_lock();
++	ret = netdev_rx_handler_register(tun, wavetail_rx_handler, ah);
++	rtnl_unlock();
++	if (ret) {
++		dev_put(wn);
++		dev_put(tun);
++		mutex_unlock(&wavetail_tunnel_lock);
++		return ret;
++	}
++	wavetail_owner_ndev = wn;
++	strscpy(wavetail_tunnel_name, name, sizeof(wavetail_tunnel_name));
++	wavetail_tunnel_ndev = tun;
++	mutex_unlock(&wavetail_tunnel_lock);
++	return 0;
++}
++
++static int wavetail_tunnel_get(char *buf, const struct kernel_param *kp)
++{
++	int n;
++
++	mutex_lock(&wavetail_tunnel_lock);
++	n = scnprintf(buf, PAGE_SIZE, "%s\n", wavetail_tunnel_name);
++	mutex_unlock(&wavetail_tunnel_lock);
++	return n;
++}
++
++static const struct kernel_param_ops wavetail_tunnel_ops = {
++	.set = wavetail_tunnel_set,
++	.get = wavetail_tunnel_get,
++};
++
++module_param_cb(wavetail_tunnel_iface, &wavetail_tunnel_ops, NULL, 0644);
++MODULE_PARM_DESC(wavetail_tunnel_iface,
++		 "wavetail: raw split-MAC downlink gretap netdev (rx_handler)");
++
++int ath12k_wavetail_register(struct ath12k_hw *ah)
++{
++	struct net_device *ndev;
++	int ret;
++
++	ndev = alloc_netdev(sizeof(struct ath12k_hw *), "wavetail%d",
++			    NET_NAME_ENUM, ether_setup);
++	if (!ndev)
++		return -ENOMEM;
++
++	ndev->netdev_ops = &wavetail_netdev_ops;
++	ndev->mtu = 9000;
++	ndev->max_mtu = 9000;
++	eth_hw_addr_random(ndev);
++	*(struct ath12k_hw **)netdev_priv(ndev) = ah;
++	SET_NETDEV_DEV(ndev, ah->dev);
++
++	ret = register_netdev(ndev);
++	if (ret) {
++		free_netdev(ndev);
++		return ret;
++	}
++	ah->wavetail_netdev = ndev;
++	atomic_set(&ah->wavetail_frag_id, (u16)get_random_u32());
++	return 0;
++}
++
++void ath12k_wavetail_unregister(struct ath12k_hw *ah)
++{
++	struct net_device *ndev = ah->wavetail_netdev;
++
++	if (wavetail_owner_ndev && wavetail_owner_ndev == ndev)
++		wavetail_tunnel_clear();
++	if (!ndev)
++		return;
++	ah->wavetail_netdev = NULL;
++	unregister_netdev(ndev);
++	free_netdev(ndev);
++}
+diff --git a/drivers/net/wireless/ath/ath12k/wavetail.h b/drivers/net/wireless/ath/ath12k/wavetail.h
+--- a/drivers/net/wireless/ath/ath12k/wavetail.h
++++ b/drivers/net/wireless/ath/ath12k/wavetail.h
+@@ -0,0 +1,27 @@
++/* SPDX-License-Identifier: BSD-3-Clause-Clear */
++/*
++ * ath12k wavetail split-MAC raw path.
++ */
++
++#ifndef ATH12K_WAVETAIL_H
++#define ATH12K_WAVETAIL_H
++
++#include <linux/types.h>
++#include <linux/if_ether.h>
++
++#define ATH12K_WAVETAIL_ETH_P		0x88B5
++#define ATH12K_WAVETAIL_FRAG_SIZE_MAX	1900
++#define ATH12K_WAVETAIL_FRAG_HDR_LEN	10
++
++struct ath12k_hw;
++struct ieee80211_rx_status;
++struct sk_buff;
++
++bool ath12k_wavetail_bssid_is_raw(const u8 *addr);
++bool ath12k_wavetail_bssid_is_keyed(const u8 *addr);
++int ath12k_wavetail_register(struct ath12k_hw *ah);
++void ath12k_wavetail_unregister(struct ath12k_hw *ah);
++bool ath12k_wavetail_rx(struct ath12k_hw *ah, struct sk_buff *msdu,
++			struct ieee80211_rx_status *status);
++
++#endif /* ATH12K_WAVETAIL_H */
+diff --git a/drivers/net/wireless/ath/ath12k/wifi7/hw.c b/drivers/net/wireless/ath/ath12k/wifi7/hw.c
+--- a/drivers/net/wireless/ath/ath12k/wifi7/hw.c
++++ b/drivers/net/wireless/ath/ath12k/wifi7/hw.c
+@@ -32,6 +32,7 @@
+ #include "hal_wcn7850.h"
+ #include "../cfr.h"
+ #include "../dp_stats.h"
++#include "../wavetail.h"
+ 
+ static const guid_t wcn7850_uuid = GUID_INIT(0xf634f534, 0x6147, 0x11ec,
+ 					     0x90, 0xd6, 0x02, 0x42,
+@@ -1611,6 +1612,7 @@
+ 
+ 	/* Checking if it is a DVLAN frame */
+ 	if (!test_bit(ATH12K_GROUP_FLAG_HW_CRYPTO_DISABLED, &ar->ab->ag->flags) &&
++	    !ath12k_wavetail_bssid_is_raw(vif->addr) &&
+ 	    !(skb_cb->flags & ATH12K_SKB_HW_80211_ENCAP) &&
+ 	    !(skb_cb->flags & ATH12K_SKB_CIPHER_SET) &&
+ 	    ieee80211_has_protected(hdr->frame_control))
+diff --git a/drivers/net/wireless/ath/ath12k/wifi7/dp_tx.c b/drivers/net/wireless/ath/ath12k/wifi7/dp_tx.c
+--- a/drivers/net/wireless/ath/ath12k/wifi7/dp_tx.c
++++ b/drivers/net/wireless/ath/ath12k/wifi7/dp_tx.c
+@@ -17,6 +17,7 @@
+ #include "../dp_peer.h"
+ #include "../telemetry.h"
+ #include "../telemetry_agent_if.h"
++#include "../wavetail.h"
+ 
+ struct ath12k_tx_sw_metadata {
+ 	struct sk_buff *skb;
+@@ -1261,6 +1262,7 @@
+ #endif
+ 
+ 	if ((!test_bit(ATH12K_GROUP_FLAG_HW_CRYPTO_DISABLED, &ab->ag->flags) &&
++	     !ath12k_wavetail_bssid_is_raw(arvif->bssid) &&
+ 	     !(skb_cb->flags & ATH12K_SKB_HW_80211_ENCAP) &&
+ 	     !(skb_cb->flags & ATH12K_SKB_CIPHER_SET) &&
+ 	     ieee80211_has_protected(hdr->frame_control)) ||

@@ -669,9 +669,9 @@ fn controller_handshake_uci_layer_is_wired() {
     assert!(src.contains("wavetail_controller_handshake="),
             "UCI option for the patched hostapd not written");
     let br100_early = src.find("ip link show br100").expect("early br100 ensure");
-    let wifi_reconf = src.rfind("uci commit wireless && wifi reconf").expect("wifi reconf");
+    let wifi_reconf = src.rfind("ubus call network.wireless reconf").expect("wireless reconf");
     assert!(br100_early < wifi_reconf,
-            "br100 must exist before wifi reconf so hostapd's 802.11r RRB socket on ft_iface=br100 can open");
+            "br100 must exist before wifi apply so hostapd's 802.11r RRB socket on ft_iface=br100 can open");
     assert!(src.contains("wavetail_keyed_bssids"),
             "mt76 keyed BSSID module param not written");
     assert!(src.contains("keyed ⊆ raw"), "keyed BSSes must ride the raw split-MAC path");
@@ -711,14 +711,36 @@ fn controller_handshake_uci_layer_is_wired() {
     assert!(relay.contains("pub fn session_active"),
             "controller needs EAP session_active to avoid new_assoc racing EAP");
     let api = include_str!("../src/api.rs");
-    assert!(api.contains("eap_active || (fresh_tk && tk_age_ms < 1000)"),
-            "new_assoc must not disturb an in-flight or just-completed EAP handshake");
+    assert!(api.contains("const FRESH_TK_MS: u64 = 10_000;") &&
+            api.contains("let fresh_tk_same_assoc =") &&
+            api.contains("fresh_tk && tk_age_ms < FRESH_TK_MS && tk_at > last_disconnect_at") &&
+            api.contains("eap_active || fresh_tk_same_assoc") &&
+            api.contains("else if fresh_tk_same_assoc"),
+            "new_assoc must not disturb an in-flight or just-completed handshake; stale TKs must not suppress poll M1");
     assert!(src.contains("msg.new_assoc = new_assoc"), "agent report must carry new_assoc flag");
     assert!(src.contains("post_assoc(ifname, addr, true, true, false, false, 0, authorized_ms)"),
             "sta-authorized event must bypass the poll dedup");
+    // 802.11-2020 11.3.5.3 l)/p): association deletes the old PTKSA and
+    // starts a 4-way handshake, while preserving the PMK; the new PTK is
+    // installed around M4 (12.7.6.4/12.7.6.5).
     let api = include_str!("../src/api.rs");
-    assert!(api.contains("new_assoc") && api.contains("invalidate_client_handshake"),
-            "controller must invalidate previous keys on new association");
+    let ap_transport = include_str!("../src/ap_transport.rs");
+    assert!(ap_transport.matches("crate::api::normalize_endpoint_ip(local)").count() >= 2,
+            "both transport exchange paths must normalize IPv4-mapped IPv6 endpoints for the AP");
+    let agent_bus = include_str!("../src/agent_bus.rs");
+    assert!(agent_bus.contains("route_proto_changed") &&
+            agent_bus.contains("tunnel_state::reconcile"),
+            "protobuf agent-bus transport changes must trigger a tunnel reconcile");
+    assert!(api.contains("new_assoc") &&
+            api.contains("invalidate_client_tk") &&
+            api.contains("802.11-2020 11.3.5.3 l)/p)"),
+            "controller must invalidate the old PTKSA on new association while preserving the PMK");
+    let ptk = include_str!("../src/ptk.rs");
+    assert!(ptk.contains("pub fn invalidate_client_tk") &&
+            ptk.contains("802.11-2020 11.3.5.3 l)/p)") &&
+            ptk.contains("802.11-2020 12.7.6.4/12.7.6.5") &&
+            api.contains("802.11-2020 12.7.6.4/12.7.6.5"),
+            "association/PTK invalidation comments must cite 802.11-2020 clauses");
     let patch = include_str!("../../ap/hostapd/700-wavetail-controller-handshake.patch");
     assert!(patch.contains("wavetail_controller_handshake"), "hostapd config option missing");
     assert!(patch.contains("wavetail_authorize"), "hostapd ubus authorize method missing");
@@ -733,6 +755,8 @@ fn controller_handshake_uci_layer_is_wired() {
     assert!(patch.contains("hostapd_new_assoc_sta(hapd, sta, !new_assoc);")
             && patch.contains("if (hapd->conf->wavetail_controller_handshake)\n+\t\thostapd_ubus_notify(hapd, \"assoc\", sta->addr);"),
             "controller-handshake assoc notification must follow hostapd_new_assoc_sta so wpa_sm/FT state is initialized");
+    assert!(patch.contains("hapd->new_assoc_sta_cb(hapd, sta, !new_assoc);\n+\tif (hapd->conf->wavetail_controller_handshake)\n+\t\thostapd_ubus_notify(hapd, \"assoc\", sta->addr);"),
+            "AP SME handle_assoc_cb must emit the controller-handshake assoc notification after hostapd_new_assoc_sta");
     assert!(patch.contains("req->type == HOSTAPD_UBUS_ASSOC_REQ") &&
             patch.contains("!hapd->ubus.notify_response"),
             "hostapd must suppress the early assoc ubus notification for controller-handshake BSSes");
@@ -755,10 +779,50 @@ fn controller_handshake_uci_layer_is_wired() {
     assert!(src.contains("MAX_LAST_ASSOC AP_MAX_STAS") &&
             src.contains("Evict the oldest entry"),
             "agent association-retry dedup table must evict old entries instead of filling permanently");
+    let apply = src.find("static int apply_profiles_multi").expect("apply_profiles_multi");
+    let pre = src[apply..].find("write_bss_params_if_present(gre_ifnames, ngre, keyed_ifnames, nkeyed)")
+        .expect("pre-reconf raw/keyed BSSID param write");
+    let reconf = src[apply..].find("run_command_async(\"uci commit wireless && ubus call network reload && ubus call network.wireless reconf\"")
+        .expect("wireless apply in apply_profiles_multi");
+    assert!(pre < reconf,
+            "raw/keyed BSSID module params must be seeded before wireless apply so ath12k vdev start applies per-BSS crypto flags");
+    assert!(src.contains("wait_bss_ifaces_present(gre_ifnames, ngre, keyed_ifnames, nkeyed, 60000)"),
+            "pre-reconf BSS wait must ensure raw/keyed netdevs exist before seeding driver params");
     assert!(src.contains("ASSOC_RETRY_DEDUP_MS") &&
             src.contains("assoc_retry_is_duplicate(ifname, mac, at_ms)") &&
             src.contains("post_assoc(ifname, mac, authorized, true, !duplicate, ft, akm, at_ms)"),
             "agent must collapse hostapd association-request retries into one association");
+    assert!(src.contains("C_ASSOC") && src.contains("if (!pc->assoc)"),
+            "agent poll must not report authenticated-but-unassociated stations as associated");
+    assert!(src.contains("agent_bus_request_pb_to(i, \"POST\", \"/v1/agent/disconnect\""),
+            "disconnect reports must go to every controller so stale TK/M1 state is cleared");
+    assert!(src.contains("agent_bus_request_pb_to(i, \"POST\", \"/v1/agent/tk\""),
+            "keyed TK reports must go to every controller for active/active ownership");
+    assert!(src.contains("ubus.object.add") && src.contains("ubus.object.remove") &&
+            src.contains("hostapd_sub_event_cb") && src.contains("hostapd_sub_rescan") &&
+            src.contains("g_hostapd_subs_n = 0;\n\thostapd_sub_rescan();"),
+            "agent must explicitly track and resubscribe hostapd ubus objects across wireless apply");
+    assert!(src.contains("static int run_command_async") &&
+            src.contains("uloop_run_timeout(remain > 50 ? 50 : (int)remain)") &&
+            src.contains("#define system(cmd) run_command_async((cmd), 30000)") &&
+            src.contains("agent_wait_ms(200)") &&
+            src.contains("uint64_t deadline = now_ms() +"),
+            "agent must run shell helpers and post-reconf waits without blocking the uloop");
+    assert!(src.contains("read_profile_hash") && src.contains("write_profile_hash") &&
+            src.contains("profile_runtime_matches") &&
+            src.contains("if (!g_profile_checked && hash == g_last_profile_hash &&\n\t\t    profile_runtime_matches())"),
+            "unchanged agent restart must skip the disruptive wireless apply when runtime matches");
+    assert!(src.contains("populate_keyed_map_from_runtime") &&
+            src.contains("post_keyed_and_bss_lists") &&
+            src.contains("Controllers persist and peer-sync these maps"),
+            "agent must repopulate keyed maps on restart and idempotently re-post keyed/BSS maps");
+    assert!(src.contains("wait_child_async") && src.contains("load_runtime_state") &&
+            src.contains("save_transport_state") && src.contains("save_tunnel_mode") &&
+            src.contains("if (!g_tunnel_ready && g_active_tunnel_mode[0])"),
+            "agent must persist transport/tunnel state and reassert tunnels without blocking or teardown on restart");
+    assert!(patch.contains("if (sta->flags & WLAN_STA_AUTHORIZED)") &&
+            patch.contains("ieee802_1x_set_sta_authorized(hapd, sta, 1);"),
+            "wavetail_authorize must be idempotent to avoid repeated accounting/sta-authorized floods");
     // Both downlink entry points (netdev TX and gretap rx_handler) must strip
     // the Ethernet header before xmit_frame parses the 802.11 header.
     let mt76 = include_str!("../../ap/mt76/999-wavetail-nokey.patch");
@@ -879,6 +943,30 @@ fn mt76_raw_bssids_filters_per_bss() {
         patch.contains("IEEE80211_KEY_FLAG_PAIRWISE"),
         "keyless override must leave GTK/IGTK install enabled"
     );
+}
+
+#[test]
+fn ath12k_raw_bssids_filters_per_bss() {
+    let patch = include_str!("../../ap/ath12k/0003-wavetail-ath12k.patch");
+    assert!(patch.contains("module_param_string(wavetail_raw_bssids"), "ath12k raw BSSID module param missing");
+    assert!(patch.contains("ath12k_wavetail_bssid_is_raw(vif->addr)"),
+            "ath12k set_key override must be scoped to raw BSS");
+    assert!(patch.contains("ath12k_wavetail_bssid_is_raw(hdr->addr1)"),
+            "ath12k raw RX hook must be scoped to raw BSS");
+    assert!(patch.contains("!ath12k_wavetail_bssid_is_raw(vif->addr)") &&
+            patch.contains("!ath12k_wavetail_bssid_is_raw(arvif->bssid)"),
+            "ath12k TX DVLAN path must not treat controller-encrypted raw BSS frames as sw-encrypted VLAN traffic");
+    assert!(patch.contains("wavetail_inject_frame") &&
+            patch.contains("IEEE80211_TX_CTL_INJECTED"),
+            "ath12k raw downlink injection path missing");
+    let per_bss = include_str!("../../ap/ath12k/0004-wavetail-perbss-crypto.patch");
+    assert!(per_bss.contains("arg->hw_crypto_disabled = ath12k_wavetail_bssid_is_raw(arvif->bssid);"),
+            "ath12k peer assoc must disable hardware crypto per raw BSS");
+    assert!(per_bss.contains("arg.hw_crypto_disabled = ath12k_wavetail_bssid_is_raw(arvif->bssid);"),
+            "ath12k vdev start must disable hardware crypto per raw BSS");
+    assert!(per_bss.contains("WMI_VDEV_START_HW_ENCRYPTION_DISABLED") &&
+            per_bss.contains("arg->hw_crypto_disabled"),
+            "ath12k vdev start and peer flags must honor per-BSS hw_crypto_disabled");
 }
 
 #[test]
@@ -1014,7 +1102,8 @@ fn ap_wpa3_enterprise_offers_ccmp_and_gcmp() {
     assert!(src.contains("return \"CCMP\""), "WPA2 must stay CCMP-only");
     assert!(src.contains("(enc_is_sae(encryption) || enc_is_owe(encryption) ||\n\t\t\t    enc_is_wpa3(encryption)) ? \"2\" : \"0\""),
             "WPA3/SAE/OWE must require PMF on the legacy profile path");
-    assert!(src.contains("wifi reconf"), "agent must reconfigure wifi to apply pairwise changes");
+    assert!(src.contains("ubus call network.wireless reconf"),
+            "agent must apply wireless changes without the blocking wifi wrapper");
     let ap_tasks = include_str!("../../ansible/roles/ap/tasks/main.yml");
     assert!(ap_tasks.contains("CCMP GCMP"), "wifi-scripts WPA3 enterprise pairwise patch missing");
     assert!(ap_tasks.contains("rsn_pairwise"), "RSN/WPA3 pairwise patch missing");
