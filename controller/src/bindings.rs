@@ -240,7 +240,7 @@ fn tunnel_setup_gre_is_splitmac_layout() {
     assert!(script.contains("ip link set eth0 mtu"), "underlay port MTU sync missing");
     assert!(script.contains("restore_brlan_mtu"), "br-lan MTU must be restored after port attach");
     assert!(script.contains("ip link set br-lan mtu"), "underlay bridge MTU restore missing");
-    assert!(script.contains("\"/sys/class/net/$dev/queues/rx-0/rps_cpus\""), "split-MAC RPS steering missing");
+    assert!(script.contains("set_rps_cpu1 \"$dev\""), "split-MAC RPS steering missing");
     assert!(script.contains("taskset -p -c 0"), "split-MAC NAPI pinning missing");
 }
 
@@ -2198,4 +2198,19 @@ fn l2tun_rps_spreads_rx_over_all_online_cpus() {
             "decapsulated VXLAN/GRE tunnel RX must be steered across CPUs");
     assert!(script.matches("set_rps_all \"$dev\"").count() >= 2,
             "fallback VXLAN/GRE tunnel RX must be steered across CPUs");
+}
+
+#[test]
+fn ath12k_dp_irqs_spread_over_online_cpus() {
+    let script = include_str!("../../ap/tunnel-setup.sh");
+    assert!(script.contains("spread_wlan_irqs()"), "ath12k DP IRQ spreading helper missing");
+    assert!(script.contains("pci[0-9]+_wlan_dp_"),
+            "ath12k DP MSI vector discovery missing");
+    assert!(script.contains("/proc/irq/$irq/smp_affinity_list"),
+            "ath12k DP IRQ affinity write missing");
+    assert!(script.contains("set -- $cpus"), "online CPU list for IRQ spreading missing");
+    assert!(script.matches("spread_wlan_irqs").count() >= 3,
+            "IRQ spreading must be invoked by tunnel reconciliation");
+    assert!(script.contains("set_rps_all \"$1\""),
+            "BSS/capture RPS must spread over all online CPUs on >2-core APs");
 }

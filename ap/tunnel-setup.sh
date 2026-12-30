@@ -120,6 +120,7 @@ ensure_bridge() {
         [ "$TARGET" = "$ETHMTU" ] || ip link set eth0 mtu "$TARGET" 2>/dev/null
     fi
     set_rps_all eth0
+    spread_wlan_irqs
     # netifd rebuilds br100 at boot with only the wifi ports — re-assert tunnel
     # membership on EVERY invocation, not just at device creation, or the tunnel
     # silently drops off the bridge after any reboot/wifi reload.
@@ -180,11 +181,10 @@ ensure_wavetail_bridge() {
         ip link set "$dev" mtu 9000 2>/dev/null
         ip link set "$dev" master br100 2>/dev/null
         ip link set "$dev" up 2>/dev/null
-        # Pipeline the uplink across both cores without reordering: the
-        # mt7915 NAPI/raw-hook kthreads stay on CPU0, and the capture dev
-        # RPS moves the bridge/gretap/eth0 TX backlog to CPU1.
-        [ -w "/sys/class/net/$dev/queues/rx-0/rps_cpus" ] && \
-            echo 2 > "/sys/class/net/$dev/queues/rx-0/rps_cpus" 2>/dev/null
+        # Pipeline the uplink without reordering: 2-core mt76 keeps its
+        # NAPI/raw-hook kthreads on CPU0 and steers capture-dev backlog to
+        # CPU1; >2-core APs spread it across all online CPUs.
+        set_rps_cpu1 "$dev"
         for d in /proc/[0-9]*; do
             c=$(cat "$d/comm" 2>/dev/null) || continue
             case "$c" in
@@ -433,6 +433,12 @@ disable_unknown_unicast_flood() {
 }
 
 set_rps_cpu1() {
+    # Preserve the 2-core mt76 CPU1 steering; on >2-core APs spread the
+    # upper-stack/ESP work over all online CPUs instead of pinning CPU1.
+    if [ "$(online_cpu_count)" -gt 2 ]; then
+        set_rps_all "$1"
+        return 0
+    fi
     [ -w "/sys/class/net/$1/queues/rx-0/rps_cpus" ] && \
         echo 2 > "/sys/class/net/$1/queues/rx-0/rps_cpus" 2>/dev/null || true
 }
@@ -483,6 +489,42 @@ set_rps_all() {
     [ -n "$mask" ] || return 0
     for q in /sys/class/net/"$dev"/queues/rx-*/rps_cpus; do
         [ -w "$q" ] && echo "$mask" > "$q" 2>/dev/null || true
+    done
+}
+
+# Spread the ath12k PCIe data-path MSI vectors over the online CPUs. Each
+# vector backs an independent NAPI group; leaving all of them on CPU0 pins
+# WLAN RX/NAPI and any synchronous crypto in that context to one core.
+spread_wlan_irqs() {
+    local online part start end cpu cpus count idx irq name group cpu_idx target
+    [ "$(online_cpu_count)" -gt 2 ] || return 0
+    online=$(cat /sys/devices/system/cpu/online 2>/dev/null) || return 0
+    cpus=""
+    for part in $(echo "$online" | tr ',' ' '); do
+        case "$part" in
+            *-*) start=${part%-*}; end=${part#*-} ;;
+            *) start=$part; end=$part ;;
+        esac
+        case "$start$end" in ''|*[!0-9]*) continue ;; esac
+        cpu=$start
+        while [ "$cpu" -le "$end" ]; do
+            cpus="$cpus $cpu"
+            cpu=$((cpu + 1))
+        done
+    done
+    set -- $cpus
+    count=$#
+    [ "$count" -gt 2 ] || return 0
+    idx=0
+    for irq in $(awk '/pci[0-9]+_wlan_dp_/ {gsub(":", "", $1); print $1}' /proc/interrupts 2>/dev/null); do
+        name=$(awk -v n="$irq:" '$1 == n {print $NF}' /proc/interrupts 2>/dev/null)
+        group=${name##*_}
+        case "$group" in ''|*[!0-9]*) group=$idx ;; esac
+        cpu_idx=$(( (group + group / count) % count ))
+        eval target=\${$((cpu_idx + 1))}
+        [ -w "/proc/irq/$irq/smp_affinity_list" ] && \
+            echo "$target" > "/proc/irq/$irq/smp_affinity_list" 2>/dev/null || true
+        idx=$((idx + 1))
     done
 }
 
@@ -881,6 +923,7 @@ case "$1" in
             [ "$TARGET" = "$(cat /sys/class/net/eth0/mtu)" ] || ip link set eth0 mtu "$TARGET" 2>/dev/null
         fi
         set_rps_all eth0
+        spread_wlan_irqs
 
         # l2tun decapsulates GRE/VXLAN itself and injects raw 802.11 frames
         # straight into the driver's capture netdev.  Never insmod it here:
