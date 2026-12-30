@@ -2534,11 +2534,23 @@ fn reg_rule_for_center(country: Option<&str>, center_mhz: f64, width: u32) -> Op
 }
 
 fn reg_limit_for_span(country: Option<&str>, low: f64, high: f64, width: u32) -> Option<(f64, bool)> {
-    let center = (low + high) / 2.0;
-    if let Some(r) = reg_rule_for_center(country, center, width) {
-        return Some((r.max_eirp_dbm, r.dfs));
-    }
     let rules = &country_reg(country).rules;
+    // A single rule only permits the channel when it contains the full
+    // occupied span, not merely its center. This matters for 6 GHz 320 MHz
+    // blocks near a regulatory band edge (e.g. NL 5945-6425 MHz).
+    let mut containing: Option<&RegRule> = None;
+    for rule in rules {
+        if low >= rule.start_mhz - 0.5
+            && high <= rule.end_mhz + 0.5
+            && rule.max_bw_mhz + 0.5 >= f64::from(width)
+            && containing.is_none_or(|best| rule.max_eirp_dbm < best.max_eirp_dbm)
+        {
+            containing = Some(rule);
+        }
+    }
+    if let Some(rule) = containing {
+        return Some((rule.max_eirp_dbm, rule.dfs));
+    }
     // Wide channels may span adjacent regdb rules (e.g. ETSI 160 MHz
     // 36-64 across 5150-5250 and 5250-5350). Cover the occupied span with
     // rules whose max bandwidth is at least half the channel width, taking
@@ -2794,6 +2806,10 @@ fn channels_for_ap(ap: &ApRfInput, override_channels: Option<&HashMap<String, Ve
         return blocks.into_values().collect();
     }
     base
+}
+
+#[must_use] pub(crate) fn channel_frequency_mhz(band: &str, ch: u32) -> Option<f64> {
+    channel_freq_mhz(band, ch)
 }
 
 fn channel_freq_mhz(band: &str, ch: u32) -> Option<f64> {
@@ -3614,12 +3630,45 @@ mod tests {
     }
 
     #[test]
+    fn band_6ghz_channel_list_and_widths_respect_regdb_spans() {
+        // NL lower 6 GHz LPI: 5945-6425 MHz @ 320 MHz, 23 dBm.
+        let nl = channels_for_band("6g", Some("NL"));
+        assert_eq!(nl.len(), 24, "{nl:?}");
+        assert_eq!(nl.first(), Some(&1));
+        assert_eq!(nl.last(), Some(&93));
+        // 320 MHz block 1 spans 5945-6265; block 65 spans 6265-6585 and does
+        // not fit the NL 5945-6425 rule.
+        assert!(validate_channel_for_width("6g", Some("EHT320"), Some("NL"), 1).is_ok());
+        assert!(validate_channel_for_width("6g", Some("EHT320"), Some("NL"), 65).is_err());
+        assert_eq!(max_eirp_dbm("6g", 65, 320, Some("NL")), None);
+        assert!(validate_channel_for_width("6g", Some("EHT160"), Some("NL"), 49).is_ok());
+        assert!(validate_channel_for_width("6g", Some("EHT160"), Some("NL"), 65).is_ok());
+        assert!(validate_channel_for_width("6g", Some("EHT160"), Some("NL"), 97).is_err());
+        let mk = |band: &str, htmode: &str, country: &str| ApRfInput {
+            ap: "a".into(), floor: "1".into(), x: 2.0, y: 2.0, height_m: 3.0,
+            azimuth_deg: None, elevation_deg: Some(-90.0), tx_power_dbm: 20.0,
+            antenna_gain_dbi: 3.0, antenna_profile: None, band: band.into(), channel: None,
+            htmode: Some(htmode.into()), country: Some(country.into()), allowed_channels: vec![],
+        };
+        assert_eq!(channels_for_ap(&mk("6g", "EHT320", "NL"), None), vec![1]);
+        assert_eq!(channels_for_ap(&mk("6g", "EHT160", "NL"), None), vec![1, 33, 65]);
+        // US full 6 GHz: 5925-7125 MHz, 320 MHz blocks 1, 65 and 129 fit.
+        let us = channels_for_band("6g", Some("US"));
+        assert_eq!(us.len(), 59, "{us:?}");
+        assert_eq!(us.last(), Some(&233));
+        assert_eq!(channels_for_ap(&mk("6g", "EHT320", "US"), None), vec![1, 65, 129]);
+        assert!(validate_channel_for_width("6g", Some("EHT320"), Some("US"), 193).is_err());
+    }
+
+    #[test]
     fn regulatory_eirp_limits_are_enforced() {
         assert_eq!(max_eirp_dbm("2g", 1, 40, Some("NL")), Some(20.0));
         assert_eq!(max_eirp_dbm("5g", 36, 80, Some("NL")), Some(23.0));
         assert_eq!(max_eirp_dbm("5g", 52, 80, Some("NL")), Some(20.0));
         assert_eq!(max_eirp_dbm("5g", 100, 80, Some("NL")), Some(26.0));
-        assert_eq!(max_eirp_dbm("5g", 132, 80, Some("NL")), Some(26.0));
+        // 80 MHz block 132-144 spans 5650-5730 MHz, crossing into the
+        // 5725-5875 MHz 13 dBm EIRP SRD rule, so the strictest rule wins.
+        assert_eq!(max_eirp_dbm("5g", 132, 80, Some("NL")), Some(13.0));
         assert_eq!(max_eirp_dbm("5g", 149, 80, Some("NL")), Some(13.0));
         assert_eq!(max_eirp_dbm("5g", 149, 80, Some("US")), Some(30.0));
         assert_eq!(max_eirp_dbm("6g", 1, 320, Some("NL")), Some(23.0));

@@ -96,7 +96,7 @@ Two parts:
   built. RADIUS dynamic VLAN assignment (`Tunnel-Private-Group-ID`) is
   implemented for enterprise SSIDs with a declared VLAN allowlist.
 - **Closed-loop TX-power tuning**: planner produces reviewed plans only.
-- **6 GHz / Wi-Fi 6E/7**: no AP target selected; nothing validated.
+- **6 GHz / Wi-Fi 6E/7**: Zyxel NWA130BE (`zyxel-00`, `ath12k_wifi7`) validated for AP-mode 6 GHz EHT160, RNR and NL LPI regulatory limits; MLO link management not implemented end-to-end.
 - **Safe client-forwarding path via the registry port**: registry is
   local-only today.
 - **RADIUS session ↔ DHCP/EVPN-binding timeline correlation**: pending.

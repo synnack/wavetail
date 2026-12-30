@@ -257,6 +257,11 @@ function fmtDevice(u) {
   return model ? ty + ' (' + model + ')' : ty;
 }
 
+function opClassBand(oc) {
+  if (oc >= 81 && oc <= 84) return '2g';
+  if (oc >= 131) return '6g';
+  return '5g';
+}
 function fmtBandChan(band, channel, widthMhz) {
   if (!band && channel == null) return '-';
   let s = band || '?';
@@ -917,7 +922,12 @@ async function renderAp(name) {
     lineChartMulti($('ap-chart-airtime'), radioSeries(d.airtime_series), v => v.toFixed(0) + '%');
     lineChartMulti($('ap-chart-clients'), [{label:'clients', color:'#0b6bcb', points:(d.clients_series||[]).map(p=>({t_ms:p.t_ms, value:p.value}))}], v => v.toFixed(0));
     table($('ap-bfd'), ['Controller', 'BFD'], Object.entries(d.bfd || {}).map(([k,v]) => [k, v ? 'up' : 'DOWN']));
-    table($('ap-interfaces'), ['Device', 'Band', 'Channel', 'Airtime', 'Noise dBm'], (d.interfaces || []).map(i => [i.device, i.band || '-', i.channel ?? '-', i.airtime_utilization.toFixed(2) + '%', i.noise_dbm != null ? i.noise_dbm.toFixed(1) : '-']));
+    table($('ap-radios'), ['Device', 'Band', 'Section', 'Channel MHz', 'Width MHz'], (d.radios || []).map(r => [r.phy || '-', r.band || '-', r.uci_section || '-', r.channel_mhz || '-', r.width_mhz || '-']));
+    const ifaceMetrics = new Map((d.interfaces || []).map(i => [i.device, i]));
+    table($('ap-bsses'), ['Device', 'Band', 'Channel', 'Op class', 'SSID', 'BSSID', 'Airtime', 'Noise dBm'], (d.bsses || []).map(b => {
+      const m = ifaceMetrics.get(b.iface);
+      return [b.iface, opClassBand(b.op_class), b.channel ?? '-', b.op_class ?? '-', b.ssid || '-', b.bssid || '-', m ? m.airtime_utilization.toFixed(2) + '%' : '-', m && m.noise_dbm != null ? m.noise_dbm.toFixed(1) : '-'];
+    }));
     const clients = d.clients || [];
     table($('ap-clients'), ['STA','User','Outer identity','SSID','Band / Ch','VLAN','IPv4','IPv6','Signal','TX Mbit/s','RX Mbit/s','Expected bps','Retries','Failed'], clients.map(c => [
       c.mac, c.user || '-', c.outer_identity || '-', c.ssid || '-', fmtBandChan(c.band, c.channel, c.channel_width_mhz), fmtVlan(c.vlan, vlanMap), c.ipv4 || '-', c.ipv6 || '-',

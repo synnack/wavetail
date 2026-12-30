@@ -52,6 +52,7 @@
 #include "beacon_policy.h"
 #include "beacon_obs.h"
 #include "locate_req.h"
+#include "profile_opts.h"
 #include "steer.h"
 #include "iface_cache.h"
 #include "bfd_timer.h"
@@ -2564,14 +2565,26 @@ static int uci_get(const char *iface, const char *opt, char *out, size_t outlen)
 	return 0;
 }
 
-/// Apply radio-level settings (htmode, dtim_period) for each iface listed
+/* DTIM period is a per-BSS (wifi-iface) hostapd option in OpenWrt; apply it
+ * to each BSS section from the resolved profile. */
+static void apply_profile_dtim(const char *iface, json_object *pf)
+{
+	if (!iface || !*iface || !safe_ifaces(iface))
+		return;
+	char cmd[256];
+	if (!profile_dtim_uci_cmd(iface, pf, cmd, sizeof(cmd)))
+		return;
+	if (system(cmd) != 0)
+		fprintf(stderr, "dtim %s failed\n", iface);
+}
+
+/// Apply radio-level settings (htmode, etc.) for each iface listed
 /// in `ifaces` (e.g. "default_radio0" -> uci wireless.default_radio0's parent
 /// device section is radio0 — netifd convention: <device> is the section the
 /// iface's .device option names, but conventionally iface name == default_<dev>).
 static void apply_radio_opts(const char *ifaces, json_object *pf)
 {
 	const char *htmode = json_get_string(pf, "htmode");
-	const char *dtim = json_get_string(pf, "dtim_period");
 	char copy[256];
 	copy_str(copy, sizeof(copy), ifaces);
 	for (char *tok = strtok(copy, ","); tok; tok = strtok(NULL, ",")) {
@@ -2583,10 +2596,9 @@ static void apply_radio_opts(const char *ifaces, json_object *pf)
 			fmt_buf(cmd, sizeof(cmd), "uci -q set wireless.%s.htmode='%s'", dev, htmode);
 			if (system(cmd) != 0) fprintf(stderr, "htmode %s failed\n", dev);
 		}
-		if (dtim && *dtim) {
-			fmt_buf(cmd, sizeof(cmd), "uci -q set wireless.%s.dtim_period='%s'", dev, dtim);
-			if (system(cmd) != 0) fprintf(stderr, "dtim %s failed\n", dev);
-		}
+		// Older agents wrote dtim_period on the wifi-device; clean it up.
+		fmt_buf(cmd, sizeof(cmd), "uci -q delete wireless.%s.dtim_period", dev);
+		(void)system(cmd);
 		json_object *o = NULL;
 		if (json_object_object_get_ex(pf, "ofdma", &o) && o) {
 			fmt_buf(cmd, sizeof(cmd), "uci -q set wireless.%s.he_ofdma='%d'",
@@ -2757,6 +2769,7 @@ static int apply_profile(const char *ifaces, const char *ssid, const char *encry
 			old_iface[i], old_iface[i]);
 		if (system(cmd) != 0)
 			goto rollback;
+		apply_profile_dtim(old_iface[i], pf);
 		if (pairwise) {
 			fmt_buf(cmd, sizeof(cmd),
 				"uci set wireless.%s.wpa_pairwise='%s'",
@@ -5464,6 +5477,7 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 			sec, sec);
 		if (system(cmd) != 0)
 			fprintf(stderr, "multi profile %s rrm apply failed\n", sec);
+		apply_profile_dtim(sec, pf);
 		if (owe_transition_ifname && *owe_transition_ifname &&
 		    safe_ifaces(owe_transition_ifname)) {
 			fmt_buf(cmd, sizeof(cmd),

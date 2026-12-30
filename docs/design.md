@@ -158,11 +158,13 @@ ath10k firmware feature.
 
 ### 3.1 6 GHz AP status and RNR
 
-6 GHz is required, but none of the existing APs have a 6 GHz radio. **A stable,
-affordable OpenWrt PoE 6 GHz AP that properly advertises 6 GHz and RNR is still
-not a safe out-of-the-box assumption.**
+The validated 6 GHz AP target is the Zyxel NWA130BE (`zyxel-00`,
+`ath12k_wifi7` on OpenWrt): AP-mode 6 GHz EHT160 (`ieee80211ax=1`,
+`ieee80211be=1`), NL 5945-6425 MHz LPI regulatory limits (23 dBm EIRP,
+channels 1-93), and RNR advertising the co-located 6 GHz BSS on 2.4/5 GHz
+BSSes. Multi-link operation (MLO) link management remains open.
 
-Future 6 GHz target requirements:
+6 GHz target requirements:
 
 - OpenWrt support with working AP-mode 6 GHz, 6 GHz channels for NL/ETSI, and
   RNR in Beacon + Probe Response.
@@ -197,9 +199,9 @@ Future 6 GHz target requirements:
 - RNR must survive the BUM-drop/RA rules: RNR lives in AP management frames,
   not client BUM data.
 
-Keep 6 GHz/RNR support in the controller design now; select/port and validate
-the AP model (6 GHz AP mode, RNR in Beacon + Probe Response, ~600 Mbps dual-band
-/ ~1 GbE triple-band practical IPsec) before deployment.
+Keep 6 GHz/RNR support in the controller design now; the AP model is validated
+for 6 GHz AP mode and RNR. Still validate ~600 Mbps dual-band / ~1 GbE
+triple-band practical IPsec and MLO before fleet deployment.
 
 ### 3.2 AP implementation constraints
 

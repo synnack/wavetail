@@ -283,9 +283,10 @@ shipped. Third-party notices are collected in the `NOTICE` file.
 
 ## Not yet implemented / future work
 
-- **6 GHz / Wi-Fi 6E / Wi-Fi 7:** 6 GHz AP targets, RNR in Beacon/Probe
-  Response, MLO/EHT link management and validated 6 GHz regulatory behaviour
-  are not yet implemented end-to-end.
+- **6 GHz / Wi-Fi 6E / Wi-Fi 7:** the Zyxel NWA130BE (`zyxel-00`,
+  `ath12k_wifi7`) is the validated 6 GHz AP target for AP-mode 6 GHz, EHT160,
+  RNR and NL LPI 6 GHz regulatory behaviour. Multi-link operation (MLO) link
+  management is not yet implemented end-to-end.
 - **Captive portal:** guest/captive portals
 - **Voice / Streaming optimization**: QoS DSCP set for Voice queue
 - **WIDS/WIPS and spectrum analysis:** not planned; rogue/evil-twin detection

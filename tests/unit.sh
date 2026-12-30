@@ -77,6 +77,13 @@ trap 'rm -f "$lb_tmp" "$arp_tmp" "$bp_tmp" "$bo_tmp"' EXIT
 cc $cflags -Iap/agent/src $bp_flags -o "$bo_tmp" \
   ap/agent/tests/beacon_obs_test.c $bp_libs
 "$bo_tmp"
+echo "== Agent profile option helpers =="
+po_tmp="/tmp/opencode/wavetail-profile-opts-test.$$"
+trap 'rm -f "$lb_tmp" "$arp_tmp" "$bp_tmp" "$bo_tmp" "$po_tmp" "$lr_tmp"' EXIT
+cc $cflags -Iap/agent/src $bp_flags -o "$po_tmp" \
+  ap/agent/tests/profile_opts_test.c $bp_libs
+"$po_tmp"
+rm -f "$po_tmp"
 echo "== Agent locate request mode fallback =="
 lr_tmp="/tmp/opencode/wavetail-locate-req-test.$$"
 trap 'rm -f "$lb_tmp" "$arp_tmp" "$bp_tmp" "$bo_tmp" "$lr_tmp"' EXIT
@@ -117,6 +124,9 @@ const src = require("fs").readFileSync("controller/src/ui/ui.js","utf8");
 const m = src.match(/function fmtBandChan[\s\S]*?\n\}/);
 if (!m) throw new Error("fmtBandChan missing");
 eval(m[0]);
+const mb = src.match(/function opClassBand[\s\S]*?\n\}/);
+if (!mb) throw new Error("opClassBand missing");
+eval(mb[0]);
 const eq = (a,b) => { if (a!==b) throw new Error(a+" != "+b); };
 eq(fmtBandChan("6g",5,80), "6g - Ch 5 @ 80 MHz");
 eq(fmtBandChan("5g",36,null), "5g - Ch 36");
@@ -124,6 +134,9 @@ eq(fmtBandChan("2g",null,null), "2g");
 eq(fmtBandChan(null,5,80), "? - Ch 5 @ 80 MHz");
 eq(fmtBandChan(null,null,null), "-");
 eq(fmtBandChan("6g",null,160), "6g @ 160 MHz");
+eq(opClassBand(81), "2g");
+eq(opClassBand(128), "5g");
+eq(opClassBand(134), "6g");
 '
 echo "== UI STA timeline/timings/detail parity with wavetail =="
 node <<'NODEEOF'

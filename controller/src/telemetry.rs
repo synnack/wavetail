@@ -955,6 +955,24 @@ pub async fn ap_detail(store: &StateStore, ap_name: &str, at_ms: u64, range_s: u
             .then_with(|| a.channel.cmp(&b.channel))
             .then_with(|| a.bssid.cmp(&b.bssid))
     });
+    // ap-info can report one shared frequency for all radio sections of a
+    // multi-band wiphy. Prefer the live BSS inventory (per-band channel) and
+    // the resolved profile htmode width when available.
+    for r in &mut radios {
+        let Some(b) = bsses.iter().find(|b| {
+            b.channel > 0 && crate::neighbor::op_class_band(b.op_class) == r.band
+        }) else { continue; };
+        if let Some(freq) = crate::rf::channel_frequency_mhz(&r.band, b.channel) {
+            r.channel_mhz = Some(format!("{freq:.0}"));
+        }
+        if let Some(width) = store
+            .ap_profile_str(ap_name, &b.iface, "htmode", at_ms)
+            .as_deref()
+            .and_then(crate::neighbor::htmode_width_mhz)
+        {
+            r.width_mhz = Some(width.to_string());
+        }
+    }
     let users = crate::users::build_users(store, at_ms);
     let ap_clients: Vec<_> = users.iter().filter(|u| u.ap.as_deref() == Some(ap_name)).collect();
     let clients_count = ap_clients.len();
@@ -2845,17 +2863,33 @@ mod tests {
             StateKey::UserField { client: "ap:ap1".into(), field: "ap_info".into() },
             serde_json::json!({
                 "model": "Test AP",
-                "radios": [{
-                    "phy": "phy00",
-                    "band": "6g",
-                    "uci_section": "radio0_band2",
-                    "driver": "ath12k_wifi7_ahb",
-                    "channel_mhz": "6195",
-                    "width_mhz": "160"
-                }]
+                "radios": [
+                    {
+                        "phy": "phy00", "band": "2g", "uci_section": "radio0_band0",
+                        "driver": "ath12k_wifi7_ahb", "channel_mhz": "2412", "width_mhz": "-"
+                    },
+                    {
+                        "phy": "phy00", "band": "5g", "uci_section": "radio0_band1",
+                        "driver": "ath12k_wifi7_ahb", "channel_mhz": "2412", "width_mhz": "-"
+                    },
+                    {
+                        "phy": "phy00", "band": "6g", "uci_section": "radio0_band2",
+                        "driver": "ath12k_wifi7_ahb", "channel_mhz": "2412", "width_mhz": "-"
+                    }
+                ]
             }),
             None,
         );
+        for (iface, htmode) in [("w2v5", "HE20"), ("w5v5", "HE80"), ("w6v5", "EHT160")] {
+            store.set_local(
+                StateKey::UserField {
+                    client: "ap:ap1".into(),
+                    field: format!("profile:{iface}"),
+                },
+                serde_json::json!({"ifname": iface, "htmode": htmode}),
+                None,
+            );
+        }
         crate::neighbor::set_ap_bss(
             &store,
             "ap1",
@@ -2874,22 +2908,38 @@ mod tests {
                     op_class: 128,
                     channel: 36,
                 },
+                crate::neighbor::BssEntry {
+                    iface: "w2v5".into(),
+                    bssid: "02:00:00:00:00:02".into(),
+                    ssid: "two".into(),
+                    op_class: 81,
+                    channel: 6,
+                },
             ],
         );
         let d = ap_detail(&store, "ap1", now_ms(), 3600).await;
-        assert_eq!(d.radios.len(), 1);
-        assert_eq!(d.radios[0].phy, "phy00");
-        assert_eq!(d.radios[0].band, "6g");
-        assert_eq!(d.radios[0].uci_section.as_deref(), Some("radio0_band2"));
-        assert_eq!(d.radios[0].channel_mhz.as_deref(), Some("6195"));
-        assert_eq!(d.bsses.len(), 2);
-        assert_eq!(d.bsses[0].iface, "w5v5");
-        assert_eq!(d.bsses[0].bssid, "02:00:00:00:00:05");
-        assert_eq!(d.bsses[0].ssid, "five");
-        assert_eq!(d.bsses[0].channel, 36);
-        assert_eq!(d.bsses[1].iface, "w6v5");
-        assert_eq!(d.bsses[1].op_class, 134);
-        assert_eq!(d.bsses[1].channel, 49);
+        assert_eq!(d.radios.len(), 3);
+        let r2 = d.radios.iter().find(|r| r.band == "2g").unwrap();
+        assert_eq!(r2.phy, "phy00");
+        assert_eq!(r2.uci_section.as_deref(), Some("radio0_band0"));
+        assert_eq!(r2.channel_mhz.as_deref(), Some("2437"));
+        assert_eq!(r2.width_mhz.as_deref(), Some("20"));
+        let r5 = d.radios.iter().find(|r| r.band == "5g").unwrap();
+        assert_eq!(r5.channel_mhz.as_deref(), Some("5180"));
+        assert_eq!(r5.width_mhz.as_deref(), Some("80"));
+        let r6 = d.radios.iter().find(|r| r.band == "6g").unwrap();
+        assert_eq!(r6.uci_section.as_deref(), Some("radio0_band2"));
+        assert_eq!(r6.channel_mhz.as_deref(), Some("6195"));
+        assert_eq!(r6.width_mhz.as_deref(), Some("160"));
+        assert_eq!(d.bsses.len(), 3);
+        assert_eq!(d.bsses[0].iface, "w2v5");
+        assert_eq!(d.bsses[1].iface, "w5v5");
+        assert_eq!(d.bsses[1].bssid, "02:00:00:00:00:05");
+        assert_eq!(d.bsses[1].ssid, "five");
+        assert_eq!(d.bsses[1].channel, 36);
+        assert_eq!(d.bsses[2].iface, "w6v5");
+        assert_eq!(d.bsses[2].op_class, 134);
+        assert_eq!(d.bsses[2].channel, 49);
     }
 
     #[tokio::test]
