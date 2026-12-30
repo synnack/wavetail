@@ -517,7 +517,7 @@ struct SaeSession {
 
 type SessionKey = ([u8; 6], [u8; 6]);
 
-const SAE_SESSION_TTL_MS: u64 = 120_000;
+const SAE_SESSION_PENDING_TTL_MS: u64 = 120_000;
 const SAE_MAX_SESSIONS: usize = 4096;
 
 fn sessions() -> &'static Mutex<HashMap<SessionKey, SaeSession>> {
@@ -572,7 +572,18 @@ fn anti_clogging_token_response(
 }
 
 fn prune_sessions(map: &mut HashMap<SessionKey, SaeSession>, now: u64) {
-    map.retain(|_, s| now.saturating_sub(s.last_ms) < SAE_SESSION_TTL_MS);
+    // 802.11-2020 §12.4.8.6.6: an Accepted SAE protocol instance keeps its t1
+    // key-expiration timer for dot11RSNAConfigPMKLifetime so a retransmitted
+    // final Confirm still gets the cached response. Incomplete instances use
+    // the shorter pending bound.
+    map.retain(|_, s| {
+        let ttl = if s.accepted {
+            crate::FT_KEY_LIFETIME_MS
+        } else {
+            SAE_SESSION_PENDING_TTL_MS
+        };
+        now.saturating_sub(s.last_ms) < ttl
+    });
     if map.len() >= SAE_MAX_SESSIONS {
         if let Some(oldest) = map
             .iter()
@@ -1574,6 +1585,46 @@ mod tests {
         assert!(c.verify_server_confirm(&r2.response_frame, 1));
         let m = r2.matched.expect("matched with rejected-groups salt");
         assert_eq!(m.pmk, c.pmk.unwrap());
+    }
+
+    #[test]
+    fn accepted_sae_session_survives_pending_ttl_for_final_confirm_retry() {
+        let _guard = SAE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        clear_sessions();
+        let store = ppsk_store();
+        let ap = [0x02u8, 0, 0, 0, 0, 0x22];
+        let sta = [0x02u8, 0, 0, 0, 0, 0x77];
+        let mut c = TestSaeClient::new(ap, sta, "ppsk-ssid", b"named-pass", true);
+        let r = handle_auth_frame(&store, "ap1", "phy0-ap0", &c.commit_frame()).unwrap();
+        c.absorb_server_commit(&r.response_frame).unwrap();
+        let confirm = c.confirm_frame(1);
+        let r2 = handle_auth_frame(&store, "ap1", "phy0-ap0", &confirm).unwrap();
+        assert!(c.verify_server_confirm(&r2.response_frame, 1));
+        assert!(r2.matched.is_some());
+        let key = (sta, ap);
+        {
+            let mut map = sessions().lock().unwrap();
+            let sess = map.get_mut(&key).expect("accepted session");
+            assert!(sess.accepted);
+            sess.last_ms = crate::now_ms()
+                .saturating_sub(SAE_SESSION_PENDING_TTL_MS + 1_000);
+        }
+        // Retransmitted final Confirm after the pending TTL must still receive
+        // the cached Confirm response and matched PMK.
+        let retry = handle_auth_frame(&store, "ap1", "phy0-ap0", &confirm).unwrap();
+        assert_eq!(retry.response_frame, r2.response_frame);
+        assert!(retry.matched.is_some());
+        // Once the PMK lifetime expires, the Accepted instance is deleted.
+        {
+            let mut map = sessions().lock().unwrap();
+            let sess = map.get_mut(&key).expect("accepted session still present");
+            sess.last_ms = crate::now_ms()
+                .saturating_sub(crate::FT_KEY_LIFETIME_MS + 1_000);
+        }
+        let expired = handle_auth_frame(&store, "ap1", "phy0-ap0", &confirm).unwrap();
+        assert_eq!(expired.response_frame[28..30], [1, 0], "no session: failure");
+        assert!(sessions().lock().unwrap().get(&key).is_none());
+        clear_sessions();
     }
 
     #[test]
