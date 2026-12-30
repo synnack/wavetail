@@ -90,7 +90,7 @@ fn parse_bss_map(v: &serde_json::Value) -> Vec<BssEntry> {
 /// The BSS inventory stored for one AP.
 pub fn ap_bss(store: &StateStore, ap: &str, at: u64) -> Vec<BssEntry> {
     store
-        .get(&StateKey::UserField { client: format!("ap:{ap}"), field: "bss".into() }, at)
+        .ap_field_get(ap, "bss", at)
         .map(|v| parse_bss_map(&v))
         .unwrap_or_default()
 }

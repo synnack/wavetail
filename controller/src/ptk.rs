@@ -3672,6 +3672,32 @@ pub fn handle_assoc_keyed(
     )
 }
 
+pub(crate) fn handle_assoc_keyed_known(
+    store: &StateStore,
+    ap_cn: &str,
+    client: &[u8; 6],
+    iface: &str,
+    at: u64,
+    known_bssid: [u8; 6],
+    known_client_s: &str,
+    known_profile: Option<&std::sync::Arc<crate::ft::ProfileInfo>>,
+) -> Option<Vec<u8>> {
+    handle_assoc_keyed_inner(
+        store,
+        ap_cn,
+        client,
+        iface,
+        at,
+        None,
+        known_profile,
+        None,
+        Some(known_bssid),
+        Some(known_client_s),
+        true,
+        None,
+    )
+}
+
 /// Handle a controller-keyed association with a PMK already in hand, staging
 /// the M1 state record into the caller's accept batch instead of a separate
 /// state write.

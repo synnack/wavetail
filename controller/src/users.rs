@@ -115,11 +115,16 @@ pub(crate) fn record_association(
     }
     // FT and controller-keyed exchanges may finish before the delayed
     // association report, while the previous join's timestamps are frozen.
-    if let Some(auth) = store.get(&key(mac, "pending_auth"), now) {
+    if let Some(auth) = store.get_hot_user_field("pending_auth", mac, now) {
         if auth["ap"] == ap {
             if let Some(t) = auth["at_ms"].as_u64().filter(|&t| t >= at && t <= now) {
                 record_first_ts(store, mac, "auth_at_ms", t);
-                store.set_local(key(mac, "auth_method"), auth["method"].clone(), Some(now.saturating_add(TIMING_TTL_MS)));
+                store.set_user_field_json_if_changed(
+                    mac,
+                    "auth_method",
+                    auth["method"].clone(),
+                    Some(now.saturating_add(TIMING_TTL_MS)),
+                );
             }
         }
     }
@@ -1028,10 +1033,7 @@ pub(crate) fn blacklist_entries(store: &StateStore, at_ms: u64) -> Vec<Blacklist
 /// session, PMK/XXKey or an AP-preloaded PMKSA.
 pub(crate) fn radius_vlan_for(store: &StateStore, mac: &str, at_ms: u64) -> Option<u16> {
     store
-        .get(
-            &StateKey::UserField { client: mac.to_string(), field: "radius_vlan".into() },
-            at_ms,
-        )
+        .get_hot_user_field("radius_vlan", mac, at_ms)
         .and_then(|v| v.as_u64())
         .filter(|n| (1..=4094).contains(n))
         .map(|n| n as u16)
@@ -1060,10 +1062,7 @@ pub(crate) fn stage_client_role(
 
 pub(crate) fn client_role_for(store: &StateStore, mac: &str, at_ms: u64) -> Option<String> {
     store
-        .get(
-            &StateKey::UserField { client: mac.to_string(), field: "client_role".into() },
-            at_ms,
-        )
+        .get_hot_user_field("client_role", mac, at_ms)
         .and_then(|v| v.as_str().map(String::from))
 }
 

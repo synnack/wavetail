@@ -581,10 +581,7 @@ fn handle_agent_binding(
         );
         // Deterministic per-client owner: AP's controller pair + source-MAC hash.
         let pair: Option<Vec<String>> = store
-            .get(
-                &StateKey::UserField { client: format!("ap:{ap_id}"), field: "pair".into() },
-                now_ms(),
-            )
+            .ap_field_get(&ap_id, "pair", now_ms())
             .and_then(|v| serde_json::from_value(v).ok());
         let owner = pair
             .as_ref()
@@ -678,9 +675,9 @@ fn handle_agent_client(
     let Some(cn) = client_cn else {
         return error_response("403 Forbidden", "client certificate CN required");
     };
-        if crate::ha::parse_mac(&req.mac).is_err() {
+        let Ok(client_mac) = crate::ha::parse_mac(&req.mac) else {
             return error_response("400 Bad Request", "invalid mac");
-        }
+        };
         let assoc_now = now_ms();
         let blacklisted = crate::users::is_client_blacklisted(store, &req.mac, assoc_now);
         if blacklisted && req.new_assoc {
@@ -695,13 +692,11 @@ fn handle_agent_client(
         // the AP we steered it away from ping-pongs — blacklist it from
         // further BTMs for an hour.
         {
-            let ap_key = StateKey::UserField { client: req.mac.clone(), field: "ap".into() };
-            let prev_ap = store.get(&ap_key, now_ms()).and_then(|v| v.as_str().map(String::from));
+            let prev_ap = store
+                .get_hot_user_field("ap", &req.mac, assoc_now)
+                .and_then(|v| v.as_str().map(String::from));
             if prev_ap.as_deref() != Some(ap_id.as_str()) {
-                if let Some(last) = store.get(
-                    &StateKey::UserField { client: req.mac.clone(), field: "btm_last".into() },
-                    now_ms(),
-                ) {
+                if let Some(last) = store.get_hot_user_field("btm_last", &req.mac, assoc_now) {
                     let from = last.get("from").and_then(|v| v.as_str());
                     let to = last.get("to").and_then(|v| v.as_str());
                     if from == Some(ap_id.as_str()) && to == prev_ap.as_deref() {
@@ -726,6 +721,10 @@ fn handle_agent_client(
             .iface
             .as_deref()
             .and_then(|iface| crate::ft::profile_for(store, cn, iface, assoc_now));
+        let keyed_bssid = req
+            .iface
+            .as_deref()
+            .and_then(|iface| crate::ptk::keyed_bssid_for(store, cn, iface, assoc_now));
         let profile_policy = profile.as_ref().and_then(|p| p.dynamic_vlan.clone());
         let validated_reported = match (req.vlan, &profile_policy) {
             (Some(v), Some(p)) => {
@@ -819,10 +818,7 @@ fn handle_agent_client(
             }
         }
         let pair: Option<Vec<String>> = store
-            .get(
-                &StateKey::UserField { client: format!("ap:{ap_id}"), field: "pair".into() },
-                now_ms(),
-            )
+            .ap_field_get(cn, "pair", now_ms())
             .and_then(|v| serde_json::from_value(v).ok());
         let owner = pair
             .as_ref()
@@ -833,10 +829,7 @@ fn handle_agent_client(
             0
         };
         if req.new_assoc {
-            if let Some(d) = store.get(
-                &StateKey::UserField { client: req.mac.clone(), field: "last_disconnect".into() },
-                assoc_now,
-            ) {
+            if let Some(d) = store.get_hot_user_field("last_disconnect", &req.mac, assoc_now) {
                 if let Some(at) = d.get("at_ms").and_then(serde_json::Value::as_u64) {
                     if assoc_now.saturating_sub(at) <= 30_000 {
                         crate::users::bump_counter(store, &req.mac, "fast_reconnects");
@@ -873,9 +866,7 @@ fn handle_agent_client(
             is_open_bss = crate::encryption::is_open(&profile.encryption);
             if is_open_bss {
                 if !blacklisted {
-                    if let Some(bssid) =
-                        crate::ptk::keyed_bssid_for(store, cn, iface, assoc_now)
-                    {
+                    if let Some(bssid) = keyed_bssid {
                         store.set_user_field_state_if_changed_refresh(
                             &req.mac,
                             "open_bss",
@@ -909,9 +900,7 @@ fn handle_agent_client(
             // new handshake for a blocked MAC.
         } else if req.authorized {
             // Already port-authorized: keep the live PTK, no new M1.
-        } else if let (Some(iface), Ok(client_mac)) =
-            (&req.iface, crate::ha::parse_mac(&req.mac))
-        {
+        } else if let Some(iface) = req.iface.as_deref() {
             // In active/active, the AP posts association to both
             // controllers but raw M2 is L2-hashed to the client's owner.
             // Only the owner generates M1 so the ANonce state lives on
@@ -920,7 +909,7 @@ fn handle_agent_client(
                 .as_deref().is_none_or(|o| o == store.controller_id());
             if i_am_owner {
             let now = now_ms();
-            let bssid = crate::ptk::keyed_bssid_for(store, cn, iface, now);
+            let bssid = keyed_bssid;
             let is_keyed = bssid.is_some();
             let is_psk = profile
                 .as_ref()
@@ -994,7 +983,20 @@ fn handle_agent_client(
                 skip_m1 = true;
             }
             if !skip_m1 {
-                if let Some(f) = crate::ptk::handle_assoc_keyed(store, cn, &client_mac, iface, now) {
+                let frame = match bssid {
+                    Some(known_bssid) => crate::ptk::handle_assoc_keyed_known(
+                        store,
+                        cn,
+                        &client_mac,
+                        iface,
+                        now,
+                        known_bssid,
+                        &req.mac,
+                        profile.as_ref(),
+                    ),
+                    None => crate::ptk::handle_assoc_keyed(store, cn, &client_mac, iface, now),
+                };
+                if let Some(f) = frame {
                     crate::dataplane::send_raw_client_frame(f);
                     m1_sent = true;
                 }
@@ -1018,15 +1020,10 @@ fn handle_agent_client(
         } else {
             Vec::new()
         };
-        let keyed_sae = req
-            .iface
-            .as_deref()
-            .is_some_and(|iface| {
-                profile
-                    .as_ref()
-                    .is_some_and(|p| crate::encryption::is_sae(&p.encryption))
-                    && crate::ptk::keyed_bssid_for(store, cn, iface, assoc_now).is_some()
-            });
+        let keyed_sae = profile
+            .as_ref()
+            .is_some_and(|p| crate::encryption::is_sae(&p.encryption))
+            && keyed_bssid.is_some();
         let preserved_psk_name = if req.new_assoc && keyed_sae {
             store
                 .get_hot_user_field("psk_name", &req.mac, assoc_now)
