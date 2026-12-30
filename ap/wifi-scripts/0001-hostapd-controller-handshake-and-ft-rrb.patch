@@ -1,0 +1,124 @@
+From: wavetail <dev@wavetail.invalid>
+Subject: [PATCH] wifi-scripts: hostapd: allow disabling FT RRB auto peers
+
+Add an ft_rrb boolean (default 1) so a controller that distributes PMKSA
+entries can run FT with no AP-side RRB peer lists or ft_key material.
+Honor an explicit ft_iface and rename the controller-handshake option.
+
+--- a/package/network/config/wifi-scripts/files/lib/netifd/hostapd.sh
++++ b/package/network/config/wifi-scripts/files/lib/netifd/hostapd.sh
+@@ -289,7 +289,7 @@
+ 	config_add_boolean multi_psk
+ 
+ 	config_add_int maxassoc max_inactivity
+-	config_add_boolean disassoc_low_ack isolate wavetail_controller_keyed short_preamble skip_inactivity_poll
++	config_add_boolean disassoc_low_ack isolate wavetail_controller_handshake short_preamble skip_inactivity_poll
+ 
+ 	config_add_int \
+ 		wep_rekey eap_reauth_period \
+@@ -354,9 +354,9 @@
+ 	config_add_boolean ftm_responder stationary_ap
+ 	config_add_string lci civic
+ 
+-	config_add_boolean ieee80211r pmk_r1_push ft_psk_generate_local ft_over_ds
++	config_add_boolean ieee80211r pmk_r1_push ft_psk_generate_local ft_over_ds ft_rrb
+ 	config_add_int r0_key_lifetime reassociation_deadline
+-	config_add_string mobility_domain r1_key_holder ft_key
++	config_add_string mobility_domain r1_key_holder ft_key ft_iface
+ 	config_add_array r0kh r1kh
+ 
+ 	config_add_int ieee80211w_max_timeout ieee80211w_retry_timeout
+@@ -685,7 +685,7 @@
+ 	json_get_vars \
+ 		wep_rekey wpa_group_rekey wpa_pair_rekey wpa_master_rekey wpa_strict_rekey \
+ 		wpa_disable_eapol_key_retries tdls_prohibit \
+-		maxassoc max_inactivity disassoc_low_ack isolate wavetail_controller_keyed auth_cache \
++		maxassoc max_inactivity disassoc_low_ack isolate wavetail_controller_handshake ft_rrb auth_cache \
+ 		wps_pushbutton wps_label ext_registrar wps_pbc_in_m1 wps_ap_setup_locked \
+ 		wps_independent wps_device_type wps_device_name wps_manufacturer wps_pin \
+ 		macfilter ssid utf8_ssid wmm uapsd hidden short_preamble rsn_preauth \
+@@ -707,7 +707,7 @@
+ 
+ 	set_default fils 0
+ 	set_default isolate 0
+-	set_default wavetail_controller_keyed 0
++	set_default wavetail_controller_handshake 0
+ 	set_default maxassoc 512
+ 	set_default max_inactivity 0
+ 	set_default short_preamble 1
+@@ -736,8 +736,8 @@
+ 	if [ "$isolate" -gt 0 ]; then
+ 		append bss_conf "ap_isolate=$isolate" "$N"
+ 	fi
+-	if [ "$wavetail_controller_keyed" -gt 0 ]; then
+-		append bss_conf "wavetail_controller_keyed=1" "$N"
++	if [ "$wavetail_controller_handshake" -gt 0 ]; then
++		append bss_conf "wavetail_controller_handshake=1" "$N"
+ 	fi
+ 	if [ "$maxassoc" -gt 0 ]; then
+ 		append bss_conf "max_num_sta=$maxassoc" "$N"
+@@ -859,7 +859,7 @@
+ 		;;
+ 		psk|*sae*)
+ 			json_get_vars key wpa_psk_file
+-			if [ "$wavetail_controller_keyed" -gt 0 ] && [ -z "$key" ] && [ -z "$wpa_psk_file" ]; then
++			if [ "$wavetail_controller_handshake" -gt 0 ] && [ -z "$key" ] && [ -z "$wpa_psk_file" ]; then
+ 				set_default wpa_psk_file /var/run/hostapd-"$ifname".psk
+ 			fi
+ 			if [ "$auth_type" = "psk" ] && [ "$ppsk" -ne 0 ] ; then
+@@ -1110,11 +1110,12 @@
+ 
+ 	if [ "$wpa" -ge "2" ]; then
+ 		if [ "$ieee80211r" -gt "0" ]; then
+-			json_get_vars mobility_domain ft_psk_generate_local ft_over_ds reassociation_deadline
++			json_get_vars mobility_domain ft_psk_generate_local ft_over_ds reassociation_deadline ft_rrb ft_iface
+ 
+ 			set_default mobility_domain "$(echo "$ssid" | md5sum | head -c 4)"
+ 			set_default ft_over_ds 0
+ 			set_default reassociation_deadline 1000
++			set_default ft_rrb 1
+ 
+ 			case "$auth_type" in
+ 				psk|sae|psk-sae|psk-sae-sae_ext_key)
+@@ -1125,7 +1126,8 @@
+ 				;;
+ 			esac
+ 
+-			[ -n "$network_ifname" ] && append bss_conf "ft_iface=$network_ifname" "$N"
++			[ -n "$ft_iface" ] || ft_iface="$network_ifname"
++			[ -n "$ft_iface" ] && append bss_conf "ft_iface=$ft_iface" "$N"
+ 			append bss_conf "mobility_domain=$mobility_domain" "$N"
+ 			append bss_conf "ft_psk_generate_local=$ft_psk_generate_local" "$N"
+ 			append bss_conf "ft_over_ds=$ft_over_ds" "$N"
+@@ -1139,18 +1141,20 @@
+ 				set_default r0_key_lifetime 10000
+ 				set_default pmk_r1_push 0
+ 
+-				([ -n "$r0kh" ] && [ -n "$r1kh" ]) || {
+-					[ -n "$ft_key" ] || {
+-						if ([ -z "$auth_secret" ] && [ -z "$key" ]); then
+-							wireless_setup_vif_failed FT_KEY_CANT_BE_DERIVED
+-							return 1
+-						fi
+-						ft_key=`echo -n "$mobility_domain/${auth_secret:-${key}}" | md5sum | awk '{print $1}'`
++				if [ "$ft_rrb" -gt 0 ]; then
++					([ -n "$r0kh" ] && [ -n "$r1kh" ]) || {
++						[ -n "$ft_key" ] || {
++							if ([ -z "$auth_secret" ] && [ -z "$key" ]); then
++								wireless_setup_vif_failed FT_KEY_CANT_BE_DERIVED
++								return 1
++							fi
++							ft_key=`echo -n "$mobility_domain/${auth_secret:-${key}}" | md5sum | awk '{print $1}'`
++						}
++
++						set_default r0kh "ff:ff:ff:ff:ff:ff,*,$ft_key"
++						set_default r1kh "00:00:00:00:00:00,00:00:00:00:00:00,$ft_key"
+ 					}
+-
+-					set_default r0kh "ff:ff:ff:ff:ff:ff,*,$ft_key"
+-					set_default r1kh "00:00:00:00:00:00,00:00:00:00:00:00,$ft_key"
+-				}
++				fi
+ 
+ 				[ -n "$r1_key_holder" ] && append bss_conf "r1_key_holder=$r1_key_holder" "$N"
+ 				append bss_conf "r0_key_lifetime=$r0_key_lifetime" "$N"

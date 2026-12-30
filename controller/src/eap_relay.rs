@@ -1,4 +1,4 @@
-//! Controller-as-NAS EAP relay for controller-keyed enterprise BSSes.
+//! Controller-as-NAS EAP relay for controller-handshake enterprise BSSes.
 //!
 //! For keyed BSSes the controller is the authenticator: the AP ships `EAPoL`
 //! (EAP frames, EAPOL type 0) up the raw split-MAC path, the controller
@@ -2332,11 +2332,11 @@ fn complete_eap_response(
             let skip_okc = skip_accept_step("EAP_SKIP_OKC");
             #[cfg(not(test))]
             let skip_okc = false;
-            let keyed_targets = if accept_profile
+            let ft_targets = if accept_profile
                 .as_ref()
-                .is_some_and(|p| p.controller_keyed && p.ft)
+                .is_some_and(|p| p.controller_handshake && p.ft)
             {
-                crate::ft::keyed_targets(store, ap_cn, iface, now)
+                crate::ft::ft_targets(store, ap_cn, iface, now)
             } else {
                 None
             };
@@ -2354,7 +2354,7 @@ fn complete_eap_response(
                         &c.pmk,
                         c.xxkey.as_ref(),
                         accept_profile.as_ref(),
-                        keyed_targets.as_ref(),
+                        ft_targets.as_ref(),
                         client,
                     );
                 } else {
@@ -2391,7 +2391,7 @@ fn complete_eap_response(
                         bssid,
                         client_s,
                         accept_profile.as_ref(),
-                        keyed_targets.as_ref().map(|(_, t)| t),
+                        ft_targets.as_ref().map(|(_, t)| t),
                     ),
                     None => crate::ptk::handle_assoc_keyed(store, ap_cn, &client, iface, now),
                 };

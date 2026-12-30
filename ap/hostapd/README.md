@@ -1,4 +1,4 @@
-# hostapd controller-keyed BSS patch (wavetail)
+# hostapd controller-handshake BSS patch (wavetail)
 
 Per-BSS mode where the **central controller is the authenticator**: the AP
 process holds no MSK, no PMK, no PTK, no GTK.
@@ -7,7 +7,7 @@ process holds no MSK, no PMK, no PTK, no GTK.
 
 | Hunk | File | Effect |
 |---|---|---|
-| config | `ap_config.h` + `config_file.c` | per-BSS `wavetail_controller_keyed=1` |
+| config | `ap_config.h` + `config_file.c` | per-BSS `wavetail_controller_handshake=1` |
 | suppress | `hostapd.c` `hostapd_notif_assoc` | `if (hapd->conf->wpa && !keyed)` — the whole wpa/EAP/4WH block is skipped; no wpa_auth state machine is created, so no EAPoL timers, no rekey, no deauth-on-timeout, no PMKSA expiry for these STAs |
 | authorize | `hostapd_ubus.c` | new `wavetail_authorize` method → `ap_sta_set_authorized(hapd, sta, 1)` (the exact call wpa_auth uses on handshake completion) |
 
@@ -17,8 +17,8 @@ no IGTK is needed on the AP unless BIGTK is configured.
 
 ## The uci layer (agent)
 
-`apply_profiles_multi` writes `option wavetail_controller_keyed '1'` for
-profiles whose desired-state JSON carries `"controller_keyed": true`,
+`apply_profiles_multi` writes `option wavetail_controller_handshake '1'` for
+profiles whose desired-state JSON carries `"controller_handshake": true`,
 collects the BSS netdev MACs after `wifi reconf`, and writes them to
 `/sys/module/mt76/parameters/wavetail_keyed_bssids` (and into the raw-BSSID
 list, keyed ⊆ raw). The authorize command travels from the controller in

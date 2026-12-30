@@ -160,6 +160,7 @@ pub async fn load_state(url: &str, store: &StateStore) -> Result<usize, String> 
             loaded += 1;
         }
     }
+    store.request_crypto_resync();
     store.clear_persist_dirty();
     store.mark_clean();
     Ok(loaded)

@@ -113,7 +113,7 @@ pub(crate) fn record_association(
             "ap": ap, "mono_ms": observed, "at_ms": at, "boot": boot,
         }), None);
     }
-    // FT and controller-keyed exchanges may finish before the delayed
+    // FT and controller-handshake exchanges may finish before the delayed
     // association report, while the previous join's timestamps are frozen.
     if let Some(auth) = store.get_hot_user_field("pending_auth", mac, now) {
         if auth["ap"] == ap {
@@ -633,7 +633,7 @@ pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
                         .and_then(|v| v.as_str())
                         .is_some_and(crate::encryption::is_open);
                     let splitmac = u.value.get("splitmac").and_then(serde_json::Value::as_bool).unwrap_or(false)
-                        || u.value.get("controller_keyed").and_then(serde_json::Value::as_bool).unwrap_or(false);
+                        || u.value.get("controller_handshake").and_then(serde_json::Value::as_bool).unwrap_or(false);
                     if let Some(ssid) = ssid {
                         profiles.entry(ap.to_string()).or_default().push((ssid, vlan, band, open, splitmac));
                     }

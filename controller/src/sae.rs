@@ -1,6 +1,6 @@
 //! Controller-side WPA3-SAE authentication (group 19 / P-256).
 //!
-//! In controller-keyed split-MAC mode the AP is untrusted: hostapd only relays
+//! In controller-handshake split-MAC mode the AP is untrusted: hostapd only relays
 //! 802.11 Authentication frames, while the controller holds the SAE passwords,
 //! derives the PWE/PMK and verifies Confirm. No SAE password or PMK is placed
 //! on the AP.
@@ -606,7 +606,7 @@ fn candidates_for(store: &StateStore, ap_cn: &str, iface: &str, client: impl std
         out.push(Candidate { key, psk: None });
     }
     let profile = crate::ft::profile_for(store, ap_cn, iface, at);
-    let keyed = profile.as_ref().is_some_and(|p| p.controller_keyed);
+    let keyed = profile.as_ref().is_some_and(|p| p.controller_handshake);
     let ft = profile.as_ref().is_some_and(|p| p.ft);
     Ok((ssid, String::new(), keyed, ft, out))
 }
@@ -646,7 +646,7 @@ pub fn handle_auth_frame(
     let now = crate::now_ms();
     let (ssid, _unused, keyed, _ft, candidates) = candidates_for(store, ap_cn, iface, client, now)?;
     if !keyed {
-        return Err("SAE: not controller-keyed".into());
+        return Err("SAE: not controller-handshake".into());
     }
     if candidates.is_empty() {
         return Ok(SaeAuthReply { client, bssid, response_frame: failure_frame(client, bssid, tx), matched: None });
@@ -1053,7 +1053,7 @@ mod tests {
                 "vlan": 105,
                 "dynamic_vlan": true,
                 "dynamic_vlans": [105, 106],
-                "controller_keyed": true,
+                "controller_handshake": true,
                 "private_psks": [
                     {"name": "alice", "mac": "02:00:00:00:00:01", "key": "alice-pass",
                      "vlan": 105, "client_role": "iot"},

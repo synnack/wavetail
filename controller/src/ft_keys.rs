@@ -189,8 +189,13 @@ fn sha256(parts: &[&[u8]]) -> [u8; 32] {
     data[32..64].copy_from_slice(anonce);
     data[64..70].copy_from_slice(bssid);
     data[70..].copy_from_slice(sta);
+    // Hostapd's wpa_pmk_r1_to_ptk derives KCK(16)||KEK(16)||TK(16) = 48
+    // bytes for CCMP/GCMP-128; the KDF length field is part of the input, so
+    // requesting 64 bytes would produce a different KCK/MIC.
+    let mut derived = [0u8; 48];
+    crate::ptk::kdf_sha256(pmk_r1, "FT-PTK", &data, &mut derived);
     let mut ptk = [0u8; 64];
-    crate::ptk::kdf_sha256(pmk_r1, "FT-PTK", &data, &mut ptk);
+    ptk[..48].copy_from_slice(&derived);
     ptk
 }
 
@@ -419,9 +424,10 @@ mod tests {
             "b41fc1b329a89d730cc335cef4349170"
         );
         assert_eq!(
-            crate::dp_protocol::hex_encode(&ptk),
-            "c0f91c65f507689cbd78742a8fa8426c6a7099d8b095b267bb990989aeab1c7989354ac4db2dc77865e1d5a476ad4f53da1921c5c1959ae652da82e2b2bf208f"
+            crate::dp_protocol::hex_encode(&ptk[..48]),
+            "9be643dae7e244836bb67d6da778ad2f5029954f4173b2f64ada20aa60d86e6398ed7e8b1798376d512e0d373bb9f990"
         );
+        assert!(ptk[48..].iter().all(|&b| b == 0));
         // SNonce/ANonce/BSSID/STA binding changes the PTK.
         let ptk2 = derive_ft_ptk(&r1k, &[0x22; 32], &[0x33; 32], &[0x02, 0, 0, 0, 0, 3], &s0);
         assert_ne!(ptk, ptk2);

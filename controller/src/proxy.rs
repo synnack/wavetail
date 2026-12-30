@@ -767,6 +767,76 @@ impl ProxyEngine {
     }
 }
 
+/// Whether `local_controller` is the active split-MAC downlink/proxy owner
+/// for `mac` according to replicated state. This mirrors `ProxyEngine`'s
+/// owner/upstream-failover decision so the dataplane crypto snapshot only
+/// includes clients this controller may transmit for: two controllers using
+/// the same PTK must never run independent downlink PN spaces.
+#[must_use]
+pub fn controller_should_proxy_mac(
+    store: &crate::StateStore,
+    local_controller: &str,
+    mac: &str,
+    at: u64,
+) -> bool {
+    let Some(ap) = store
+        .get_hot_user_field("ap", mac, at)
+        .and_then(|v| v.as_str().map(String::from))
+    else {
+        return true;
+    };
+    let pair: Option<Vec<String>> = store
+        .ap_field_get(&ap, "pair", at)
+        .and_then(|v| serde_json::from_value(v).ok());
+    let owner = store
+        .get_hot_user_field("owner", mac, at)
+        .and_then(|v| v.as_str().map(String::from))
+        .or_else(|| {
+            pair.as_ref()
+                .and_then(|p| ha::select_owner(p, mac).ok().map(String::from))
+        });
+    let Some(owner) = owner else {
+        return true;
+    };
+    let tunnel_healthy = |cid: &str| {
+        store
+            .ap_field_get(&ap, &format!("bfd:{cid}"), at)
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true)
+    };
+    let upstream_healthy = |cid: &str| {
+        store
+            .get(
+                &crate::StateKey::UserField {
+                    client: format!("controller:{cid}"),
+                    field: "uplink".into(),
+                },
+                at,
+            )
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true)
+    };
+    let healthy_for_ap = |cid: &str| upstream_healthy(cid) && tunnel_healthy(cid);
+    if !tunnel_healthy(local_controller) {
+        return false;
+    }
+    if healthy_for_ap(&owner) {
+        return owner == local_controller;
+    }
+    let controllers: Vec<String> = store
+        .get(
+            &crate::StateKey::UserField { client: "ha".into(), field: "controllers".into() },
+            at,
+        )
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    controllers
+        .iter()
+        .filter(|c| c.as_str() != owner && healthy_for_ap(c))
+        .min()
+        .is_some_and(|c| c == local_controller)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

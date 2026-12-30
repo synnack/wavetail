@@ -987,7 +987,7 @@ fn handle_agent_client(
                     Some(known_bssid) => crate::ptk::handle_assoc_keyed_known(
                         store,
                         cn,
-                        &client_mac,
+                        client_mac,
                         iface,
                         now,
                         known_bssid,
@@ -2125,40 +2125,70 @@ fn handle_agent_bfd(store: &StateStore, req: impl std::borrow::Borrow<BfdReportR
             Ok(ip) => normalize_endpoint_ip(ip),
             Err(_) => return error_response("400 Bad Request", "invalid peer"),
         };
-        let local_key = StateKey::UserField {
-            client: format!("ap:{cn}"),
-            field: format!("local_endpoint:{}", store.controller_id()),
+        let now = now_ms();
+        let ap = format!("ap:{cn}");
+        let endpoint_for = |cid: &str| {
+            store
+                .get(
+                    &StateKey::UserField {
+                        client: ap.clone(),
+                        field: format!("local_endpoint:{cid}"),
+                    },
+                    now,
+                )
+                .and_then(|v| v.as_str().map(std::string::ToString::to_string))
+                .or_else(|| {
+                    if cid == store.controller_id() {
+                        store
+                            .get(
+                                &StateKey::UserField {
+                                    client: ap.clone(),
+                                    field: "local_endpoint".into(),
+                                },
+                                now,
+                            )
+                            .and_then(|v| v.as_str().map(std::string::ToString::to_string))
+                    } else {
+                        None
+                    }
+                })
         };
-        let local = store
-            .get(&local_key, now_ms())
-            .and_then(|v| v.as_str().map(std::string::ToString::to_string))
-            .or_else(|| {
-                store
+        let self_endpoint = endpoint_for(store.controller_id());
+        let target = if let Some(local) = self_endpoint {
+            if local == peer {
+                Some(store.controller_id().to_string())
+            } else {
+                let controllers: Vec<String> = store
                     .get(
                         &StateKey::UserField {
-                            client: format!("ap:{cn}"),
-                            field: "local_endpoint".into(),
+                            client: "ha".into(),
+                            field: "controllers".into(),
                         },
-                        now_ms(),
+                        now,
                     )
-                    .and_then(|v| v.as_str().map(std::string::ToString::to_string))
-            });
-        if let Some(local) = local {
-            if local != peer {
-                if proto {
-                    let msg = crate::agent_bus_pb::GenericResponse { ok: true, ignored: "1".into(), count: 0, m1_sent: false };
-                    return response_bytes("200 OK", &prost::Message::encode_to_vec(&msg));
-                }
-                return response("200 OK", &serde_json::json!({"ok": true, "ignored": true}));
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or_default();
+                controllers
+                    .into_iter()
+                    .find(|cid| endpoint_for(cid).as_deref() == Some(peer.as_str()))
             }
-        }
+        } else {
+            Some(store.controller_id().to_string())
+        };
+        let Some(target) = target else {
+            if proto {
+                let msg = crate::agent_bus_pb::GenericResponse { ok: true, ignored: "1".into(), count: 0, m1_sent: false };
+                return response_bytes("200 OK", &prost::Message::encode_to_vec(&msg));
+            }
+            return response("200 OK", &serde_json::json!({"ok": true, "ignored": true}));
+        };
         store.set_local(
             StateKey::UserField {
-                client: format!("ap:{cn}"),
-                field: format!("bfd:{}", store.controller_id()),
+                client: ap,
+                field: format!("bfd:{target}"),
             },
             serde_json::json!(req.up),
-            Some(now_ms().saturating_add(3_600_000)),
+            Some(now.saturating_add(3_600_000)),
         );
         if proto {
             let msg = crate::agent_bus_pb::GenericResponse { ok: true, ignored: String::new(), count: 0, m1_sent: false };
@@ -2251,7 +2281,7 @@ fn observed_event_time(
     at: u64,
     cache: &mut Option<ObservedClock>,
 ) -> Option<u64> {
-    if !cache.as_ref().is_some_and(|c| c.mac == mac) {
+    if cache.as_ref().is_none_or(|c| c.mac != mac) {
         let ap_ok = store
             .get_hot_user_field("ap", mac, at)
             .and_then(|v| v.as_str().map(|a| a == cn))
@@ -4324,6 +4354,11 @@ mod desired_state_tests {
     async fn bfd_reports_match_per_controller_local_endpoint() {
         let store = StateStore::new("controller0");
         store.set_local(
+            StateKey::UserField { client: "ha".into(), field: "controllers".into() },
+            serde_json::json!(["controller0", "controller1"]),
+            None,
+        );
+        store.set_local(
             StateKey::UserField { client: "ap:ap1".into(), field: "local_endpoint:controller0".into() },
             serde_json::json!("10.0.0.44"),
             None,
@@ -4341,7 +4376,15 @@ mod desired_state_tests {
         ).await;
         let split = other.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
         let json: serde_json::Value = serde_json::from_slice(&other[split + 4..]).unwrap();
-        assert_eq!(json["ignored"], true);
+        assert_eq!(json["ok"], true);
+        assert_eq!(
+            store.get(
+                &StateKey::UserField { client: "ap:ap1".into(), field: "bfd:controller1".into() },
+                now_ms(),
+            ),
+            Some(serde_json::json!(false)),
+            "each controller must accept the AP's BFD report for every peer endpoint"
+        );
         let ok = route(
             &store, "POST", "/v1/agent/bfd",
             br#"{"peer":"10.0.0.44","up":true}"#,
@@ -6658,13 +6701,6 @@ mod private_psk_api_tests {
         let prof = &desired["profiles"][0];
         assert_eq!(prof["key"], "");
         assert!(prof.get("private_psks").is_none(), "{prof}");
-        assert!(prof.get("rrb_key").is_none(), "no RRB key in desired state: {prof}");
-        assert!(prof.get("r0kh").is_none(), "no RRB peers in desired state: {prof}");
-        assert!(prof.get("r1kh").is_none(), "no RRB peers in desired state: {prof}");
-        assert!(prof.get("ft_key").is_none(), "no FT key in desired state: {prof}");
-        assert_eq!(prof["mobility_domain"], crate::ft::mobility_domain_hex("ppsk-wpa2"));
-        assert_eq!(prof["r0kh_id"], crate::ft::controller_handshake_r0kh_id("ppsk-wpa2"));
-        assert_eq!(prof["ft_iface"], "br100");
 
         // Association report must preserve the SAE-matched PPSK policy.
         let assoc = serde_json::json!({
@@ -6709,6 +6745,13 @@ mod private_psk_api_tests {
         let prof = &desired["profiles"][0];
         assert_eq!(prof["key"], "");
         assert!(prof.get("private_psks").is_none(), "{prof}");
+        assert!(prof.get("rrb_key").is_none(), "no RRB key in desired state: {prof}");
+        assert!(prof.get("r0kh").is_none(), "no RRB peers in desired state: {prof}");
+        assert!(prof.get("r1kh").is_none(), "no RRB peers in desired state: {prof}");
+        assert!(prof.get("ft_key").is_none(), "no FT key in desired state: {prof}");
+        assert_eq!(prof["mobility_domain"], crate::ft::mobility_domain_hex("ppsk-wpa2"));
+        assert_eq!(prof["r0kh_id"], crate::ft::controller_handshake_r0kh_id("ppsk-wpa2"));
+        assert_eq!(prof["ft_iface"], "br100");
         // The controller still holds the keys for M2 candidate verification.
         let stored = store
             .get(

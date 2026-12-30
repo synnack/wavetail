@@ -744,6 +744,15 @@ impl ClientActivity {
     }
 }
 
+fn owner_relevant_key(key: &StateKey) -> bool {
+    matches!(key, StateKey::UserField { client, field } if
+        field == "owner" || field == "ap" ||
+        (client.starts_with("ap:") &&
+            (field == "pair" || field.starts_with("bfd:"))) ||
+        (client == "ha" && field == "controllers") ||
+        (client.starts_with("controller:") && field == "uplink"))
+}
+
 fn client_relevant_key(key: &StateKey) -> bool {
     match key {
         StateKey::UserField { client, field } => {
@@ -800,6 +809,11 @@ pub struct StateStore {
     /// Incremented when either `tk` or `open_bss` changes; the dataplane's
     /// unified crypto cache (kind + TK) invalidates on this counter.
     crypto_mutation_seq: AtomicU64,
+    /// Incremented when a client's owner/AP, AP BFD health, controller uplink
+    /// health, or controller pair changes, so dataplane workers reshard
+    /// crypto ownership and stop two controllers from sending the same PTK
+    /// with independent PN spaces.
+    owner_mutation_seq: AtomicU64,
     /// Incremented when a client role assignment or role definition changes.
     acl_mutation_seq: AtomicU64,
     /// AP-scoped config fields (profiles, BSS maps, fleet, `keyed_bss`...),
@@ -1083,6 +1097,7 @@ impl StateStore {
             client_mutation_seq: AtomicU64::new(0),
             tk_mutation_seq: AtomicU64::new(0),
             crypto_mutation_seq: AtomicU64::new(0),
+            owner_mutation_seq: AtomicU64::new(0),
             acl_mutation_seq: AtomicU64::new(0),
             ap_config_entries: FastMap::with_hasher(FastBuild::default()),
             ap_pmksa_entries: FastMap::with_hasher(FastBuild::default()),
@@ -1815,11 +1830,13 @@ impl StateStore {
     ) -> bool {
         let key_arc = key_arc.borrow();
         let stored = stored.borrow();
+        let mut value_changed = true;
         let should_apply = {
             use dashmap::mapref::entry::Entry;
             match self.map.entry(key_arc.clone()) {
                 Entry::Occupied(mut e) => {
                     if *stored.version > *e.get().version {
+                        value_changed = e.get().value != stored.value;
                         e.insert(stored.clone());
                         true
                     } else {
@@ -1862,6 +1879,9 @@ impl StateStore {
                         && (field == "fleet" || field == "endpoint" || field.starts_with("profile:")))
             {
                 self.crypto_mutation_seq.fetch_add(1, Ordering::SeqCst);
+            }
+            if value_changed && owner_relevant_key(key_arc.as_ref()) {
+                self.owner_mutation_seq.fetch_add(1, Ordering::SeqCst);
             }
             if matches!(key_arc.as_ref(), StateKey::UserField { client, field }
                 if field == "client_role" || (client.starts_with("client-role:") && field == "config"))
@@ -2057,6 +2077,9 @@ impl StateStore {
     }
 
     fn remove_key_indexes(&self, key: &StateKey) {
+        if owner_relevant_key(key) {
+            self.owner_mutation_seq.fetch_add(1, Ordering::SeqCst);
+        }
         if let StateKey::UserField { client, field } = key {
             self.remove_user_key_index(client, field);
             if field.starts_with("pmksa:") {
@@ -2242,6 +2265,17 @@ impl StateStore {
     /// state (`tk` or `open_bss`) changes.
     pub fn crypto_mutation_seq(&self) -> u64 {
         self.crypto_mutation_seq.load(Ordering::SeqCst)
+    }
+
+    pub fn owner_mutation_seq(&self) -> u64 {
+        self.owner_mutation_seq.load(Ordering::SeqCst)
+    }
+
+    /// Force dataplane workers to reshard crypto ownership. Used after a
+    /// bulk state load so workers receive the final owner/TK snapshot once
+    /// every replicated field is present.
+    pub fn request_crypto_resync(&self) {
+        self.owner_mutation_seq.fetch_add(1, Ordering::SeqCst);
     }
 
     pub fn acl_mutation_seq(&self) -> u64 {
@@ -2950,7 +2984,7 @@ impl StateStore {
         self.persist_dirty.clear();
     }
 
-    /// Enable coalesced dirty-key tracking for ClickHouse persistence.
+    /// Enable coalesced dirty-key tracking for `ClickHouse` persistence.
     /// Without a configured persistence backend the tracker is disabled so
     /// state writes do not pay for a second map insert on every mutation.
     pub fn enable_persistence(&self) {
@@ -3501,6 +3535,27 @@ mod state_tests {
                 matches!(&u.key, StateKey::UserField { field: f, .. } if f == field)
             }), "{field}");
         }
+    }
+
+    #[test]
+    fn owner_mutation_seq_tracks_only_real_ownership_changes() {
+        let s = StateStore::new("controller0");
+        let before = s.owner_mutation_seq();
+        let owner = StateKey::UserField { client: "c1".into(), field: "owner".into() };
+        s.set_local(owner.clone(), serde_json::json!("controller0"), None);
+        assert_eq!(s.owner_mutation_seq(), before + 1);
+        // Same-value refresh (TTL extension) must not trigger a full crypto resync.
+        s.set_local(owner.clone(), serde_json::json!("controller0"), Some(now_ms() + 60_000));
+        assert_eq!(s.owner_mutation_seq(), before + 1);
+        s.set_local(owner, serde_json::json!("controller1"), None);
+        assert_eq!(s.owner_mutation_seq(), before + 2);
+        let bfd = StateKey::UserField { client: "ap:ap1".into(), field: "bfd:controller0".into() };
+        s.set_local(bfd.clone(), serde_json::json!(false), None);
+        assert_eq!(s.owner_mutation_seq(), before + 3);
+        s.set_local(bfd, serde_json::json!(false), None);
+        assert_eq!(s.owner_mutation_seq(), before + 3);
+        s.request_crypto_resync();
+        assert_eq!(s.owner_mutation_seq(), before + 4);
     }
 
     #[test]

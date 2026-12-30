@@ -601,6 +601,21 @@ fn split_status(resp: &[u8]) -> (String, Vec<u8>) {
 /// Accept mTLS TCP connections speaking the bus on a dedicated port. Runs
 /// alongside the legacy HTTP agent listener until every fleet agent speaks
 /// the bus, after which the HTTP listener retires.
+fn record_bus_endpoint(
+    store: &crate::StateStore,
+    cn: &str,
+    is_admin: bool,
+    remote_ip: Option<std::net::IpAddr>,
+    local_ip: Option<std::net::IpAddr>,
+) {
+    if is_admin {
+        return;
+    }
+    if let Some(remote_ip) = remote_ip {
+        crate::api::record_ap_endpoint(store, cn, remote_ip, local_ip);
+    }
+}
+
 /// # Errors
 ///
 /// Returns an error when the operation fails or input is invalid.
@@ -612,6 +627,7 @@ pub async fn run_bus_server(
     let listener = tokio::net::TcpListener::bind(addr).await?;
     loop {
         let (tcp, _) = listener.accept().await?;
+        let remote_ip = tcp.peer_addr().ok().map(|a| a.ip());
         let local_ip = tcp.local_addr().ok().map(|a| a.ip());
         let acceptor = acceptor.clone();
         let store = store.clone();
@@ -627,6 +643,7 @@ pub async fn run_bus_server(
                 return; // bus requires a client certificate
             };
             let is_admin = cn.starts_with("controller");
+            record_bus_endpoint(&store, &cn, is_admin, remote_ip, local_ip);
             let (r, w) = tokio::io::split(tls);
             let joined = FramedStream::new(r, w);
             serve_session_ctx(joined, store, cn, is_admin, local_ip).await;
@@ -675,5 +692,46 @@ impl<R: Unpin, W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Frame
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
         std::pin::Pin::new(&mut self.w).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod endpoint_tests {
+    use super::*;
+    use crate::StateKey;
+
+    fn user_field(store: &crate::StateStore, client: &str, field: &str) -> Option<String> {
+        store
+            .get(
+                &StateKey::UserField {
+                    client: client.into(),
+                    field: field.into(),
+                },
+                crate::now_ms(),
+            )
+            .and_then(|v| v.as_str().map(String::from))
+    }
+
+    #[test]
+    fn bus_connection_records_ap_endpoint_and_local_address() {
+        let store = crate::StateStore::new("controller0");
+        let remote: std::net::IpAddr = "10.0.0.5".parse().unwrap();
+        let local: std::net::IpAddr = "10.0.0.44".parse().unwrap();
+        record_bus_endpoint(&store, "ap1", false, Some(remote), Some(local));
+        assert_eq!(user_field(&store, "ap:ap1", "endpoint"), Some("10.0.0.5".into()));
+        assert_eq!(
+            user_field(&store, "ap:ap1", "local_endpoint:controller0"),
+            Some("10.0.0.44".into())
+        );
+    }
+
+    #[test]
+    fn bus_connection_ignores_admin_and_missing_remote() {
+        let store = crate::StateStore::new("controller0");
+        let remote: std::net::IpAddr = "10.0.0.5".parse().unwrap();
+        record_bus_endpoint(&store, "controller1", true, Some(remote), None);
+        record_bus_endpoint(&store, "ap2", false, None, None);
+        assert!(user_field(&store, "ap:controller1", "endpoint").is_none());
+        assert!(user_field(&store, "ap:ap2", "endpoint").is_none());
     }
 }

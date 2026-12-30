@@ -161,7 +161,7 @@ fn seed_ap(store: &StateStore) {
             "ssid": "wavetail-eap",
             "encryption": "wpa2",
             "key": "",
-            "controller_keyed": true,
+            "controller_handshake": true,
             "ft": true,
             "okc": true,
         }),

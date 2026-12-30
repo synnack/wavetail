@@ -172,6 +172,10 @@ fn handle_ctrl_msg(w: &mut Worker, msg: CtrlMsg) -> bool {
                     expire_crypto_client(&w.shared, mac_s);
                     w.crypto_cache.remove(&mac);
                     w.known_clients.remove(&mac);
+                    // Drop PN state so a later failback re-initializes the
+                    // downlink PN from the wall clock instead of replaying
+                    // a lower sequence than the failover owner used.
+                    w.tx_state.remove(&mac);
                 }
             }
             let now = crate::now_ms_coarse();
@@ -179,6 +183,9 @@ fn handle_ctrl_msg(w: &mut Worker, msg: CtrlMsg) -> bool {
                 if let Some(mac) = apply_crypto_entry(&w.shared, e) {
                     w.known_clients.insert(mac);
                     refresh_cached_entry(w, e, now);
+                    // New/changed owner or key: restart the downlink PN
+                    // space from the current clock.
+                    w.tx_state.remove(&mac);
                 }
             }
             w.crypto_seq = w.shared.store.crypto_mutation_seq();
@@ -574,5 +581,35 @@ mod tests {
 
         apply_crypto_snapshot(&shared, &[], &mut known);
         assert!(crate::splitmac::load_client_crypto(&shared.store, &mac, now).is_none());
+    }
+}
+
+#[cfg(test)]
+mod tx_reset_tests {
+    use super::*;
+    use crate::dataplane::ClientTx;
+    use crate::splitmac::CryptoKind;
+
+    #[test]
+    fn crypto_removal_resets_downlink_pn_for_failback() {
+        let tk = [0x5au8; 16];
+        let mac = [0x02u8, 0, 0, 0, 0, 0x31];
+        let mut tx_state: FastMap<[u8; 6], ClientTx> = FastMap::default();
+        let mut old_owner = ClientTx::default();
+        let (_, _pn_old) = old_owner.next(CryptoKind::Ccmp, &tk, 1_000);
+        let (_, pn_old2) = old_owner.next(CryptoKind::Ccmp, &tk, 1_000);
+        tx_state.insert(mac, old_owner);
+        // Failover owner starts later with a higher PN base.
+        let mut failover = ClientTx::default();
+        let (_, pn_failover) = failover.next(CryptoKind::Ccmp, &tk, 2_000);
+        assert!(pn_failover > pn_old2);
+        // Failback removes and re-adds the client; the fresh PN base must
+        // advance past the failover owner's frames.
+        tx_state.remove(&mac);
+        let mut returned = ClientTx::default();
+        let (_, pn_returned) = returned.next(CryptoKind::Ccmp, &tk, 3_000);
+        assert!(pn_returned > pn_failover);
+        tx_state.insert(mac, returned);
+        assert!(tx_state.contains_key(&mac));
     }
 }

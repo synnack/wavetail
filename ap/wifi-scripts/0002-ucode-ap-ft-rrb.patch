@@ -1,0 +1,36 @@
+From: wavetail <dev@wavetail.invalid>
+Subject: [PATCH] wifi-scripts: ucode: allow disabling FT RRB auto peers
+
+Add an ft_rrb boolean (default true) so a controller that distributes
+PMKSA entries can run FT without synthesizing r0kh/r1kh peers or an
+ft_key.  When disabled, missing PSK/RADIUS key material no longer fails
+FT setup with FT_KEY_CANT_BE_DERIVED.
+
+--- a/package/network/config/wifi-scripts/files-ucode/usr/share/ucode/wifi/ap.uc
++++ b/package/network/config/wifi-scripts/files-ucode/usr/share/ucode/wifi/ap.uc
+@@ -386,9 +386,10 @@
+ 	set_default(config, 'mobility_domain', substr(md5(config.ssid + '\n'), 0, 4));
+ 	set_default(config, 'ft_psk_generate_local', config.auth_type == 'psk');
+ 	set_default(config, 'ft_iface', config.network_ifname);
++	set_default(config, 'ft_rrb', true);
+ 
+ 	if (!config.ft_psk_generate_local) {
+-		if (!config.r0kh || !config.r1kh) {
++		if (config.ft_rrb && (!config.r0kh || !config.r1kh)) {
+ 			if (!config.auth_secret && !config.key)
+ 				netifd.setup_failed('FT_KEY_CANT_BE_DERIVED');
+ 
+--- a/package/network/config/wifi-scripts/files-ucode/usr/share/schema/wireless.wifi-iface.json
++++ b/package/network/config/wifi-scripts/files-ucode/usr/share/schema/wireless.wifi-iface.json
+@@ -372,6 +372,11 @@
+ 			"description": "Whether to generate FT response locally for PSK networks. This avoids use of PMK-R1 push/pull from other APs with FT-PSK networks as the required information (PSK and other session data) is already locally available.",
+ 			"type": "boolean"
+ 		},
++		"ft_rrb": {
++			"description": "Whether to automatically configure FT RRB peers (r0kh/r1kh) when none are supplied.",
++			"type": "boolean",
++			"default": true
++		},
+ 		"ftm_responder": {
+ 			"description": "Publish fine timing measurement (FTM) responder functionality",
+ 			"type": "boolean"

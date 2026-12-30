@@ -53,7 +53,7 @@ mod tests {
         let (client, server) = connect_pair();
         let store = Arc::new(StateStore::new("controller0"));
         store.set_local(
-            crate::StateKey::UserField { client: format!("ap:{CN}"), field: "profile".into() },
+            crate::StateKey::UserField { client: format!("ap:{CN}"), field: "profile:default_radio0".into() },
             serde_json::json!({"ssid": "wavetail-lab", "encryption": "psk2", "key": "secret"}),
             None,
         );
@@ -78,7 +78,7 @@ mod tests {
                 assert_eq!(id, 42, "correlation id preserved");
                 assert_eq!(status, "200 OK");
                 let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
-                assert_eq!(v["profile"]["ssid"], "wavetail-lab", "route() body passed through");
+                assert_eq!(v["profiles"][0]["ssid"], "wavetail-lab", "route() body passed through");
             }
             other => panic!("expected Response, got {other:?}"),
         }
@@ -213,7 +213,7 @@ mod tests {
             serde_json::json!({
                 "ifaces": "default_radio0", "ifname": "w2v5",
                 "ssid": "wavetail-eap", "encryption": "wpa2", "key": "",
-                "controller_keyed": true, "ft": true, "okc": true,
+                "controller_handshake": true, "ft": true, "okc": true,
             }),
             None,
         );
@@ -227,7 +227,7 @@ mod tests {
         let desired = pb::DesiredState::decode(&body[..]).unwrap();
         assert_eq!(desired.ap_ipsec, Some(false));
         assert_eq!(desired.ap_wireguard, Some(false));
-        assert!(desired.profiles.iter().any(|p| p.ssid == "wavetail-eap" && p.controller_keyed == Some(true)));
+        assert!(desired.profiles.iter().any(|p| p.ssid == "wavetail-eap" && p.controller_handshake == Some(true)));
         let (st, _) = send_pb(&mut c, 204, "POST", "/v1/state/set",
             pb::StateSetRequest { client: format!("ap:{CN}"), field: "pstore".into(), value: "crash".into(), ttl_ms: 1000 }.encode_to_vec()).await;
         assert_eq!(st, "200 OK");
@@ -955,7 +955,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
             serde_json::json!({
                 "ifaces": "default_radio0", "ifname": "phy0-ap0",
                 "ssid": "ppsk-sae", "encryption": "wpa3-sae", "key": "fallback-pass",
-                "controller_keyed": true,
+                "controller_handshake": true,
                 "private_psks": [{"name":"alice","mac":"02:00:00:00:00:71","key":"alice-pass"}],
             }),
             None,
@@ -2457,7 +2457,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
             serde_json::json!({
                 "ifaces": "default_radio0", "ifname": "w2v5", "ssid": "rt",
                 "encryption": "psk2", "key": "hunter2", "ft": true,
-                "controller_keyed": true, "vlan": 5,
+                "controller_handshake": true, "vlan": 5,
             }),
             None,
         );
@@ -2701,7 +2701,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
             serde_json::json!({
                 "ifaces": "default_radio0", "ifname": "phy0-ap0",
                 "ssid": "ppsk-sae", "encryption": "wpa3-sae", "key": "fallback-pass",
-                "controller_keyed": true,
+                "controller_handshake": true,
                 "private_psks": [{"name": "alice", "key": "alice-pass"}],
             }),
             None,

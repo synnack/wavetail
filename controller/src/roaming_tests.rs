@@ -55,7 +55,7 @@ fn set_profile(
             "key": key,
             "ft": ft,
             "okc": okc,
-            "controller_keyed": keyed,
+            "controller_handshake": keyed,
         }),
         None,
     );
@@ -374,7 +374,7 @@ async fn keyed_ft_initial(
     let anonce = ek.nonce;
     let rc = u64::from_be_bytes(ek.replay);
     let snonce = [0x22u8; 32];
-    let r0kh = crate::ft::keyed_r0kh_id(SSID);
+    let r0kh = crate::ft::controller_handshake_r0kh_id(SSID);
     let (kck, kek, tk, r1n, md) =
         ft_key_material(xxkey, &r0kh, BSSID1, &anonce, &snonce);
     let mut kd = rsn_ie_client(ft_akm, gcmp_only, enc.contains("sae"), Some(&r1n));
@@ -384,7 +384,7 @@ async fn keyed_ft_initial(
     let raw = raw_uplink_eapol(CLIENT, BSSID1, &m2);
     assert!(
         crate::dataplane::handle_raw_eapol_frame(store.clone(), &raw).unwrap(),
-        "raw M2 handled by controller-keyed path"
+        "raw M2 handled by controller-handshake path"
     );
     let frames = take_injected_eapol();
     assert_eq!(frames.len(), 1, "one M3 injected");
@@ -421,7 +421,7 @@ async fn keyed_ft_roam_assert(
     // it, then reports the FT reassociation as already authorized.
     let anonce2 = [0x44u8; 32];
     let snonce2 = [0x55u8; 32];
-    let r0kh = crate::ft::keyed_r0kh_id(SSID);
+    let r0kh = crate::ft::controller_handshake_r0kh_id(SSID);
     let (_kck2, _kek2, tk2, r1n2, _md2) =
         ft_key_material(xxkey, &r0kh, BSSID2, &anonce2, &snonce2);
     let tk2_hex = hex(&tk2);
@@ -525,7 +525,7 @@ async fn emulated_keyed_ft_eap_roam_uses_msk_xxkey() {
     let anonce = ek.nonce;
     let rc = u64::from_be_bytes(ek.replay);
     let snonce = [0x22u8; 32];
-    let r0kh = crate::ft::keyed_r0kh_id(SSID);
+    let r0kh = crate::ft::controller_handshake_r0kh_id(SSID);
     let (kck, kek, tk, r1n, md) =
         ft_key_material(&xxkey, &r0kh, BSSID1, &anonce, &snonce);
     let mut kd = rsn_ie_client(AKM_FT_8021X, false, false, Some(&r1n));
@@ -711,8 +711,12 @@ async fn non_keyed_roam_for_mode(mode: &str) {
     let want_ft_iface = if mode == "local-breakout" { "br-lan" } else { "br100" };
     assert_eq!(p1["ft_iface"], want_ft_iface, "FT RRB iface for {mode}");
     assert_eq!(p2["ft_iface"], want_ft_iface, "FT RRB iface for {mode}");
-    assert!(p1["r1kh"].as_array().unwrap().iter().any(|x| x.as_str().unwrap().contains(&mac_str(BSSID2))));
-    assert!(p2["r1kh"].as_array().unwrap().iter().any(|x| x.as_str().unwrap().contains(&mac_str(BSSID1))));
+    assert!(p1.get("rrb_key").is_none(), "no RRB key in desired state");
+    assert!(p1.get("r0kh").is_none(), "no RRB peers in desired state");
+    assert!(p1.get("r1kh").is_none(), "no RRB peers in desired state");
+    assert!(p2.get("rrb_key").is_none(), "no RRB key in desired state");
+    assert!(p2.get("r0kh").is_none(), "no RRB peers in desired state");
+    assert!(p2.get("r1kh").is_none(), "no RRB peers in desired state");
 
     // Initial non-keyed FT-EAP association: monitor reports M1/M2 raw frames.
     let pmk = [0x44u8; 32];
@@ -772,18 +776,18 @@ async fn non_keyed_roam_for_mode(mode: &str) {
     assert_eq!(got.aa, BSSID1);
     assert_eq!(got.tk, tk);
 
-    // RADIUS PMK capture distributes OKC PMKSA to the neighbor AP2 using the
-    // base (non-FT) AKM and target BSSID PMKID.
+    // RADIUS PMK capture distributes an FT PMKSA to the neighbor AP2 for the
+    // FT-capable client using the XXKey and target BSSID FT PMKID.
     crate::okc::on_pmk_available(&store, &mac_str(CLIENT), crate::now_ms());
     let ap2 = desired_pmksa(&store, AP2).await;
     let e = ap2
         .iter()
         .find(|e| e["mac"] == mac_str(CLIENT) && e["iface"] == IFACE)
-        .unwrap_or_else(|| panic!("AP2 missing OKC PMKSA: {ap2:?}"));
-    let want = rsn_pmkid(&pmk, &BSSID2, &CLIENT, WPA_KEY_MGMT_IEEE8021X);
-    assert_eq!(e["pmk"], hex(&pmk));
-    assert_eq!(e["pmkid"], hex(&want));
-    assert_eq!(e["akmp"], WPA_KEY_MGMT_IEEE8021X);
+        .unwrap_or_else(|| panic!("AP2 missing FT PMKSA: {ap2:?}"));
+    let want_ft = rsn_pmkid(&xxkey, &BSSID2, &CLIENT, WPA_KEY_MGMT_FT_IEEE8021X);
+    assert_eq!(e["pmk"], hex(&xxkey));
+    assert_eq!(e["pmkid"], hex(&want_ft));
+    assert_eq!(e["akmp"], WPA_KEY_MGMT_FT_IEEE8021X);
 
     // Non-11r OKC client roams to AP2: hostapd uses the preloaded PMKSA and
     // the monitor reports the new standard M2; controller derives a new TK
@@ -843,7 +847,9 @@ async fn non_keyed_roam_for_mode(mode: &str) {
         .find(|e| e["mac"] == mac_str(CLIENT) && e["iface"] == IFACE)
         .unwrap_or_else(|| panic!("AP1 missing retargeted OKC PMKSA: {ap1:?}"));
     let want1 = rsn_pmkid(&pmk, &BSSID1, &CLIENT, WPA_KEY_MGMT_IEEE8021X);
+    assert_eq!(back["pmk"], hex(&pmk));
     assert_eq!(back["pmkid"], hex(&want1));
+    assert_eq!(back["akmp"], WPA_KEY_MGMT_IEEE8021X);
 }
 
 
@@ -880,7 +886,7 @@ async fn neighbor_key_distribution_is_limited_to_floorplan_neighbors() {
             "key": "",
             "ft": true,
             "okc": true,
-            "controller_keyed": false,
+            "controller_handshake": false,
         }),
         None,
     );
@@ -988,11 +994,11 @@ async fn neighbor_key_distribution_is_limited_to_floorplan_neighbors() {
             let Some(mut v) = store.get(&key, crate::now_ms()) else {
                 continue;
             };
-            v["controller_keyed"] = json!(true);
+            v["controller_handshake"] = json!(true);
             store.set_local(key, v, None);
         }
     }
-    let (_, kt) = crate::ft::keyed_targets(&store, AP1, "w2v5", crate::now_ms()).unwrap();
+    let (_, kt) = crate::ft::ft_targets(&store, AP1, "w2v5", crate::now_ms()).unwrap();
     let mut kaps: Vec<String> = kt.iter().map(|(ap, iface, _, _)| format!("{ap}/{iface}")).collect();
     kaps.sort();
     assert_eq!(kaps, vec!["ap1/w5v5", "ap2/w2v5", "ap3/w2v5", "ap5/w2v5"]);
@@ -1074,6 +1080,11 @@ async fn on_demand_pmksa_fetch_is_target_bound_and_under_5ms() {
     set_tunnel_mode(&store3, AP2, "vxlan");
     place_aps(&store3);
     call(&store3, AP2, "POST", "/v1/agent/bss", &bss_body).await;
+    store3.set_local(
+        StateKey::UserField { client: mac_str(CLIENT), field: "assoc_ft".into() },
+        json!(true),
+        None,
+    );
     store3.set_local(
         StateKey::Pmk { client: mac_str(CLIENT), pmkid: SSID.into() },
         json!({"pmk": hex(&ft_pmk), "msk": hex(&msk)}),
@@ -1231,7 +1242,7 @@ async fn concurrent_okc_and_keyed_ft_pmksa_distribution_storm() {
                             json!({"ssid": SSID, "xxkey": hex(xxkey), "ap": AP1, "iface": IFACE}),
                             None,
                         );
-                        crate::okc::update_keyed_pmksa(store, &mac, now);
+                        crate::okc::update_ft_pmksa(store, &mac, now);
                     }
                 });
             }

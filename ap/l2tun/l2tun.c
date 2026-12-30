@@ -19,6 +19,7 @@
 
 #include <linux/module.h>
 #include <linux/netdevice.h>
+#include <linux/version.h>
 #include <linux/etherdevice.h>
 #include <linux/if_ether.h>
 #include <linux/if_vlan.h>
@@ -135,6 +136,7 @@ static rx_handler_result_t l2tun_rx_handler(struct sk_buff **pskb)
 
 static ssize_t lower_show(struct device *d, struct device_attribute *attr, char *buf)
 {
+	(void)attr;
 	struct l2tun_priv *priv = netdev_priv(l2tun_dev_from_attr(d));
 	ssize_t ret;
 	spin_lock_bh(&priv->lock);
@@ -146,6 +148,7 @@ static ssize_t lower_show(struct device *d, struct device_attribute *attr, char 
 static ssize_t lower_store(struct device *d, struct device_attribute *attr,
 			   const char *buf, size_t len)
 {
+	(void)attr;
 	struct net_device *dev = l2tun_dev_from_attr(d);
 	struct l2tun_priv *priv = netdev_priv(dev);
 	char name[IFNAMSIZ];
@@ -173,6 +176,7 @@ static DEVICE_ATTR_RW(lower);
 /* Set before bringing the port up. BFD peer updates must never change this. */
 static ssize_t protection_show(struct device *d, struct device_attribute *attr, char *buf)
 {
+	(void)attr;
 	struct l2tun_priv *priv = netdev_priv(l2tun_dev_from_attr(d));
 
 	return sysfs_emit(buf, "%s\n", protection_names[READ_ONCE(priv->protection)]);
@@ -181,6 +185,7 @@ static ssize_t protection_show(struct device *d, struct device_attribute *attr, 
 static ssize_t protection_store(struct device *d, struct device_attribute *attr,
 				const char *buf, size_t len)
 {
+	(void)attr;
 	struct net_device *dev = l2tun_dev_from_attr(d);
 	struct l2tun_priv *priv = netdev_priv(dev);
 	int mode = sysfs_match_string(protection_names, buf);
@@ -201,6 +206,7 @@ static DEVICE_ATTR_RW(protection);
 
 static ssize_t inject_show(struct device *d, struct device_attribute *attr, char *buf)
 {
+	(void)attr;
 	struct l2tun_priv *priv = netdev_priv(l2tun_dev_from_attr(d));
 	ssize_t ret;
 	spin_lock_bh(&priv->lock);
@@ -212,6 +218,7 @@ static ssize_t inject_show(struct device *d, struct device_attribute *attr, char
 static ssize_t inject_store(struct device *d, struct device_attribute *attr,
 			    const char *buf, size_t len)
 {
+	(void)attr;
 	struct net_device *dev = l2tun_dev_from_attr(d);
 	struct l2tun_priv *priv = netdev_priv(dev);
 	char name[IFNAMSIZ];
@@ -243,6 +250,7 @@ static DEVICE_ATTR_RW(inject);
 
 static ssize_t decap_show(struct device *d, struct device_attribute *attr, char *buf)
 {
+	(void)attr;
 	struct l2tun_priv *priv = netdev_priv(l2tun_dev_from_attr(d));
 	ssize_t ret;
 	if (!rtnl_trylock())
@@ -255,6 +263,7 @@ static ssize_t decap_show(struct device *d, struct device_attribute *attr, char 
 static ssize_t decap_store(struct device *d, struct device_attribute *attr,
 			   const char *buf, size_t len)
 {
+	(void)attr;
 	struct net_device *dev = l2tun_dev_from_attr(d);
 	struct l2tun_priv *priv = netdev_priv(dev);
 	char name[IFNAMSIZ];
@@ -420,11 +429,13 @@ static ssize_t peer_store_common(struct device *d, int idx,
 static ssize_t peer0_store(struct device *d, struct device_attribute *attr,
 			   const char *buf, size_t len)
 {
+	(void)attr;
 	return peer_store_common(d, 0, buf, len);
 }
 static ssize_t peer1_store(struct device *d, struct device_attribute *attr,
 			   const char *buf, size_t len)
 {
+	(void)attr;
 	return peer_store_common(d, 1, buf, len);
 }
 static ssize_t peer_show_common(struct device *d, int idx, char *buf)
@@ -453,10 +464,12 @@ static ssize_t peer_show_common(struct device *d, int idx, char *buf)
 }
 static ssize_t peer0_show(struct device *d, struct device_attribute *attr, char *buf)
 {
+	(void)attr;
 	return peer_show_common(d, 0, buf);
 }
 static ssize_t peer1_show(struct device *d, struct device_attribute *attr, char *buf)
 {
+	(void)attr;
 	return peer_show_common(d, 1, buf);
 }
 static DEVICE_ATTR(peer0, 0644, peer0_show, peer0_store);
@@ -1018,6 +1031,8 @@ static unsigned int l2tun_decap_l3(struct sk_buff *skb, int l3_len, u8 proto)
 static unsigned int l2tun_nf4_hook(void *priv, struct sk_buff *skb,
 				   const struct nf_hook_state *state)
 {
+	(void)priv;
+	(void)state;
 	struct iphdr *iph;
 	int ihl;
 	u8 proto;
@@ -1043,6 +1058,8 @@ static unsigned int l2tun_nf4_hook(void *priv, struct sk_buff *skb,
 static unsigned int l2tun_nf6_hook(void *priv, struct sk_buff *skb,
 				   const struct nf_hook_state *state)
 {
+	(void)priv;
+	(void)state;
 	struct ipv6hdr *ip6;
 	u8 proto;
 
@@ -1336,6 +1353,7 @@ drop:
 
 static const struct net_device_ops l2tun_netdev_ops = {
 	.ndo_start_xmit = l2tun_xmit,
+	.ndo_get_stats64 = dev_get_tstats64,
 	.ndo_stop = l2tun_stop,
 	.ndo_uninit = l2tun_uninit,
 };
@@ -1344,11 +1362,15 @@ static void l2tun_setup(struct net_device *dev)
 {
 	ether_setup(dev);
 	dev->priv_flags &= ~IFF_TX_SKB_SHARING;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
 	dev->netns_local = true;
+	dev->lltx = 1;
+#else
+	dev->features |= NETIF_F_LLTX | NETIF_F_NETNS_LOCAL;
+#endif
 	dev->needs_free_netdev = true;
 	dev->netdev_ops = &l2tun_netdev_ops;
 	dev->flags |= IFF_NOARP;
-	dev->lltx = 1;
 	dev->pcpu_stat_type = NETDEV_PCPU_STAT_TSTATS;
 	dev->hard_header_len = ETH_HLEN;
 	dev->mtu = 9000;
@@ -1363,6 +1385,10 @@ static int l2tun_newlink(struct net *src_net, struct net_device *dev,
 	struct l2tun_priv *priv = netdev_priv(dev);
 	int ret;
 
+	(void)src_net;
+	(void)tb;
+	(void)data;
+	(void)extack;
 	if (!net_eq(dev_net(dev), &init_net))
 		return -EOPNOTSUPP;
 	priv->dev = dev;

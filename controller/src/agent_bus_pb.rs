@@ -543,10 +543,6 @@ pub struct DesiredProfile {
     pub dae_port: ::prost::alloc::string::String,
     #[prost(string, tag = "17")]
     pub dae_secret: ::prost::alloc::string::String,
-    #[prost(string, tag = "18")]
-    pub radius_server: ::prost::alloc::string::String,
-    #[prost(string, tag = "19")]
-    pub radius_secret: ::prost::alloc::string::String,
     #[prost(string, tag = "20")]
     pub tunnel_mode: ::prost::alloc::string::String,
     #[prost(int32, optional, tag = "21")]
@@ -556,7 +552,7 @@ pub struct DesiredProfile {
     #[prost(uint32, repeated, tag = "23")]
     pub dynamic_vlans: ::prost::alloc::vec::Vec<u32>,
     #[prost(bool, optional, tag = "24")]
-    pub controller_keyed: ::core::option::Option<bool>,
+    pub controller_handshake: ::core::option::Option<bool>,
     #[prost(bool, optional, tag = "25")]
     pub client_isolation: ::core::option::Option<bool>,
     #[prost(bool, optional, tag = "26")]
@@ -602,8 +598,6 @@ pub struct DesiredVlan {
     pub tunnel_mode: ::prost::alloc::string::String,
     #[prost(int32, optional, tag = "3")]
     pub vni: ::core::option::Option<i32>,
-    #[prost(bool, optional, tag = "4")]
-    pub tagged: ::core::option::Option<bool>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct DesiredVlanEntry {
@@ -701,8 +695,6 @@ pub struct DesiredState {
     pub uci: ::prost::alloc::vec::Vec<DesiredUciEntry>,
     #[prost(message, repeated, tag = "9")]
     pub profiles: ::prost::alloc::vec::Vec<DesiredProfile>,
-    #[prost(message, optional, tag = "10")]
-    pub profile: ::core::option::Option<DesiredProfile>,
     #[prost(message, repeated, tag = "11")]
     pub vlans: ::prost::alloc::vec::Vec<DesiredVlanEntry>,
     #[prost(message, repeated, tag = "12")]

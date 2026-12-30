@@ -3150,7 +3150,7 @@ pub fn aes_key_unwrap(kek: &[u8; 16], wrapped: &[u8]) -> Result<Vec<u8>, String>
     Ok(r.iter().flat_map(|v| v.to_be_bytes()).collect())
 }
 
-/// Generate a fresh 128-bit GTK (CCMP-128). In controller-keyed mode the
+/// Generate a fresh 128-bit GTK (CCMP-128). In controller-handshake mode the
 /// controller is the group key holder: it generates, rotates on client-leave,
 /// and delivers it KEK-wrapped in M3 exactly like `wpa_auth` would.
 /// # Panics
@@ -3202,7 +3202,7 @@ pub fn aes_key_unwrap(kek: &[u8; 16], wrapped: &[u8]) -> Result<Vec<u8>, String>
     None
 }
 
-/// RSN IE hostapd advertises for a controller-keyed BSS profile. M3 Key
+/// RSN IE hostapd advertises for a controller-handshake BSS profile. M3 Key
 /// Data must carry this exact IE (`wpa_supplicant` compares it byte-for-byte
 /// with the beacon's RSN IE, except for the FT `PMKR1Name` insertion). When
 /// `ft` is set the AP advertises both the profile's base AKM and the paired
@@ -3272,7 +3272,7 @@ pub fn aes_key_unwrap(kek: &[u8; 16], wrapped: &[u8]) -> Result<Vec<u8>, String>
     keyed_rsn_ie_for(enc, false, None)
 }
 
-/// RSN IE for controller-keyed M3. The FT AKM is present in the beacon
+/// RSN IE for controller-handshake M3. The FT AKM is present in the beacon
 /// whenever the profile enables FT, even if this association did not use FT;
 /// `wpa_supplicant` compares M3's RSN IE byte-for-byte against the beacon's
 /// (only adding `PMKR1Name` when the association is FT).
@@ -3352,7 +3352,7 @@ pub(crate) fn build_eapol_key(
     out
 }
 
-/// Build an M1 for a controller-keyed BSS: dst = client, src = BSSID,
+/// Build an M1 for a controller-handshake BSS: dst = client, src = BSSID,
 /// `key_info` = ver|PAIRWISE|ACK, zero MIC, `ANonce` only.
 #[must_use] pub fn build_eapol_m1(
     client: &[u8; 6],
@@ -3392,7 +3392,7 @@ pub(crate) fn build_eapol_key(
     )
 }
 
-/// Build the controller-keyed M1 directly as an 802.11 `FromDS` data MPDU
+/// Build the controller-handshake M1 directly as an 802.11 `FromDS` data MPDU
 /// (avoids the intermediate KDE, Ethernet and 802.11 frame allocations on the
 /// EAP accept hot path).
 fn build_eapol_m1_pmkid_80211(
@@ -3537,7 +3537,7 @@ pub fn keyed_bss_registry(store: &StateStore, ap_cn: &str, at: u64) -> Vec<(Stri
         .collect()
 }
 
-/// Resolve the BSSID of a controller-keyed BSS by its netdev name.
+/// Resolve the BSSID of a controller-handshake BSS by its netdev name.
 pub fn keyed_bssid_for(
     store: &StateStore,
     ap_cn: &str,
@@ -3548,7 +3548,7 @@ pub fn keyed_bssid_for(
     crate::ha::parse_mac(&mac).ok()
 }
 
-/// True when the BSSID belongs to a controller-keyed BSS of this AP.
+/// True when the BSSID belongs to a controller-handshake BSS of this AP.
 pub fn bss_is_keyed(store: &StateStore, ap_cn: &str, bssid: &[u8; 6], at: u64) -> bool {
     let want = mac_str(bssid);
     keyed_bss_registry(store, ap_cn, at)
@@ -3612,7 +3612,7 @@ pub fn invalidate_client_handshake(store: &StateStore, client: &str) {
 }
 
 /// Like [`invalidate_client_handshake`], but preserves a cached RADIUS PMK
-/// matching `ssid` (or an empty-SSID record) so controller-keyed OKC can send
+/// matching `ssid` (or an empty-SSID record) so controller-handshake OKC can send
 /// an M1 with PMKID and accept M2 from a client using its cached PMKSA.
 /// A full EAP fallback (EAPOL-Start) still uses the clearing variant.
 pub fn invalidate_client_handshake_keep_pmk(
@@ -3675,7 +3675,7 @@ pub fn handle_assoc_keyed(
 pub(crate) fn handle_assoc_keyed_known(
     store: &StateStore,
     ap_cn: &str,
-    client: &[u8; 6],
+    client: [u8; 6],
     iface: &str,
     at: u64,
     known_bssid: [u8; 6],
@@ -3698,7 +3698,7 @@ pub(crate) fn handle_assoc_keyed_known(
     )
 }
 
-/// Handle a controller-keyed association with a PMK already in hand, staging
+/// Handle a controller-handshake association with a PMK already in hand, staging
 /// the M1 state record into the caller's accept batch instead of a separate
 /// state write.
 pub(crate) fn handle_assoc_keyed_with_pmk_staged(
@@ -5068,6 +5068,85 @@ mod tests {
     }
 
     #[test]
+    fn keyed_m3_replay_counter_advances_past_m1_after_stale_tx_replay() {
+        let store = StateStore::new("m3-replay-test");
+        let cn = "ap2";
+        store.set_local(
+            StateKey::UserField { client: format!("ap:{cn}"), field: "keyed_bss".into() },
+            serde_json::json!({"phy0-ap0": "02:00:00:00:00:02"}),
+            None,
+        );
+        store.set_local(
+            StateKey::UserField {
+                client: format!("ap:{cn}"),
+                field: "profile:default_radio0".into(),
+            },
+            serde_json::json!({"ifaces": "default_radio0", "ifname": "phy0-ap0",
+                               "ssid": "wavetail-keyed", "encryption": "psk2",
+                               "key": "hunter2"}),
+            None,
+        );
+        let client = [0x02u8, 0, 0, 0, 0, 1];
+        let bssid = [0x02u8, 0, 0, 0, 0, 2];
+        let now = crate::now_ms();
+        // Older M3 persisted tx_replay=2; a later invalidated M1 had rc=10.
+        // A new association must build M1 with rc=11 and M3 with rc=12,
+        // never regressing to tx_replay+1=3 (which supplicants drop).
+        store.set_local(
+            StateKey::UserField { client: "eapol:02:00:00:00:00:01".into(), field: "tx_replay".into() },
+            serde_json::json!(2),
+            None,
+        );
+        store.set_local(
+            StateKey::UserField { client: "eapol:02:00:00:00:00:01".into(), field: "m1".into() },
+            serde_json::json!({"anonce": "00".repeat(32), "rc": 10, "at_ms": now}),
+            None,
+        );
+        invalidate_client_handshake(&store, "02:00:00:00:00:01");
+        let _ = crate::dataplane::take_test_raw_frames();
+        let m1_raw = handle_assoc_keyed(&store, cn, &client, "phy0-ap0", now).unwrap();
+        let m1 = EapolKey::parse(&m1_raw[32..]).unwrap();
+        let m1_rc = u64::from_be_bytes(m1.replay);
+        assert_eq!(m1_rc, 11, "M1 consumes the next replay counter");
+        let anonce_hex = store
+            .get(
+                &StateKey::UserField { client: "eapol:02:00:00:00:00:01".into(), field: "m1".into() },
+                now,
+            )
+            .unwrap()["anonce"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let mut anonce = [0u8; 32];
+        for (i, ch) in anonce_hex.as_bytes().chunks(2).enumerate() {
+            anonce[i] = u8::from_str_radix(std::str::from_utf8(ch).unwrap(), 16).unwrap();
+        }
+        let pmk = pmk_from_psk("hunter2", "wavetail-keyed");
+        let snonce = [9u8; 32];
+        let ptk = derive_ptk(&pmk, &bssid, &client, &anonce, &snonce);
+        let kck: [u8; 16] = ptk[0..16].try_into().unwrap();
+        let m2 = build_eapol_key(
+            0x0008 | 0x0100 | 2,
+            16,
+            1,
+            &snonce,
+            &rsn_ie(4, 1),
+            Some(&kck),
+            bssid,
+            client,
+        );
+        let r = handle_eapol(&store, cn, &client, &bssid, &m2[14..], Some("phy0-ap0")).unwrap();
+        assert_eq!(r["detail"], "ptk derived and tk stored", "{r}");
+        let frames = crate::dataplane::take_test_raw_frames();
+        assert_eq!(frames.len(), 1, "one M3 injected");
+        let m3 = EapolKey::parse(&frames[0][32..]).unwrap();
+        let m3_rc = u64::from_be_bytes(m3.replay);
+        assert_eq!(m3_rc, 12, "M3 must advance past M1, not reuse stale tx_replay");
+        assert!(m3_rc > m1_rc);
+        assert_eq!(m3.nonce, m1.nonce);
+    }
+
+    #[test]
     fn m3_wraps_gtk_and_igtk_together() {
         let client = [0x02u8, 0, 0, 0, 0, 1];
         let bssid = [0x02u8, 0, 0, 0, 0, 2];
@@ -5544,7 +5623,7 @@ pub fn handle_eapol(
         let ver = ek.key_info & 7;
         // 802.11r: if the client selected an FT AKM, derive PMK-R0/R1 and the
         // FT PTK instead of the normal PMK-to-PTK expansion. This applies to
-        // both controller-keyed BSSes (we build M3) and AP-authenticated BSSes
+        // both controller-handshake BSSes (we build M3) and AP-authenticated BSSes
         // (hostapd builds M3; we still record the verified TK).
         struct FtCtx {
             r0kh_id: Vec<u8>,
@@ -5582,10 +5661,10 @@ pub fn handle_eapol(
                                     crate::okc::lookup_xxkey(store, &client, ssid, &enc, psk, now)
                                         .unwrap_or_else(|| cand_pmk.to_vec())
                                 };
-                                let keyed = profile.as_ref().is_some_and(|p| p.controller_keyed)
+                                let keyed = profile.as_ref().is_some_and(|p| p.controller_handshake)
                                     || bss_is_keyed(store, ap_cn, &bssid_mac(&bssid), now);
                                 let r0kh_id: Vec<u8> = if keyed {
-                                    crate::ft::keyed_r0kh_id(ssid).into_bytes()
+                                    crate::ft::controller_handshake_r0kh_id(ssid).into_bytes()
                                 } else {
                                     let iface_s = iface.unwrap_or("");
                                     let cfg = crate::ft::ft_peer_config(store, ap_cn, iface_s, now);
@@ -5854,7 +5933,7 @@ pub fn handle_eapol(
         }
         // The agent can authorize the STA the moment M2 verifies (the
         // authorize action is a no-op unless the client is on a
-        // controller-keyed BSS — the agent filters by its own BSS MACs).
+        // controller-handshake BSS — the agent filters by its own BSS MACs).
         let mut r = report(true, "ptk derived and tk stored");
         if let Some(o) = r.as_object_mut() {
             o.insert(
@@ -5901,22 +5980,25 @@ pub fn handle_eapol(
             let gtk = hex_fixed::<16>(&gtk_hex);
             let igtk = hex_fixed::<16>(&igtk_hex);
             let ipn = hex_fixed::<6>(&ipn_hex);
-            let rc = store
+            // M1 already consumed the next replay counter (and persisted it
+            // in the M1 record); M3 must advance past both that and any
+            // earlier tx_replay so the supplicant never sees a counter go
+            // backwards after an invalidation tombstone.
+            let tx_rc = store
                 .get(
                     &StateKey::UserField { client: format!("eapol:{client}"), field: "tx_replay".into() },
                     now,
                 )
                 .and_then(|v| v.as_u64())
-                .or_else(|| {
-                    store
-                        .get(
-                            &StateKey::UserField { client: format!("eapol:{client}"), field: "m1".into() },
-                            now,
-                        )
-                        .and_then(|v| v.get("rc").and_then(serde_json::Value::as_u64))
-                })
-                .unwrap_or(0)
-                + 1;
+                .unwrap_or(0);
+            let m1_rc = store
+                .get(
+                    &StateKey::UserField { client: format!("eapol:{client}"), field: "m1".into() },
+                    now,
+                )
+                .and_then(|v| v.get("rc").and_then(serde_json::Value::as_u64))
+                .unwrap_or(0);
+            let rc = tx_rc.max(m1_rc) + 1;
             store.set_tx_replay(&client, rc, Some(now + 300_000));
             let mut rsn_ie = keyed_m3_rsn_ie(
                 &enc,
@@ -5972,7 +6054,7 @@ pub fn handle_eapol(
     }
 
     if is_m3 {
-        // Group-key delivery from the authenticator (controller-keyed mode:
+        // Group-key delivery from the authenticator (controller-handshake mode:
         // our own M3; shadow mode: hostapd's M3 observed via the monitor).
         // src = BSSID (AP), dst = client — same direction as M1. Unwrap the
         // Key Data with the KEK stored at M2 and cache the GTK per BSSID.
@@ -6745,7 +6827,7 @@ mod ft_controller_tests {
                 "key": key,
                 "ft": ft,
                 "okc": ft,
-                "controller_keyed": keyed,
+                "controller_handshake": keyed,
             }),
             None,
         );
@@ -6801,7 +6883,7 @@ mod ft_controller_tests {
         let r0kh = r0kh_override.map_or_else(
             || {
                 if keyed {
-                    crate::ft::keyed_r0kh_id(SSID)
+                    crate::ft::controller_handshake_r0kh_id(SSID)
                 } else {
                     crate::ft::r0kh_id(AP, IFACE)
                 }
@@ -7246,7 +7328,7 @@ mod private_psk_keyed_tests {
                 "vlan": 105,
                 "dynamic_vlan": true,
                 "dynamic_vlans": [105, 106],
-                "controller_keyed": true,
+                "controller_handshake": true,
                 "private_psks": [
                     {"name": "alice", "mac": "02:00:00:00:00:01", "key": "alice-pass",
                      "vlan": 105, "client_role": "iot"},

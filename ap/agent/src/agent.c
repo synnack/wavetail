@@ -199,6 +199,7 @@ static bool snoop_mac_is_associated(const char *mac)
  * and the AP never sees a GTK-encrypted frame. */
 static struct { char mac[18]; char ifname[32]; } g_keyed_map[64];
 static int g_keyed_n;
+static bool g_bss_map_ready;
 
 static bool ifname_is_keyed(const char *ifname)
 {
@@ -273,6 +274,14 @@ struct pending_assoc {
 	char mac[18];
 	uint64_t at_ms;
 };
+/* Hostapd retries an (Re)Association Response when the first response takes
+ * longer than the client's assoc retry timer (~100ms on ath12k). Each request
+ * produces an "assoc" ubus notification; collapse the retry into the same
+ * association so the controller doesn't invalidate a just-finished handshake. */
+#define ASSOC_RETRY_DEDUP_MS 2000ULL
+#define MAX_LAST_ASSOC AP_MAX_STAS
+static struct { char ifname[IFNAMSIZ]; char mac[18]; uint64_t at_ms; } g_last_assoc[MAX_LAST_ASSOC];
+static int g_last_assoc_n;
 static struct pending_assoc g_pending_assoc[MAX_PENDING_ASSOC];
 static int g_pending_assoc_n;
 static char g_boot_id[64];
@@ -306,6 +315,47 @@ static uint64_t take_pending_assoc(const char *ifname, const char *mac)
 		}
 	}
 	return 0;
+}
+
+static bool assoc_retry_is_duplicate(const char *ifname, const char *mac,
+				     uint64_t at_ms)
+{
+	for (int i = 0; i < g_last_assoc_n; i++) {
+		if (!strcmp(g_last_assoc[i].ifname, ifname) &&
+		    !strcasecmp(g_last_assoc[i].mac, mac)) {
+			bool dup = at_ms > g_last_assoc[i].at_ms &&
+				   at_ms - g_last_assoc[i].at_ms < ASSOC_RETRY_DEDUP_MS;
+			g_last_assoc[i].at_ms = at_ms;
+			return dup;
+		}
+	}
+	int slot = -1;
+	if (g_last_assoc_n < MAX_LAST_ASSOC) {
+		slot = g_last_assoc_n++;
+	} else {
+		/* Evict the oldest entry: disconnect events may be missed or
+		 * the table may hold more MACs than were seen recently. */
+		slot = 0;
+		for (int i = 1; i < g_last_assoc_n; i++) {
+			if (g_last_assoc[i].at_ms < g_last_assoc[slot].at_ms)
+				slot = i;
+		}
+	}
+	copy_str(g_last_assoc[slot].ifname, sizeof(g_last_assoc[slot].ifname), ifname);
+	copy_str(g_last_assoc[slot].mac, sizeof(g_last_assoc[slot].mac), mac);
+	g_last_assoc[slot].at_ms = at_ms;
+	return false;
+}
+
+static void assoc_retry_forget(const char *ifname, const char *mac)
+{
+	for (int i = 0; i < g_last_assoc_n; i++) {
+		if (!strcmp(g_last_assoc[i].ifname, ifname) &&
+		    !strcasecmp(g_last_assoc[i].mac, mac)) {
+			g_last_assoc[i] = g_last_assoc[--g_last_assoc_n];
+			return;
+		}
+	}
 }
 
 static void assoc_post_cb(struct uloop_timeout *timer)
@@ -343,7 +393,8 @@ static void assoc_post_cb(struct uloop_timeout *timer)
 			 * it and re-sending an M1 the connected client ignores. */
 			authorized = tk_reported || sta_authorized_ubus(ifname, mac);
 		}
-		post_assoc(ifname, mac, authorized, true, true, ft, akm, at_ms);
+		bool duplicate = assoc_retry_is_duplicate(ifname, mac, at_ms);
+		post_assoc(ifname, mac, authorized, true, !duplicate, ft, akm, at_ms);
 		if (ifname_is_sae(ifname))
 			report_sta_pmk(ifname, mac);
 	}
@@ -3135,6 +3186,7 @@ static void post_disconnect(const char *ifname, const char *mac, unsigned reason
 	snprintf(cmac, sizeof(cmac), "%02x:%02x:%02x:%02x:%02x:%02x",
 		 m[0], m[1], m[2], m[3], m[4], m[5]);
 	seen_client_forget(ifname, cmac);
+	assoc_retry_forget(ifname, cmac);
 	(void)take_pending_assoc(ifname, cmac);
 	wavetail_DisconnectReport msg = wavetail_DisconnectReport_init_zero;
 	copy_str(msg.mac, sizeof(msg.mac), cmac);
@@ -4180,16 +4232,30 @@ static int eapol_open_monitor(struct eapol_mon *m, const char *iface)
 	const char *suffix = m->phy;
 	if (!strncmp(suffix, "phy", 3)) suffix += 3;
 	snprintf(m->mon, sizeof(m->mon), "mon%.*s", (int)sizeof(m->mon) - 4, suffix);
-	/* Recreate the monitor on this phy (name is phy-derived) and copy the
-	 * current AP channel. Retries harmlessly until the driver/phy exists. */
-	fmt_buf(cmd, sizeof(cmd),
-		"iw dev %s del 2>/dev/null; "
-		"iw phy %s interface add %s type monitor && "
-		"ip link set %s up && "
-		"chan=$(iw dev %s info 2>/dev/null | awk '/channel/ {print $2; exit}'); "
-		"[ -n \"$chan\" ] && iw dev %s set channel $chan 2>/dev/null; true",
-		m->mon, m->phy, m->mon, m->mon, m->iface, m->mon);
-	if (system(cmd) != 0) return -1;
+	/* Reuse an existing monitor on this phy: multiple non-keyed BSSes
+	 * can share one phy, and recreating monX would break the other
+	 * socket bound to it. */
+	bool shared = false;
+	for (int i = 0; i < MAX_EAPOL; i++) {
+		if (&g_eapol[i] != m && g_eapol[i].fd >= 0 &&
+		    g_eapol[i].mon[0] && !strcmp(g_eapol[i].mon, m->mon)) {
+			shared = true;
+			break;
+		}
+	}
+	if (!shared) {
+		/* Recreate the monitor on this phy (name is phy-derived) and copy
+		 * the current AP channel. Retries harmlessly until the driver/phy
+		 * exists. */
+		fmt_buf(cmd, sizeof(cmd),
+			"iw dev %s del 2>/dev/null; "
+			"iw phy %s interface add %s type monitor && "
+			"ip link set %s up && "
+			"chan=$(iw dev %s info 2>/dev/null | awk '/channel/ {print $2; exit}'); "
+			"[ -n \"$chan\" ] && iw dev %s set channel $chan 2>/dev/null; true",
+			m->mon, m->phy, m->mon, m->mon, m->iface, m->mon);
+		if (system(cmd) != 0) return -1;
+	}
 	int fd = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL));
 	if (fd < 0) return -1;
 	struct ifreq ifr;
@@ -4217,6 +4283,34 @@ static int eapol_open_monitor(struct eapol_mon *m, const char *iface)
 	m->fd = fd;
 	fprintf(stderr, "eapol sniffer bound to %s (%s)\n", m->mon, m->iface);
 	return 0;
+}
+
+static void eapol_close_monitor(int idx)
+{
+	struct eapol_mon *m = &g_eapol[idx];
+	if (m->fd >= 0) {
+		uloop_fd_delete(&m->ufd);
+		close(m->fd);
+		m->fd = -1;
+	}
+	if (m->mon[0]) {
+		bool shared = false;
+		for (int j = 0; j < MAX_EAPOL; j++) {
+			if (j != idx && g_eapol[j].fd >= 0 && g_eapol[j].mon[0] &&
+			    !strcmp(g_eapol[j].mon, m->mon)) {
+				shared = true;
+				break;
+			}
+		}
+		if (!shared) {
+			char cmd[128];
+			fmt_buf(cmd, sizeof(cmd), "iw dev %s del 2>/dev/null || true", m->mon);
+			(void)system(cmd);
+		}
+		m->mon[0] = 0;
+	}
+	m->iface[0] = 0;
+	m->phy[0] = 0;
 }
 
 static bool eapol_mon_name_for(const char *iface, char *mon, size_t monlen)
@@ -4264,6 +4358,10 @@ static void eapol_append_splitmac_ifaces(char *list, size_t len)
 		if (sscanf(line, "%15s %*d %*s %*s %d", ifname, &splitmac) != 2)
 			continue;
 		if (!splitmac || !ifname[0]) continue;
+		/* Controller-handshake BSSes handle EAPOL entirely in the
+		 * controller; binding an air monitor for them only churns
+		 * monitor interfaces on the shared phy. */
+		if (ifname_is_keyed(ifname)) continue;
 		if (eapol_list_has_iface(list, ifname)) continue;
 		size_t cur = strlen(list);
 		if (cur + 1 + strlen(ifname) >= len) continue;
@@ -4275,7 +4373,7 @@ static void eapol_append_splitmac_ifaces(char *list, size_t len)
 
 static void poll_eapol(void)
 {
-	if (!g_cfg.controller_count)
+	if (!g_cfg.controller_count || !g_bss_map_ready)
 		return;
 	if (!g_eapol_init) {
 		for (int i = 0; i < MAX_EAPOL; i++) g_eapol[i].fd = -1;
@@ -4299,23 +4397,22 @@ static void poll_eapol(void)
 			if (!iface_has_station(tok)) {
 				char mon[IFNAMSIZ], cmd[128];
 				if (eapol_mon_name_for(tok, mon, sizeof(mon))) {
-					fmt_buf(cmd, sizeof(cmd), "iw dev %s del 2>/dev/null || true", mon);
-					(void)system(cmd);
+					bool shared = false;
+					for (int j = 0; j < MAX_EAPOL; j++)
+						if (j != idx && g_eapol[j].fd >= 0 &&
+						    g_eapol[j].mon[0] && !strcmp(g_eapol[j].mon, mon))
+							shared = true;
+					if (!shared) {
+						fmt_buf(cmd, sizeof(cmd), "iw dev %s del 2>/dev/null || true", mon);
+						(void)system(cmd);
+					}
 				}
 				continue;
 			}
 			if (eapol_open_monitor(m, tok) < 0) continue;
 		} else {
 			if (time(NULL) >= m->active_until && !iface_has_station(tok)) {
-				uloop_fd_delete(&m->ufd);
-				close(m->fd);
-				m->fd = -1;
-				if (m->mon[0]) {
-					char cmd[128];
-					fmt_buf(cmd, sizeof(cmd), "iw dev %s del 2>/dev/null || true", m->mon);
-					(void)system(cmd);
-					m->mon[0] = 0;
-				}
+				eapol_close_monitor(idx);
 				continue;
 			}
 			/* Keep the monitor on the AP's current channel. */
@@ -4331,7 +4428,8 @@ static void poll_eapol(void)
 
 static void eapol_activate_iface(const char *iface)
 {
-	if (!g_cfg.controller_count || !iface || !*iface)
+	if (!g_cfg.controller_count || !g_bss_map_ready || !iface || !*iface ||
+	    ifname_is_keyed(iface))
 		return;
 	if (!g_eapol_init) {
 		for (int i = 0; i < MAX_EAPOL; i++) g_eapol[i].fd = -1;
@@ -4358,17 +4456,8 @@ static void eapol_deactivate_if_idle(const char *iface)
 		struct eapol_mon *m = &g_eapol[i];
 		if (!m->iface[0] || strcmp(m->iface, iface) != 0)
 			continue;
-		if (m->fd >= 0 && !iface_has_station(iface)) {
-			uloop_fd_delete(&m->ufd);
-			close(m->fd);
-			m->fd = -1;
-			if (m->mon[0]) {
-				char cmd[128];
-				fmt_buf(cmd, sizeof(cmd), "iw dev %s del 2>/dev/null || true", m->mon);
-				(void)system(cmd);
-				m->mon[0] = 0;
-			}
-		}
+		if (m->fd >= 0 && !iface_has_station(iface))
+			eapol_close_monitor(i);
 		return;
 	}
 }
@@ -4379,17 +4468,8 @@ static void eapol_idle_cb(struct uloop_timeout *timer)
 	for (int i = 0; i < MAX_EAPOL; i++) {
 		struct eapol_mon *m = &g_eapol[i];
 		if (m->fd >= 0 && m->iface[0] && time(NULL) >= m->active_until &&
-		    !iface_has_station(m->iface)) {
-			uloop_fd_delete(&m->ufd);
-			close(m->fd);
-			m->fd = -1;
-			if (m->mon[0]) {
-				char cmd[128];
-				fmt_buf(cmd, sizeof(cmd), "iw dev %s del 2>/dev/null || true", m->mon);
-				(void)system(cmd);
-				m->mon[0] = 0;
-			}
-		}
+		    !iface_has_station(m->iface))
+			eapol_close_monitor(i);
 	}
 	uloop_timeout_set(timer, 1000);
 }
@@ -4619,9 +4699,23 @@ static bool hostapd_bssid_for(const struct hostapd_bss_map *map, int n,
 	return false;
 }
 
+/* Drop air monitors for ifaces that are now controller-handshake BSSes;
+ * their EAPOL is handled entirely in the controller and a monitor on the
+ * shared phy only churns channel contexts. */
+static void eapol_drop_keyed_monitors(void)
+{
+	for (int i = 0; i < MAX_EAPOL; i++) {
+		struct eapol_mon *m = &g_eapol[i];
+		if (!m->iface[0] || !ifname_is_keyed(m->iface))
+			continue;
+		eapol_close_monitor(i);
+	}
+}
+
 static int apply_profiles_multi(json_object *root, json_object *profiles_arr, json_object *vlans_obj)
 {
 	(void)root;
+	g_bss_map_ready = false;
 	char desired_secs[64][64];
 	int ndes = 0;
 	char gre_ifnames[64][32];
@@ -5169,7 +5263,14 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 	 * generation or the temporary 00:03:7f address are read into the raw
 	 * and keyed BSSID module parameters. */
 	bool all_ready = false;
-	for (int t = 0; t < 450; t++) {
+	/* hostapd's reconf disables/removes the old BSS netdevs asynchronously
+	 * after first enabling the new configs, so a single all-present poll
+	 * can catch the old generation just before it disappears. Require the
+	 * complete set to stay present and MAC-matched for a quiescent window
+	 * before reading MACs into the raw/keyed module parameters. */
+	int stable_polls = 0;
+	const int stable_needed = 15; /* 3s at 200ms polls */
+	for (int t = 0; t < 600; t++) {
 		bool all = true;
 		struct hostapd_bss_map hmap[64];
 		int hmap_n = load_hostapd_bssids(hmap, 64, &reconf_start);
@@ -5197,8 +5298,13 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 			if (access(path, R_OK) != 0) { all = false; break; }
 		}
 		if (all) {
-			all_ready = true;
-			break;
+			stable_polls++;
+			if (stable_polls >= stable_needed) {
+				all_ready = true;
+				break;
+			}
+		} else {
+			stable_polls = 0;
 		}
 		usleep(200000);
 	}
@@ -5278,6 +5384,9 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 			}
 		}
 	}
+	g_bss_map_ready = all_ready;
+	if (all_ready)
+		eapol_drop_keyed_monitors();
 	static const char *const raw_param_paths[] = {
 		"/sys/module/mt76/parameters/wavetail_raw_bssids",
 		"/sys/module/ath12k/parameters/wavetail_raw_bssids",
@@ -6831,6 +6940,7 @@ static void poll_desired(void)
 				  json_object_get_type(vlans_obj) == json_type_object &&
 				  json_object_object_length(vlans_obj) > 0;
 		int rc = 0;
+		g_bss_map_ready = false;
 		/* One tunnel per AP today; pick the most demanding mode among
 		 * the AP's profiles so security is never silently downgraded:
 		 * ipsec > gre-raw-crypted > vxlan > gre-decrypted > local-breakout. */
@@ -6885,8 +6995,11 @@ static void poll_desired(void)
 					}
 				}
 			}
+			if (rc == 0)
+				g_bss_map_ready = true;
 		} else if (!have_vlans) {
 			/* No VLANs to apply: keep tunnels/BSSes as-is. */
+			g_bss_map_ready = true;
 			json_object_put(root);
 			return;
 		}
@@ -6932,7 +7045,7 @@ static void poll_desired(void)
 		ensure_policy_ifaces();
 		apply_desired_neighbors(root);
 		json_object_put(root);
-		if (rc == 0 && tunnel_ok) {
+		if (rc == 0 && tunnel_ok && g_bss_map_ready) {
 			g_last_profile_hash = hash;
 			g_profile_checked = true;
 		}

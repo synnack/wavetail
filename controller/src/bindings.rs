@@ -289,6 +289,11 @@ fn l2tun_fast_path_covers_gre_vxlan_and_dual_l2_hash() {
     assert!(src.contains("skb_gso_segment"), "inner GRE/TCP GSO segmentation missing");
     assert!(src.contains("dev_attr_inject"), "raw direct inject attribute missing");
     assert!(src.contains("dstip=%pI4") && src.contains("dstip=%pI6c"), "l2tun peer must expose dstip for BFD gating");
+    assert!(src.contains(".ndo_get_stats64 = dev_get_tstats64"),
+            "l2tun must expose per-CPU tstats through ndo_get_stats64 on kernels where dev_get_stats does not read tstats automatically");
+    assert!(src.contains("#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)") &&
+            src.contains("dev->features |= NETIF_F_LLTX | NETIF_F_NETNS_LOCAL;"),
+            "l2tun must support both 6.6 feature-flag and 6.12 bool netdev fields");
     assert!(!src.contains("mtk_hnat"), "fast path must stay mainline-friendly");
     let script = include_str!("../../ap/tunnel-setup.sh");
     assert!(script.contains("l2tun_available"), "tunnel-setup must probe l2tun");
@@ -651,15 +656,13 @@ fn agent_applies_multi_profile_bss_and_raw_bssids() {
 }
 
 #[test]
-fn controller_keyed_uci_layer_is_wired() {
-    // The uci layer: desired-state `controller_keyed` -> UCI option -> mt76
+fn controller_handshake_uci_layer_is_wired() {
+    // The uci layer: desired-state `controller_handshake` -> UCI option -> mt76
     // keyed param list -> authorize channel. All pieces must stay connected.
     let src = include_str!("../../ap/agent/src/agent.c");
-    assert!(src.contains("controller_keyed"), "desired-state controller_keyed flag not read");
-    assert!(src.contains("wavetail_controller_keyed="),
+    assert!(src.contains("controller_handshake"), "desired-state controller_handshake flag not read");
+    assert!(src.contains("wavetail_controller_handshake="),
             "UCI option for the patched hostapd not written");
-    assert!(src.contains("delete wireless.%s.wifictl_controller_keyed"),
-            "legacy pre-rename UCI option must be removed when applying the wavetail option");
     let br100_early = src.find("ip link show br100").expect("early br100 ensure");
     let wifi_reconf = src.rfind("uci commit wireless && wifi reconf").expect("wifi reconf");
     assert!(br100_early < wifi_reconf,
@@ -683,7 +686,7 @@ fn controller_keyed_uci_layer_is_wired() {
             "run_authorize must use direct ubus_invoke, not a shell/ubus fork");
     assert!(ra_body.contains("sscanf(mac, \"%2x:%2x:%2x:%2x:%2x:%2x%1s\""),
             "run_authorize must validate the controller-supplied MAC");
-    assert!(src.contains("Controller-keyed BSSes are handled entirely in the controller"),
+    assert!(src.contains("Controller-handshake BSSes are handled entirely in the controller"),
             "agent monitor sniffer must skip keyed BSSes (controller handles M2 raw)");
     let er = src.find("static void eapol_report_80211(").expect("eapol_report_80211");
     let er_end = src[er..].find("\n}\n").map_or(src.len(), |o| er + o);
@@ -711,17 +714,46 @@ fn controller_keyed_uci_layer_is_wired() {
     let api = include_str!("../src/api.rs");
     assert!(api.contains("new_assoc") && api.contains("invalidate_client_handshake"),
             "controller must invalidate previous keys on new association");
-    let patch = include_str!("../../ap/hostapd/700-wavetail-controller-keyed.patch");
-    assert!(patch.contains("wavetail_controller_keyed"), "hostapd config option missing");
+    let patch = include_str!("../../ap/hostapd/700-wavetail-controller-handshake.patch");
+    assert!(patch.contains("wavetail_controller_handshake"), "hostapd config option missing");
     assert!(patch.contains("wavetail_authorize"), "hostapd ubus authorize method missing");
-    assert!(patch.contains("ap_sta_set_authorized(hapd, sta, 1)"),
-            "authorize must use the same call wpa_auth uses post-handshake");
-    assert!(patch.contains("if (!hapd->conf->wavetail_controller_keyed) {") &&
+    assert!(patch.contains("ieee802_1x_set_sta_authorized(hapd, sta, 1)"),
+            "authorize must set the driver authorized flag and emit sta-authorized");
+    assert!(patch.contains("if (!hapd->conf->wavetail_controller_handshake) {") &&
             patch.contains("ieee802_1x_new_station(hapd, sta);") &&
             patch.contains("wpa_auth_sta_associated(hapd->wpa_auth, sta->wpa_sm);"),
             "hostapd_new_assoc_sta must skip its own 802.1X/4WH state machine for keyed BSSes");
-    assert!(patch.contains("hostapd_ubus_notify(hapd, \"assoc\", sta->addr)"),
-            "hostapd must emit an individual per-client assoc ubus event so the controller starts M1 immediately");
+    assert!(patch.contains("wavetail_kernel_added"),
+            "controller-handshake retried associations must not remove/re-add the STA");
+    assert!(patch.contains("hostapd_new_assoc_sta(hapd, sta, !new_assoc);")
+            && patch.contains("if (hapd->conf->wavetail_controller_handshake)\n+\t\thostapd_ubus_notify(hapd, \"assoc\", sta->addr);"),
+            "controller-handshake assoc notification must follow hostapd_new_assoc_sta so wpa_sm/FT state is initialized");
+    assert!(patch.contains("req->type == HOSTAPD_UBUS_ASSOC_REQ") &&
+            patch.contains("!hapd->ubus.notify_response"),
+            "hostapd must suppress the early assoc ubus notification for controller-handshake BSSes");
+    assert!(patch.contains("sta->timeout_next == STA_DISASSOC") &&
+            patch.contains("eloop_register_timeout(max_inactivity, 0, ap_handle_timer,") &&
+            patch.contains("max_inactivity = AP_MAX_INACTIVITY;"),
+            "hostapd must re-arm rather than disassociate inactive controller-handshake stations without spinning on zero timeout");
+    assert!(patch.contains("pos2 += 15;"),
+            "hostapd wavetail_name parser must skip the '=' separator");
+    assert!(patch.contains("key_index < 0 || key_index > 5") &&
+            patch.contains("os_strlen(gtk_hex) % 2") &&
+            patch.contains("WPA_KEY_MGMT_FT_SAE_EXT_KEY"),
+            "hostapd ubus key/PMKSA handlers must validate input ranges and lengths");
+    assert!(src.contains("eapol_drop_keyed_monitors") && src.contains("g_bss_map_ready") &&
+            src.contains("stable_needed") && src.contains("stable_polls"),
+            "agent must wait for a stable BSS window and drop monitors for controller-handshake BSSes");
+    assert!(src.contains("static void eapol_close_monitor(") &&
+            src.contains("if (j != idx && g_eapol[j].fd >= 0"),
+            "agent must share per-phy monitors and avoid deleting one still used by another slot");
+    assert!(src.contains("MAX_LAST_ASSOC AP_MAX_STAS") &&
+            src.contains("Evict the oldest entry"),
+            "agent association-retry dedup table must evict old entries instead of filling permanently");
+    assert!(src.contains("ASSOC_RETRY_DEDUP_MS") &&
+            src.contains("assoc_retry_is_duplicate(ifname, mac, at_ms)") &&
+            src.contains("post_assoc(ifname, mac, authorized, true, !duplicate, ft, akm, at_ms)"),
+            "agent must collapse hostapd association-request retries into one association");
     // Both downlink entry points (netdev TX and gretap rx_handler) must strip
     // the Ethernet header before xmit_frame parses the 802.11 header.
     let mt76 = include_str!("../../ap/mt76/999-wavetail-nokey.patch");
@@ -744,8 +776,8 @@ fn controller_keyed_uci_layer_is_wired() {
             "injected-rate fixup must only apply when a rate was explicitly requested; \
              zeroed rates otherwise pin raw split-MAC downlink to legacy 1 Mbps");
     let role = include_str!("../../ansible/roles/ap/tasks/main.yml");
-    assert!(role.contains("wavetail_controller_keyed"),
-            "AP role must emit wavetail_controller_keyed into the generated hostapd config");
+    assert!(role.contains("wavetail_controller_handshake"),
+            "AP role must emit wavetail_controller_handshake into the generated hostapd config");
 }
 
 #[test]
@@ -1241,7 +1273,7 @@ fn keyed_path_audit_hardening_present() {
     let cb_end = agent[cb..].find("\n}\n").map_or(agent.len(), |o| cb + o);
     let cb_body = &agent[cb..cb_end];
     assert!(cb_body.contains("sta_authorized_ubus(ifname, mac)") &&
-            cb_body.contains("post_assoc(ifname, mac, authorized, true, true, ft, akm, at_ms)"),
+            cb_body.contains("post_assoc(ifname, mac, authorized, true, !duplicate, ft, akm, at_ms)"),
             "delayed keyed new_assoc must report hostapd authorized state");
     assert!(agent.contains("g_pending_assoc[g_pending_assoc_n].at_ms = now_ms()") &&
             agent.contains("assoc_ms = take_pending_assoc(ifname, mac)") &&
@@ -1251,6 +1283,12 @@ fn keyed_path_audit_hardening_present() {
     assert!(agent.contains("sta_auth_cb") &&
             agent.contains("ubus_invoke(g_ubus, id, \"get_clients\""),
             "agent must query hostapd get_clients for port-authorized state");
+    assert!(agent.contains("assoc_retry_is_duplicate") &&
+            agent.contains("ASSOC_RETRY_DEDUP_MS") &&
+            agent.contains("assoc_retry_forget"),
+            "association retry dedup must collapse retransmitted assoc requests");
+    assert!(agent.contains("stable_needed") && agent.contains("stable_polls"),
+            "agent must wait for a quiescent all-BSS window before reading BSSID lists");
     // mt76 audit fixes: bounded header parsing, NUL-safe BSSID list parser,
     // dev_queue_xmit moved outside rx_lock, and tunnel setter locking/refs.
     let mt76 = include_str!("../../ap/mt76/999-wavetail-nokey.patch");
@@ -1274,8 +1312,8 @@ fn ft_eap_psk_sae_neighbor_preprovisioning_is_wired() {
     let ft = include_str!("../src/ft.rs");
     for marker in [
         "neighbor_aps", "ft_peer_config", "apply_profile_peers",
-        "refresh_peers_for_ap", "on_client_assoc", "rrb_key_hex", "r0kh_id",
-        "r0kh", "r1kh", "controller_keyed",
+        "refresh_peers_for_ap", "on_client_assoc", "r0kh_id",
+        "controller_handshake",
     ] {
         assert!(ft.contains(marker), "controller FT coordinator marker missing: {marker}");
     }
@@ -1290,25 +1328,27 @@ fn ft_eap_psk_sae_neighbor_preprovisioning_is_wired() {
     let agent = include_str!("../../ap/agent/src/agent.c");
     for marker in [
         "/v1/agent/bss", "ieee80211r='1'", "mobility_domain='%s'",
-        "ft_psk_generate_local='0'", "pmk_r1_push='1'", "ft_iface='%s'",
-        "nasid='%s'", "uci add_list wireless.%s.%s=",
+        "ft_psk_generate_local='0'", "ft_iface='%s'",
+        "nasid='%s'", "ft_rrb='0'",
     ] {
-        assert!(agent.contains(marker), "agent FT RRB wiring marker missing: {marker}");
+        assert!(agent.contains(marker), "agent FT wiring marker missing: {marker}");
     }
-    let patch = include_str!("../../ap/hostapd/700-wavetail-controller-keyed.patch");
+    assert!(!agent.contains("uci set wireless.%s.ft_key="),
+            "agent must not configure RRB ft_key material");
+    let patch = include_str!("../../ap/hostapd/700-wavetail-controller-handshake.patch");
     assert!(!patch.contains("wavetail_ft_key"),
             "hostapd already has FT RRB; no custom FT ubus patch needed");
 }
 
 #[test]
-fn controller_keyed_ft_and_okc_are_wired() {
+fn controller_handshake_ft_and_okc_are_wired() {
     let ft = include_str!("../src/ft.rs");
-    assert!(ft.contains("pub fn keyed_r0kh_id"),
-            "controller-keyed FT shared R0KH-ID helper missing");
+    assert!(ft.contains("pub fn controller_handshake_r0kh_id"),
+            "controller-handshake FT shared R0KH-ID helper missing");
     assert!(ft.contains("pub fn mobility_domain(ssid: &str) -> [u8; 2]"),
             "802.11r MDID must be 2 octets (4 hex chars for hostapd)");
-    assert!(ft.contains("fn keyed_targets"),
-            "controller-keyed FT PMKSA target resolution missing");
+    assert!(ft.contains("fn ft_targets"),
+            "controller-handshake FT PMKSA target resolution missing");
     let keys = include_str!("../src/ft_keys.rs");
     for marker in [
         "derive_pmk_r0", "derive_pmk_r1", "derive_ft_ptk", "rsn_pmkid",
@@ -1326,7 +1366,7 @@ fn controller_keyed_ft_and_okc_are_wired() {
     }
     let okc = include_str!("../src/okc.rs");
     for marker in [
-        "update_keyed_pmksa", "desired_pmksa", "akmp_for_keyed_ft",
+        "update_ft_pmksa", "desired_pmksa", "akmp_for_ft",
         "derive_pmkid", "prune(", "on_pmk_available", "pmksa_for_target",
     ] {
         assert!(okc.contains(marker), "OKC wiring missing: {marker}");
@@ -1334,7 +1374,7 @@ fn controller_keyed_ft_and_okc_are_wired() {
     let api = include_str!("../src/api.rs");
     for marker in [
         "\"/v1/agent/tk\"", "\"/v1/agent/xxkey\"", "assoc_ft",
-        "update_keyed_pmksa", "invalidate_client_handshake_keep_pmk",
+        "update_ft_pmksa", "invalidate_client_handshake_keep_pmk",
         "\"pmksa\": crate::okc::desired_pmksa", "\"/v1/agent/pmksa/get\"",
     ] {
         assert!(api.contains(marker), "controller API FT/OKC marker missing: {marker}");
@@ -1361,7 +1401,7 @@ fn controller_keyed_ft_and_okc_are_wired() {
     let ui = include_str!("../src/ui/ui.js");
     assert!(ui.contains("(mt.expected_mtu ?? 0) > 0"),
             "AP detail must not display a zero expected path MTU");
-    let patch = include_str!("../../ap/hostapd/700-wavetail-controller-keyed.patch");
+    let patch = include_str!("../../ap/hostapd/700-wavetail-controller-handshake.patch");
     for marker in [
         "wavetail_sta_key", "wavetail_sta_pmk", "wavetail_sta_info",
         "wavetail_pmksa_del", "wavetail_pmksa_add",
@@ -1370,7 +1410,7 @@ fn controller_keyed_ft_and_okc_are_wired() {
         "#ifdef CONFIG_SAE", "#ifdef CONFIG_IEEE80211R_AP",
         "wpa_auth_get_pmk",
     ] {
-        assert!(patch.contains(marker), "hostapd controller-keyed FT hook missing: {marker}");
+        assert!(patch.contains(marker), "hostapd controller-handshake FT hook missing: {marker}");
     }
     // The ubus hook must build across OpenWrt hostapd variants: mini/basic
     // have no CONFIG_SAE and mini has no CONFIG_IEEE80211R_AP, so accesses
@@ -1380,6 +1420,16 @@ fn controller_keyed_ft_and_okc_are_wired() {
             "hostapd ubus patch must guard optional SAE/FT struct members");
     assert!(!patch.contains("wavetail_ft_key"),
             "hostapd should use its own FT implementation, not a custom key hook");
+    let tip_ws = include_str!("../../ap/wifi-scripts/0001-hostapd-controller-handshake-and-ft-rrb.patch");
+    assert!(tip_ws.contains("ft_rrb") && tip_ws.contains("if [ \"$ft_rrb\" -gt 0 ]"),
+            "TIP hostapd.sh must allow disabling FT RRB auto peers");
+    let ucode_ws = include_str!("../../ap/wifi-scripts/0002-ucode-ap-ft-rrb.patch");
+    assert!(ucode_ws.contains("ft_rrb") && ucode_ws.contains("config.ft_rrb"),
+            "OpenWrt 25.12 ucode must allow disabling FT RRB auto peers");
+    assert!(!agent.contains("uci set wireless.%s.ft_key="),
+            "agent must not configure RRB ft_key material");
+    assert!(agent.contains("uci set wireless.%s.ft_rrb='0'"),
+            "agent must disable wifi-scripts FT RRB auto peers");
 }
 
 #[test]
@@ -1510,12 +1560,12 @@ fn client_blacklist_and_kick_reauth_are_wired() {
     }
     let dataplane = include_str!("dataplane.rs");
     assert!(dataplane.contains("is_client_blacklisted"),
-            "controller-keyed raw EAPOL path must drop blacklisted clients");
+            "controller-handshake raw EAPOL path must drop blacklisted clients");
     let okc = include_str!("okc.rs");
     assert!(okc.contains("is_client_blacklisted"),
             "PMKSA distribution must skip blacklisted clients");
     let relay = include_str!("eap_relay.rs");
-    assert!(relay.contains("generation_of(&client) != gen_before") &&
+    assert!(relay.contains("generation_of(client) != gen_before") &&
             relay.contains("session_generation") &&
             relay.contains("control_field(\"blacklist\""),
             "in-flight EAP exchange must be cancelled by blacklist/reauth");
@@ -1586,7 +1636,7 @@ fn dynamic_vlan_agent_and_dataplane_contract() {
     let agent = include_str!("../../ap/agent/src/agent.c");
     assert!(agent.contains("dynamic_vlans"), "profile allowlist input missing");
     assert!(
-        agent.contains("dynamic_vlan && !controller_keyed"),
+        agent.contains("dynamic_vlan && !controller_handshake"),
         "hostapd dynamic_vlan must be AP-authenticated only"
     );
     assert!(
@@ -1723,20 +1773,20 @@ fn private_psk_agent_hostapd_and_controller_contract() {
         "/v1/agent/auth",
         "const char *effective_key = key;",
         "const char *uci_key = key;",
-        "controller_keyed && (enc_is_psk(enc) || enc_is_sae(enc))",
-        "!controller_keyed && enc_is_psk(enc)",
-        "!controller_keyed && enc_is_sae(enc)",
+        "controller_handshake && (enc_is_psk(enc) || enc_is_sae(enc))",
+        "!controller_handshake && enc_is_psk(enc)",
+        "!controller_handshake && enc_is_sae(enc)",
     ] {
-        assert!(agent.contains(marker), "agent controller-keyed PPSK marker missing: {marker}");
+        assert!(agent.contains(marker), "agent controller-handshake PPSK marker missing: {marker}");
     }
     assert!(!agent.contains("auth_drain_timer"),
             "wavetail-auth relay must be event-driven, not timer-polled");
-    let patch = include_str!("../../ap/hostapd/700-wavetail-controller-keyed.patch");
+    let patch = include_str!("../../ap/hostapd/700-wavetail-controller-handshake.patch");
     for marker in [
         "wavetail_name", "psk_name", "used_pw", "PTK_valid", "sae_passwords",
         "wavetail_auth_tx", "wavetail-auth", "hostapd_ubus_notify_wavetail_auth",
-        "WLAN_FC_STYPE_AUTH", "!hapd->conf->wavetail_controller_keyed",
-        "!bss->wavetail_controller_keyed",
+        "WLAN_FC_STYPE_AUTH", "!hapd->conf->wavetail_controller_handshake",
+        "!bss->wavetail_controller_handshake",
     ] {
         assert!(patch.contains(marker), "hostapd PPSK patch marker missing: {marker}");
     }

@@ -52,7 +52,12 @@ fn crypto_snapshots(store: &StateStore, shards: usize) -> Vec<HashMap<[u8; 6], C
     let now = crate::now_ms();
     let mut out = vec![HashMap::new(); shards];
     for (mac, c) in splitmac::list_clients_crypto(store, now) {
-        if !splitmac::client_is_splitmac(store, &splitmac::mac_str(&mac), now) {
+        let mac_s = splitmac::mac_str(&mac);
+        if !splitmac::client_is_splitmac(store, &mac_s, now) ||
+            !crate::proxy::controller_should_proxy_mac(
+                store, store.controller_id(), &mac_s, now,
+            )
+        {
             continue;
         }
         let s = shard_for_mac(&mac, shards);
@@ -499,6 +504,7 @@ pub fn spawn_with_socket(
         let cpus = cpus.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_millis(20));
+            let mut last_owner_seq = store.owner_mutation_seq();
             let mut last_iface_scan = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
             let mut last_tap_attach = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
             let mut last_child_check = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
@@ -562,7 +568,11 @@ pub fn spawn_with_socket(
                     for mac_s in dirty_crypto {
                         let Some(mac) = splitmac::parse_mac(&mac_s) else { continue };
                         let s = shard_for_mac(&mac, shards);
-                        let entry = if splitmac::client_is_splitmac(&store, &mac_s, now_ms) {
+                        let entry = if splitmac::client_is_splitmac(&store, &mac_s, now_ms) &&
+                            crate::proxy::controller_should_proxy_mac(
+                                &store, store.controller_id(), &mac_s, now_ms,
+                            )
+                        {
                             splitmac::load_client_crypto(&store, &mac_s, now_ms)
                                 .map(|c| crypto_entry(mac, &c))
                         } else {
@@ -585,6 +595,40 @@ pub fn spawn_with_socket(
                                 entries: std::mem::take(&mut upserts[s]),
                                 removed: std::mem::take(&mut removed[s]),
                             });
+                        }
+                    }
+                }
+
+                let owner_seq = store.owner_mutation_seq();
+                if owner_seq != last_owner_seq {
+                    last_owner_seq = owner_seq;
+                    let desired = crypto_snapshots(&store, shards);
+                    let mut st = state.lock().unwrap();
+                    for (s, shard_desired) in desired.iter().enumerate().take(shards) {
+                        let mut upserts = Vec::new();
+                        let mut removed = Vec::new();
+                        for (mac, entry) in shard_desired {
+                            if st.crypto[s].get(mac) != Some(entry) {
+                                st.crypto[s].insert(*mac, entry.clone());
+                                upserts.push(entry.clone());
+                            }
+                        }
+                        let stale: Vec<[u8; 6]> = st.crypto[s]
+                            .keys()
+                            .copied()
+                            .filter(|mac| !shard_desired.contains_key(mac))
+                            .collect();
+                        for mac in stale {
+                            st.crypto[s].remove(&mac);
+                            removed.push(splitmac::mac_str(&mac));
+                        }
+                        if let Some((_, tx)) = &st.workers[s] {
+                            if !upserts.is_empty() || !removed.is_empty() {
+                                let _ = tx.send(CtrlMsg::CryptoDelta {
+                                    entries: std::mem::take(&mut upserts),
+                                    removed: std::mem::take(&mut removed),
+                                });
+                            }
                         }
                     }
                 }
@@ -708,6 +752,74 @@ mod tests {
             .flat_map(|m| m.into_values().map(|e| e.mac))
             .collect();
         assert_eq!(all, vec![splitmac::mac_str(&split)]);
+    }
+
+    #[test]
+    fn crypto_snapshot_tracks_owner_and_failover() {
+        let now = crate::now_ms();
+        let mac = [0x02u8, 0, 0, 0, 0, 0x21];
+        let cmac = splitmac::mac_str(&mac);
+        let store = Arc::new(StateStore::new("controller0"));
+        store.set_local(
+            StateKey::UserField { client: "ha".into(), field: "controllers".into() },
+            serde_json::json!(["controller0", "controller1"]),
+            None,
+        );
+        store.set_local(
+            StateKey::UserField { client: "ap:ap1".into(), field: "pair".into() },
+            serde_json::json!(["controller0", "controller1"]),
+            None,
+        );
+        store.set_local(
+            StateKey::UserField { client: cmac.clone(), field: "ap".into() },
+            serde_json::json!("ap1"),
+            Some(now + 60_000),
+        );
+        store.set_local(
+            StateKey::UserField { client: cmac.clone(), field: "owner".into() },
+            serde_json::json!("controller0"),
+            Some(now + 60_000),
+        );
+        store.set_local(
+            StateKey::UserField { client: cmac.clone(), field: "iface".into() },
+            serde_json::json!("w2v102"),
+            Some(now + 60_000),
+        );
+        store.set_local(
+            StateKey::UserField { client: "ap:ap1".into(), field: "profile:w2v102".into() },
+            serde_json::json!({"ifname": "w2v102", "splitmac": true}),
+            Some(now + 60_000),
+        );
+        crate::ptk::store_tk(
+            &store, &cmac, "86:f3:d5:4f:32:62", "s", true,
+            &[0x55u8; 16], &[0x66u8; 16], "ccmp",
+        );
+        let before = store.owner_mutation_seq();
+        assert!(crypto_snapshots(&store, 1)[0].contains_key(&mac));
+        assert!(!crypto_snapshots(&Arc::new(StateStore::new("controller1")), 1)[0]
+            .contains_key(&mac));
+        // Owner moves to the peer: controller0 drops its crypto entry and
+        // controller1 gains it, so only one controller owns the PN space.
+        store.set_local(
+            StateKey::UserField { client: cmac.clone(), field: "owner".into() },
+            serde_json::json!("controller1"),
+            Some(now + 60_000),
+        );
+        assert!(store.owner_mutation_seq() > before);
+        assert!(!crypto_snapshots(&store, 1)[0].contains_key(&mac));
+        // Owner uplink failure hands proxy/dataplane ownership to peer.
+        store.set_local(
+            StateKey::UserField { client: "controller:controller0".into(), field: "uplink".into() },
+            serde_json::json!(false),
+            None,
+        );
+        store.set_local(
+            StateKey::UserField { client: cmac.clone(), field: "owner".into() },
+            serde_json::json!("controller0"),
+            Some(now + 60_000),
+        );
+        assert!(!crypto_snapshots(&store, 1)[0].contains_key(&mac),
+                "owner uplink down: owner must not transmit");
     }
 
     #[test]

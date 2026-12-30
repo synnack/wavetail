@@ -51,6 +51,21 @@ fn parse_mac(s: &str) -> Option<[u8; 6]> {
     (n == 6).then_some(out)
 }
 
+/// True when the client negotiated an FT AKM on its current association.
+/// Used to pick FT PMKSA (`XXKey`, FT AKMP) vs OKC PMKSA (PMK, non-FT AKMP)
+/// for AP-authenticated enterprise BSSes: hostapd keeps one PMKSA entry per
+/// client/BSS, so the two cannot coexist.
+fn client_uses_ft(store: &StateStore, client_s: &str, at: u64) -> bool {
+    if store.user_field_bool(client_s, "assoc_ft", "", at).unwrap_or(false) {
+        return true;
+    }
+    let akm = store.user_field_u64(client_s, "assoc_akm", "", at).unwrap_or(0) as u32;
+    const FT_MASK: u32 = crate::ft_keys::WPA_KEY_MGMT_FT_IEEE8021X
+        | crate::ft_keys::WPA_KEY_MGMT_FT_PSK
+        | crate::ft_keys::WPA_KEY_MGMT_FT_SAE;
+    akm & FT_MASK != 0
+}
+
 /// Hostapd `WPA_KEY_MGMT`_* AKMP value for the profile's enterprise suite.
 #[must_use] pub fn akmp_for_encryption(enc: &str) -> u32 {
     use crate::ft_keys::{WPA_KEY_MGMT_IEEE8021X, WPA_KEY_MGMT_IEEE8021X_SHA256, WPA_KEY_MGMT_OWE, WPA_KEY_MGMT_SAE};
@@ -69,7 +84,7 @@ fn parse_mac(s: &str) -> Option<[u8; 6]> {
 }
 
 /// Hostapd AKMP bitmask for a keyed-FT PMKSA entry.
-#[must_use] pub fn akmp_for_keyed_ft(enc: &str) -> u32 {
+#[must_use] pub fn akmp_for_ft(enc: &str) -> u32 {
     use crate::ft_keys::{WPA_KEY_MGMT_FT_IEEE8021X, WPA_KEY_MGMT_FT_PSK, WPA_KEY_MGMT_FT_SAE};
     if crate::encryption::is_sae(enc) {
         WPA_KEY_MGMT_FT_SAE
@@ -201,6 +216,11 @@ fn update_neighbors_inner(
         stage_clear_client(store, batch, client_s, at);
         return 0;
     };
+    if client_uses_ft(store, client_s, at) {
+        // FT-capable client: the target BSSes get an FT PMKSA (XXKey) instead;
+        // installing an OKC entry here would overwrite it in hostapd.
+        return 0;
+    }
     let pmk: [u8; 32] = match known_pmk {
         Some(p) if p.len() == 32 => p.try_into().expect("checked pmk length"),
         _ => match lookup_pmk(store, client_s, &profile.ssid, at) {
@@ -284,14 +304,14 @@ pub(crate) fn lookup_xxkey(store: &StateStore, client_s: &str, ssid: &str, enc: 
 /// same SSID so a target keyed AP can run hostapd's FT auth/reassoc and derive
 /// PMK-R1/PTK for its own BSSID. The controller still owns the dataplane TK
 /// (reported back by the agent via `/v1/agent/tk`).
-pub fn update_keyed_pmksa(store: &StateStore, client_s: &str, at: u64) -> usize {
+pub fn update_ft_pmksa(store: &StateStore, client_s: &str, at: u64) -> usize {
     let mut batch = store.batch();
-    let n = update_keyed_pmksa_inner(store, &mut batch, client_s, at, None, None);
+    let n = update_ft_pmksa_inner(store, &mut batch, client_s, at, None, None);
     let _ = batch.commit();
     n
 }
 
-fn update_keyed_pmksa_inner(
+fn update_ft_pmksa_inner(
     store: &StateStore,
     batch: &mut crate::StateBatch<'_>,
     client_s: &str,
@@ -321,9 +341,14 @@ fn update_keyed_pmksa_inner(
         };
         (&ap_owned, &iface_owned)
     };
-    let Some((profile, targets)) = crate::ft::keyed_targets(store, ap, iface, at) else {
+    let Some((profile, targets)) = crate::ft::ft_targets(store, ap, iface, at) else {
         return 0;
     };
+    if !profile.controller_handshake && !client_uses_ft(store, client_s, at) {
+        // AP-handshake BSS and client did not negotiate FT: no FT PMKSA
+        // needed (OKC/PMK handling owns non-FT clients).
+        return 0;
+    }
     let xxkey = match known_xxkey {
         Some(k) if k.len() == 32 => k.to_vec(),
         _ => match lookup_xxkey(store, client_s, &profile.ssid, &profile.encryption, &profile.key, at) {
@@ -331,7 +356,7 @@ fn update_keyed_pmksa_inner(
             None => return 0,
         },
     };
-    write_keyed_pmksa_targets(
+    write_ft_pmksa_targets(
         store,
         batch,
         client_s,
@@ -344,7 +369,7 @@ fn update_keyed_pmksa_inner(
     )
 }
 
-fn write_keyed_pmksa_targets(
+fn write_ft_pmksa_targets(
     store: &StateStore,
     batch: &mut crate::StateBatch<'_>,
     client_s: &str,
@@ -358,7 +383,7 @@ fn write_keyed_pmksa_targets(
         let client_mac = std::borrow::Borrow::<[u8; 6]>::borrow(&client_mac);
     #[cfg(test)]
     let misc_t0 = crate::eap_relay::thread_cpu_ns();
-    let akmp = akmp_for_keyed_ft(encryption);
+    let akmp = akmp_for_ft(encryption);
     let pmk: [u8; 32] = match xxkey.try_into() {
         Ok(p) => p,
         Err(_) => return 0,
@@ -430,7 +455,7 @@ pub fn on_client_assoc(
         return;
     }
     update_neighbors_inner(store, &mut batch, ap_cn, iface, client_s, at, None);
-    update_keyed_pmksa_inner(store, &mut batch, client_s, at, None, Some((ap_cn, iface)));
+    update_ft_pmksa_inner(store, &mut batch, client_s, at, None, Some((ap_cn, iface)));
     let _ = batch.commit();
 }
 
@@ -470,7 +495,7 @@ pub(crate) fn on_pmk_available_staged(
     if let (Some(ap), Some(iface)) = (ap, iface) {
         update_neighbors_inner(store, batch, &ap, &iface, client_s, at, None);
     }
-    update_keyed_pmksa_inner(store, batch, client_s, at, None, None);
+    update_ft_pmksa_inner(store, batch, client_s, at, None, None);
 }
 
 pub(crate) fn on_pmk_available_with_keys_staged(
@@ -493,12 +518,12 @@ pub(crate) fn on_pmk_available_with_keys_staged(
     }
     // Controller-keyed profiles do not use OKC neighbor PMKSAs; the keyed
     // FT path below owns the PMKSA target set and prunes stale entries.
-    let controller_keyed = match known_profile {
-        Some(p) => p.controller_keyed,
+    let controller_handshake = match known_profile {
+        Some(p) => p.controller_handshake,
         None => crate::ft::profile_for(store, ap_cn, iface, at)
-            .is_some_and(|p| p.controller_keyed),
+            .is_some_and(|p| p.controller_handshake),
     };
-    if !controller_keyed {
+    if !controller_handshake {
         update_neighbors_inner(store, batch, ap_cn, iface, client_s, at, Some(pmk));
     }
     // FT XXKey is the second 256 bits of the MSK when present; otherwise the
@@ -509,7 +534,7 @@ pub(crate) fn on_pmk_available_with_keys_staged(
         None => pmk.as_slice(),
     };
     if let Some((profile, targets)) = known_targets {
-        update_keyed_pmksa_with_targets(
+        update_ft_pmksa_with_targets(
             store,
             batch,
             client_s,
@@ -521,7 +546,7 @@ pub(crate) fn on_pmk_available_with_keys_staged(
             targets,
         );
     } else {
-        update_keyed_pmksa_inner(
+        update_ft_pmksa_inner(
             store,
             batch,
             client_s,
@@ -532,7 +557,7 @@ pub(crate) fn on_pmk_available_with_keys_staged(
     }
 }
 
-fn update_keyed_pmksa_with_targets(
+fn update_ft_pmksa_with_targets(
     store: &StateStore,
     batch: &mut crate::StateBatch<'_>,
     client_s: &str,
@@ -555,7 +580,7 @@ fn update_keyed_pmksa_with_targets(
             None => return 0,
         },
     };
-    write_keyed_pmksa_targets(
+    write_ft_pmksa_targets(
         store,
         batch,
         client_s,
@@ -596,7 +621,7 @@ pub fn recompute_for_ap(store: &StateStore, ap_cn: &str, at: u64) {
             continue;
         }
         update_neighbors_inner(store, &mut batch, ap_cn, &iface, &client, at, None);
-        update_keyed_pmksa_inner(store, &mut batch, &client, at, None, Some((ap_cn, &iface)));
+        update_ft_pmksa_inner(store, &mut batch, &client, at, None, Some((ap_cn, &iface)));
         let _ = batch.commit();
     }
 }
@@ -711,7 +736,7 @@ pub fn pmksa_for_target(
         return None;
     }
     let bssid = crate::ft::bssid_for(store, ap_cn, iface, at)?;
-    if profile.ft {
+    if profile.ft && (profile.controller_handshake || client_uses_ft(store, client_s, at)) {
         let xxkey = lookup_xxkey(
             store,
             client_s,
@@ -720,7 +745,7 @@ pub fn pmksa_for_target(
             &profile.key,
             at,
         )?;
-        let akmp = akmp_for_keyed_ft(&profile.encryption);
+        let akmp = akmp_for_ft(&profile.encryption);
         let pmkid = derive_pmkid(&xxkey, &bssid, &client_mac, akmp);
         return Some(serde_json::json!({
             "iface": iface,
@@ -732,7 +757,7 @@ pub fn pmksa_for_target(
             "source_ap": ap_cn,
         }));
     }
-    if profile.okc && !profile.controller_keyed && is_enterprise(&profile.encryption) {
+    if profile.okc && !profile.controller_handshake && is_enterprise(&profile.encryption) {
         let pmk = lookup_pmk(store, client_s, &profile.ssid, at)?;
         let akmp = akmp_for_encryption(&profile.encryption);
         let pmkid = derive_pmkid(&pmk, &bssid, &client_mac, akmp);
@@ -811,7 +836,7 @@ mod tests {
                 "key": "",
                 "okc": okc,
                 "ft": keyed,
-                "controller_keyed": keyed,
+                "controller_handshake": keyed,
             }),
             None,
         );
@@ -1025,6 +1050,103 @@ mod tests {
     }
 
     #[test]
+    fn non_keyed_ft_pmksa_selected_by_client_ft_capability() {
+        let s = store();
+        let client = "02:00:00:00:00:46";
+        for ap in ["ap1", "ap2"] {
+            s.set_local(
+                StateKey::UserField {
+                    client: format!("ap:{ap}"),
+                    field: "profile:default_radio0".into(),
+                },
+                serde_json::json!({
+                    "ifaces": "default_radio0",
+                    "ifname": "w2v5",
+                    "profile_name": "ssid",
+                    "ssid": "ssid",
+                    "encryption": "wpa2",
+                    "key": "",
+                    "ft": true,
+                    "okc": true,
+                    "controller_handshake": false,
+                }),
+                None,
+            );
+        }
+        bss(&s, "ap1", "w2v5", "02:00:00:00:09:01");
+        bss(&s, "ap2", "w2v5", "02:00:00:00:09:02");
+        place(&s, "ap1", 1.0, 1.0);
+        place(&s, "ap2", 2.0, 1.0);
+        let now = crate::now_ms();
+        let pmk = [0x44u8; 32];
+        let xxkey = [0x77u8; 32];
+        let mut msk = pmk.to_vec();
+        msk.extend_from_slice(&xxkey);
+        s.set_local(
+            StateKey::Pmk { client: client.into(), pmkid: "ssid".into() },
+            serde_json::json!({"pmk": hex_encode(&pmk), "msk": hex_encode(&msk)}),
+            None,
+        );
+        for field in ["ap", "iface"] {
+            s.set_local(
+                StateKey::UserField { client: client.into(), field: field.into() },
+                serde_json::json!(if field == "ap" { "ap1" } else { "w2v5" }),
+                None,
+            );
+        }
+        // FT-capable client: neighbor gets the FT PMKSA (XXKey + FT AKMP).
+        s.set_local(
+            StateKey::UserField { client: client.into(), field: "assoc_ft".into() },
+            serde_json::json!(true),
+            None,
+        );
+        assert_eq!(update_ft_pmksa(&s, client, now), 2);
+        let entries = desired_pmksa(&s, "ap2", now);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0]["pmk"], hex_encode(&xxkey));
+        assert_eq!(entries[0]["akmp"], crate::ft_keys::WPA_KEY_MGMT_FT_IEEE8021X);
+        let want_ft = derive_pmkid(
+            &xxkey,
+            &[0x02, 0, 0, 0, 0x09, 0x02],
+            &[0x02, 0, 0, 0, 0, 0x46],
+            crate::ft_keys::WPA_KEY_MGMT_FT_IEEE8021X,
+        );
+        assert_eq!(entries[0]["pmkid"], hex_encode(&want_ft));
+        // Non-FT client on the same BSS: OKC PMKSA (PMK + non-FT AKMP) wins.
+        s.set_local(
+            StateKey::UserField { client: client.into(), field: "assoc_ft".into() },
+            serde_json::json!(false),
+            None,
+        );
+        on_pmk_available(&s, client, now + 1);
+        let entries = desired_pmksa(&s, "ap2", now + 1);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0]["pmk"], hex_encode(&pmk));
+        assert_eq!(entries[0]["akmp"], 1);
+        let want_okc = derive_pmkid(
+            &pmk,
+            &[0x02, 0, 0, 0, 0x09, 0x02],
+            &[0x02, 0, 0, 0, 0, 0x46],
+            1,
+        );
+        assert_eq!(entries[0]["pmkid"], hex_encode(&want_okc));
+        // On-demand lookup follows the same FT/OKC split.
+        assert_eq!(
+            pmksa_for_target(&s, "ap2", "w2v5", client, now + 1).unwrap()["pmk"],
+            hex_encode(&pmk)
+        );
+        s.set_local(
+            StateKey::UserField { client: client.into(), field: "assoc_ft".into() },
+            serde_json::json!(true),
+            None,
+        );
+        assert_eq!(
+            pmksa_for_target(&s, "ap2", "w2v5", client, now + 1).unwrap()["pmk"],
+            hex_encode(&xxkey)
+        );
+    }
+
+    #[test]
     fn keyed_ft_pmksa_uses_shared_r0kh_and_ft_akmp() {
         let s = store();
         let client = "02:00:00:00:00:43";
@@ -1051,7 +1173,7 @@ mod tests {
             serde_json::json!({"ssid": "ssid", "xxkey": hex_encode(&xxkey)}),
             None,
         );
-        let n = update_keyed_pmksa(&s, client, now);
+        let n = update_ft_pmksa(&s, client, now);
         assert_eq!(n, 2, "both keyed BSSes get the PMKSA");
         let entries = desired_pmksa(&s, "ap2", now);
         assert_eq!(entries.len(), 1);
