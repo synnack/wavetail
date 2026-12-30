@@ -797,7 +797,6 @@ pub struct StateStore {
     /// so persistence flushes only dirty keys instead of snapshotting the
     /// entire state map on every interval.
     persist_dirty: FastMap<Arc<StateKey>, StoredValue>,
-    persist_tracking: AtomicBool,
     dirty: AtomicBool,
     mutation_seq: AtomicU64,
     config_mutation_seq: AtomicU64,
@@ -1090,7 +1089,6 @@ impl StateStore {
             pending: Mutex::new(VecDeque::new()),
             pending_notify: tokio::sync::Notify::new(),
             persist_dirty: FastMap::with_hasher(FastBuild::default()),
-            persist_tracking: AtomicBool::new(false),
             dirty: AtomicBool::new(false),
             mutation_seq: AtomicU64::new(0),
             config_mutation_seq: AtomicU64::new(0),
@@ -1853,7 +1851,7 @@ impl StateStore {
             }
         };
         if should_apply {
-            if track && self.persist_tracking.load(Ordering::Relaxed) {
+            if track {
                 self.persist_dirty.insert(key_arc.clone(), stored.clone());
             }
             if queue {
@@ -2982,13 +2980,6 @@ impl StateStore {
 
     pub(crate) fn clear_persist_dirty(&self) {
         self.persist_dirty.clear();
-    }
-
-    /// Enable coalesced dirty-key tracking for `ClickHouse` persistence.
-    /// Without a configured persistence backend the tracker is disabled so
-    /// state writes do not pay for a second map insert on every mutation.
-    pub fn enable_persistence(&self) {
-        self.persist_tracking.store(true, Ordering::SeqCst);
     }
 
     pub fn has_persist_dirty(&self) -> bool {

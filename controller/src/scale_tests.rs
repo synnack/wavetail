@@ -421,6 +421,7 @@ async fn controller_full_auth_storm_with_80k_active_clients() {
             let hook_store = store.clone();
             let hook_done = done_count.clone();
             let hook_dhcp_bodies = dhcp_bodies.clone();
+            let hook_runtime = tokio::runtime::Handle::current();
             let hook: Arc<dyn Fn([u8; 6]) + Send + Sync> = Arc::new(move |client: [u8; 6]| {
                 let index = ((client[4] as usize) << 8) | client[5] as usize;
                 let Some(rounds) = hook_rounds.get(index) else {
@@ -446,7 +447,7 @@ async fn controller_full_auth_storm_with_80k_active_clients() {
                     let store = hook_store.clone();
                     let done_count = hook_done.clone();
                     let dhcp_bodies = hook_dhcp_bodies.clone();
-                    tokio::spawn(async move {
+                    hook_runtime.spawn(async move {
                         send_dhcp_complete_body(&store, &dhcp_bodies[index]).await;
                         done_count.fetch_add(1, Ordering::Relaxed);
                         notify.notify_one();

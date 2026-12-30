@@ -146,8 +146,6 @@ pub(crate) static REACTOR_SEND_MSGS: std::sync::atomic::AtomicU64 = std::sync::a
 #[cfg(test)]
 pub(crate) static REACTOR_RECV_MSGS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 #[cfg(test)]
-pub(crate) static COMPLETION_OFFLOADED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-#[cfg(test)]
 pub(crate) static ASYNC_COMPLETIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 #[cfg(test)]
 pub(crate) static ASYNC_COMPLETION_NOTIFY: OnceLock<tokio::sync::Notify> = OnceLock::new();
@@ -213,7 +211,6 @@ pub fn test_reset() {
     drop(old);
     reset_slot_pool();
     ASYNC_COMPLETIONS.store(0, std::sync::atomic::Ordering::Relaxed);
-    COMPLETION_OFFLOADED.store(0, std::sync::atomic::Ordering::Relaxed);
     if let Some(inflight) = ASYNC_INFLIGHT.get() {
         inflight.clear();
     }
@@ -616,7 +613,6 @@ struct ReactorQueue {
     wake_pending: std::sync::atomic::AtomicBool,
     shutdown: std::sync::atomic::AtomicBool,
     eventfd: std::os::fd::OwnedFd,
-    completion_tx: Option<tokio::sync::mpsc::UnboundedSender<CompletedFused>>,
 }
 
 struct ReactorHandle {
@@ -843,20 +839,6 @@ fn spawn_reactor(cfg: &EapRelayConfig) {
                 })
                 .collect(),
         });
-        let completion_tx = runtime_handle().map(|handle| {
-            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<CompletedFused>();
-            let worker_slots = slots.clone();
-            handle.spawn(async move {
-                while let Some(item) = rx.recv().await {
-                    #[cfg(test)]
-                    COMPLETION_OFFLOADED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        finish_completed_fused(&worker_slots, item);
-                    }));
-                }
-            });
-            tx
-        });
         workers.push(Arc::new(ReactorQueue {
             worker_id,
             queue: Mutex::new(Vec::new()),
@@ -865,7 +847,6 @@ fn spawn_reactor(cfg: &EapRelayConfig) {
             wake_pending: std::sync::atomic::AtomicBool::new(false),
             shutdown: std::sync::atomic::AtomicBool::new(false),
             eventfd,
-            completion_tx,
         }));
     }
     reset_slot_pool();
@@ -1294,18 +1275,13 @@ fn reactor_thread_main(inner: &Arc<ReactorQueue>, upstream: SocketAddr) {
                 next_deadline = None;
             }
         }
-        // Two-phase completion: after draining every ready socket, hand
-        // state/frame completion to the runtime worker so the reactor thread
-        // can keep recvmmsg/sendmmsg moving instead of serializing accept CPU.
+        // Two-phase completion: after draining every ready socket, finish
+        // the completed exchanges on this reactor worker so the two reactor
+        // threads parallelize state/accept CPU alongside the Tokio worker.
         for item in completed_fused.drain(..) {
-            match &inner.completion_tx {
-                Some(tx) => {
-                    if let Err(err) = tx.send(item) {
-                        finish_completed_fused(&inner.slots, err.0);
-                    }
-                }
-                None => finish_completed_fused(&inner.slots, item),
-            }
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                finish_completed_fused(&inner.slots, item);
+            }));
         }
     }
 }
@@ -3928,7 +3904,6 @@ pub(crate) mod eap_relay_tests {
                                "ssid": "wavetail-eap", "encryption": "wpa2", "key": ""}),
             None,
         );
-        let offloaded_before = COMPLETION_OFFLOADED.load(std::sync::atomic::Ordering::Relaxed);
         let out = submit_owned(
             store.clone(),
             "ap2",
@@ -3939,10 +3914,6 @@ pub(crate) mod eap_relay_tests {
         )
         .await;
         assert_eq!(out.len(), 1, "challenge relayed from fused reactor");
-        assert!(
-            COMPLETION_OFFLOADED.load(std::sync::atomic::Ordering::Relaxed) > offloaded_before,
-            "fused completion must run on the runtime worker, not the reactor thread"
-        );
         let out2 = submit_owned(
             store.clone(),
             "ap2",
