@@ -76,7 +76,6 @@ fn desired_state(store: &StateStore) -> Vec<DesiredAp> {
     let mut aps: std::collections::HashMap<String, (bool, Option<u32>)> = std::collections::HashMap::new();
     let mut endpoints: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let mut own_local_endpoints: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    let mut legacy_local_endpoints: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let mut modes: std::collections::HashMap<String, TunnelMode> = std::collections::HashMap::new();
     let own_local_field = format!("local_endpoint:{}", store.controller_id());
     for update in store.snapshot(0) {
@@ -98,11 +97,6 @@ fn desired_state(store: &StateStore) -> Vec<DesiredAp> {
                     own_local_endpoints.insert(client.clone(), ip.to_string());
                 }
             }
-            crate::StateKey::UserField { client, field } if field == "local_endpoint" => {
-                if let Some(ip) = update.value.as_str() {
-                    legacy_local_endpoints.insert(client.clone(), ip.to_string());
-                }
-            }
             crate::StateKey::UserField { client, field } if field.starts_with("profile:") => {
                 let mode = update.value.get("tunnel_mode")
                     .and_then(|v| v.as_str())
@@ -120,7 +114,6 @@ fn desired_state(store: &StateStore) -> Vec<DesiredAp> {
         if ap_ip.is_empty() { continue; }
         let local_ip = own_local_endpoints
             .get(&client)
-            .or_else(|| legacy_local_endpoints.get(&client))
             .cloned()
             .unwrap_or_default();
         // Default when no profile specifies a mode: local-breakout
@@ -422,7 +415,6 @@ struct VlanDesired {
     id: u16,
     mode: TunnelMode,
     vni: Option<u32>,
-    legacy_subnet: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -468,8 +460,7 @@ fn desired_state_vlans(store: &StateStore) -> Vec<ApVlans> {
         std::collections::HashMap::new();
     let mut endpoints: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let mut own_local_endpoints: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    let mut legacy_local_endpoints: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    let mut vlan_meta: std::collections::HashMap<u16, (Option<u32>, Option<String>)> = std::collections::HashMap::new();
+    let mut vlan_meta: std::collections::HashMap<u16, Option<u32>> = std::collections::HashMap::new();
     let own_local_field = format!("local_endpoint:{}", store.controller_id());
     for update in snap {
         if let crate::StateKey::UserField { client, field } = &update.key {
@@ -477,8 +468,7 @@ fn desired_state_vlans(store: &StateStore) -> Vec<ApVlans> {
                 if field == "config" {
                     if let Ok(id) = vid.parse::<u16>() {
                         let vni = update.value.get("vni").and_then(serde_json::Value::as_u64).map(|v| v as u32);
-                        let legacy_subnet = update.value.get("subnet").and_then(|v| v.as_str()).map(std::string::ToString::to_string);
-                        vlan_meta.insert(id, (vni, legacy_subnet));
+                        vlan_meta.insert(id, vni);
                     }
                 }
             } else if field == "endpoint" {
@@ -490,9 +480,8 @@ fn desired_state_vlans(store: &StateStore) -> Vec<ApVlans> {
                     own_local_endpoints.insert(client.clone(), ip.to_string());
                 }
             } else if field == "local_endpoint" {
-                if let Some(ip) = update.value.as_str() {
-                    legacy_local_endpoints.insert(client.clone(), ip.to_string());
-                }
+                // Pre-per-controller key, written only by builds that
+                // predate multi-controller support. No longer produced.
             } else if field.starts_with("profile:") {
                 let mode = update.value.get("tunnel_mode")
                     .and_then(|v| v.as_str())
@@ -520,14 +509,10 @@ fn desired_state_vlans(store: &StateStore) -> Vec<ApVlans> {
     for (client, vids) in aps {
         let endpoint = endpoints.get(&client).cloned().unwrap_or_default();
         if vids.is_empty() || endpoint.is_empty() { continue; }
-        let local_endpoint = own_local_endpoints
-            .get(&client)
-            .or_else(|| legacy_local_endpoints.get(&client))
-            .cloned()
-            .unwrap_or_default();
+        let local_endpoint = own_local_endpoints.get(&client).cloned().unwrap_or_default();
         let mut list: Vec<VlanDesired> = vids.into_iter().filter_map(|(id, mode)| {
-            let (vni, legacy_subnet) = vlan_meta.get(&id)?;
-            Some(VlanDesired { id, mode, vni: *vni, legacy_subnet: legacy_subnet.clone() })
+            let vni = *vlan_meta.get(&id)?;
+            Some(VlanDesired { id, mode, vni })
         }).collect();
         list.sort_by_key(|v| v.id);
         if !list.is_empty() {
@@ -640,7 +625,13 @@ fn br100_conflicting_ipv4_addrs(
         }
         let mask = if prefix == 0 { 0 } else { !0u32 << (32 - prefix) };
         let network = u32::from(ip) & mask;
-        if subnets.iter().any(|&(net, p)| p == prefix && net == network) {
+        let end = network | !mask;
+        let overlaps = subnets.iter().any(|&(net, p)| {
+            let pmask = if p == 0 { 0 } else { !0u32 << (32 - p) };
+            let pend = net | !pmask;
+            network <= pend && net <= end
+        });
+        if overlaps {
             conflicts.push(cidr.to_string());
         }
     }
@@ -679,8 +670,6 @@ const VXLAN_DEV: &str = "vxlan100";
 const BRIDGE_DEV: &str = "br100";
 
 const ENDPOINT_TAG_MASK: u32 = 0x0fff;
-const MIN_ROUTED_PREFIX_LEN: u8 = 22;
-const MAX_IPV4_PREFIX_LEN: u8 = 32;
 
 fn controller_internal_offset(index: usize) -> u32 {
     (index as u32).saturating_add(CONTROLLER_INTERNAL_OFFSET_BASE)
@@ -794,7 +783,10 @@ fn render_radvd_conf(interfaces: &[RoutedInterfaceDesired]) -> String {
     out
 }
 
+#[cfg(test)]
 fn vlan_host_ip(subnet: &str, last_octet: u8) -> Option<(String, u8)> {
+    const MIN_ROUTED_PREFIX_LEN: u8 = 22;
+    const MAX_IPV4_PREFIX_LEN: u8 = 32;
     let (addr, prefix_s) = subnet.split_once('/')?;
     let base: std::net::Ipv4Addr = addr.parse().ok()?;
     let prefix: u8 = prefix_s.parse().ok()?;
@@ -1134,7 +1126,6 @@ fn reconcile_vlans(
     let eth_mtu = crate::ETH_MTU;
     let vxlan_port = crate::VXLAN_DST_PORT;
     let jumbo = crate::UNDERLAY_JUMBO_MTU;
-    let last_octet: u8 = overlay_octet(my_lan_ip, store.controller_id());
     // Ensure VLAN-aware bridge exists.
     if !std::path::Path::new("/sys/class/net/br100").exists() {
         run_cmd("ip link add br100 type bridge");
@@ -1232,22 +1223,6 @@ fn reconcile_vlans(
                 }
             }
             TunnelMode::LocalBreakout => {}
-        }
-        // Rollout compatibility for old global `subnet`: per-device
-        // br100.<vid> address derived from the underlay last octet. New
-        // routed-interface entries own their subinterface addresses.
-        if !routed_interfaces.iter().any(|r| r.vid == *vid) {
-            if let Some(subnet) = &v.legacy_subnet {
-                if let Some((ip, prefix)) = vlan_host_ip(subnet, last_octet) {
-                    let vif = format!("br100.{vid}");
-                    if !std::path::Path::new(&format!("/sys/class/net/{vif}")).exists() {
-                        run_cmd(&format!("ip link add link br100 name {vif} type vlan id {vid}"));
-                    }
-                    run_cmd(&format!("ip link set {vif} up"));
-                    run_cmd(&format!("ip addr replace {ip}/{prefix} dev {vif}"));
-                    run_cmd(&format!("bridge vlan add dev br100 vid {vid} self 2>/dev/null"));
-                }
-            }
         }
     }
 
@@ -1584,7 +1559,7 @@ mod tests {
             None,
         );
         store.set_local(
-            crate::StateKey::UserField { client: "ap:ap1".into(), field: "local_endpoint".into() },
+            crate::StateKey::UserField { client: "ap:ap1".into(), field: "local_endpoint:controller0".into() },
             serde_json::json!("10.0.0.44"),
             None,
         );
@@ -1677,7 +1652,7 @@ mod tests {
             None,
         );
         store.set_local(
-            crate::StateKey::UserField { client: "ap:ap1".into(), field: "local_endpoint".into() },
+            crate::StateKey::UserField { client: "ap:ap1".into(), field: "local_endpoint:controller0".into() },
             serde_json::json!("10.0.0.44"),
             None,
         );
@@ -1759,7 +1734,7 @@ mod tests {
             None,
         );
         store.set_local(
-            crate::StateKey::UserField { client: "ap:ap1".into(), field: "local_endpoint".into() },
+            crate::StateKey::UserField { client: "ap:ap1".into(), field: "local_endpoint:test".into() },
             serde_json::json!("2001:db8::44"),
             None,
         );
@@ -1799,11 +1774,6 @@ mod tests {
         );
         store.set_local(
             crate::StateKey::UserField { client: "ap:ap1".into(), field: "local_endpoint:controller1".into() },
-            serde_json::json!("10.0.0.45"),
-            None,
-        );
-        store.set_local(
-            crate::StateKey::UserField { client: "ap:ap1".into(), field: "local_endpoint".into() },
             serde_json::json!("10.0.0.45"),
             None,
         );
@@ -1945,6 +1915,27 @@ mod tests {
             vec!["10.255.100.44/24".to_string()]
         );
         assert!(br100_conflicting_ipv4_addrs(out, &[]).is_empty());
+    }
+
+    #[test]
+    fn br100_conflicting_ipv4_addrs_removes_overlapping_legacy_prefix() {
+        let routed = vec![RoutedInterfaceDesired {
+            vid: 100,
+            subnet_ipv4: Some("10.255.100.0/22".into()),
+            subnet_ipv6: None,
+            dhcp: true,
+            router_advertisements: false,
+            name_servers: Vec::new(),
+        }];
+        let out = "\
+4: br100    inet 10.255.100.44/24 scope global br100\\       valid_lft forever preferred_lft forever
+4: br100    inet 10.255.0.1/16 scope global secondary br100\\       valid_lft forever preferred_lft forever
+4: br100    inet 192.168.50.1/24 scope global secondary br100\\       valid_lft forever preferred_lft forever
+";
+        assert_eq!(
+            br100_conflicting_ipv4_addrs(out, &routed),
+            vec!["10.255.100.44/24".to_string(), "10.255.0.1/16".to_string()]
+        );
     }
 
     #[test]
