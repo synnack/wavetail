@@ -44,9 +44,9 @@ const FOUR_WAY_MAX_ATTEMPTS: u8 = 4;
 const GROUP_KEY_TIMEOUT_FIRST_MS: u64 = 500;
 const GROUP_KEY_TIMEOUT_SUBSEQUENT_MS: u64 = 1_000;
 const GROUP_KEY_MAX_ATTEMPTS: u8 = 4;
-/// Periodic BSS GTK/IGTK rekey interval (hostapd `wpa_group_rekey` defaults
-/// to 86400 s for CCMP/GCMP; this deployment uses 600 s).
-const GROUP_KEY_REKEY_INTERVAL_MS: u64 = 600_000;
+/// Periodic BSS GTK/IGTK rekey interval: 24 h (86400 s), matching hostapd's
+/// `wpa_group_rekey` default for CCMP/GCMP.
+const GROUP_KEY_REKEY_INTERVAL_MS: u64 = 86_400_000;
 
 #[derive(Clone)]
 struct GroupKeyRetx {
@@ -6676,7 +6676,7 @@ fn rotate_group_keys_and_notify(
 }
 
 /// Periodic GTK/IGTK rotation (802.11-2020 §12.7.7,
-/// dot11RSNAConfigGroupRekeyTime). Rotates BSS GTK records whose 600 s
+/// dot11RSNAConfigGroupRekeyTime). Rotates BSS GTK records whose 24 h
 /// interval elapsed and returns the next scheduled deadline.
 fn group_key_rotation_sweep(store: &StateStore, now: u64) -> Option<u64> {
     let mut due: Vec<([u8; 6], String)> = Vec::new();
@@ -6836,7 +6836,7 @@ pub fn handle_eapol(
         // to all Supplicants. In controller-handshake mode the GTK is not
         // used by the split-MAC data path (downlink multicast is replicated
         // as per-STA PTK unicast), while one request would fan out a Group M1
-        // to every associated STA (up to 80k). Rotate on the fixed 600 s
+        // to every associated STA (up to 80k). Rotate on the fixed 24 h
         // periodic timer instead and ignore client Group Requests.
         return Ok(report(true, "group key rekey deferred to periodic timer"));
     }
@@ -8770,7 +8770,7 @@ mod enterprise_eap_tests {
         assert_eq!(unchanged["gtk"], old_gtk);
         assert_eq!(unchanged["key_index"], 0);
 
-        // Not due before the 600 s interval.
+        // Not due before the 24 h interval.
         group_key_rotation_tick(&store, due.saturating_sub(1));
         assert!(crate::dataplane::take_test_raw_frames().is_empty());
         assert_eq!(store.get(&gtk_key, now).unwrap()["key_index"], 0);
