@@ -4848,7 +4848,7 @@ mod eap_relay_tests {
                     ] {
                         let mut salt = [0x11u8, 0x22];
                         salt[0] |= 0x80;
-                        let val = crate::radius::encrypt_mppe_key(&key, salt, &secret, &req_auth);
+                        let val = crate::radius::encrypt_mppe_key(&key, salt, &secret, &req_auth).unwrap();
                         let mut vsa = crate::radius::VENDOR_MICROSOFT.to_be_bytes().to_vec();
                         vsa.push(typ);
                         vsa.push((val.len() + 2) as u8);

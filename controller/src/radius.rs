@@ -906,12 +906,18 @@ pub fn decrypt_mppe_key(
 
 /// Encrypt an MS-MPPE-Send-Key/Recv-Key value (RFC 2548 §2.4.2/§2.4.3):
 /// prepend key length, pad to 16 octets, prepend salt.
-#[must_use] pub fn encrypt_mppe_key(
+/// # Errors
+///
+/// Returns an error when the key length does not fit the 1-octet length field.
+pub fn encrypt_mppe_key(
     key: &[u8],
     salt: [u8; 2],
     secret: &[u8],
     request_auth: &[u8; 16],
-) -> Vec<u8> {
+) -> Result<Vec<u8>, String> {
+    if key.is_empty() || key.len() > 255 {
+        return Err(format!("MS-MPPE key length {} out of range 1..=255", key.len()));
+    }
     let mut plain = Vec::with_capacity(1 + key.len() + MD5_DIGEST_LEN - 1);
     plain.push(key.len() as u8);
     plain.extend_from_slice(key);
@@ -922,7 +928,7 @@ pub fn decrypt_mppe_key(
     let mut out = Vec::with_capacity(MPPE_SALT_LEN + cipher.len());
     out.extend_from_slice(&salt);
     out.extend_from_slice(&cipher);
-    out
+    Ok(out)
 }
 
 /// Decode Microsoft Vendor-Specific subattributes (RFC 2865 §5.26 vendor id
@@ -1080,8 +1086,8 @@ pub fn replace_mppe_keys(
     if salt2 == salt {
         salt2[1] ^= 0x01;
     }
-    let recv_enc = encrypt_mppe_key(recv, salt, secret, request_auth);
-    let send_enc = encrypt_mppe_key(send, salt2, secret, request_auth);
+    let recv_enc = encrypt_mppe_key(recv, salt, secret, request_auth)?;
+    let send_enc = encrypt_mppe_key(send, salt2, secret, request_auth)?;
     remove_ms_mppe_keys(packet);
     packet.attrs.push(make_ms_vsa(MS_MPPE_RECV_KEY, &recv_enc));
     packet.attrs.push(make_ms_vsa(MS_MPPE_SEND_KEY, &send_enc));
@@ -1688,6 +1694,18 @@ mod tests {
         req.add(ATTR_CALLING_STATION_ID, b"aa:bb:cc:dd:ee:ff".to_vec());
         req.add(ATTR_ACCT_STATUS_TYPE, vec![1]);
         assert_eq!(accounting_presence(&req, &store).unwrap(), None);
+    }
+
+    #[test]
+    fn encrypt_mppe_key_validates_length_and_decrypts() {
+        let secret = b"secret";
+        let auth = [0x33u8; 16];
+        let salt = [0x91u8, 0x22];
+        let key = [0x5au8; 32];
+        let enc = encrypt_mppe_key(&key, salt, secret, &auth).unwrap();
+        assert_eq!(decrypt_mppe_key(&enc, secret, &auth).unwrap(), key);
+        assert!(encrypt_mppe_key(&[], salt, secret, &auth).is_err());
+        assert!(encrypt_mppe_key(&[0u8; 256], salt, secret, &auth).is_err());
     }
 
     #[test]

@@ -2013,11 +2013,12 @@ fn build_access_request(
 
 /// The user name carried in an EAP-Response/Identity (RFC 3748 §5.1), if any.
 fn eap_identity(eap: &[u8]) -> Option<String> {
-    // EAP: code(1) id(1) len(2) type(1) ...
-    if eap.len() < 5 || eap[0] != 2 || eap[4] != 1 {
+    // EAP: code(1) id(1) len(2) type(1) identity(>=1) (RFC 3748 §5.1: UTF-8).
+    if eap.len() < 6 || eap[0] != 2 || eap[4] != 1 {
         return None;
     }
-    Some(String::from_utf8_lossy(&eap[5..]).to_string())
+    let identity = std::str::from_utf8(&eap[5..]).ok()?;
+    (!identity.trim().is_empty()).then(|| identity.to_string())
 }
 
 /// Handle one `EAPoL` frame from the air for a keyed BSS. Returns the `EAPoL`
@@ -2060,6 +2061,9 @@ fn prepare_eap_response(
 
     let cfg = configured()?;
     if !crate::radius::eap_packet_valid(eap, Some(2)) {
+        return None;
+    }
+    if eap.get(4) == Some(&1) && eap_identity(eap).is_none() {
         return None;
     }
     #[cfg(test)]
@@ -3809,8 +3813,11 @@ pub(crate) mod eap_relay_tests {
         assert!(eap_identity(&[2, 1, 0, 5, 2, 0xff]).is_none());
         // Not a Response
         assert!(eap_identity(&[1, 1, 0, 5, 1, b'a']).is_none());
-        // Too short
+        // Too short / truncated / invalid UTF-8 / whitespace-only identities.
         assert!(eap_identity(&[2, 1, 0]).is_none());
+        assert!(eap_identity(&[2, 1, 0, 5, 1]).is_none());
+        assert!(eap_identity(&[2, 1, 0, 7, 1, 0xff, 0xfe]).is_none());
+        assert!(eap_identity(&[2, 1, 0, 6, 1, b' ']).is_none());
     }
 
     // --- session map lifecycle -------------------------------------------------
@@ -5362,6 +5369,7 @@ pub(crate) mod eap_relay_tests {
         let mut bad = eap_identity_resp(1, "walter");
         bad[3] = 99;
         assert!(submit(&store, "ap2", "w2v5", CLIENT, BSSID, bad).await.is_empty());
+        assert!(submit(&store, "ap2", "w2v5", CLIENT, BSSID, eap_identity_resp(1, "")).await.is_empty());
 
         // Upstream Access-Challenge with EAP-Message but no MA is rejected.
         let srv = UdpSocket::bind("127.0.0.1:0").unwrap();

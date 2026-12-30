@@ -551,7 +551,6 @@ async fn handle_packet_from(
                 return None;
             }
             let req_auth = packet.authenticator;
-            let _ = crate::radius::accounting_presence(&packet, &proxy.store);
             let mut upstream_pkt = packet.clone();
             reencrypt_user_password(&packet, &mut upstream_pkt, &proxy.ap_secret, &proxy.upstream_secret, &req_auth);
             // RFC 3579 §3.3: EAP-Message and Message-Authenticator MUST NOT
@@ -575,6 +574,9 @@ async fn handle_packet_from(
             {
                 return None;
             }
+            // Record presence only after the upstream accepted the accounting
+            // request (RFC 2866 §3/§4.1), not when delivery failed.
+            let _ = crate::radius::accounting_presence(&packet, &proxy.store);
             if resp.message_authenticator_attr().is_some() {
                 crate::radius::set_message_authenticator(&mut resp, Some(&req_auth), &proxy.ap_secret);
             }
@@ -1246,6 +1248,33 @@ mod tests {
         .expect("response");
         assert_eq!(Packet::parse(&resp).unwrap().code, ACCESS_CHALLENGE);
         task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn accounting_failed_upstream_does_not_record_presence() {
+        let _eap_lock = crate::eap_relay::test_lock().await;
+        let dead: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let store = Arc::new(StateStore::new("acct-no-presence"));
+        let p = proxy(dead, dead, store.clone());
+        let mut req = Packet {
+            code: ACCOUNTING_REQUEST,
+            id: 16,
+            authenticator: [0; 16],
+            attrs: Vec::new(),
+        };
+        req.add(ATTR_USER_NAME, b"alice".to_vec());
+        req.add(ATTR_CALLING_STATION_ID, b"aa:bb:cc:dd:ee:ff".to_vec());
+        req.add(crate::radius::ATTR_ACCT_SESSION_ID, b"sess-16".to_vec());
+        req.add(crate::radius::ATTR_ACCT_STATUS_TYPE, 1u32.to_be_bytes().to_vec());
+        crate::radius::sign_request_authenticator(&mut req, b"ap-secret");
+        assert!(handle_packet(&p, &req.encode()).await.is_none());
+        assert!(store.get(
+            &crate::StateKey::UserField {
+                client: "aa:bb:cc:dd:ee:ff".into(),
+                field: "radius_session".into(),
+            },
+            crate::now_ms(),
+        ).is_none(), "failed upstream delivery must not record presence");
     }
 
     #[tokio::test]
