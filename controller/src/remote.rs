@@ -1,5 +1,9 @@
 //! Small mTLS HTTP client used by the separate `wavetail-ui` process to talk to
 //! the controller API. Only the endpoints needed by the UI are exposed here.
+//!
+//! Protocol references: RFC 3986 §3 (URI authority/host/port), RFC 6749
+//! §3.1.2/§4.1.3/§10.1 (OAuth/OIDC HTTP requests), RFC 7515 §5 (JWS
+//! verification input), and RFC 7230-style HTTP/1.1 header syntax.
 
 use serde_json::Value;
 use std::path::Path;
@@ -24,6 +28,8 @@ pub struct RemoteController {
     auth: Option<String>,
 }
 
+/// Parse an HTTPS URL authority into host/port/Host header/SNI name
+/// (RFC 3986 §3.2; reject whitespace/control injection).
 fn parse_https_url(url: &str) -> Result<(String, u16, String, String), String> {
     if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err("URL contains whitespace or control characters".into());
@@ -285,6 +291,8 @@ pub struct HttpClient {
     connector: Option<TlsConnector>,
 }
 
+/// Parse an HTTP(S) URL into TLS flag/host/port/authority/path
+/// (RFC 3986 §3/§4.2; OIDC discovery/token/userinfo endpoints).
 fn parse_http_url(url: &str) -> Result<(bool, String, u16, String, String), String> {
     if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err("URL contains whitespace or control characters".into());
@@ -334,6 +342,8 @@ fn parse_http_url(url: &str) -> Result<(bool, String, u16, String, String), Stri
     }
 }
 
+/// Validate HTTP header name/value against header injection (HTTP/1.1
+/// token syntax and no CR/LF/control characters; RFC 7230 §3.2).
 fn validate_http_header(name: &str, value: &str) -> Result<(), String> {
     if name.is_empty()
         || !name.bytes().all(|b| {

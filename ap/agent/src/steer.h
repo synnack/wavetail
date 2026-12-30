@@ -7,6 +7,10 @@
  * bss_transition_request — pure string work, host-testable
  * (tests/beacon_obs_test.c). The ubus invocation and per-(client,target)
  * rate limit stay in agent.c.
+ *
+ * Protocol references: 802.11-2020 §9.6.13.9 (BSS Transition Management
+ * Request frame), §9.4.2.36 (Neighbor Report element), §11.21.7.3 (BTM
+ * request procedure).
  */
 #ifndef WAVETAIL_STEER_H
 #define WAVETAIL_STEER_H

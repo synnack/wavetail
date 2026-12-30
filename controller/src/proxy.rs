@@ -6,6 +6,12 @@
 //! - genuine RA cache + exact-copy per-client unicast RA scheduling
 //! - DHCPv4/DHCPv6 proxy classification for owned clients
 //! - unknown-unicast / BUM drop policy
+//!
+//! Protocol references: RFC 826 (ARP), RFC 4861 §4.2/§4.3/§4.4/§7.2.8
+//! (Router Advertisement, Neighbor Solicitation/Advertisement, Proxy NA),
+//! RFC 6106 §5.1 (RDNSS in RAs), RFC 2131 §3/§4.3 (`DHCPv4` message types),
+//! RFC 8415 §7.3/§8 (`DHCPv6` message types), and RFC 6762/6763 (mDNS/DNS-SD
+//! service filtering).
 
 use crate::ha::{
     self, build_arp_reply, build_nd_na, dhcpv6_client_mac, parse_arp_request, parse_dhcpv4,
@@ -621,6 +627,8 @@ impl ProxyEngine {
     }
 
     /// mDNS policy: wireless client -> wired uplink allowed for its AP/group.
+    /// Service-name matching follows DNS-SD service types (RFC 6763 §4.1.2);
+    /// transport is mDNS (RFC 6762).
     #[must_use] pub fn mdns_wireless_to_wired(&self, mac: &[u8; 6], services: &[String]) -> bool {
         let Some(b) = self.by_mac.get(mac) else { return false };
         if !self.should_proxy_client(b) { return false; }
@@ -678,7 +686,8 @@ impl ProxyEngine {
     }
 
     /// Handle an incoming Ethernet ARP request and optionally return a
-    /// unicast `ProxyARP` reply.
+    /// unicast `ProxyARP` reply. RFC 826 packet format/operation: a proxy
+    /// answers a request for a target IP with the target's real MAC.
     #[must_use] pub fn handle_arp(&self, frame: &[u8]) -> Option<Vec<u8>> {
         let req = parse_arp_request(frame)?;
         let target = IpAddr::from(req.target_ip);
@@ -692,6 +701,8 @@ impl ProxyEngine {
 
     /// Handle an incoming IPv6 Neighbor Solicitation and optionally return a
     /// unicast `ProxyNA` preserving the target's real MAC/IPv6.
+    /// RFC 4861 §4.3/§4.4/§7.2.3/§7.2.8: parse NS, answer for a known
+    /// client or the genuine cached router, and suppress self-loop replies.
     #[must_use] pub fn handle_nd_ns(&self, frame: &[u8]) -> Option<Vec<u8>> {
         let ns = parse_nd_ns(frame)?;
         let requester_mac = nd_requester_mac(frame, &ns)?;
@@ -719,6 +730,7 @@ impl ProxyEngine {
 
     /// Snoop a genuine RA from the upstream side; returns the cached entry
     /// so the caller can synchronize it to peer controllers.
+    /// RFC 4861 §4.2/§6.1.2/§6.2.3; RDNSS options are preserved per RFC 6106 §5.1.
     pub fn observe_ra_entry(&mut self, frame: &[u8], vlan: u16, now_ms: u64) -> Option<RaCacheEntry> {
         let entry = parse_ra_frame(frame, vlan, now_ms)?;
         self.ra_cache.update(entry.clone());
@@ -731,7 +743,8 @@ impl ProxyEngine {
     }
 
     /// Register a wireless client for exact-copy unicast RA delivery on its
-    /// per-client timer.
+    /// per-client timer (RFC 4861 §6.2.3/§6.2.4; RA payload/checksum kept
+    /// byte-for-byte so RDNSS per RFC 6106 §5.1 stays intact).
     pub fn schedule_ra_for_client(&mut self, mac: [u8; 6], vlan: u16, now_ms: u64) {
         self.ra_scheduler.register(mac, vlan, now_ms);
     }
@@ -747,7 +760,7 @@ impl ProxyEngine {
     }
 
     /// True if a `DHCPv4` DISCOVER/REQUEST is from a known client that this
-    /// controller owns/should proxy.
+    /// controller owns/should proxy. Message types per RFC 2131 §3/§4.3.
     #[must_use] pub fn is_owned_dhcpv4(&self, frame: &[u8]) -> bool {
         let Some(msg) = parse_dhcpv4(frame) else { return false };
         if !matches!(msg.msg_type, Some(DHCPV4_DISCOVER | DHCPV4_REQUEST)) {
@@ -756,6 +769,8 @@ impl ProxyEngine {
         self.should_proxy_mac(&msg.client_mac).unwrap_or(false)
     }
 
+    /// True if a `DHCPv6` client message (RFC 8415 §7.3/§8) belongs to a
+    /// known client this controller owns/should proxy.
     #[must_use] pub fn is_owned_dhcpv6(&self, frame: &[u8]) -> bool {
         let Some(msg) = parse_dhcpv6(frame) else { return false };
         if !DHCPV6_CLIENT_MESSAGE_TYPES.contains(&msg.msg_type) {

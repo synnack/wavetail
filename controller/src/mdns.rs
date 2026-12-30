@@ -2,6 +2,10 @@
 //!
 //! Frames are only parsed from traffic already observed by the controller
 //! proxies. No active mDNS queries are sent.
+//!
+//! Protocol references: RFC 6762 (mDNS, port 5353, message format §18),
+//! RFC 1035 §4.1 (DNS message/name compression and RR format), and RFC 6763
+//! §4.1.2/§5/§6 (DNS-SD service instance/type, PTR/SRV/TXT records).
 
 use crate::{now_ms, StateKey, StateStore};
 use serde_json::{json, Map, Value};
@@ -38,6 +42,7 @@ fn push_uniq(map: &mut HashMap<String, Vec<String>>, key: &str, value: String, c
 }
 
 /// Canonicalize a DNS-SD service type: `_ipp._tcp`, `_raop._udp`, etc.
+/// Service naming per RFC 6763 §4.1.2 (`_service._tcp|_udp`, optional `.local`).
 /// Accepts an optional `.local` suffix and normalizes to lowercase.
 /// # Errors
 ///
@@ -62,6 +67,7 @@ pub fn canonical_service(input: &str) -> Result<String, String> {
     Ok(format!("{svc}.{proto}"))
 }
 
+/// Decode a DNS name with compression pointers (RFC 1035 §4.1.4, §3.1).
 fn read_name(buf: &[u8], start: usize) -> Option<(String, usize)> {
     let mut name = String::new();
     let mut off = start;
@@ -118,6 +124,7 @@ fn is_hostname(name: &str) -> bool {
     std::path::Path::new(&lower).extension().is_some_and(|e| e.eq_ignore_ascii_case("local")) && !lower.split('.').any(|l| l.starts_with('_'))
 }
 
+/// Locate an mDNS UDP payload (RFC 6762 §5/§18: port 5353 over IPv4/IPv6).
 fn mdns_payload(frame: &[u8]) -> Option<&[u8]> {
     if frame.len() < 14 { return None; }
     let et = u16::from_be_bytes([frame[12], frame[13]]);
@@ -161,6 +168,9 @@ fn source_ip(frame: &[u8]) -> Option<String> {
     }
 }
 
+/// Parse an mDNS/DNS-SD message (RFC 6762 §18, RFC 1035 §4.1): header counts,
+/// questions, and PTR(12)/SRV(33)/TXT(16) answer/additional records
+/// (RFC 6763 §4.1/§5/§6).
 #[must_use] pub fn parse_frame(frame: &[u8]) -> Option<MdnsObservation> {
     let payload = mdns_payload(frame)?;
     if payload.len() < 12 { return None; }
@@ -261,7 +271,8 @@ fn source_ip(frame: &[u8]) -> Option<String> {
     Some(obs)
 }
 
-/// All service types mentioned in a frame, for proxy whitelist decisions.
+/// All service types mentioned in a frame, for proxy whitelist decisions
+/// (RFC 6763 §4.1.2 service-type labels).
 #[must_use] pub fn services_in_frame(frame: &[u8]) -> Vec<String> {
     let mut v: Vec<String> = parse_frame(frame)
         .map(|o| o.services.into_iter().collect())

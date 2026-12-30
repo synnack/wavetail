@@ -31,11 +31,13 @@ struct snoop_pair {
 /* Parse one Ethernet ARP frame into its sender (mac, ip) binding.
  * Returns 1 for a valid ARP request/reply sender binding, 0 otherwise.
  * Free of globals so it can be unit-tested standalone. */
+/* RFC 826 ARP sender-binding parser. */
 int arp_parse_frame(const unsigned char *buf, int n, char *mac, int macsz,
 		    char *ip, int ipsz);
 
 /* Parse one Ethernet + IPv6 + ICMPv6 Neighbor Solicitation / Advertisement
- * frame into the sender (mac, ipv6) binding. Frames with the unspecified
+ * frame into the sender (mac, ipv6) binding (RFC 4861 §4.3/§4.4).
+ * Frames with the unspecified
  * source address (::, DAD probes) carry no usable binding and yield 0. */
 int nd_parse_frame(const unsigned char *buf, int n, char *mac, int macsz,
 		   char *ip6, int ipsz);

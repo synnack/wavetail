@@ -6,6 +6,12 @@
 //!   probe results (`POST /v1/agent/ops`).
 //! - Switch topology grouping and switch-down detection from AP LLDP data
 //!   and AP heartbeat (`last_contact`).
+//!
+//! Protocol references: IEEE 802.1AB (LLDP TLVs, `EtherType` 0x88cc),
+//! IEEE 802.3 Power via MDI / LLDP-MED `PoE` TLVs, RFC 2131 §4.1 / RFC 2132
+//! §2/§9 (`DHCPv4` DISCOVER/BOOTP options), RFC 1035 §4.1 (DNS query/response),
+//! RFC 791/768/4443/1071 (IPv4/UDP/ICMPv6 headers/checksums), and RFC 4861
+//! §4.1 (Router Solicitation/MTU probe).
 
 use crate::{now_ms, StateKey, StateStore};
 use serde::Serialize;
@@ -59,7 +65,9 @@ pub struct LldpNeighbor {
     pub poe_priority: Option<u16>,
 }
 
-/// Parse an Ethernet LLDP frame (ethertype 0x88cc). Returns None if the
+/// Parse an Ethernet LLDP frame (IEEE 802.1AB, `EtherType` 0x88cc): TLV
+/// type/length header, Chassis/Port ID, TTL, port/system description,
+/// management address, and IEEE 802.3/LLDP-MED `PoE` TLVs. Returns None if the
 /// frame is not LLDP or has no useful identity TLVs.
 #[must_use] pub fn parse_lldp_frame(frame: &[u8]) -> Option<LldpNeighbor> {
     if frame.len() < 14 || u16::from_be_bytes([frame[12], frame[13]]) != 0x88cc {
@@ -141,6 +149,8 @@ pub struct DhcpReplyInfo {
     pub lease_s: Option<u32>,
 }
 
+/// Parse a `DHCPv4` server reply (RFC 2131 §4.1 BOOTREPLY, RFC 2132 §2/§3.3/
+/// §3.6/§3.17/§9.2/§9.10): server id 54, DNS 6, domain 15, lease 51.
 #[must_use] pub fn parse_dhcp_reply(frame: &[u8]) -> Option<DhcpReplyInfo> {
     let msg = crate::ha::parse_dhcpv4(frame)?;
     if msg.op != 2 { return None; }
@@ -189,7 +199,8 @@ pub struct DhcpReplyInfo {
     Some(info)
 }
 
-/// Build an Ethernet/IPv4/UDP DHCPDISCOVER frame for an operational probe.
+/// Build an Ethernet/IPv4/UDP DHCPDISCOVER frame for an operational probe
+/// (RFC 2131 §4.1 BOOTREQUEST, RFC 2132 §2 option format/53/55/12).
 #[must_use] pub fn build_dhcp_discover(mac: [u8; 6], xid: u32, hostname: &str) -> Vec<u8> {
     let mut dhcp = vec![0u8; 240];
     dhcp[0] = 1; // BOOTREQUEST
@@ -227,6 +238,7 @@ pub struct DhcpReplyInfo {
     f
 }
 
+/// Encode a DNS QNAME label sequence (RFC 1035 §3.1/§4.1.2; max label 63).
 fn encode_dns_name(name: &str) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     if name.is_empty() || name == "." {
@@ -242,6 +254,7 @@ fn encode_dns_name(name: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Build a DNS query (RFC 1035 §4.1.1/§4.1.2): RD flag, QDCOUNT=1, QTYPE/QCLASS IN.
 #[must_use] pub fn build_dns_query(id: u16, name: &str, qtype: u16) -> Option<Vec<u8>> {
     let qname = encode_dns_name(name)?;
     let mut out = Vec::with_capacity(12 + qname.len() + 4);
@@ -272,6 +285,8 @@ fn skip_dns_name(buf: &[u8], mut off: usize) -> Option<usize> {
     None
 }
 
+/// Parse a DNS response (RFC 1035 §4.1.1/§4.1.3/§4.1.4): matching id,
+/// response bit, NOERROR/NXDOMAIN, skip questions, collect A(1)/AAAA(28) IN.
 #[must_use] pub fn parse_dns_response(buf: &[u8], want_id: u16) -> Option<Vec<IpAddr>> {
     if buf.len() < 12 { return None; }
     let id = u16::from_be_bytes([buf[0], buf[1]]);
@@ -664,7 +679,8 @@ const IHL_MASK: u32 = 0x0f;
 const IHL_TO_BYTES_SHIFT: u32 = 2;
 const DHCP_CLIENT_PORT: u32 = 68;
 
-/// Kernel-side filter for the VLAN DHCP probe: only IPv4 UDP replies to
+/// Kernel-side cBPF filter for the VLAN DHCP probe (RFC 791 §3.1 IPv4,
+/// RFC 768 UDP, RFC 2131 §4.1 DHCP): only IPv4 UDP replies to
 /// port 68. The probe socket uses `ETH_P_ALL` because Linux delivers locally
 /// transmitted frames only to `ETH_P_ALL` packet sockets; the filter keeps
 /// the probe from waking on unrelated traffic.

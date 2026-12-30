@@ -8,7 +8,8 @@
 /* Restrict mTLS responses to single tokens before emitting a swanctl or
  * WireGuard record. Treat hostnames and ports as invalid here: the server
  * returns the numeric address of the authenticated connection. IKE
- * authenticates by certificate, so the ipsec reply carries no key at all. */
+ * authenticates by certificate (RFC 4303 ESP), so the ipsec reply carries no
+ * key at all; WireGuard keys are canonical base64 (RFC 4648 §4). */
 static inline bool transport_peer_valid(const char *ip, const char *key, bool wg)
 {
 	struct in_addr v4;

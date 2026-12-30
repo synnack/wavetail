@@ -53,6 +53,8 @@ async fn upstream_exchange(
     Ok(buf)
 }
 
+/// Build an EAP-Failure packet (RFC 3748 §4.2: code 4, matching id,
+/// length 4) from the request's EAP-Message (RFC 3579 §3.1).
 fn eap_failure_from_request(request: &Packet) -> Option<Vec<u8>> {
     let mut eap = Vec::new();
     for chunk in request.get_all(crate::radius::ATTR_EAP_MESSAGE) {
@@ -64,6 +66,9 @@ fn eap_failure_from_request(request: &Packet) -> Option<Vec<u8>> {
     Some(vec![EAP_FAILURE_CODE, eap[1], 0, EAP_HEADER_LEN as u8])
 }
 
+/// Build a local Access-Reject (RFC 2865 §4.3): copy Proxy-State (§5.33),
+/// include EAP-Failure (RFC 3748 §4.2) and Message-Authenticator placeholder
+/// when the upstream response used EAP/MA (RFC 3579 §3.1/§3.2).
 fn make_accept_reject(resp: &Packet, request: &Packet) -> Packet {
     let mut p = Packet {
         code: ACCESS_REJECT,
@@ -85,6 +90,8 @@ fn make_accept_reject(resp: &Packet, request: &Packet) -> Packet {
     p
 }
 
+/// Re-hide User-Password between AP and upstream shared secrets without
+/// changing the Request Authenticator (RFC 2865 §5.2).
 fn reencrypt_user_password(
     packet: &Packet,
     upstream_pkt: &mut Packet,
@@ -125,6 +132,10 @@ fn invalidate_stale_sessions(
     true
 }
 
+/// Proxy one RADIUS packet between AP and upstream. Access-Request/response
+/// handling follows RFC 2865 §3/§4.1-§4.4/§5.2/§5.33 and RFC 3579
+/// §2/§3.1/§3.2; accounting follows RFC 2866 §3/§4.1/§4.2; dynamic VLAN and
+/// role attributes follow RFC 2868 §3.1-§3.6 and RFC 2865 §5.11.
 pub async fn handle_packet(proxy: &RadiusProxy, data: &[u8]) -> Option<Vec<u8>> {
     let packet = Packet::parse(data).ok()?;
     match packet.code {
@@ -397,6 +408,8 @@ pub async fn handle_packet(proxy: &RadiusProxy, data: &[u8]) -> Option<Vec<u8>> 
             }
             None
         }
+        // RADIUS Accounting-Request/Response (RFC 2866 §2/§3/§4.1/§4.2):
+        // verify request authenticator, re-sign for upstream, verify reply.
         ACCOUNTING_REQUEST => {
             crate::metrics::radius_accounting_request();
             if !verify_request_authenticator(&packet, &proxy.ap_secret) {
@@ -436,6 +449,8 @@ pub async fn handle_packet(proxy: &RadiusProxy, data: &[u8]) -> Option<Vec<u8>> 
     }
 }
 
+/// Run the UDP RADIUS proxy listener (RFC 2865 §2.4/§2.5 retransmission
+/// semantics handled by the NAS; each datagram is processed independently).
 /// # Errors
 ///
 /// Returns an error when the operation fails or input is invalid.
@@ -458,6 +473,9 @@ pub async fn run_udp_proxy(
     }
 }
 
+/// Handle one `RadSec` TCP/TLS connection (RFC 6614 §2.1/§2.3/§2.5): RADIUS
+/// packets are framed on the TLS stream by the 4-byte code/id/length header,
+/// with the full packet read before dispatch.
 async fn handle_radsec_conn(
     stream: TcpStream,
     acceptor: TlsAcceptor,
@@ -489,6 +507,8 @@ async fn handle_radsec_conn(
     }
 }
 
+/// Run the `RadSec` TLS listener (RFC 6614 §2.1/§2.2/§2.3: TLS on the RADIUS
+/// TCP port, certificate-verified peers, packet framing per §2.5).
 /// # Errors
 ///
 /// Returns an error when the operation fails or input is invalid.

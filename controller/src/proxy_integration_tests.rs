@@ -5,6 +5,11 @@
 //! handlers used by the `AF_PACKET` workers, including ownership gating,
 //! DHCPv4/DHCPv6 relay, exact-copy RA relay with `OtherConfig`, peer RA cache
 //! sync, roaming, controller uplink failure, and AP tunnel/BFD failure.
+//!
+//! Protocol references: RFC 826 (ARP), RFC 4861 §4.1-§4.4/§7.2.8 (ND/RA/
+//! Proxy NA), RFC 6106 §5.1 (RDNSS), RFC 2131/2132/3046/8925 (`DHCPv4`/
+//! option 82/option 108), RFC 8415 §8/§9/§21.18 (DHCPv6/Interface-ID), and
+//! RFC 6762/6763 (mDNS/DNS-SD).
 
 use crate::proxy::ProxyEngine;
 use crate::proxy_io::{emit_ownership_announcements, handle_tunnel_frame, handle_wired_frame, solicit_missing_vlans, ProxyShared};

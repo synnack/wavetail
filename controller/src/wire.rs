@@ -3,6 +3,11 @@
 //! Keeping these in one place prevents the ACL evaluator, dataplane, split-MAC,
 //! proxy and probe parsers from drifting apart. All helpers are tiny and
 //! inlined so they cost nothing on the hot paths.
+//!
+//! Protocol references: Ethernet II/802.1Q/802.1ad frame layout (IEEE 802.3/
+//! 802.1Q, `EtherTypes`), IPv4 header/checksum RFC 791 §3.1, IPv6 header
+//! RFC 8200 §3/§8.1, UDP checksum RFC 768, `ICMPv6` checksum RFC 4443 §2.3,
+//! and the one's-complement checksum algorithm RFC 1071.
 
 /// Constant-time byte-slice equality for MACs, signatures and tokens.
 #[inline]
@@ -99,7 +104,7 @@ pub const ICMPV6_ND_TYPE_MAX: u8 = ICMPV6_TYPE_NA;
     ((byte & IPV4_IHL_MASK) as usize) * IPV4_IHL_WORD_BYTES
 }
 
-/// One's-complement sum of big-endian 16-bit words.
+/// One's-complement sum of big-endian 16-bit words (RFC 1071 §1).
 #[inline]
 #[must_use] pub fn checksum_sum(mut sum: u32, bytes: &[u8]) -> u32 {
     let mut chunks = bytes.chunks_exact(2);
@@ -120,6 +125,7 @@ pub const ICMPV6_ND_TYPE_MAX: u8 = ICMPV6_TYPE_NA;
     !(sum as u16)
 }
 
+/// IPv4 header checksum (RFC 791 §3.1, RFC 1071).
 #[inline]
 #[must_use] pub fn ipv4_header_checksum(hdr: &[u8]) -> u16 {
     checksum_fold(checksum_sum(0, hdr))
@@ -141,6 +147,7 @@ fn udp_checksum_with_pseudo(pseudo_sum: u32, udp: &[u8]) -> u16 {
     if c == 0 { 0xffff } else { c }
 }
 
+/// UDP over IPv4 checksum with IPv4 pseudo-header (RFC 768, RFC 1071).
 #[inline]
 #[must_use] pub fn udp_checksum_v4(src: [u8; 4], dst: [u8; 4], udp: &[u8]) -> u16 {
     let mut sum = 0u32;
@@ -152,6 +159,7 @@ fn udp_checksum_with_pseudo(pseudo_sum: u32, udp: &[u8]) -> u16 {
     udp_checksum_with_pseudo(sum, udp)
 }
 
+/// UDP over IPv6 checksum with IPv6 pseudo-header (RFC 8200 §8.1, RFC 768).
 #[inline]
 #[must_use] pub fn udp_checksum_v6(src: &[u8; 16], dst: &[u8; 16], udp: &[u8]) -> u16 {
     let mut sum = 0u32;
@@ -163,6 +171,7 @@ fn udp_checksum_with_pseudo(pseudo_sum: u32, udp: &[u8]) -> u16 {
     udp_checksum_with_pseudo(sum, udp)
 }
 
+/// `ICMPv6` checksum with IPv6 pseudo-header (RFC 4443 §2.3, RFC 8200 §8.1).
 #[inline]
 #[must_use] pub fn icmpv6_checksum(src: &[u8; 16], dst: &[u8; 16], payload: &[u8]) -> u16 {
     let mut sum = 0u32;

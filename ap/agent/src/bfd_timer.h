@@ -5,7 +5,9 @@
 
 /* BFD runs in its own thread now, so use a fast single-hop async interval
  * compatible with FRR bfdd (500 ms, multiplier 3/4).  Keep a small floor for
- * timer jitter, not the old uloop-stall 40 s floor. */
+ * timer jitter, not the old uloop-stall 40 s floor.
+ * RFC 5880 §6.8.2/§6.8.4: transmission interval negotiation and detection
+ * time = detect_mult * max(remote_tx, local_tx), bounded here to [0.5, 60] s. */
 #define BFD_TX_USEC 500000u
 #define BFD_MIN_DETECT_MS 500u
 

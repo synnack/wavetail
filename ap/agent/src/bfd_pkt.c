@@ -15,6 +15,9 @@ static void put_be32(uint8_t *p, uint32_t v)
 	p[3] = (uint8_t)v;
 }
 
+/* RFC 5880 §4.1 BFD Control packet format (24 bytes): version/diag,
+ * state/poll/final/cpi/auth bits, detect multiplier, length, discriminators,
+ * desired/required timers. */
 void bfd_pkt_encode(uint8_t out[24], uint8_t state, bool final,
 		    uint32_t local_disc, uint32_t remote_disc,
 		    uint8_t detect_mult, uint32_t tx_usec, uint32_t rx_usec)
@@ -31,6 +34,9 @@ void bfd_pkt_encode(uint8_t out[24], uint8_t state, bool final,
 	put_be32(&out[20], 0);
 }
 
+/* RFC 5880 §4.1/§6.8.6 validation and decode of a received BFD Control
+ * packet; rejects bad version/length, detect-multiplier 0, multipoint, and
+ * missing local discriminator. */
 bool bfd_pkt_decode(const uint8_t *buf, size_t len, struct bfd_pkt *out)
 {
 	if (!buf || !out || len < 24)
@@ -60,6 +66,7 @@ bool bfd_pkt_decode(const uint8_t *buf, size_t len, struct bfd_pkt *out)
 	return true;
 }
 
+/* RFC 5880 §6.2 BFD state machine transitions (AdminDown/Down/Init/Up). */
 uint8_t bfd_state_transition(uint8_t local_state, uint8_t remote_state)
 {
 	if (remote_state == BFD_STATE_ADMIN_DOWN)

@@ -14,6 +14,12 @@
 //!
 //! The pure planner is unit-tested; `sync()` applies the plan to the Linux
 //! bridge/neighbor tables and is a no-op when the overlay is absent.
+//!
+//! Protocol references: RFC 7432 §5/§7.2 (EVPN Type-2 MAC/IP Advertisement
+//! route, MAC/IP/ESI/ETag fields), §7.7 (MAC Mobility extended community),
+//! §9.2 (remote MAC learning/withdrawal), RFC 7348 §5 (VXLAN VNI/VTEP
+//! encapsulation), RFC 2784 §2.1/§2.4 (GRE TEB encapsulation), and RFC 5880
+//! (BFD liveness gating attachment).
 
 use crate::ha::{self, UpstreamDecision};
 use crate::{now_ms, StateKey, StateStore};
@@ -132,7 +138,8 @@ fn choose_forwarding(
     }
 }
 
-/// Build the deterministic EVPN/ownership plan from live state.
+/// Build the deterministic EVPN/ownership plan from live state (RFC 7432
+/// §7.2 Type-2 MAC/IP routes and §9.2 remote reachability/withdrawals).
 ///
 /// `wired_macs` are unicast MACs currently learned on wired bridge ports;
 /// they are only used when a local client must be forwarded upstream through
@@ -474,7 +481,8 @@ struct FdbKey {
     self_entry: bool,
 }
 
-/// FDB keys for a local Type-2 route on the real tunnel port. VXLAN routes
+/// FDB keys for a local Type-2 route (RFC 7432 §7.2) on the real tunnel
+/// port. VXLAN routes (RFC 7348 §5) and GRE TEB routes (RFC 2784 §2.1)
 /// get a static bridge FDB entry on `vxlan<vid>` (so the bridge forwards to
 /// the tunnel instead of a dummy registry port) plus a unicast VTEP `self`
 /// entry to the owning AP; GRE routes get a static entry on the AP's
@@ -781,7 +789,8 @@ fn bridge_redirect_del(lines: &mut Vec<String>, mac: &str, vlan: Option<u16>, pe
     lines.push(format!("fdb del {mac} dev vxlan100 dst {peer_vtep} self"));
 }
 
-/// Reconcile kernel FDB/neighbor state with the EVPN ownership plan.
+/// Reconcile kernel FDB/neighbor state with the EVPN ownership plan
+/// (RFC 7432 §7.2/§9.2 Type-2 route/FDB reachability).
 /// Returns the number of local Type-2 routes currently programmed.
 /// # Panics
 ///

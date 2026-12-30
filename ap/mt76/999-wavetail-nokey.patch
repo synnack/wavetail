@@ -44,8 +44,8 @@
 +/*
 + * wavetail split-MAC uplink: the AP's firmware leaves pairwise-encrypted
 + * frames undecrypted (wavetail_nokey), so hand the raw 802.11 frame to the
-+ * controller over the wavetail netdev instead of letting mac80211 decrypt it.
-+ * The controller derives the PTK from the PMK and owns the data crypto.
++ * controller over the wavetail netdev instead of mac80211 decrypt (802.11-2020
++ * §12.5.3.2/§12.5.5.2 CCMP/GCMP). The controller owns the data crypto.
 + */
 +static int mt76_wavetail_rx_frame(struct mt76_dev *dev, struct sk_buff *skb,
 +				 struct list_head *raw_list,
@@ -292,8 +292,8 @@
  #define MT_RX_BUF_SIZE		2048
  #define MT_SKB_HEAD_LEN		256
  
-+/* wavetail split-MAC: raw 802.11 frames between the AP's wavetail netdev and
-+ * the controller use this locally-administered EtherType. */
++/* wavetail split-MAC: raw 802.11 frames (802.11-2020 §9.3.2.1.1) between
++ * the AP's wavetail netdev and the controller use this local EtherType. */
 +#define WAVETAIL_ETH_P		0x88B5
 +/* Split-MAC raw frames larger than the runtime chunk size (e.g. 8K A-MSDUs)
 + * are chunked over multiple 0x88B5 frames so the AP underlay MTU stays small. */
@@ -393,8 +393,8 @@
  	ieee80211_hw_set(hw, SUPPORTS_TX_ENCAP_OFFLOAD);
 -	ieee80211_hw_set(hw, SUPPORTS_RX_DECAP_OFFLOAD);
 +	/* wavetail split-MAC: keep raw 802.11 headers in RX so the keyless
-+	 * controller path can decrypt them; header translation would strip the
-+	 * 802.11/CCMP header before mt76_wavetail_rx_frame() sees the frame. */
++	 * controller path can decrypt them; translation would strip the
++	 * 802.11/CCMP/GCMP header (802.11-2020 §12.5.3.2/§12.5.5.2) first. */
 +	if (!wavetail_nokey)
 +		ieee80211_hw_set(hw, SUPPORTS_RX_DECAP_OFFLOAD);
  	ieee80211_hw_set(hw, SUPPORTS_MULTI_BSSID);
@@ -417,10 +417,10 @@
  }
  
 +/* wavetail split-MAC downlink injection: the controller encrypts the 802.11
-+ * frame and sends it over GRE inside an Ethernet frame with WAVETAIL_ETH_P.
-+ * The AP bridge forwards it to this netdev; we look up the station by the
-+ * 802.11 RA (addr1) and inject the frame through the normal mt76 TX path
-+ * (STA wcid / rate control / Block Ack), with no crypto on the AP. */
++ * MPDU (802.11-2020 §9.3.2.1.1) and sends it over GRE inside an Ethernet
++ * frame with WAVETAIL_ETH_P. The AP bridge forwards it to this netdev; we
++ * look up the station by the 802.11 RA (addr1, §9.2.4.3) and inject it via
++ * the normal mt76 TX path (STA wcid/rate control/Block Ack), no AP crypto. */
 +static int mt7915_wavetail_open(struct net_device *ndev)
 +{
 +	return 0;
@@ -591,8 +591,8 @@
 +		return RX_HANDLER_CONSUMED;
 +	}
 +	/* The gretap receive path already pulled the Ethernet header:
-+	 * skb->data points at the inner 802.11 MPDU (mac_header still has the
-+	 * eth header), which is exactly what xmit_frame expects. */
++	 * skb->data points at the inner 802.11 MPDU (802.11-2020 §9.3.2.1.1;
++	 * mac_header still has the eth header), as xmit_frame expects. */
 +	skb->dev = dev->mt76.wavetail_netdev;
 +	mt7915_wavetail_xmit_frame(dev, skb);
 +	return RX_HANDLER_CONSUMED;

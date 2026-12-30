@@ -5,6 +5,12 @@
 //! socket, and all per-client mutable state for its shard. The control plane
 //! pushes rare state snapshots/interface maps over a Unix socket; packet
 //! processing has no per-packet IPC or shared locks.
+//!
+//! Protocol references: 802.11-2020 §9.2.4.1.4 (ToDS/FromDS), §9.2.4.4
+//! (Sequence Control), §9.2.4.5 (QoS/TID/A-MSDU), §9.3.2.1 (raw data frame),
+//! §9.3.2.2 (A-MSDU), §12.5.3.3/§12.5.3.4 (CCMP encapsulation/decapsulation),
+//! §12.5.5.3/§12.5.5.4 (GCMP), §12.7.1 (key hierarchy), RFC 3610 (CCM),
+//! RFC 4106 (GCM), and RFC 2131/8415 (DHCP relay on the worker path).
 
 use crate::dataplane::{self, ClientTx, FastMap, Shared};
 use crate::dp_protocol::{
@@ -207,6 +213,9 @@ fn handle_ctrl_msg(w: &mut Worker, msg: CtrlMsg) -> bool {
     }
 }
 
+/// Flush up to four queued downlink frames for one CCMP client through the
+/// variable-length CCMP batch path (802.11-2020 §12.5.3.3; PN/SC per
+/// §9.2.4.4 and replay window §12.5.3.4).
 fn flush_downlink_group(
     w: &mut Worker,
     tx_fd: RawFd,
@@ -251,6 +260,9 @@ fn flush_downlink_group(
     *group_crypto = None;
 }
 
+/// Process a batch of TAP downlink Ethernet frames: VLAN tag/ACL checks,
+/// per-client crypto lookup, unicast batching, and per-client multicast
+/// replication (802.11-2020 §9.3.2.1/§9.3.2.2, §12.5.3.3/§12.5.5.3).
 fn handle_downlink_batch(w: &mut Worker, frames: &[Vec<u8>], vids: &[u16], now: u64) {
     use crate::wire::{ETH_ALEN, ETH_HDR_LEN, MAC_MULTICAST_BIT};
     let default_vlan = w.shared.split_default_vlan.load(Ordering::Relaxed);
@@ -399,6 +411,9 @@ fn process_uplink_single_worker(
     );
 }
 
+/// Process a group of uplink raw 802.11 frames: try the four-frame CCMP
+/// batch decrypt path (802.11-2020 §12.5.3.4), otherwise fall back to the
+/// single-frame decrypt/EAPoL/ACL/TAP path.
 fn process_uplink_group_worker(
     w: &mut Worker,
     frames: &[&[u8]],

@@ -178,6 +178,9 @@ fn clear_cookie(name: &str, http_only: bool) -> (String, String) {
     cookie_header(name, "", 0, http_only)
 }
 
+/// OIDC state binding cookie: `HttpOnly`, Secure, SameSite=Lax, scoped to
+/// the callback path (`OpenID` Connect Core 1.0 §3.1.2.1/§3.1.2.2, RFC 6749
+/// §4.1.1/§10.12).
 fn oidc_state_cookie(state: &str, max_age: u64) -> (String, String) {
     (
         "Set-Cookie".into(),
@@ -381,6 +384,9 @@ impl UiServer {
                 "oidc_login": "/v1/ui/oidc/login",
             }), &[]);
         }
+        // OIDC authorization request: generate random state/nonce/PKCE
+        // verifier and redirect to the provider (OIDC Core §3.1.2.1,
+        // RFC 6749 §4.1.1, RFC 7636 §4.1-§4.3).
         if req.method == "GET" && path_only == "/v1/ui/oidc/login" {
             let Some(oidc) = &self.oidc else { return error_json("404 Not Found", "OIDC not configured"); };
             {
@@ -423,6 +429,10 @@ impl UiServer {
                 }
             }
         }
+        // OIDC authorization-code callback: verify state cookie/query
+        // binding (OIDC Core §3.1.2.1, RFC 6749 §4.1.2/§10.12), consume the
+        // pending nonce/verifier once, and exchange the code (OIDC Core
+        // §3.1.3.1, RFC 7636 §4.5).
         if req.method == "GET" && path_only == "/v1/ui/oidc/callback" {
             let Some(oidc) = &self.oidc else { return error_json("404 Not Found", "OIDC not configured"); };
             let query = req.path.split_once('?').map_or("", |(_, q)| q);

@@ -6,6 +6,10 @@
  * batched to the controller; the group body builder is pure so the queue,
  * dedup and JSON assembly are host-testable (tests/beacon_obs_test.c).
  * The HTTP POST itself stays in agent.c.
+ *
+ * Protocol references: 802.11-2020 §11.10.9.1 (Beacon report),
+ * §9.4.2.21.7 (Measurement Report field), §9.4.2.37/Table 9-176 (RCPI
+ * range 0..220 and conversion).
  */
 #ifndef WAVETAIL_BEACON_OBS_H
 #define WAVETAIL_BEACON_OBS_H

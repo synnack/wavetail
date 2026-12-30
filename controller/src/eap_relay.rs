@@ -377,8 +377,9 @@ pub fn find_keyed_ap_by_bssid(store: &StateStore, bssid: &[u8; 6]) -> Option<(St
 
 /// Parse an 802.11 data MPDU into (client TA, BSSID RA, `EAPoL` packet type,
 /// `EAPoL` body) if it is an `EAPoL` frame. ToDS=1 frames from a client:
-/// addr1 = BSSID, addr2 = client. Type 0 = EAP packet, 1 = EAPOL-Start,
-/// 3 = EAPOL-Key.
+/// addr1 = BSSID, addr2 = client (802.11-2020 §9.2.4.1.4/§9.2.4.3,
+/// §9.3.2.1.1/§9.3.2.1.4 LLC/SNAP `EtherType` 0x888e). Type 0 = EAP packet,
+/// 1 = EAPOL-Start, 3 = EAPOL-Key (802.11-2020 §6.3.22/§12.7.2).
 /// Parse a `ToDS` 802.11 data MPDU carrying `EAPoL` and return the full
 /// `EAPoL` frame (802.1X header + body) together with (TA, RA, packet type).
 /// EAPoL-Key needs the header for `ptk::handle_eapol`; EAP relay callers
@@ -386,6 +387,8 @@ pub fn find_keyed_ap_by_bssid(store: &StateStore, bssid: &[u8; 6]) -> Option<(St
 type ParsedEapol80211 = ([u8; 6], [u8; 6], u8, Vec<u8>);
 type PreparedEapExchange = (Arc<EapRelayConfig>, EapPrepared, Option<(usize, u8)>);
 
+/// Extract the full `EAPoL` frame from a `ToDS` data MPDU (802.11-2020
+/// §9.2.4.1.4 ToDS/FromDS, §9.3.2.1.1 data frame, §9.3.2.1.4 LLC/SNAP).
 #[must_use] pub fn parse_eapol_frame_from_80211(raw: &[u8]) -> Option<ParsedEapol80211> {
     if raw.len() < 24 {
         return None;
@@ -427,13 +430,16 @@ type PreparedEapExchange = (Arc<EapRelayConfig>, EapPrepared, Option<(usize, u8)
     Some((ta, ra, eapol[1], eapol[..4 + body_len].to_vec()))
 }
 
+/// As [`parse_eapol_frame_from_80211`], returning the `EAPoL` body after the
+/// 4-byte 802.1X header.
 #[must_use] pub fn parse_eapol_from_80211_any(raw: &[u8]) -> Option<ParsedEapol80211> {
     let (ta, ra, typ, eapol) = parse_eapol_frame_from_80211(raw)?;
     Some((ta, ra, typ, eapol[4..].to_vec()))
 }
 
 /// Parse an 802.11 data MPDU into (client TA, BSSID RA, EAP body) if it is
-/// an `EAPoL` frame carrying an EAP packet (type 0).
+/// an `EAPoL` frame carrying an EAP packet (type 0) (802.11-2020 §9.3.2.1.4,
+/// §12.7.2; EAP packet format RFC 3748 §4).
 #[must_use] pub fn parse_eapol_from_80211(raw: &[u8]) -> Option<([u8; 6], [u8; 6], Vec<u8>)> {
     let (ta, ra, typ, body) = parse_eapol_from_80211_any(raw)?;
     if typ != 0 || body.len() < 4 {
@@ -444,6 +450,8 @@ type PreparedEapExchange = (Arc<EapRelayConfig>, EapPrepared, Option<(usize, u8)
 
 /// Build an `EAPoL` Ethernet frame (dst, src, 0x888e, EAP packet). Also used
 /// by `ptk::handle_assoc_keyed` for the initial EAP-Request/Identity.
+/// `FromDS` data MPDU with LLC/SNAP 0x888e (802.11-2020 §9.2.4.1.4,
+/// §9.3.2.1.1/§9.3.2.1.4, §12.7.2; EAP-Request/Identity RFC 3748 §5.1).
 pub(crate) fn eapol_frame(client: impl std::borrow::Borrow<[u8; 6]>, bssid: impl std::borrow::Borrow<[u8; 6]>, eap: &[u8]) -> Vec<u8> {
         let bssid = std::borrow::Borrow::<[u8; 6]>::borrow(&bssid);
         let client = std::borrow::Borrow::<[u8; 6]>::borrow(&client);
@@ -1891,7 +1899,7 @@ fn build_access_request(
     Ok(p)
 }
 
-/// The user name carried in an EAP-Response/Identity, if any.
+/// The user name carried in an EAP-Response/Identity (RFC 3748 §5.1), if any.
 fn eap_identity(eap: &[u8]) -> Option<String> {
     // EAP: code(1) id(1) len(2) type(1) ...
     if eap.len() < 5 || eap[0] != 2 || eap[4] != 1 {
@@ -1990,6 +1998,9 @@ fn prepare_eap_response(
         SETUP_NS.fetch_add(now_cpu.saturating_sub(handle_t0), std::sync::atomic::Ordering::Relaxed);
         let _ = now_cpu;
     }
+    // EAP retransmission: replay the identical RADIUS request/id for a
+    // repeated EAP-Response (RFC 3748 §4.3, RFC 3579 §2.3, RFC 2865 §5.24
+    // State continuity).
     let is_replay = session
         .as_ref()
         .is_some_and(|s| {
@@ -2095,6 +2106,9 @@ fn complete_eap_response(
             .control_field("blacklist", client_s, at)
             .is_some_and(|v| !v.is_null())
     };
+    // Parse/verify the upstream response: Response Authenticator (RFC 2865
+    // §3), Message-Authenticator when present (RFC 3579 §3.2), then dispatch
+    // Access-Challenge/Accept/Reject (RFC 2865 §4.2-§4.4, RFC 3579 §2.1).
     let resp = match resp_result {
         Ok(r) => r,
         Err(e) => {
@@ -2153,6 +2167,8 @@ fn complete_eap_response(
     #[cfg(test)]
     let acc_t0 = thread_cpu_ns();
     let ret = match resp_code {
+        // Access-Challenge continues the EAP conversation with State
+        // (RFC 2865 §4.4/§5.24, RFC 3579 §2.1/§3.1).
         ACCESS_CHALLENGE => {
             // A blacklist/reauth/new-association reset may have happened while
             // the RADIUS exchange was in flight: do not continue the session.
@@ -2196,6 +2212,10 @@ fn complete_eap_response(
             }
             vec![eapol_frame(client, bssid, &eap_out)]
         }
+        // Access-Accept completes EAP (RFC 2865 §4.2, RFC 3579 §2.6.3),
+        // carries EAP-Success (RFC 3748 §4.2), optional tunnel/role
+        // attributes (RFC 2868 §3.1-§3.6, RFC 2865 §5.11), and MS-MPPE keys
+        // (RFC 2548 §2.4.2/§2.4.3).
         ACCESS_ACCEPT => {
             // Conversation complete: the session socket goes with it.
             release_session_socket(client);
@@ -2418,6 +2438,8 @@ fn complete_eap_response(
             }
             out
         }
+        // Access-Reject ends EAP with EAP-Failure when no EAP-Message is
+        // present (RFC 2865 §4.3, RFC 3579 §2.6.3, RFC 3748 §4.2).
         ACCESS_REJECT => {
             let Ok(resp) = Packet::parse(&resp) else {
                 return Vec::new();
@@ -2726,6 +2748,9 @@ fn acct_key(client: &str) -> StateKey {
     StateKey::UserField { client: client.to_string(), field: "acct".into() }
 }
 
+/// Build an Accounting-Request (RFC 2866 §4.1/§5.1-§5.10): status type,
+/// session id, user/calling/called station, NAS identifier, session time,
+/// input/output octets, terminate cause, and delay time.
 fn build_accounting_packet(
     cfg: &EapRelayConfig,
     client: impl std::borrow::Borrow<[u8; 6]>,
@@ -2831,8 +2856,9 @@ async fn send_acct(cfg: &EapRelayConfig, pkt: &Packet) -> bool {
         Ok(resp) => match Packet::parse(&resp) {
             Ok(r) => {
                 // A stray datagram must not count as delivered: verify the
-                // Response Authenticator (HMAC over the response with the
-                // request's authenticator) before treating it as ACK.
+                // Response Authenticator (RFC 2866 §3/§4.2: MD5 of the
+                // response with the request authenticator and secret) before
+                // treating it as ACK.
                 let req_auth = {
                     let mut a = [0u8; 16];
                     a.copy_from_slice(&pkt.authenticator);
@@ -2908,7 +2934,8 @@ fn store_session(
     );
 }
 
-/// Open an accounting session (Start) for a freshly authenticated client.
+/// Open an accounting session (Start, RFC 2866 §5.1) for a freshly
+/// authenticated client.
 pub async fn open_acct_session(
     store: &StateStore,
     ap_cn: &str,
@@ -3134,8 +3161,9 @@ fn send_acct_encoded_nowait(cfg: &EapRelayConfig, encoded: &[u8]) -> bool {
 }
 
 /// One accounting sweep over live keyed clients: Start for new sessions,
-/// Interim (timing + octet deltas) for live ones, Stop for dead ones.
-/// Returns the number of RADIUS packets sent.
+/// Interim-Update (RFC 2866 §5.1/§5.2-§5.10) for live ones, Stop with
+/// Terminate-Cause Idle Timeout for dead ones. Returns the number of RADIUS
+/// packets sent.
 pub async fn accounting_tick(store: &StateStore, now: u64) -> usize {
     let Some(cfg) = configured() else { return 0 };
     let mut sent = 0;

@@ -163,6 +163,8 @@ fn insn(code: u16, jt: u8, jf: u8, k: u32) -> SockFilter {
 ///   * `ToDS` 802.11 data: mixed hash of addr2 (Ethernet offsets 14+10..14+15);
 ///   * `FromDS` 802.11 data: mixed hash of addr1 (Ethernet offsets 14+4..14+9);
 ///   * otherwise shard 0.
+///
+/// Address/ToDS/FromDS field offsets follow 802.11-2020 §9.2.4.1.4/§9.2.4.3.
 /// # Panics
 ///
 /// Panics if an internal invariant is violated.

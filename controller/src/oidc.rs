@@ -5,6 +5,12 @@
 //! ID token, `issuer/audience/expiry/iat/nonce/at_hash` validation, and
 //! userinfo `sub` binding. No JWT library is used; ring verifies RSA/ECDSA
 //! signatures directly.
+//!
+//! Protocol references: `OpenID` Connect Core 1.0 §3.1.2/§3.1.3/§3.1.3.6/
+//! §3.1.3.7/§5.3, `OpenID` Connect Discovery 1.0 §3/§4, RFC 6749 §2.3.1/
+//! §3.1.2/§4.1.1-§4.1.4, RFC 7515 §3.1/§4.1/§5.2/§7.1, RFC 7517 §4/§5,
+//! RFC 7518 §3/§6.3, RFC 7519 §4.1/§7.2, RFC 7636 §4.1-§4.6, RFC 3986
+//! §2.1/§2.3, and RFC 4648 §5 (base64url).
 
 use crate::auth::Role;
 use crate::remote::HttpClient;
@@ -154,6 +160,7 @@ pub struct OidcClient {
     discovery_fetch: tokio::sync::Mutex<()>,
 }
 
+/// Percent-encode a URI component (RFC 3986 §2.1/§2.3 unreserved set).
 fn url_encode(s: &str) -> String {
     let mut out = String::new();
     for b in s.bytes() {
@@ -166,6 +173,7 @@ fn url_encode(s: &str) -> String {
     out
 }
 
+/// application/x-www-form-urlencoded encoding (RFC 6749 §4.1.3).
 fn form_encode(s: &str) -> String {
     let mut out = String::new();
     for b in s.bytes() {
@@ -180,6 +188,8 @@ fn form_encode(s: &str) -> String {
     out
 }
 
+/// HTTP Basic client authentication (RFC 6749 §2.3.1, §3.2.1): form-encode
+/// `client_id/client_secret` before base64.
 fn basic_auth_header(client_id: &str, client_secret: &str) -> String {
     let raw = format!("{}:{}", form_encode(client_id), form_encode(client_secret));
     format!("Basic {}", b64_standard_encode(raw.as_bytes()))
@@ -194,7 +204,8 @@ fn valid_bearer_token(s: &str) -> bool {
     s.bytes().all(|b| (0x21..=0x7e).contains(&b))
 }
 
-/// RFC 7636 S256 code challenge for a PKCE code verifier.
+/// RFC 7636 §4.2 S256 code challenge for a PKCE code verifier:
+/// `BASE64URL(SHA256(ASCII(code_verifier)))`.
 #[must_use] pub fn pkce_s256_challenge(verifier: &str) -> String {
     let digest = digest::digest(&digest::SHA256, verifier.as_bytes());
     b64url_encode(digest.as_ref())
@@ -207,6 +218,8 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// Base64/base64url encoding without padding for URL-safe form
+/// (RFC 4648 §4/§5; RFC 7515 §2 base64url).
 fn encode_base64(bytes: &[u8], standard: bool) -> String {
     const URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     const STD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -243,6 +256,7 @@ fn b64_standard_encode(bytes: &[u8]) -> String {
     encode_base64(bytes, true)
 }
 
+/// Strict unpadded base64url decode (RFC 4648 §3.3/§5, RFC 7515 §2).
 fn b64url_decode(s: &str) -> Result<Vec<u8>, String> {
     if s.len() > 1024 * 1024 {
         return Err("base64url value too large".into());
@@ -312,6 +326,8 @@ fn der_positive_int(bytes: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// Build a PKCS#1 `RSAPublicKey` DER from JWK n/e (RFC 7517 §4, RFC 7518
+/// §6.3.1) for ring's RSA verifier.
 fn der_rsa_public_key(n: &[u8], e: &[u8]) -> Result<Vec<u8>, String> {
     let ni = der_positive_int(n)?;
     let ei = der_positive_int(e)?;
@@ -340,6 +356,8 @@ fn alg_supported(alg: &str) -> bool {
     )
 }
 
+/// Compute `at_hash`: left half of the hash of `access_token`, base64url encoded
+/// (`OpenID` Connect Core 1.0 §3.1.3.6/§3.1.3.7).
 fn at_hash_for(alg: &str, access_token: &str) -> Result<String, String> {
     let d = digest_alg_for(alg).ok_or_else(|| format!("unsupported ID token alg '{alg}'"))?;
     let h = digest::digest(d, access_token.as_bytes());
@@ -347,6 +365,7 @@ fn at_hash_for(alg: &str, access_token: &str) -> Result<String, String> {
     Ok(b64url_encode(&bytes[..bytes.len() / 2]))
 }
 
+/// Select a JWK by `use/key_ops/alg/kid` (RFC 7517 §4.2-§4.5, RFC 7515 §4.1).
 fn jwk_matches_header(jwk: &Jwk, header: &JwtHeader) -> bool {
     if let Some(use_) = &jwk.use_ {
         if use_ != "sig" {
@@ -371,6 +390,8 @@ fn jwk_matches_header(jwk: &Jwk, header: &JwtHeader) -> bool {
     true
 }
 
+/// Verify a JWS signature with a JWK (RFC 7515 §5.2, RFC 7518 §3.3/§3.4:
+/// RS256/384/512, PS256/384/512, ES256/384).
 fn verify_jwk_signature(
     jwk: &Jwk,
     alg: &str,
@@ -431,6 +452,8 @@ fn verify_jwk_signature(
     }
 }
 
+/// Validate ID Token claims per `OpenID` Connect Core 1.0 §3.1.3.7 and
+/// RFC 7519 §4.1: iss, sub, aud/azp, exp/iat/nbf with skew, nonce, `at_hash`.
 fn validate_claims(
     claims: &Claims,
     cfg: &OidcConfig,
@@ -494,6 +517,8 @@ fn validate_claims(
     Ok(())
 }
 
+/// Parse and verify a compact JWS ID Token (RFC 7515 §3.1/§7.1, §4.1;
+/// RFC 7519 §7.2) and validate its claims (OIDC Core §3.1.3.7).
 fn verify_id_token(
     token: &str,
     cfg: &OidcConfig,
@@ -622,6 +647,9 @@ fn authority_host(authority: &str) -> &str {
     }
 }
 
+/// Require HTTPS (or HTTP only for localhost) with no control/whitespace
+/// characters (`OpenID` Connect Discovery 1.0 §3; RFC 6749 §1.6/§3.1.2.1;
+/// RFC 3986 §3).
 fn url_is_secure(url: &str) -> bool {
     if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return false;
@@ -648,6 +676,8 @@ fn url_is_secure(url: &str) -> bool {
     }
 }
 
+/// Validate discovery metadata (`OpenID` Connect Discovery 1.0 §3/§4):
+/// issuer equality and secure, fragment-free endpoint URLs.
 fn validate_discovery(d: &Discovery, expected_issuer: &str) -> Result<(), String> {
     if d.issuer != expected_issuer {
         return Err("OIDC discovery issuer mismatch".into());
@@ -674,6 +704,9 @@ enum TokenAuth {
     Post,
 }
 
+/// Select `client_secret_basic/client_secret_post` from
+/// `token_endpoint_auth_methods_supported` (`OpenID` Connect Discovery 1.0 §3,
+/// RFC 6749 §2.3.1/§3.2.1).
 fn token_auth_method(d: &Discovery) -> Result<TokenAuth, String> {
     match &d.token_endpoint_auth_methods_supported {
         None => Ok(TokenAuth::Basic),
@@ -742,6 +775,9 @@ impl OidcClient {
     /// # Errors
     ///
     /// Returns an error when the operation fails or input is invalid.
+    /// Build the authorization-code request URL (`OpenID` Connect Core 1.0
+    /// §3.1.2.1, RFC 6749 §4.1.1, RFC 7636 §4.3): `response_type=code`,
+    /// `client_id`, `redirect_uri`, scope, state, nonce, S256 `code_challenge`.
     pub async fn authorization_url(&self, state: &str, nonce: &str, code_challenge: &str) -> Result<String, String> {
         let d = self.discovery().await?;
         let sep = if d.authorization_endpoint.contains('?') { '&' } else { '?' };
@@ -770,6 +806,9 @@ impl OidcClient {
     /// # Errors
     ///
     /// Returns an error when the operation fails or input is invalid.
+    /// Exchange an authorization code for tokens and validate the result
+    /// (`OpenID` Connect Core 1.0 §3.1.3/§3.1.3.1-§3.1.3.7/§5.3.1-§5.3.4,
+    /// RFC 6749 §4.1.3/§4.1.4, RFC 7636 §4.5/§4.6).
     pub async fn exchange(&self, code: &str, expected_nonce: &str, code_verifier: &str) -> Result<OidcIdentity, String> {
         let d = self.discovery().await?;
         let auth_method = token_auth_method(&d)?;

@@ -46,6 +46,8 @@ void probe_build_client_mac(uint8_t mac[6], uint16_t ap_tag, uint16_t vlan)
 	mac[5] = (uint8_t)vlan;
 }
 
+/* Classic-BPF filter for DHCPv4 replies (RFC 791 §3.1 IPv4, RFC 768 UDP,
+ * RFC 2131 §4.1 UDP 67->68): match IPv4/UDP and destination port 68. */
 int probe_build_dhcp_reply_bpf(struct sock_filter *out, size_t cap)
 {
 	static const struct sock_filter code[] = {
@@ -69,6 +71,8 @@ int probe_build_dhcp_reply_bpf(struct sock_filter *out, size_t cap)
 	return (int)n;
 }
 
+/* One's-complement Internet checksum (RFC 1071 §1), used for IPv4 headers
+ * (RFC 791 §3.1), UDP (RFC 768) and ICMPv6 (RFC 4443 §2.3). */
 uint16_t probe_csum16(const void *data, size_t len, uint32_t init)
 {
 	const uint8_t *p = data;
@@ -85,6 +89,8 @@ uint16_t probe_csum16(const void *data, size_t len, uint32_t init)
 	return (uint16_t)~sum;
 }
 
+/* Build a DHCPv4 DISCOVER probe frame (RFC 2131 §4.1 BOOTREQUEST, RFC 2132
+ * §2 option format, option 53=1, option 55 PRL). */
 int probe_build_dhcp_discover(uint8_t *buf, size_t cap,
 			      const uint8_t mac[6], uint32_t xid)
 {
@@ -126,6 +132,8 @@ int probe_build_dhcp_discover(uint8_t *buf, size_t cap,
 	return (int)total;
 }
 
+/* Parse a DHCPv4 server reply (RFC 2131 §4.1 BOOTREPLY, RFC 2132 §2/§3.3/
+ * §3.6/§9.2/§9.10: type 53, server id 54, DNS 6) and match xid/MAC. */
 int probe_parse_dhcp_reply(const uint8_t *frame, size_t len,
 			   uint32_t xid, const uint8_t mac[6],
 			   uint8_t msg_type, uint8_t offered_ip[4],
@@ -212,6 +220,7 @@ static int dns_encode_name(uint8_t *out, size_t cap, const char *name)
 	return (int)pos;
 }
 
+/* Build a DNS A query (RFC 1035 §4.1.1/§4.1.2: RD, QDCOUNT=1, QTYPE A/IN). */
 int probe_build_dns_a(uint8_t *buf, size_t cap, uint16_t id, const char *name)
 {
 	if (!buf || cap < 12 + 5 + 4)
@@ -248,6 +257,8 @@ static int dns_skip_name(const uint8_t *buf, size_t len, size_t off, size_t *nex
 	return -1;
 }
 
+/* Parse a DNS response (RFC 1035 §4.1.1/§4.1.3/§4.1.4): id, response bit,
+ * NOERROR, and first IN A record. */
 int probe_parse_dns_a(const uint8_t *buf, size_t len, uint16_t id, uint8_t out[4])
 {
 	if (!buf || len < 12)

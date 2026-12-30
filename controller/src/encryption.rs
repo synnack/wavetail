@@ -5,6 +5,10 @@
 //!   enhanced-open.
 //! Legacy OpenWrt-style tokens (psk2, wpa2, wpa3, sae, public, owe) are
 //! accepted on input and canonicalized to these names.
+//!
+//! Protocol references: 802.11-2020 §9.4.2.24 (RSN element/AKM/cipher
+//! selectors), §12.5 (RSNA cryptographic encapsulation), §12.7.1 (key
+//! hierarchy), and §12.7.6 (RSNA key management/PMF).
 
 pub const MODES: &[&str] = &[
     "wpa2-psk",
@@ -57,7 +61,8 @@ fn eq_ci(haystack: &str, needle: &str) -> bool {
     eq_ci(enc, "open") || eq_ci(enc, "public") || eq_ci(enc, "none")
 }
 
-/// Opportunistic Wireless Encryption (OWE): encrypted public network.
+/// Opportunistic Wireless Encryption (OWE): encrypted public network
+/// (802.11-2020 §12.11.2/OWE AKM 00-0F-AC:18).
 #[must_use] pub fn is_owe(enc: &str) -> bool {
     eq_ci(enc, "enhanced-open") || contains_ci(enc, "owe")
 }
@@ -74,7 +79,8 @@ fn eq_ci(haystack: &str, needle: &str) -> bool {
         && !contains_ci(enc, "sae")
 }
 
-/// 802.1X / WPA-Enterprise (WPA2, WPA3, mixed enterprise).
+/// 802.1X / WPA-Enterprise (WPA2, WPA3, mixed enterprise)
+/// (802.11-2020 §12.7.6/§12.7.1; 802.1X authentication).
 #[must_use] pub fn is_enterprise(enc: &str) -> bool {
     if contains_ci(enc, "enterprise") || contains_ci(enc, "eap") {
         return true;
@@ -90,7 +96,8 @@ fn eq_ci(haystack: &str, needle: &str) -> bool {
     contains_ci(enc, "wpa3")
 }
 
-/// PMF (802.11w) is required for WPA3, SAE and OWE.
+/// PMF (802.11w) is required for WPA3, SAE and OWE
+/// (802.11-2020 §12.7.6 / Protected Management Frames).
 #[must_use] pub fn pmf_required(enc: &str) -> bool {
     is_sae(enc) || is_owe(enc) || is_wpa3(enc)
 }
@@ -100,7 +107,8 @@ fn eq_ci(haystack: &str, needle: &str) -> bool {
     pmf_required(enc)
 }
 
-/// 802.11r FT is available for PSK, SAE and enterprise, not for open/OWE.
+/// 802.11r FT is available for PSK, SAE and enterprise, not for open/OWE
+/// (802.11-2020 §12.7.1.6/§13.4).
 #[must_use] pub fn supports_ft(enc: &str) -> bool {
     !is_open(enc) && !is_owe(enc) && !is_transition(enc)
 }

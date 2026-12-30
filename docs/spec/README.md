@@ -28,6 +28,20 @@ to the controller, DHCP, IPv6, wireless, RADIUS and OIDC implementation.
 - `rfc7518.txt` — JSON Web Algorithms (JWA)
 - `rfc7519.txt` — JSON Web Token (JWT)
 - `rfc7636.txt` — Proof Key for Code Exchange by OAuth Public Clients (PKCE)
+- `rfc4648.txt` — The Base16, Base32, and Base64 Data Encodings
+
+## Ethernet, IP, ARP, ICMP, DNS and mDNS
+
+- `rfc768.txt` — User Datagram Protocol (UDP)
+- `rfc791.txt` — Internet Protocol (IPv4)
+- `rfc826.txt` — An Ethernet Address Resolution Protocol (ARP)
+- `rfc1035.txt` — Domain Names - Implementation and Specification (DNS)
+- `rfc1071.txt` — Computing the Internet Checksum
+- `rfc4443.txt` — Internet Control Message Protocol (ICMPv6) for the Internet Protocol Version 6 (IPv6)
+- `rfc6762.txt` — Multicast DNS (mDNS)
+- `rfc6763.txt` — DNS-Based Service Discovery (DNS-SD)
+- `rfc8200.txt` — Internet Protocol, Version 6 (IPv6) Specification
+- `rfc4291.txt` — IP Version 6 Addressing Architecture (EUI-64)
 
 ## DHCP and IPv6
 
@@ -54,16 +68,25 @@ to the controller, DHCP, IPv6, wireless, RADIUS and OIDC implementation.
 - `rfc5176.txt` — Dynamic Authorization Extensions to RADIUS (CoA/Disconnect)
 - `rfc6614.txt` — Transport Layer Security (TLS) Encryption for RADIUS (RadSec)
 - `rfc6696.txt` — EAP Extensions for the EAP Re-authentication Protocol (ERP)
+- `rfc2548.txt` — Microsoft Vendor-specific RADIUS Attributes (MS-MPPE)
 
 ## Cryptographic and protocol references
 
 - `rfc3394.txt` — Advanced Encryption Standard (AES) Key Wrap Algorithm
 - `rfc3610.txt` — Counter with CBC-MAC (CCM)
 - `rfc3986.txt` — Uniform Resource Identifier (URI): Generic Syntax
+- `rfc7230.txt` — Hypertext Transfer Protocol (HTTP/1.1): Message Syntax and Routing
+- `rfc1321.txt` — The MD5 Message-Digest Algorithm
+- `rfc5869.txt` — HMAC-based Extract-and-Expand Key Derivation Function (HKDF)
 - `rfc4106.txt` — The AES-GCM Cipher Algorithm and Its Use with IPsec
 - `rfc4493.txt` — The AES-CMAC Algorithm
 - `rfc5424.txt` — The Syslog Protocol
+- `rfc5425.txt` — Transport Layer Security (TLS) Transport Mapping for Syslog
 - `rfc5880.txt` — Bidirectional Forwarding Detection (BFD)
+- `rfc2784.txt` — Generic Routing Encapsulation (GRE)
+- `rfc4303.txt` — IP Encapsulating Security Payload (ESP)
+- `rfc7348.txt` — Virtual eXtensible Local Area Network (VXLAN)
+- `rfc7432.txt` — BGP MPLS-Based Ethernet VPN (EVPN, Type-2 MAC/IP routes)
 
 RFC files are copied verbatim from `https://www.rfc-editor.org/rfc/`.
 OpenID Connect documents are copied verbatim from `https://openid.net/specs/`.

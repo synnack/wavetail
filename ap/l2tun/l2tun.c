@@ -14,6 +14,13 @@
  * prototype (lower, decap, peer0, peer1).  The netdev/rtnetlink part is kept
  * deliberately small so the ABI can be moved to rtnetlink attributes before
  * upstreaming.
+ *
+ * Protocol references: RFC 2784 §2.1/§2.4 (GRE header/protocol type; TEB
+ * EtherType 0x6558), RFC 7348 §5 (VXLAN header, VNI, UDP port 4789),
+ * RFC 4303 §2/§3 (ESP transport-mode protection), RFC 4106 (AES-GCM ESP),
+ * RFC 8200 §3 (IPv6 outer header), RFC 791 §3.1 (IPv4 outer header/checksum),
+ * RFC 768 (UDP checksum), and 802.11-2020 §9.3.2.1 (raw 802.11 MPDU payload
+ * carried in the custom 0x88B5 split-MAC frame).
  */
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
@@ -507,6 +514,8 @@ static bool l2tun_wg_dev(const struct net_device *dev)
 		!strcmp(dev->name, "wavetail-wg");
 }
 
+/* Match the peer's transport-mode IPsec ESP SA (RFC 4303 §3, RFC 4106
+ * AES-GCM, reqid allocated per peer/slot/mode). */
 static bool l2tun_esp(const struct xfrm_state *x, const struct l2tun_peer *p, bool rx)
 {
 	size_t len = p->ip_ver == 6 ? 16 : 4;
@@ -533,6 +542,8 @@ static bool l2tun_endpoint_matches(const struct l2tun_peer *p, const struct sk_b
 
 /* PRE_ROUTING runs again after transport ESP decapsulation. The normal
  * INPUT policy check is still ahead of us, so enforce it here as well. */
+/* Verify an inbound protected frame came from the expected peer and was
+ * authenticated by ESP (RFC 4303 §3/§3.4) or the WireGuard device. */
 static bool l2tun_authenticated(struct sk_buff *skb, enum l2tun_protection protection,
 				 const struct l2tun_peer *p)
 {
@@ -668,6 +679,9 @@ static bool l2tun_raw_chunked(struct sk_buff *skb)
 
 /* Consume one downlink raw-split chunk. Returns a complete Ethernet frame
  * once all bytes are present, otherwise NULL (chunk consumed). */
+/* Reassemble AP raw-split chunks (custom 10-byte WC header: id, 16-bit flow
+ * hash, offset, total; 0x88B5 payload is a raw 802.11 MPDU per 802.11-2020
+ * §9.3.2.1.1). Returns the complete Ethernet frame once all bytes arrive. */
 static struct sk_buff *l2tun_reasm_push(struct l2tun_priv *priv,
 					struct sk_buff *skb,
 					struct net_device *inject)
@@ -1088,6 +1102,9 @@ static const struct nf_hook_ops l2tun_nf6_ops = {
 	.priority = NF_IP6_PRI_FIRST,
 };
 
+/* Select the active peer for a client source MAC using the same FNV-1a
+ * hash as the controller's `ha::mac_hash_index`/shard hash; matches the
+ * split-MAC flow hash protocol used by dp_protocol. */
 static bool l2tun_select_peer(struct l2tun_priv *priv, const u8 *src_mac,
 			      struct l2tun_peer *out)
 {
@@ -1119,7 +1136,8 @@ static bool l2tun_select_peer(struct l2tun_priv *priv, const u8 *src_mac,
 
 /* Protected packets use the same GRE/VXLAN template and peer selection, but
  * never submit the Ethernet header to the physical NIC. No plain fallback
- * during a rekey, lost policy, route change or WireGuard link deletion. */
+ * during a rekey, lost policy, route change or WireGuard link deletion.
+ * ESP path checks the peer SA (RFC 4303 §3, RFC 4106) before xfrm_output. */
 static void l2tun_protected_xmit(struct sk_buff *skb, struct net_device *dev,
 				  enum l2tun_protection protection, int l3_len,
 				  const struct l2tun_peer *p)
@@ -1200,6 +1218,9 @@ drop:
 	dev_kfree_skb_any(skb);
 }
 
+/* Build and transmit an outer Ethernet/IP/GRE(TEB) or Ethernet/IP/UDP/VXLAN
+ * header (RFC 2784 §2.1/§2.4, RFC 7348 §5, RFC 791 §3.1, RFC 8200 §3,
+ * RFC 768 checksum) around the inner Ethernet frame. */
 static netdev_tx_t l2tun_xmit(struct sk_buff *skb, struct net_device *dev)
 {
 	struct l2tun_priv *priv = netdev_priv(dev);

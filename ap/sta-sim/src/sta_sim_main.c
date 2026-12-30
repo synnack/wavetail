@@ -1,4 +1,7 @@
-/* Standalone STA bench. The operator owns the monitor vif and its channel. */
+/* Standalone STA bench. The operator owns the monitor vif and its channel.
+ * Protocol references: 802.11-2020 §9.3.2.1 (data/LLC-SNAP), §9.3.3.5/
+ * §9.3.3.11 (Association/Authentication), §12.5.3/§12.5.5 (CCMP/GCMP),
+ * §12.7.2/§12.7.6.4/§12.7.6.5 (EAPOL-Key/4-way), RFC 3610/4106. */
 #define _GNU_SOURCE
 #include "sta_sim.h"
 #include "sta_sim_monitor.h"

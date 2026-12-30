@@ -9,6 +9,9 @@
  * hand-tuned agent.conf.
  *
  * Host-testable: see tests/beacon_policy_test.c (only needs json-c).
+ *
+ * Protocol references: 802.11-2020 §9.4.2.37/Table 9-176 (RCPI) and
+ * §11.10.9.1 (Beacon report measurement/request policy).
  */
 #ifndef WAVETAIL_BEACON_POLICY_H
 #define WAVETAIL_BEACON_POLICY_H

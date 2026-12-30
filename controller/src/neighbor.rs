@@ -11,6 +11,10 @@
 //! Geometry reuses the RF planner's neighbor rule: colocated floors count
 //! neighbors within 20 m, adjacent storeys within 10 m (see
 //! `rf::ap_is_neighbor`).
+//!
+//! Protocol references: 802.11-2020 §9.4.2.36 (Neighbor Report element and
+//! optional Wide Bandwidth Channel subelement), Table 9-173, §11.10.10
+//! (neighbor report request/response), and §9.4.2.37 (RCPI).
 
 use crate::{StateKey, StateStore};
 use serde::Serialize;
@@ -376,6 +380,7 @@ fn phy_type_and_info(mode: &str, chan: u8) -> (u8, u32) {
 /// hex, no IE id/length header — BSSID(6) + BSSID info(le32) + op-class +
 /// channel + phy type, plus the Wide Bandwidth Channel subelement (id 6)
 /// for >=80 MHz, exactly like `hostapd_neighbor_set_own_report()`.
+/// Layout per 802.11-2020 §9.4.2.36/Figure 9-336 and Table 9-173.
 #[must_use] pub fn neighbor_report_hex(e: &NeighborEntry) -> String {
     if !valid_bssid(&e.bssid) { return String::new(); }
     let mut mac = [0u8; 6];

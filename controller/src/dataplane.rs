@@ -12,6 +12,11 @@
 //!
 //! Both directions use `AF_PACKET` on the controller; no kernel crypto/XDP is
 //! required (the AES crate uses AES-NI on `x86_64`).
+//!
+//! Protocol references: 802.11-2020 §9.2.4.1.4 (ToDS/FromDS), §9.2.4.5
+//! (QoS/TID/A-MSDU), §9.3.2.1 (data frame/LLC-SNAP), §9.3.2.2 (A-MSDU),
+//! §12.5.3 (CCMP), §12.5.5 (GCMP), §12.7.1 (key hierarchy), and RFC 3610/
+//! RFC 4106 for CCM/GCM; IEEE 802.1Q/802.1ad VLAN tags; RFC 7348 for VXLAN.
 
 pub(crate) use crate::splitmac::WAVETAIL_ETH_P;
 use crate::splitmac;
@@ -138,8 +143,9 @@ pub(crate) fn read_split_default_vlan() -> u16 {
     read_split_default_vlan_opt().unwrap_or(0)
 }
 
-/// 802.1Q (customer VLAN), 802.1ad (provider/Q-in-Q) and the legacy 802.1QinQ
-/// Ethertypes. A client may stack any of these; all are stripped on uplink so
+/// 802.1Q (customer VLAN, `EtherType` 0x8100), 802.1ad (provider/Q-in-Q,
+/// 0x88a8) and the legacy 802.1QinQ (0x9100) Ethertypes. A client may stack
+/// any of these; all are stripped on uplink so
 /// a client cannot choose a bridge VLAN other than the assigned one.
 pub(crate) const ETH_P_8021Q: u16 = 0x8100;
 pub(crate) const ETH_P_8021AD: u16 = 0x88a8;
@@ -150,7 +156,8 @@ pub(crate) fn is_vlan_ethertype(et: u16) -> bool {
     et == ETH_P_8021Q || et == ETH_P_8021AD || et == ETH_P_QINQ
 }
 
-/// Strip an outer 802.1Q tag from a TAP frame in place and return its VLAN.
+/// Strip an outer 802.1Q/802.1ad tag from a TAP frame in place and return
+/// its VLAN (IEEE 802.1Q tag format: TPID, TCI/VID, inner `EtherType`).
 /// Untagged frames belong to `default_vlan`.
 pub(crate) fn strip_tap_vlan_in_place(frame: &mut Vec<u8>, default_vlan: u16) -> u16 {
     if frame.len() >= 18 && u16::from_be_bytes([frame[12], frame[13]]) == ETH_P_8021Q {
@@ -451,7 +458,8 @@ pub(crate) fn log_err(shared: &Shared, msg: std::fmt::Arguments<'_>) {
     }
 }
 
-/// Maximum plaintext size for a downlink A-MSDU MPDU. Larger raw MPDUs are
+/// Maximum plaintext size for a downlink A-MSDU MPDU (802.11-2020 §9.3.2.2).
+/// Larger raw MPDUs are
 /// split into WC chunks sized to the AP's underlay MTU and reassembled by the
 /// AP before raw 802.11 injection.
 pub(crate) const MAX_AMSDU_PLAIN: usize = 1800;
@@ -833,6 +841,8 @@ fn send_downlink_amsdu(
     }
 }
 
+/// A-MSDU aggregation eligibility (802.11-2020 §9.3.2.2): unicast small
+/// frames that fit the client's raw chunk budget.
 pub(crate) fn is_amsdu_candidate(eth: &[u8]) -> bool {
     if eth.len() < ETH_HDR_LEN || eth.len() > AMSDU_CANDIDATE_MAX_LEN {
         return false;
@@ -1047,7 +1057,9 @@ pub(crate) fn process_uplink_batch4<F: FnMut(&[u8])>(
     }
 }
 
-/// Full uplink hot-path processing for one split-MAC Ethernet frame: strip
+/// Full uplink hot-path processing for one split-MAC Ethernet frame
+/// (802.11-2020 §9.3.2.1.1/§9.3.2.1.4 raw MPDU + LLC/SNAP; §12.5.3.4/
+/// §12.5.5.4 CCMP/GCMP decapsulation): strip
 /// the 0x88B5 wrapper, reassemble chunks, dispatch `EAPoL`, look up the unified
 /// crypto cache, decrypt, enforce replay, update the learned ingress iface,
 /// account octets, and hand each plain Ethernet frame to `sink` (the TAP
@@ -1313,7 +1325,8 @@ pub fn send_raw_client_frame(raw_80211: Vec<u8>) {
 }
 
 /// Handle an unprotected `EAPoL` raw 802.11 uplink frame for a controller-keyed
-/// BSS (EAPOL-Start, EAP relay, EAPOL-Key M2). Returns Ok(false) when the
+/// BSS (EAPOL-Start, EAP relay, EAPOL-Key M2; 802.11-2020 §6.3.22/§12.7.2,
+/// 802.11-2020 §9.3.2.1.4 LLC/SNAP `EtherType` 0x888e). Returns Ok(false) when the
 /// frame is not `EAPoL` (caller continues to the protected data path).
 ///
 /// Takes the store by Arc: the EAP relay branch dispatches the blocking

@@ -8,7 +8,10 @@
 #include <stdint.h>
 #include <time.h>
 
-/* Sizing rule (see arp_snoop_pkt.h): 256 clients/radio minimum, per-AP
+/* Protocol references: RFC 826 (ARP), RFC 4861 §4.3/§4.4/§7.2.8 (ND/Proxy
+ * NA), RFC 2131/2132 (DHCPv4), RFC 3046 (option 82), RFC 8415 §21.18
+ * (Interface-ID), RFC 6762/6763 (mDNS/DNS-SD).
+ * Sizing rule (see arp_snoop_pkt.h): 256 clients/radio minimum, per-AP
  * capacity 2048 STAs, and >= 8 IPv4 + >= 32 IPv6 addresses per client.
  * One shared (family, addr)-keyed table: SNOOP_MAX_MACS x (8 + 32). */
 #define LB_MAX_BINDINGS (SNOOP_MAX_MACS * (SNOOP_MAX_V4_PER_MAC + SNOOP_MAX_V6_PER_MAC))

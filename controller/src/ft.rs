@@ -14,6 +14,10 @@
 //!
 //! Neighbor sets are recomputed from the floorplan (and the same-AP other
 //! radios) on every association and whenever an AP reports its BSS MAC map.
+//!
+//! Protocol references: 802.11-2020 §9.4.2.46 (Mobility Domain element),
+//! §12.7.1.6 (FT key hierarchy), §13.4 (FT initial mobility domain
+//! association), and §9.4.2.47 (FTE) for the R0KH/R1KH identifiers.
 
 use crate::splitmac::parse_mac;
 use crate::{StateKey, StateStore};
@@ -38,7 +42,7 @@ fn hex_encode(b: &[u8]) -> String {
 }
 
 /// Mobility domain: deterministic 2-byte ID shared by every AP serving the
-/// same SSID.
+/// same SSID (802.11-2020 §9.4.2.46 Mobility Domain element MDID).
 #[must_use] pub fn mobility_domain(ssid: &str) -> [u8; 2] {
     let mut ctx = digest::Context::new(&digest::SHA256);
     ctx.update(b"wavetail-ft-mdid:");
@@ -51,7 +55,8 @@ fn hex_encode(b: &[u8]) -> String {
     hex_encode(&mobility_domain(ssid))
 }
 
-/// Shared R0KH-ID for controller-handshake FT BSSes of one SSID. Hostapd
+/// Shared R0KH-ID for controller-handshake FT BSSes of one SSID
+/// (802.11-2020 §12.7.1.6.3 R0KH-ID input to the PMK-R0 KDF). Hostapd
 /// derives PMK-R0 from the `XXKey` and this ID on each target BSS, so no
 /// neighbor AP key preprovisioning or RRB exchange is needed.
 #[must_use] pub fn controller_handshake_r0kh_id(ssid: &str) -> String {
@@ -59,7 +64,7 @@ fn hex_encode(b: &[u8]) -> String {
 }
 
 /// R0KH-ID (`nas_identifier`) for one BSS. Must be 1..=48 octets and unique
-/// per BSS (hostapd's recommendation).
+/// per BSS (hostapd's recommendation; 802.11-2020 §12.7.1.6.3).
 #[must_use] pub fn r0kh_id(ap_cn: &str, iface: &str) -> String {
     let mut s = format!("{ap_cn}-{iface}");
     if s.len() > R0KH_ID_MAX_LEN {

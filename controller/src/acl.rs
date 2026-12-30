@@ -12,6 +12,11 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub const ACL_NONE: &str = "none";
+// Protocol references: IPv4 header/extension parsing RFC 791 §3.1,
+// IPv6 header/extension headers RFC 8200 §3/§4, TCP/UDP/ICMP/ICMPv6
+// protocol numbers and port rules (RFC 768, RFC 793, RFC 792, RFC 4443 §2),
+// DHCPv4/DHCPv6 and mDNS port exceptions (RFC 2131 §4.1, RFC 8415 §7.2,
+// RFC 6762 §5/§18), and Ethernet/ARP (RFC 826).
 pub const ACL_OUTBOUND_ONLY: &str = "outbound-only";
 pub const ACL_DEFAULT_DENY: &str = "default-deny";
 
@@ -174,6 +179,10 @@ pub struct PacketInfo {
 }
 
 impl PacketInfo {
+    /// Parse an Ethernet frame into ACL match fields, including IPv4/IPv6
+    /// extension headers and transport ports (RFC 791 §3.1, RFC 8200 §3/§4,
+    /// RFC 768, RFC 793, RFC 792, RFC 4443 §2). Returns None for malformed or
+    /// unsupported (e.g. fragmented non-first) packets.
     #[must_use] pub fn parse(frame: &[u8]) -> Option<Self> {
         const MAX_VLAN_TAGS: usize = 8;
         const ETH_P_QINQ_ALT: u16 = 0x9200;
@@ -312,6 +321,8 @@ impl PacketInfo {
     }
 }
 
+/// Extract transport ports/flags/ICMP type from IPv4/IPv6 payload
+/// (RFC 768 UDP header, RFC 793 TCP header, RFC 792/4443 ICMP/ICMPv6).
 fn parse_l4(proto: u8, frame: &[u8], l4: usize, end: usize, nonfirst_fragment: bool) -> (Option<u16>, Option<u16>, u8, Option<u8>, bool) {
     if nonfirst_fragment {
         return (None, None, 0, None, false);

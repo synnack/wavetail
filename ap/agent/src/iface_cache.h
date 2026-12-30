@@ -6,6 +6,9 @@
  * identity (bssid/ssid/op_class/channel) is read by the inventory report,
  * the 11k/11v paths and the controller's channel fill, so a refresh must
  * merge by name instead of overwriting. Host-testable (iface_cache_test.c).
+ *
+ * Protocol references: 802.11-2020 §9.4.2.36 (Neighbor Report fields),
+ * §9.4.2.35 (AP Channel Report), and §11.10.10 (neighbor report use).
  */
 #ifndef WAVETAIL_IFACE_CACHE_H
 #define WAVETAIL_IFACE_CACHE_H

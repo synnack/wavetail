@@ -245,6 +245,9 @@ pub fn record_mac(store: &StateStore, mac: [u8; 6]) {
     let _ = batch.commit();
 }
 
+/// Record `DHCPv4` fingerprint fields: option 55 PRL, option 60 vendor class,
+/// option 12 hostname, option 61 client-id type, option 57 max size, and
+/// option wire order (RFC 2131 §4.1, RFC 2132 §2/§9.10).
 pub(crate) fn record_dhcpv4_staged(batch: &mut crate::StateBatch<'_>, mac: &str, msg: &crate::ha::DhcpV4Message) {
     let now = now_ms();
     let expires = Some(now.saturating_add(FP_TTL_MS));
@@ -291,6 +294,9 @@ pub fn record_dhcpv4(store: &StateStore, mac: &str, msg: &crate::ha::DhcpV4Messa
     let _ = batch.commit();
 }
 
+/// Record `DHCPv6` fingerprint fields: DUID type, ORO option 6, User Class 15,
+/// Vendor Class 16, Client FQDN 39, and option wire order (RFC 8415 §8/§11/
+/// §21.2/§21.6/§21.15/§21.16/§21.35).
 pub(crate) fn record_dhcpv6_staged(batch: &mut crate::StateBatch<'_>, mac: &str, msg: &crate::ha::DhcpV6Message) {
     let now = now_ms();
     let expires = Some(now.saturating_add(FP_TTL_MS));
@@ -337,6 +343,7 @@ pub fn record_dhcpv6(store: &StateStore, mac: &str, msg: &crate::ha::DhcpV6Messa
     record_dhcpv6_staged(&mut batch, mac, msg);
     let _ = batch.commit();
 }
+/// Decode a DNS name with compression pointers (RFC 1035 §4.1.4).
 fn read_dns_name(buf: &[u8], start: usize) -> Option<(String, usize)> {
     let mut name = String::new();
     let mut off = start;
@@ -406,6 +413,8 @@ fn merge_array_field(obj: &mut Map<String, Value>, key: &str, vals: &[String], c
     obj.insert(key.to_string(), json!(out));
 }
 
+/// Record passive mDNS/DNS-SD fingerprint data: PTR(12), SRV(33), TXT(16),
+/// A(1)/AAAA(28) records (RFC 6762 §18, RFC 1035 §4.1.3, RFC 6763 §5/§6).
 pub fn record_mdns(store: &StateStore, mac: &str, frame: &[u8]) {
     let Some(payload) = mdns_payload(frame) else { return };
     if payload.len() < 12 { return; }
@@ -494,6 +503,7 @@ pub fn record_mdns(store: &StateStore, mac: &str, frame: &[u8]) {
     store_obj(store, mac, "mdns_fingerprint", obj);
 }
 
+/// Locate an mDNS UDP payload (RFC 6762 §5/§18: port 5353).
 fn mdns_payload(frame: &[u8]) -> Option<&[u8]> {
     if frame.len() < 14 { return None; }
     let et = u16::from_be_bytes([frame[12], frame[13]]);

@@ -5,7 +5,9 @@
 //! BSSID to its floorplan placement and EIRP and laterates the client
 //! position with an indoor path-loss model (n=3.0 exponent).
 //!
-//! RCPI → dBm per IEEE 802.11: Level(dBm) = RCPI/2 − 110.
+//! RCPI → dBm per IEEE 802.11: Level(dBm) = RCPI/2 − 110
+//! (802.11-2020 §9.4.2.37/Table 9-176); beacon reports per §11.10.9.1 and
+//! Measurement Report field §9.4.2.21.7.
 
 use crate::{StateKey, StateStore};
 use serde::Serialize;
@@ -33,6 +35,7 @@ const RCPI_DBM_OFFSET: f64 = 110.0;
 const OBS_TTL_MS: u64 = 600_000;
 const OBS_STORE_TTL_MS: u64 = 700_000;
 
+/// Convert RCPI to dBm (802.11-2020 §9.4.2.37: RCPI/2 - 110, saturated at 220).
 #[must_use] pub fn rcpi_to_dbm(rcpi: u32) -> f64 {
     f64::from(rcpi.min(RCPI_MAX)) / RCPI_PER_DBM - RCPI_DBM_OFFSET
 }
@@ -251,6 +254,8 @@ pub struct Anchor {
 /// AP→cell segment. The likelihood is compared with the measured RCPI; cells
 /// within Δχ² = 2.30 (≈1σ for 2D position) of the best fit form a non-circular
 /// uncertainty region constrained by the floorplan walls.
+/// Wall-aware localization from beacon-report RCPI observations
+/// (802.11-2020 §11.10.9.1 Beacon report, §9.4.2.37 RCPI).
 pub fn localize(store: &StateStore, obs: &[Observation], at: u64) -> Option<Fix> {
     if obs.is_empty() {
         return None;

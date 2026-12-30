@@ -4,6 +4,12 @@
 //! Each interface gets a worker that refreshes ownership/bindings from the
 //! shared state store, answers ProxyARP/ND for owned clients, snoops genuine
 //! RAs, and emits exact-copy unicast RAs on per-client timers.
+//!
+//! Protocol references: RFC 2131 §2/§4.1 (`DHCPv4`), RFC 2132 §2 (options),
+//! RFC 3046 §2.1/§2.2/§3.1/§3.2 (option 82), RFC 8415 §7.2/§7.3/§8/§9/§21.18
+//! (`DHCPv6`, Interface-ID), RFC 4861 §4.2/§4.3/§4.4/§7.2.8 (ND/RA/Proxy NA),
+//! RFC 6106 §5.1 (RDNSS), RFC 826 (ARP), RFC 6762/6763 (mDNS/DNS-SD),
+//! RFC 791/768/8200/4443/1071 (IP/UDP/ICMPv6 headers and checksums).
 
 use crate::ha;
 use crate::proxy::ProxyEngine;
@@ -89,7 +95,8 @@ impl BpfBuilder {
 }
 
 /// Kernel-side classic BPF filter so the proxy worker never receives bulk
-/// traffic: only ARP, `ICMPv6` RS/RA/NS/NA, and UDP 67/68/546/547/5353.
+/// traffic: only ARP (RFC 826), `ICMPv6` RS/RA/NS/NA (RFC 4861 §4),
+/// UDP 67/68 (RFC 2131 §4.1), 546/547 (RFC 8415 §7.2), and 5353 (RFC 6762).
 const BPF_ACCEPT_ALL: u32 = u32::MAX;
 
 fn build_proxy_bpf() -> Vec<libc::sock_filter> {
@@ -584,6 +591,7 @@ fn l3_offset(frame: &[u8]) -> (usize, u16) {
     }
 }
 
+/// Locate `DHCPv4` UDP payload and ports (RFC 2131 §4.1: client 68, server 67).
 fn dhcpv4_udp(frame: &[u8]) -> Option<(&[u8], u16, u16)> {
     let (base, ethertype) = l3_offset(frame);
     if ethertype != ETH_P_IPV4 || frame.len() < base + IPV4_MIN_HDR_LEN {
@@ -603,6 +611,8 @@ fn dhcpv4_udp(frame: &[u8]) -> Option<(&[u8], u16, u16)> {
     Some((&udp[UDP_HDR_LEN..], sport, dport))
 }
 
+/// Locate `DHCPv6` UDP payload, ports (RFC 8415 §7.2: client 546, server 547)
+/// and IPv6 source address.
 fn dhcpv6_udp(frame: &[u8]) -> Option<(&[u8], u16, u16, [u8; 16])> {
     let (base, ethertype) = l3_offset(frame);
     if ethertype != ETH_P_IPV6 || frame.len() < base + IPV6_HDR_LEN + UDP_HDR_LEN {
@@ -622,10 +632,12 @@ fn dhcpv6_udp(frame: &[u8]) -> Option<(&[u8], u16, u16, [u8; 16])> {
     Some((&udp[UDP_HDR_LEN..], sport, dport, src))
 }
 
+/// IPv4 header length/version/checksum validation (RFC 791 §3.1, RFC 1071).
 fn ipv4_header_valid(ip: &[u8], ihl: usize) -> bool {
     ip.len() >= ihl && ihl >= IPV4_MIN_HDR_LEN && ipv4_header_checksum_valid(&ip[..ihl])
 }
 
+/// UDP over IPv4 checksum validation (RFC 768; zero checksum is optional).
 fn udp4_checksum_valid(ip: &[u8], ihl: usize, udp: &[u8], udp_len: usize) -> bool {
     if udp_len < UDP_HDR_LEN || udp_len > udp.len() || ip.len() < IPV4_MIN_HDR_LEN || ihl > ip.len() {
         return false;
@@ -639,6 +651,7 @@ fn udp4_checksum_valid(ip: &[u8], ihl: usize, udp: &[u8], udp_len: usize) -> boo
     checksum_fold(checksum_sum(sum, &udp[..udp_len])) == 0
 }
 
+/// UDP over IPv6 checksum validation with IPv6 pseudo-header (RFC 8200 §8.1).
 fn udp6_checksum_valid(ip6: &[u8], udp: &[u8], udp_len: usize) -> bool {
     if ip6.len() < IPV6_HDR_LEN || udp_len < UDP_HDR_LEN || udp_len > udp.len() {
         return false;
@@ -649,6 +662,9 @@ fn udp6_checksum_valid(ip6: &[u8], udp: &[u8], udp_len: usize) -> bool {
     checksum_fold(checksum_sum(sum, &udp[..udp_len])) == 0
 }
 
+/// Validate a `DHCPv4` client/server timing frame (RFC 2131 §4.1): IPv4/UDP
+/// header and checksum, ports 67/68, op=BOOTREQUEST/BOOTREPLY, chaddr and
+/// sender/receiver MAC consistency.
 pub(crate) fn valid_dhcpv4_timing_frame(frame: &[u8], msg: &crate::ha::DhcpV4Message) -> bool {
     if frame.len() < ETH_HDR_LEN || frame[12..14] != ETH_P_IPV4.to_be_bytes() {
         return false;
@@ -697,6 +713,8 @@ pub(crate) fn valid_dhcpv4_timing_frame(frame: &[u8], msg: &crate::ha::DhcpV4Mes
     }
 }
 
+/// Validate a `DHCPv6` timing frame (RFC 8415 §7.2/§7.3/§8): IPv6/UDP header
+/// and checksum, ports 546/547, and client/server message types.
 pub(crate) fn valid_dhcpv6_timing_frame(
     frame: &[u8], msg: &crate::ha::DhcpV6Message, client_mac: impl std::borrow::Borrow<[u8; 6]>,
 ) -> bool {
@@ -749,6 +767,8 @@ const DHCP_MAGIC_COOKIE: [u8; 4] = [99, 130, 83, 99];
 /// locally administered source prefix. A bridge may deliver it as
 /// `PACKET_OUTGOING`; accept that one frame so the local managed-DHCP handler
 /// sees the same client path a real station uses.
+/// Recognize the controller's own `DHCPv4` DISCOVER probe (RFC 2131 §4.1):
+/// BOOTREQUEST, UDP 68->67, magic cookie, option 53=1, probe MAC prefix.
 pub(crate) fn is_vlan_probe_frame(frame: &[u8]) -> bool {
     let (base, ethertype) = if frame.len() >= 18 && frame[12..14] == ETH_P_8021Q.to_be_bytes() {
         (18, &frame[16..18])
@@ -790,6 +810,9 @@ fn worker_accepts_frame(_iface: &str, is_wired: bool, pkttype: u8, frame: &[u8])
     is_vlan_probe_frame(frame)
 }
 
+/// Validate an ARP sender binding (RFC 826): Ethernet/IPv4 hardware/protocol
+/// types, hlen 6/plen 4, request/reply opcode, unicast sender MAC matching
+/// the Ethernet source.
 pub(crate) fn valid_arp_sender_frame(frame: &[u8]) -> Option<[u8; 6]> {
     let l3 = if frame.len() >= 42 && frame[12..14] == ETH_P_ARP.to_be_bytes() {
         14
@@ -816,6 +839,8 @@ pub(crate) fn valid_arp_sender_frame(frame: &[u8]) -> Option<[u8; 6]> {
     Some(mac)
 }
 
+/// Validate a client NS/NA timing frame (RFC 4861 §4.3/§4.4/§6.1.1):
+/// hop limit 255, `ICMPv6` type 135/136/code 0, checksum (RFC 4443 §2.3).
 pub(crate) fn valid_client_nd_timing_frame(frame: &[u8]) -> Option<[u8; 6]> {
     let l3 = if frame.len() >= 14 + 40 + 8 && frame[12..14] == ETH_P_IPV6.to_be_bytes() {
         14
@@ -850,6 +875,9 @@ pub(crate) fn valid_client_nd_timing_frame(frame: &[u8]) -> Option<[u8; 6]> {
     Some(mac)
 }
 
+/// Validate an RS/RA timing frame (RFC 4861 §4.1/§4.2/§6.1.1/§6.1.2):
+/// hop limit 255, `ICMPv6` type 133/134/code 0, checksum, link-local RA source,
+/// and MAC direction matching the client.
 pub(crate) fn valid_nd_timing_frame(frame: &[u8], reply: bool, mac: impl std::borrow::Borrow<[u8; 6]>) -> bool {
         let mac = std::borrow::Borrow::<[u8; 6]>::borrow(&mac);
     if frame.len() < 14 + 40 + 8 || frame[12..14] != [0x86, 0xdd] {
@@ -917,6 +945,8 @@ pub(crate) fn udp_ports(frame: &[u8]) -> Option<(u16, u16)> {
     }
 }
 
+/// mDNS frame classification: multicast Ethernet destination and UDP port
+/// 5353 (RFC 6762 §3/§5/§18, link-local multicast mapping).
 fn is_mdns_frame(frame: &[u8]) -> bool {
     if frame.len() < ETH_HDR_LEN || (frame[0] & MAC_MULTICAST_BIT) == 0 {
         return false;
@@ -927,6 +957,8 @@ fn is_mdns_frame(frame: &[u8]) -> bool {
     }
 }
 
+/// Rewrite a `DHCPv4` server reply for the client (RFC 2131 §4.1 BOOTREPLY,
+/// RFC 3046 §2.2 option 82 removal): strip outer VLAN and set Ethernet dest.
 fn rewrite_dhcpv4_reply(frame: &[u8], client_mac: [u8; 6]) -> Option<Vec<u8>> {
     let mut out = strip_outer_vlan(frame);
     // RFC 3046 §2.2: the last relay removes option 82 from the reply so the
@@ -941,6 +973,9 @@ fn rewrite_dhcpv4_reply(frame: &[u8], client_mac: [u8; 6]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Rewrite a `DHCPv6` server reply for the client (RFC 8415 §8/§9/§18):
+/// set Ethernet dest to the client MAC, IPv6 dest to its link-local source,
+/// and recompute the UDP checksum over the IPv6 pseudo-header (RFC 8200 §8.1).
 fn rewrite_dhcpv6_reply(
     frame: &[u8],
     client_mac: [u8; 6],
@@ -972,6 +1007,8 @@ fn rewrite_dhcpv6_reply(
     Some(out)
 }
 
+/// `DHCPv6` server-to-client message types (RFC 8415 §7.3): Advertise(2),
+/// Reply(7), Reconfigure(8), Reconfigure-Reply(9), Relay-Reply(10), Leasequery-Reply(13).
 fn is_server_dhcpv6_type(t: u8) -> bool {
     matches!(t, 2 | 7 | 8 | 9 | 10 | 13)
 }
@@ -1061,7 +1098,7 @@ fn client_relay_info(store: &StateStore, mac_s: &str, now: u64) -> Option<(Strin
 
 /// Recompute IPv4 total length / header checksum, UDP length and UDP
 /// checksum after the DHCP payload of an (un-VLAN-tagged) Ethernet frame
-/// changed by `delta` bytes.
+/// changed by `delta` bytes (RFC 791 §3.1, RFC 768, RFC 1071).
 fn adjust_v4_lengths(frame: &mut [u8], delta: i32) {
     let ihl = ((frame[14] & 0x0f) as usize) * 4;
     let u = 14 + ihl;
@@ -1257,10 +1294,13 @@ fn insert_dhcpv6_interface_id(frame: &[u8], interface_id: &str) -> Option<Vec<u8
     Some(out)
 }
 
+/// `DHCPv6` client-to-server message types (RFC 8415 §7.3): Solicit(1),
+/// Request(3), Confirm(4), Renew(5), Rebind(6), Information-Request(11).
 fn is_client_dhcpv6_type(t: u8) -> bool {
     matches!(t, 1 | 3 | 4 | 5 | 6 | 11)
 }
 
+/// Record a DHCPACK lease (RFC 2131 §4.3.2 msg type 5) in replicated state.
 fn record_dhcpv4_reply_lease(
     store: &StateStore,
     frame: &[u8],
@@ -1284,6 +1324,8 @@ fn record_dhcpv4_reply_lease(
     }
 }
 
+/// Learn client L2/L3 bindings from ARP (RFC 826) and NS/NA (RFC 4861
+/// §4.3/§4.4) traffic traversing the tunnel.
 fn record_tunnel_binding(
     shared: &Arc<Mutex<ProxyShared>>, clean: &[u8], ethertype: u16, now: u64,
 ) {
@@ -1329,6 +1371,9 @@ fn record_tunnel_binding(
     }
 }
 
+/// Handle an uplink/tunnel proxy frame: mDNS (RFC 6762/6763), ARP (RFC 826),
+/// DHCPv4/option 82 (RFC 2131/3046/8925), DHCPv6/Interface-ID (RFC 8415
+/// §21.18), and ND/RA (RFC 4861/4862/6106).
 pub(crate) fn handle_tunnel_frame(
     iface: &str,
     vlan: u16,
@@ -1631,6 +1676,8 @@ pub(crate) fn handle_tunnel_frame(
     }
 }
 
+/// Handle a wired-side proxy frame: mDNS (RFC 6762/6763), `ProxyARP` (RFC 826),
+/// DHCPv4/DHCPv6 replies (RFC 2131/8415), and ProxyND/RA snooping (RFC 4861).
 pub(crate) fn handle_wired_frame(
     vlan: u16,
     frame: &[u8],

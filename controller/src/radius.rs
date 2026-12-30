@@ -136,6 +136,8 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 impl Packet {
+    /// Parse a RADIUS packet (RFC 2865 §3): code, identifier, length
+    /// (20..4096), authenticator, and type/length/value attributes.
     /// # Errors
     ///
     /// Returns an error when the operation fails or input is invalid.
@@ -174,6 +176,7 @@ impl Packet {
         })
     }
 
+    /// Encode a RADIUS packet (RFC 2865 §3 / RFC 2866 §3 wire format).
     #[must_use] pub fn encode(&self) -> Vec<u8> {
         self.encode_with_authenticator(&self.authenticator, false)
     }
@@ -405,6 +408,9 @@ pub fn remove_mppe_keys(packet: &mut Packet) {
     remove_ms_mppe_keys(packet);
 }
 
+/// Verify a RADIUS Request Authenticator (RFC 2865 §3; accounting
+/// Request Authenticator per RFC 2866 §3/§4.1): MD5 of the packet with a
+/// zero authenticator field plus the shared secret.
 #[must_use] pub fn verify_request_authenticator(packet: &Packet, secret: &[u8]) -> bool {
     // Only accounting/status requests use a computed Request Authenticator.
     let bytes = packet.encode_with_authenticator(&[0u8; RADIUS_AUTHENTICATOR_LEN], false);
@@ -415,6 +421,7 @@ pub fn remove_mppe_keys(packet: &mut Packet) {
     constant_time_eq(&digest, &packet.authenticator)
 }
 
+/// Sign a RADIUS Request Authenticator (RFC 2865 §3, RFC 2866 §3/§4.1).
 pub fn sign_request_authenticator(packet: &mut Packet, secret: &[u8]) {
     let bytes = packet.encode_with_authenticator(&[0u8; RADIUS_AUTHENTICATOR_LEN], false);
     let mut h = Md5::new();
@@ -424,6 +431,8 @@ pub fn sign_request_authenticator(packet: &mut Packet, secret: &[u8]) {
     packet.authenticator.copy_from_slice(&digest);
 }
 
+/// Verify a RADIUS Response Authenticator (RFC 2865 §3): MD5 of the response
+/// with the Request Authenticator in the header plus the shared secret.
 #[must_use] pub fn verify_response_authenticator(packet: &Packet, request_auth: &[u8; 16], secret: &[u8]) -> bool {
     // The response authenticator calculation uses the Request Authenticator in
     // the header and the response attributes (including Message-Authenticator).
@@ -435,6 +444,7 @@ pub fn sign_request_authenticator(packet: &mut Packet, secret: &[u8]) {
     constant_time_eq(&digest, &packet.authenticator)
 }
 
+/// Sign a RADIUS Response Authenticator (RFC 2865 §3).
 pub fn sign_response_authenticator(packet: &mut Packet, request_auth: &[u8; 16], secret: &[u8]) {
     let bytes = packet.encode_with_authenticator(request_auth, false);
     let mut h = Md5::new();
@@ -445,7 +455,7 @@ pub fn sign_response_authenticator(packet: &mut Packet, request_auth: &[u8; 16],
 }
 
 /// Verify a response authenticator directly on raw wire bytes, avoiding a
-/// full Packet parse on the EAP hot path.
+/// full Packet parse on the EAP hot path (RFC 2865 §3).
 #[must_use] pub fn verify_response_authenticator_raw(
     raw: &[u8],
     request_auth: &[u8; 16],
@@ -465,7 +475,9 @@ pub fn sign_response_authenticator(packet: &mut Packet, request_auth: &[u8; 16],
 
 /// Verify the Message-Authenticator attribute directly on raw wire bytes.
 /// Uses a thread-local scratch copy so the hot path does not allocate a
-/// Packet or its attribute vectors.
+/// Packet or its attribute vectors. RFC 3579 §3.2: HMAC-MD5 over the packet
+/// with the Message-Authenticator value zeroed and the Request Authenticator
+/// substituted in the header.
 #[must_use] pub fn verify_message_authenticator_raw(
     raw: &[u8],
     request_auth: Option<&[u8; 16]>,
@@ -526,7 +538,9 @@ fn push_wire_attr(out: &mut Vec<u8>, typ: u8, value: &[u8]) {
 }
 
 /// Build an Access-Request wire packet with its Message-Authenticator set,
-/// without allocating a Packet or attribute vectors.
+/// without allocating a Packet or attribute vectors. RFC 2865 §4.1/§5.1/
+/// §5.30/§5.31/§5.32/§5.24, RFC 3579 §3.1/§3.2 (EAP-Message fragmentation
+/// and Message-Authenticator).
 #[must_use] pub fn encode_access_request(
     id: u8,
     authenticator: [u8; 16],
@@ -621,6 +635,8 @@ fn push_wire_attr(out: &mut Vec<u8>, typ: u8, value: &[u8]) {
     out
 }
 
+/// Verify Message-Authenticator (RFC 3579 §3.2): HMAC-MD5 over the packet
+/// with the attribute zeroed and the request/response authenticator in place.
 #[must_use] pub fn verify_message_authenticator(
     packet: &Packet,
     request_auth: Option<&[u8; 16]>,
@@ -642,6 +658,7 @@ fn push_wire_attr(out: &mut Vec<u8>, typ: u8, value: &[u8]) {
     constant_time_eq(&got, &expected)
 }
 
+/// Add/update Message-Authenticator (RFC 3579 §3.2).
 pub fn set_message_authenticator(
     packet: &mut Packet,
     request_auth: Option<&[u8; 16]>,
@@ -667,6 +684,8 @@ pub fn set_message_authenticator(
     }
 }
 
+/// MS-MPPE key hiding (RFC 2548 §2.4.2/§2.4.3, using the RFC 2865 §5.2
+/// MD5 chaining with a 2-byte salt).
 fn mppe_encrypt(secret: &[u8], request_auth: &[u8; 16], salt: &[u8], plain: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(plain.len());
     let mut prev = [0u8; MD5_DIGEST_LEN];
@@ -691,6 +710,7 @@ fn mppe_encrypt(secret: &[u8], request_auth: &[u8; 16], salt: &[u8], plain: &[u8
     out
 }
 
+/// Inverse of the MS-MPPE key hiding algorithm (RFC 2548 §2.4.2/§2.4.3).
 fn mppe_decrypt(secret: &[u8], request_auth: &[u8; 16], salt: &[u8], cipher: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(cipher.len());
     let mut prev = [0u8; MD5_DIGEST_LEN];
@@ -716,6 +736,9 @@ fn mppe_decrypt(secret: &[u8], request_auth: &[u8; 16], salt: &[u8], cipher: &[u
 /// # Errors
 ///
 /// Returns an error when the operation fails or input is invalid.
+/// Decrypt User-Password (RFC 2865 §5.2): 16-octet blocks `XORed` with
+/// MD5(secret || Request Authenticator) / MD5(secret || previous ciphertext),
+/// then strip trailing NUL padding.
 pub fn decrypt_user_password(
     encrypted: &[u8],
     secret: &[u8],
@@ -748,6 +771,8 @@ pub fn decrypt_user_password(
     Ok(out)
 }
 
+/// Hide User-Password (RFC 2865 §5.2): NUL-pad to a 16-octet boundary and
+/// XOR each block with MD5(secret || Request Authenticator / previous block).
 #[must_use] pub fn encrypt_user_password(
     plain: &[u8],
     secret: &[u8],
@@ -785,6 +810,8 @@ pub fn decrypt_user_password(
 /// # Errors
 ///
 /// Returns an error when the operation fails or input is invalid.
+/// Decrypt an MS-MPPE-Send-Key/Recv-Key value (RFC 2548 §2.4.2/§2.4.3):
+/// salt + hidden key string, first plaintext byte is key length.
 pub fn decrypt_mppe_key(
     attr_value: &[u8],
     secret: &[u8],
@@ -808,6 +835,8 @@ pub fn decrypt_mppe_key(
     Ok(plain)
 }
 
+/// Encrypt an MS-MPPE-Send-Key/Recv-Key value (RFC 2548 §2.4.2/§2.4.3):
+/// prepend key length, pad to 16 octets, prepend salt.
 #[must_use] pub fn encrypt_mppe_key(
     key: &[u8],
     salt: [u8; 2],
@@ -827,6 +856,8 @@ pub fn decrypt_mppe_key(
     out
 }
 
+/// Decode Microsoft Vendor-Specific subattributes (RFC 2865 §5.26 vendor id
+/// 311, RFC 2548 §2 subattribute format).
 fn ms_subattrs(attr: &Attribute) -> Option<Vec<(u8, Vec<u8>)>> {
     if attr.typ != ATTR_VENDOR_SPECIFIC || attr.value.len() < 4 {
         return None;
@@ -852,6 +883,7 @@ fn ms_subattrs(attr: &Attribute) -> Option<Vec<(u8, Vec<u8>)>> {
     Some(subs)
 }
 
+/// Build a Microsoft VSA (RFC 2865 §5.26, RFC 2548 §2).
 fn make_ms_vsa(typ: u8, value: &[u8]) -> Attribute {
     let mut v = Vec::with_capacity(6 + value.len());
     v.extend_from_slice(&VENDOR_MICROSOFT.to_be_bytes());
@@ -864,7 +896,8 @@ fn make_ms_vsa(typ: u8, value: &[u8]) -> Attribute {
     }
 }
 
-/// Pack Microsoft vendor subattributes into one or more 255-byte VSAs.
+/// Pack Microsoft vendor subattributes into one or more 255-byte VSAs
+/// (RFC 2865 §5.26, RFC 2548 §2).
 fn pack_ms_subattrs(subs: Vec<(u8, Vec<u8>)>) -> Vec<Attribute> {
     let mut out = Vec::new();
     let mut current: Vec<(u8, Vec<u8>)> = Vec::new();
@@ -898,6 +931,8 @@ fn pack_ms_subattrs(subs: Vec<(u8, Vec<u8>)>) -> Vec<Attribute> {
     out
 }
 
+/// Remove MS-MPPE-Send-Key/Recv-Key subattributes from Microsoft VSAs
+/// (RFC 2548 §2.4.2/§2.4.3) while preserving other subattributes.
 fn remove_ms_mppe_keys(packet: &mut Packet) {
     let attrs = std::mem::take(&mut packet.attrs);
     let mut new_attrs = Vec::with_capacity(attrs.len());
@@ -924,6 +959,8 @@ type MskPair = (Vec<u8>, Vec<u8>);
 /// # Errors
 ///
 /// Returns an error when the operation fails or input is invalid.
+/// Extract the 32-byte send/recv MS-MPPE keys (the RADIUS MSK halves) from
+/// MS-MPPE vendor attributes (RFC 2548 §2.4.2/§2.4.3, RFC 2865 §5.26).
 pub fn extract_msk(
     packet: &Packet,
     secret: &[u8],
@@ -952,6 +989,9 @@ pub fn extract_msk(
 /// # Errors
 ///
 /// Returns an error when the operation fails or input is invalid.
+/// Replace MS-MPPE-Send-Key/Recv-Key with fresh salts and re-encrypted keys
+/// for the AP shared secret (RFC 2548 §2.4.2/§2.4.3; salts have MSB set and
+/// are unique within an Access-Accept).
 pub fn replace_mppe_keys(
     packet: &mut Packet,
     secret: &[u8],
@@ -1067,6 +1107,8 @@ fn wire_attr_values(raw: &[u8]) -> (Option<&str>, Option<&str>, Option<&str>) {
     (user, calling, called)
 }
 
+/// Derive a PMKID from PMK, AA (BSSID) and SPA (client MAC): 802.11-2020
+/// §12.7.1.3, PMKID = Truncate-128(HMAC-SHA1-128(PMK, "PMK Name" || AA || SPA)).
 #[must_use] pub fn derive_pmkid(pmk: &[u8], aa: &[u8; 6], spa: &[u8; 6]) -> [u8; 16] {
     let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, pmk);
     let mut ctx = ring::hmac::Context::with_key(&key);
@@ -1126,7 +1168,8 @@ fn extract_msk_wire(
     }
 }
 
-/// Captured EAP key material from an Access-Accept.
+/// Captured EAP key material from an Access-Accept: MSK first 256 bits =
+/// PMK (802.11-2020 §12.7.1.3), second 256 bits = FT `XXKey` (§12.7.1.6).
 pub struct CapturedPmk {
     pub pmk: [u8; 32],
     /// FT `XXKey` = second 256 bits of the MSK when the MSK carries them.
@@ -1363,9 +1406,9 @@ fn capture_pmk_from_msk_owned(
 
 
 /// Best-effort presence record from RADIUS accounting: Start/Stop/Interim
-/// for a client, stored in live state (synced to the peer controller) and
-/// usable for session timelines. Returns the status type when a record was
-/// written.
+/// for a client (RFC 2866 §4.1/§5.1), stored in live state (synced to the
+/// peer controller) and usable for session timelines. Returns the status type
+/// when a record was written.
 /// # Errors
 ///
 /// Returns an error when the operation fails or input is invalid.

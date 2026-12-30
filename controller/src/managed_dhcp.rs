@@ -6,6 +6,12 @@
 //! its own slice reaches its headroom threshold. All leases are stored in the
 //! replicated `StateStore` so any controller can renew or reclaim them after a
 //! failover.
+//!
+//! Protocol references: RFC 2131 §2/§3/§4.1/§4.3 (`DHCPv4` message format,
+//! server behavior, DISCOVER/OFFER/REQUEST/ACK/NAK/DECLINE/RELEASE/INFORM),
+//! RFC 2132 §2/§3/§9 (option encoding, subnet/router/DNS/lease/PRL/max-size),
+//! RFC 3046 §2.1 (relay agent hops/giaddr), and RFC 8925 §3.3 (IPv6-Only
+//! Preferred option 108).
 
 use crate::{StateKey, StateStore};
 use std::collections::HashMap;
@@ -231,6 +237,9 @@ fn load_vlan_config(store: &StateStore, vlan: u16, now: u64) -> Option<ManagedVl
     Some(ManagedVlanConfig { subnet_ipv4, subnet_ipv6, ipv6_only_preferred, dhcp_relay, name_servers })
 }
 
+/// Parse a client `DHCPv4` request (RFC 2131 §2/§4.1): BOOTREQUEST op=1,
+/// UDP 68->67, BOOTP magic cookie, options 53 (type), 50 (requested IP),
+/// 54 (server id), 61 (client id), 12 (hostname), 55 (PRL), 57 (max size).
 fn parse_request(frame: &[u8]) -> Option<DhcpRequest> {
     if frame.len() < 14 + 20 + 8 + 240 { return None; }
     if u16::from_be_bytes([frame[12], frame[13]]) != 0x0800 { return None; }
@@ -292,6 +301,11 @@ fn push_option(opts: &mut Vec<u8>, code: u8, val: &[u8]) {
     opts.extend_from_slice(val);
 }
 
+/// Build a BOOTREPLY/offer/ack/nak frame (RFC 2131 §4.1/§4.3, RFC 2132 §2
+/// option encoding): op=2, broadcast flag, server identifier 54, lease 51,
+/// T1/T2 58/59, subnet 1, router 3, DNS 6, and RFC 8925 option 108 when
+/// configured. Minimum reply size honors option 57 (default 576, clamped
+/// to 300..1500 as in RFC 2131 §4.1).
 fn build_reply(
     req: &DhcpRequest,
     msg_type: u8,
@@ -381,6 +395,8 @@ fn build_reply(
     out
 }
 
+/// Locate the BOOTP payload inside an Ethernet/IPv4/UDP frame (RFC 2131
+/// §2/§4.1): UDP 67/68 and BOOTP magic cookie 99.130.83.99.
 fn extract_bootp(frame: &[u8]) -> Option<(usize, usize)> {
     if frame.len() < 14 + 20 + 8 + 240 { return None; }
     if u16::from_be_bytes([frame[12], frame[13]]) != 0x0800 { return None; }
@@ -397,6 +413,8 @@ fn extract_bootp(frame: &[u8]) -> Option<(usize, usize)> {
     Some((off, frame.len() - off))
 }
 
+/// Wrap a BOOTP payload in Ethernet/IPv4/UDP with valid IPv4 header and UDP
+/// checksums (RFC 791 §3.1, RFC 768, RFC 1071).
 fn build_bootp_frame(
     dst_mac: [u8; 6],
     src_mac: [u8; 6],
@@ -479,6 +497,9 @@ impl ManagedDhcp {
         }
     }
 
+    /// Match a relayed `DHCPv4` server reply to a pending client request using
+    /// (xid, chaddr, giaddr) (RFC 2131 §4.1/§4.3.2) and return the frame to
+    /// send back to the client. ACK/NAK complete the pending relay.
     pub fn handle_relay_reply(
         &mut self,
         _store: &StateStore,
@@ -710,6 +731,8 @@ impl ManagedDhcp {
                 self.vlans.entry(vlan).or_default().warned_pool = true;
             }
         }
+        // External DHCPv4 relay (RFC 3046/§2131 §4.1): increment hops,
+        // set giaddr, and remember (xid, chaddr) for the server reply.
         if !cfg.dhcp_relay.is_empty() {
             if req.msg_type != 1 && req.msg_type != 3 && req.msg_type != 4 && req.msg_type != 7 && req.msg_type != 8 {
                 return ManagedOutcome::Consumed;
@@ -731,6 +754,8 @@ impl ManagedDhcp {
             return ManagedOutcome::Relay { servers: cfg.dhcp_relay.clone(), payload };
         }
 
+        // DHCPDECLINE (4) / DHCPRELEASE (7): release the client's lease
+        // (RFC 2131 §3.1/§4.3.3).
         match req.msg_type {
             4 => {
                 if let Some(ip) = req.requested_ip.or_else(|| {
@@ -783,6 +808,8 @@ impl ManagedDhcp {
             .and_then(|ip| self.vlans.get(&vlan).and_then(|st| st.by_ip.get(&ip).cloned()))
             .filter(|l| l.expires_at_ms > now);
 
+        // DHCPDISCOVER -> DHCPOFFER (1->2), DHCPREQUEST -> DHCPACK/NAK
+        // (3->5/6), DHCPINFORM -> DHCPACK (8->5) per RFC 2131 §4.3.
         match req.msg_type {
             1 => {
                 let lease = if let Some(mut lease) = existing {

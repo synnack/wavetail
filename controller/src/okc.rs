@@ -8,6 +8,10 @@
 //! PMKID in its RSN IE and skip 802.1X, going straight to the local 4-way
 //! handshake. The AP still owns the PTK/TK; the controller is only the key
 //! distributor.
+//!
+//! Protocol references: 802.11-2020 §12.6.10.3 (cached PMKSAs and RSNA key
+//! management), §12.7.1.3 (PMKID derivation), and §12.7.1.6.3/§12.7.1.6.4
+//! (FT PMKSA/XXKey hierarchy).
 
 use crate::{StateKey, StateStore};
 
@@ -96,7 +100,7 @@ fn client_uses_ft(store: &StateStore, client_s: &str, at: u64) -> bool {
 }
 
 /// PMKID derivation matching hostapd `rsn_pmkid` (SHA-256 for SHA256 AKMs,
-/// SHA-1 otherwise).
+/// SHA-1 otherwise; 802.11-2020 §12.7.1.3/§12.7.1.6.3).
 #[must_use] pub fn derive_pmkid(pmk: &[u8], aa: &[u8; 6], spa: &[u8; 6], akmp: u32) -> [u8; 16] {
     crate::ft_keys::rsn_pmkid(pmk, aa, spa, akmp)
 }
@@ -178,7 +182,8 @@ fn stage_prune(
 }
 
 /// Recompute and replace the OKC PMKSA entries for one client from its current
-/// association and cached PMK.
+/// association and cached PMK (802.11-2020 §12.6.10.3 PMKSA caching, §12.7.1.3
+/// PMKID derivation).
 pub fn update_neighbors(
     store: &StateStore,
     ap_cn: &str,
@@ -302,7 +307,8 @@ pub(crate) fn lookup_xxkey(store: &StateStore, client_s: &str, ssid: &str, enc: 
 
 /// Controller-keyed FT: preload the XXKey/PMKSA into all keyed BSSes of the
 /// same SSID so a target keyed AP can run hostapd's FT auth/reassoc and derive
-/// PMK-R1/PTK for its own BSSID. The controller still owns the dataplane TK
+/// PMK-R1/PTK for its own BSSID (802.11-2020 §12.7.1.6.3/§12.7.1.6.4).
+/// The controller still owns the dataplane TK
 /// (reported back by the agent via `/v1/agent/tk`).
 pub fn update_ft_pmksa(store: &StateStore, client_s: &str, at: u64) -> usize {
     let mut batch = store.batch();

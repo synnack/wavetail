@@ -9,6 +9,12 @@
  * FDB), and answers ARP/ND requests with unicast proxy replies preserving the
  * client's real MAC. Unknown requests still go once to the wired uplink; they
  * are never flooded to other wireless clients.
+ *
+ * Protocol references: RFC 826 (ARP), RFC 4861 §4.2-§4.4/§7.2.8 (ND/RA/
+ * Proxy NA), RFC 4862 §5.4.2 (DAD), RFC 2131 §4.1/RFC 2132 §2/§9 (DHCPv4),
+ * RFC 3046 §2.1/§2.2/§3.1/§3.2 (option 82), RFC 8415 §7.2/§7.3/§8/§9/§21.18
+ * (DHCPv6/Interface-ID), RFC 6762/6763 (mDNS/DNS-SD), and RFC 791/768/
+ * 8200/4443/1071 (IP/UDP/ICMPv6 checksums).
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -297,6 +303,8 @@ static void lb_v6_pending_prune(uint64_t now)
 	g_v6_pending_n = out;
 }
 
+/* Validate a DHCPv6 DUID-LLT/DUID-LL against the client MAC (RFC 8415
+ * §11.2/§11.4, hardware type 1 Ethernet). */
 static bool lb_duid_mac_ok(const uint8_t *duid, size_t dlen, const uint8_t mac[6])
 {
 	if (!duid || dlen < 4)
@@ -1028,6 +1036,8 @@ static void send_lb_frame(int fd, uint16_t proto, const uint8_t *frame, size_t l
 
 #define LB_RX_BATCH 512
 
+/* ARP snooping/proxy loop (RFC 826): answer learned local-wifi clients with
+ * unicast ProxyARP; forward unknown/broadcast requests once to uplink. */
 static void lb_arp_fd_cb(struct uloop_fd *u, unsigned int events)
 {
 	(void)events;
@@ -1059,6 +1069,9 @@ static void lb_arp_fd_cb(struct uloop_fd *u, unsigned int events)
 
 #define LB_ND_RELAY_BUDGET (AP_MAX_STAS * 8)
 
+/* ND/RA snooping/proxy loop (RFC 4861 §4.2-§4.4, §7.2.8): answer NS for
+ * local-wifi clients, relay RAs/NS unicast to selected wireless clients, and
+ * send unknown requests once to uplink. */
 static void lb_nd_fd_cb(struct uloop_fd *u, unsigned int events)
 {
 	(void)events;
@@ -1156,6 +1169,8 @@ static bool dhcp_relay_allowed(void)
 	return true;
 }
 
+/* DHCPv4 server reply loop (RFC 2131 §4.1/§4.3, RFC 3046 §2.2): learn ACK
+ * leases, strip option 82 and unicast replies to local-wifi clients. */
 static void lb_dhcp_fd_cb(struct uloop_fd *u, unsigned int events)
 {
 	(void)events;
@@ -1209,6 +1224,8 @@ static void lb_dhcp_fd_cb(struct uloop_fd *u, unsigned int events)
 	}
 }
 
+/* DHCPv4 client request loop (RFC 2131 §4.1, RFC 3046 §2.1/§3.1/§3.2): tag
+ * requests with option 82 Circuit ID/Remote ID and forward to uplink. */
 static void lb_dhcp_req_fd_cb(struct uloop_fd *u, unsigned int events)
 {
 	(void)events;
@@ -1252,6 +1269,8 @@ static void lb_dhcp_req_fd_cb(struct uloop_fd *u, unsigned int events)
 	}
 }
 
+/* DHCPv6 client request loop (RFC 8415 §7.2/§8/§9/§21.18): remember the
+ * client link-local/DUID and insert Interface-ID option 18. */
 static void lb_dhcp6_req_fd_cb(struct uloop_fd *u, unsigned int events)
 {
 	(void)events;
@@ -1292,6 +1311,8 @@ static void lb_dhcp6_req_fd_cb(struct uloop_fd *u, unsigned int events)
 	}
 }
 
+/* DHCPv6 server reply loop (RFC 8415 §7.3/§8/§9/§18): rewrite the reply to
+ * the client link-local address and MAC. */
 static void lb_dhcp6_rep_fd_cb(struct uloop_fd *u, unsigned int events)
 {
 	(void)events;
@@ -1323,6 +1344,8 @@ static void lb_dhcp6_rep_fd_cb(struct uloop_fd *u, unsigned int events)
 	}
 }
 
+/* mDNS/DNS-SD snooping and scoped relay loop (RFC 6762 §5/§18, RFC 6763
+ * §4.1.2/§5): relay to uplink/wireless targets per policy, never flood. */
 static void lb_mdns_fd_cb(struct uloop_fd *u, unsigned int events)
 {
 	(void)events;

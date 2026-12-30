@@ -6,6 +6,12 @@
 //! - source-MAC owner selection matching `ap/l2tun`'s FNV-1a hash;
 //! - exact-copy Router Advertisement cache/unicast relay helpers;
 //! - L2 destination classification for unknown-unicast drop policy.
+//!
+//! Protocol references: RFC 826 (ARP request/reply/GARP), RFC 4861 §4.1
+//! (Router Solicitation), §4.2/§6.1.2 (RA validation), §4.3/§4.4/§7.2.4/
+//! §7.2.6/§7.2.8 (NS/NA/unsolicited/proxy NA), RFC 4862 §5.4 (DAD),
+//! RFC 2131/2132 (`DHCPv4`), RFC 8415 §7.3/§9/§11.2/§11.4/§21.2 (`DHCPv6`),
+//! and RFC 1071/791/768/4443/8200 (checksums and IP headers).
 
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -148,6 +154,8 @@ pub enum L2DstClass {
 /// Build an IPv6 Router Solicitation for a VLAN/wired port. Source IPv6 is
 /// unspecified and no SLLAO is included; the router answers with its normal
 /// multicast RA, which the wired proxy worker snoops into the RA cache.
+/// RFC 4861 §4.1/§6.3.7: RS type 133 to all-routers `ff02::2`, hop limit 255,
+/// no Source Link-Layer Address option when the source is unspecified.
 #[must_use] pub fn build_router_solicitation(src_mac: [u8; 6]) -> Vec<u8> {
     let src_ip = [0u8; 16];
     let mut dst_ip = [0u8; 16];
@@ -175,7 +183,8 @@ pub enum L2DstClass {
 /// Gratuitous ARP announcement for an owned IPv4 client, sent on the wired
 /// side on ownership takeover so upstream switches/hosts relearn the client's
 /// MAC on the new controller port. Sender and target protocol address are the
-/// client IP; Ethernet destination is broadcast.
+/// client IP; Ethernet destination is broadcast. ARP operation/fields per
+/// RFC 826 (request opcode 1, sender/target protocol address equal).
 #[must_use] pub fn build_garp(client_mac: [u8; 6], client_ipv4: [u8; 4]) -> Vec<u8> {
     let mut out = Vec::with_capacity(14 + 28);
     out.extend_from_slice(&[0xff; 6]);
@@ -195,7 +204,8 @@ pub enum L2DstClass {
 
 /// Unsolicited Neighbor Advertisement for an owned IPv6 client, sent to the
 /// all-nodes multicast group on the wired side on ownership takeover.
-/// Exact client MAC/IPv6 identity is preserved; solicited=0, override=1.
+/// Exact client MAC/IPv6 identity is preserved; solicited=0, override=1
+/// (RFC 4861 §4.4/§7.2.6; target link-layer address option type 2).
 #[must_use] pub fn build_unsolicited_na(client_mac: [u8; 6], client_ipv6: [u8; 16]) -> Vec<u8> {
     let mut dst_ip = [0u8; 16];
     dst_ip[0] = 0xff;
@@ -257,6 +267,8 @@ impl RaCacheEntry {
 
 /// Parse a genuine Ethernet/IPv6/ICMPv6 Router Advertisement frame.
 /// Returns None for anything that is not an RA or is malformed.
+/// RFC 4861 §6.1.2 validation: link-local source, hop limit 255, `ICMPv6` type
+/// 134/code 0, valid checksum (RFC 4443 §2.3), and non-zero option lengths.
 #[must_use] pub fn parse_ra_frame(frame: &[u8], vlan: u16, now_ms: u64) -> Option<RaCacheEntry> {
     if frame.len() < 14 + 40 + 16 {
         return None;
@@ -388,7 +400,8 @@ pub struct ArpRequest {
 
 /// Build a unicast ARP reply. For transparent `ProxyARP`, `reply_mac` is the
 /// real client/target MAC (preserving wired ARP caches across controller
-/// failover).
+/// failover). RFC 826 packet format/operation: opcode 2, sender is target MAC,
+/// target is requester.
 #[must_use] pub fn build_arp_reply(req: &ArpRequest, reply_mac: [u8; 6]) -> Vec<u8> {
     let mut out = Vec::with_capacity(42);
     out.extend_from_slice(&req.sender_mac);
@@ -428,6 +441,9 @@ pub struct NdNeighborSolicitation {
     pub target_ipv6: [u8; 16],
 }
 
+/// Parse an IPv6 Neighbor Solicitation (RFC 4861 §4.3/§7.1.1): hop limit 255,
+/// `ICMPv6` type 135/code 0, checksum (RFC 4443 §2.3), link-local or unspecified
+/// source (DAD per RFC 4862 §5.4.2), unicast target, and SLLAO option type 1.
 #[must_use] pub fn parse_nd_ns(frame: &[u8]) -> Option<NdNeighborSolicitation> {
     if frame.len() < 14 + 40 + 24 || u16::from_be_bytes([frame[12], frame[13]]) != 0x86dd {
         return None;
@@ -478,7 +494,11 @@ pub struct NdNeighborSolicitation {
 }
 
 /// Build a unicast `ProxyND` Neighbor Advertisement preserving the target's
-/// real MAC/IPv6 identity.
+/// real MAC/IPv6 identity. RFC 4861 §4.4/§7.2.4/§7.2.8: type 136, solicited
+/// flag set for a solicited reply, target link-layer address option type 2.
+/// Deviation: Override is set to 1 so the real client identity wins across
+/// controller failover, whereas §7.2.8 requires Override=0 for solicited
+/// proxy advertisements.
 #[must_use] pub fn build_nd_na(
     target_ipv6: &[u8; 16],
     target_mac: [u8; 6],
@@ -537,6 +557,8 @@ pub struct DhcpV4Message {
     pub option_order: Vec<u8>,
 }
 
+/// Parse a DHCPv4/BOOTP frame (RFC 2131 §2/§4.1, RFC 2132 §2 option format):
+/// UDP 67/68, BOOTP magic cookie 99.130.83.99, and options 53/55/60/12/61/57.
 #[must_use] pub fn parse_dhcpv4(frame: &[u8]) -> Option<DhcpV4Message> {
     if frame.len() < 14 + 20 + 8 + 240 || u16::from_be_bytes([frame[12], frame[13]]) != 0x0800 {
         return None;
@@ -619,7 +641,8 @@ pub struct DhcpV4Message {
 }
 
 /// Extract the link-layer MAC from a `DHCPv6` Client Identifier DUID.
-/// Supports DUID-LLT (type 1) and DUID-LL (type 3) with Ethernet hwtype 1.
+/// Supports DUID-LLT (type 1, RFC 8415 §11.2) and DUID-LL (type 3, §11.4)
+/// with Ethernet hardware type 1 (client-id option 1, §21.2).
 #[must_use] pub fn dhcpv6_client_mac(cid: &[u8]) -> Option<[u8; 6]> {
     if cid.len() >= 14 && u16::from_be_bytes([cid[0], cid[1]]) == 1
         && u16::from_be_bytes([cid[2], cid[3]]) == 1
@@ -676,6 +699,9 @@ fn dhcpv6_status_code(opts: &[u8]) -> Option<u16> {
     None
 }
 
+/// Parse a `DHCPv6` message (RFC 8415 §8/§9, UDP 546/547): message type/XID,
+/// Client Identifier option 1 (DUID §11), ORO option 6, User Class 15,
+/// Vendor Class 16, Client FQDN 39, and Status Code `13/IA_NA` `3/IA_PD` 25.
 #[must_use] pub fn parse_dhcpv6(frame: &[u8]) -> Option<DhcpV6Message> {
     if frame.len() < 14 + 40 + 8 + 4 || u16::from_be_bytes([frame[12], frame[13]]) != 0x86dd {
         return None;

@@ -4,6 +4,12 @@
 //! 802.11 Authentication frames, while the controller holds the SAE passwords,
 //! derives the PWE/PMK and verifies Confirm. No SAE password or PMK is placed
 //! on the AP.
+//!
+//! Protocol references: 802.11-2020 §12.4.5 (SAE protocol), §12.4.5.2
+//! (PWE/secret generation), §12.4.4.2.3 (hash-to-curve/SSWU for P-256),
+//! §12.4.5.3-§12.4.5.6 (Commit/Confirm construction and processing),
+//! §9.3.3.11 (Authentication frame format), and §9.4.1.1/§9.4.1.2/§9.4.1.9
+//! (Authentication Algorithm, Transaction Sequence, Status Code fields).
 
 use crate::StateStore;
 use num_bigint::BigUint;
@@ -342,6 +348,7 @@ fn max_min_addrs(addr1: impl std::borrow::Borrow<[u8; 6]>, addr2: impl std::borr
     out
 }
 
+/// Simplified Shallue-Woestijne-Ulas map for P-256 (802.11-2020 §12.4.4.2.3).
 fn sswu(input: &BigUint) -> Option<Point> {
     let modulus = p();
     let coeff_a = a_coeff();
@@ -377,6 +384,9 @@ fn sswu(input: &BigUint) -> Option<Point> {
     is_on_curve(&pt).then_some(pt)
 }
 
+/// Hunting-and-pecking PWE derivation for P-256 (802.11-2020 §12.4.5.2,
+/// ECC group §12.4.4.2.2): HMAC-SHA256(Min/Max AP||STA, password||counter),
+/// SHA-256 PRF label "SAE Hunting and Pecking".
 fn derive_pwe_hunt(ap: impl std::borrow::Borrow<[u8; 6]>, sta: impl std::borrow::Borrow<[u8; 6]>, password: &[u8]) -> Result<Point, String> {
         let sta = std::borrow::Borrow::<[u8; 6]>::borrow(&sta);
         let ap = std::borrow::Borrow::<[u8; 6]>::borrow(&ap);
@@ -415,6 +425,8 @@ fn derive_pwe_hunt(ap: impl std::borrow::Borrow<[u8; 6]>, sta: impl std::borrow:
     Err("SAE: failed to derive PWE".into())
 }
 
+/// Hash-to-element PT derivation: HKDF-SHA256 over SSID/password, two SSWU
+/// points P1/P2 summed (802.11-2020 §12.4.4.2.3, §12.4.5.2).
 fn derive_pt_h2e(ssid: &str, password: &[u8]) -> Result<Point, String> {
     let p = p();
     let seed = hkdf_extract(ssid.as_bytes(), &[password]);
@@ -428,6 +440,8 @@ fn derive_pt_h2e(ssid: &str, password: &[u8]) -> Result<Point, String> {
     point_add(Some(&p1), Some(&p2)).ok_or_else(|| "SAE: PT is infinity".into())
 }
 
+/// Hash-to-element PWE: PWE = scalar-op(val, PT) with val derived from
+/// HKDF(zeros, Min/Max AP||STA) (802.11-2020 §12.4.5.2, §12.4.4.2.3).
 fn derive_pwe_h2e(ap: impl std::borrow::Borrow<[u8; 6]>, sta: impl std::borrow::Borrow<[u8; 6]>, ssid: &str, password: &[u8]) -> Result<Point, String> {
         let sta = std::borrow::Borrow::<[u8; 6]>::borrow(&sta);
         let ap = std::borrow::Borrow::<[u8; 6]>::borrow(&ap);
@@ -528,6 +542,8 @@ pub struct SaeMatched {
     pub pmk: [u8; 32],
 }
 
+/// Build an 802.11 Authentication frame (802.11-2020 §9.3.3.11): management
+/// subtype 11, auth algorithm 3 (SAE), transaction 1/2, status code, variable.
 fn build_auth_frame(da: impl std::borrow::Borrow<[u8; 6]>, sa: impl std::borrow::Borrow<[u8; 6]>, transaction: u16, status: u16, variable: &[u8]) -> Vec<u8> {
         let sa = std::borrow::Borrow::<[u8; 6]>::borrow(&sa);
         let da = std::borrow::Borrow::<[u8; 6]>::borrow(&da);
@@ -552,6 +568,9 @@ fn failure_frame(client: impl std::borrow::Borrow<[u8; 6]>, bssid: impl std::bor
     build_auth_frame(client, bssid, tx, WLAN_STATUS_UNSPECIFIED_FAILURE, &[])
 }
 
+/// Derive SAE KCK/PMK from the shared secret K = scalar-op(rand, elem-op(
+/// scalar-op(peer-scalar, PWE), peer-elem)): keyseed = HKDF(zeros, K),
+/// KCK||PMK = KDF-Hash("SAE KCK and PMK", scalar-sum) (802.11-2020 §12.4.5.4).
 fn derive_shared(
     own_scalar: &BigUint,
     peer_scalar: &BigUint,
@@ -580,6 +599,8 @@ fn sha256_prf(key: &[u8], label: &[u8], data: &[u8], out_len: usize) -> Vec<u8> 
     sha256_prf_bits(key, label, data, out_len * 8)
 }
 
+/// SAE Confirm HMAC-SHA256(KCK, Sc || scalar1 || elem1 || scalar2 || elem2)
+/// (802.11-2020 §12.4.5.5/§12.4.5.6).
 fn confirm_hmac(kck: &[u8; 32], sc: impl std::borrow::Borrow<[u8; 2]>, scalar1: &BigUint, elem1: &Point, scalar2: &BigUint, elem2: &Point) -> [u8; 32] {
         let sc = std::borrow::Borrow::<[u8; 2]>::borrow(&sc);
     let s1 = big_to_32(scalar1);
@@ -611,6 +632,10 @@ fn candidates_for(store: &StateStore, ap_cn: &str, iface: &str, client: impl std
     Ok((ssid, String::new(), keyed, ft, out))
 }
 
+/// Handle an 802.11 SAE Authentication frame (802.11-2020 §9.3.3.11,
+/// §12.4.5): Commit (transaction 1) validates group 19/P-256, peer scalar and
+/// element, derives PWE/PMK and replies with Commit; Confirm (transaction 2)
+/// verifies the peer HMAC and replies with Confirm.
 /// # Errors
 ///
 /// Returns an error when the operation fails or input is invalid.

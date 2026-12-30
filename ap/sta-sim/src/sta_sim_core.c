@@ -6,6 +6,7 @@ int sim_band_5g;
  * EVP handles CCM's AAD length encoding. Both ciphers take the masked
  * header in 802.11 wire order and the PN in big-endian nonce order.
  */
+/* Protocol references: 802.11-2020 §9.2.4.1.3/§9.2.4.1.4/§9.2.4.3/§9.2.4.5, §9.3.2.1/§9.3.2.2, §9.3.3.5/§9.3.3.11, §9.4.2.24, §12.4.5, §12.5.3.3/§12.5.5.3, §12.7.1.3/§12.7.2/§12.7.3, §12.7.6.4/§12.7.6.5; RFC 3394/3610/4106/4493, RFC 2131/2132, RFC 4861/4862/6106, RFC 768/791/8200/4443/1071. */
 #include "sta_sim.h"
 
 #include <openssl/crypto.h>
@@ -40,6 +41,8 @@ static uint64_t be64(const uint8_t *p)
 }
 
 /* ---- crypto: PMK / PTK (both suites use 128-bit keys) ---- */
+/* WPA/WPA2-PSK PMK = PBKDF2-HMAC-SHA1(passphrase, SSID, 4096, 256)
+ * (802.11-2020 §12.7.1.3 PSK derivation). */
 int sim_derive_pmk(const char *passphrase, const char *ssid, uint8_t out[32])
 {
 	return PKCS5_PBKDF2_HMAC(passphrase, (int)strlen(passphrase),
@@ -47,6 +50,8 @@ int sim_derive_pmk(const char *passphrase, const char *ssid, uint8_t out[32])
 				 4096, EVP_sha1(), 32, out) == 1;
 }
 
+/* PTK = PRF-X(PMK, "Pairwise key expansion", Min/Max(AA,SPA) ||
+ * Min/Max(ANonce,SNonce)) (802.11-2020 §12.7.1.3/§12.7.1.6.2). */
 int sim_derive_ptk(enum sim_mic mic, const uint8_t pmk[32],
 		    const uint8_t aa[6], const uint8_t spa[6],
 		    const uint8_t anonce[32], const uint8_t snonce[32],
@@ -94,6 +99,8 @@ out:
 	return ok;
 }
 
+/* EUI-64 interface identifier from a 48-bit MAC (RFC 4291 §2.5.1;
+ * RFC 4862 §5.3 link-local address creation). */
 void sim_eui64(const uint8_t mac[6], uint8_t iid[8])
 {
 	iid[0] = mac[0] ^ 0x02; /* flip U/L bit */
@@ -102,6 +109,7 @@ void sim_eui64(const uint8_t mac[6], uint8_t iid[8])
 	memcpy(iid + 5, mac + 3, 3);
 }
 
+/* IPv6 link-local address fe80::/64 + EUI-64 (RFC 4862 §5.3). */
 void sim_linklocal(const uint8_t mac[6], uint8_t out[16])
 {
 	memset(out, 0, 16);
@@ -110,6 +118,8 @@ void sim_linklocal(const uint8_t mac[6], uint8_t out[16])
 }
 
 /* ---- EAPoL ---- */
+/* EAPOL-Key MIC: HMAC-SHA1 or AES-128-CMAC (RFC 4493) over the 802.1X
+ * EAPOL frame with the MIC field zeroed (802.11-2020 §12.7.2/§12.7.3). */
 static int eapol_mic(int algo, const uint8_t kck[16], const uint8_t *e,
 		      int elen, uint8_t out[16])
 {
@@ -126,6 +136,8 @@ static int eapol_mic(int algo, const uint8_t kck[16], const uint8_t *e,
 
 /* The authenticator checks M2 against the exact association RSNE. */
 #define RSNE_LEN 22
+/* Build an RSN element (802.11-2020 §9.4.2.24) with the negotiated
+ * group/pairwise cipher suites and AKM selectors. */
 static void build_rsne(uint8_t out[RSNE_LEN], int gcmp, enum sim_mic mic)
 {
 	uint8_t pairwise = gcmp ? 8 : 4;
@@ -145,6 +157,8 @@ static void build_rsne(uint8_t out[RSNE_LEN], int gcmp, enum sim_mic mic)
  * included) with the MIC field zeroed. */
 #define EAPOL_ETH 14   /* ethernet header */
 #define EAPOL_BODY 99  /* 802.1X hdr(4) + key fields (95) */
+/* Build an EAPOL-Key frame (802.11-2020 §12.7.2/§12.7.3; descriptor
+ * version and key-info bits, key nonce, replay counter, MIC). */
 static int eapol_key_frame(uint8_t *out, int outsz, uint16_t key_info,
 			   uint16_t key_len, uint64_t replay,
 			   const uint8_t nonce[32], const uint8_t *kd,
@@ -209,6 +223,8 @@ static int aes_kw_unwrap(const uint8_t kek[16], const uint8_t *in, int inlen,
 
 /* Wrap an ethernet-format EAPoL frame (dst,src,0x888e,pkt) into a to-DS
  * 802.11 data frame (a1=bssid, a2=SA, a3=DA) with SNAP encoding. */
+/* Wrap EAPOL in an 802.11 data frame (802.11-2020 §9.3.2.1.1/§9.3.2.1.4
+ * LLC/SNAP 0x888e, §9.2.4.1.4 ToDS/FromDS address mapping). */
 static int wrap_eapol_80211(struct sim_client *c, const uint8_t bssid[6],
 			    const uint8_t *eth, int elen,
 			    uint8_t *out, int outsz)
@@ -281,6 +297,8 @@ static int parse_key_data(const struct sim_client *c, const uint8_t *unw, int le
 	return rsn && found;
 }
 
+/* Extract the GTK KDE from M3 key data (802.11-2020 §12.7.2 KDE/GTK KDE,
+ * RFC 3394 AES key unwrap with KEK). */
 static int extract_gtk(const struct sim_client *c, const uint8_t *kd, int kdlen,
 		       uint8_t gtk[16], uint8_t *id)
 {
@@ -292,6 +310,8 @@ static int extract_gtk(const struct sim_client *c, const uint8_t *kd, int kdlen,
 }
 
 /* ---- mgmt frames ---- */
+/* Build an 802.11 Authentication frame (802.11-2020 §9.3.3.11; SAE
+ * algorithm 3 and transaction/status fields §9.4.1.1/§9.4.1.2/§9.4.1.9). */
 int sim_build_auth_req(const uint8_t mac[6], const uint8_t bssid[6],
 		       uint16_t seq, uint8_t *out, int outsz)
 {
@@ -308,6 +328,8 @@ int sim_build_auth_req(const uint8_t mac[6], const uint8_t bssid[6],
 	return 30;
 }
 
+/* Build an Association/Reassociation Request (802.11-2020 §9.3.3.5/
+ * §9.3.3.7) with SSID, supported rates and RSNE (§9.4.2.24). */
 int sim_build_assoc_req(const struct sim_client *c, const uint8_t bssid[6],
 			sim_suite_t suite, const char *ssid,
 			uint8_t *out, int outsz)
@@ -372,6 +394,8 @@ static void set_cipher_header(uint8_t *h, uint64_t pn)
 
 /* RFC 3610 CCM with the 802.11 parameters (M=8, L=2): same B0 flags 0x59
  * and AAD construction as ptk.rs ccmp_encrypt_crypto_generic. */
+/* CCMP encrypt/decrypt per 802.11-2020 §12.5.3.3/§12.5.3.4 and RFC 3610
+ * CCM (M=8, L=2, AAD Table 12-6). */
 static int ccmp_crypt(int enc, const uint8_t tk[16], const uint8_t nonce[13],
 		      const uint8_t *aad, int aadlen, const uint8_t *in,
 		      int inlen, uint8_t *out, uint8_t tag[8])
@@ -393,6 +417,8 @@ static int ccmp_crypt(int enc, const uint8_t tk[16], const uint8_t nonce[13],
 }
 
 /* GCM (GCMP-128): 12-byte nonce, 16-byte tag, AAD without length prefix. */
+/* GCMP encrypt/decrypt per 802.11-2020 §12.5.5.3/§12.5.5.4 and RFC 4106
+ * AES-GCM (AAD = masked 802.11 header). */
 static int gcm_crypt(int enc, const uint8_t tk[16], const uint8_t nonce[12],
 		     const uint8_t *aad, int aadlen, const uint8_t *in,
 		     int inlen, uint8_t *out, uint8_t tag[16])
@@ -604,6 +630,7 @@ static int dhcp_opt(uint8_t *d, int sz, const struct sim_client *c, int request)
 	return 300; /* BOOTP minimum, padded with zeros */
 }
 
+/* Build a DHCPv4 DISCOVER/REQUEST (RFC 2131 §4.1, RFC 2132 §2/§9). */
 int sim_build_dhcp(struct sim_client *c, int request, const uint8_t bssid[6],
 		   uint8_t *out, int outsz)
 {
@@ -667,6 +694,7 @@ static int dhcp_tick(struct sim_client *c, const uint8_t bssid[6],
 	return sim_build_dhcp(c, c->got_offer, bssid, out, outsz);
 }
 
+/* Build an IPv6 Router Solicitation (RFC 4861 §4.1/§6.3.7). */
 int sim_build_rs(struct sim_client *c, const uint8_t bssid[6],
 		 uint8_t *out, int outsz)
 {
@@ -688,6 +716,8 @@ int sim_build_rs(struct sim_client *c, const uint8_t bssid[6],
 			++c->pn, 0x86dd, pkt, 56, out, outsz);
 }
 
+/* Build a DAD Neighbor Solicitation with unspecified source and no SLLAO
+ * (RFC 4861 §4.3, RFC 4862 §5.4.2). */
 static int build_dad(struct sim_client *c, const uint8_t bssid[6],
 		     uint8_t *out, int outsz)
 {
@@ -707,6 +737,7 @@ static int build_dad(struct sim_client *c, const uint8_t bssid[6],
 
 /* An unsolicited host NA after DAD also lets the local breakout proxy
  * learn the new binding when the AP suppresses multicast flooding. */
+/* Build a Neighbor Advertisement (RFC 4861 §4.4/§7.2.4/§7.2.6). */
 static int build_na(struct sim_client *c, const uint8_t bssid[6],
 		    const uint8_t target[16], const uint8_t *requester,
 		    const uint8_t *peer, uint8_t *out, int outsz)

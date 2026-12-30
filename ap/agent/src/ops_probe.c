@@ -99,6 +99,7 @@ static int iface_hwaddr(const char *iface, uint8_t hw[6])
 	return ok;
 }
 
+/* Attach the DHCP reply cBPF filter (RFC 791/768/2131) to the probe socket. */
 static void attach_udp_bpf(int fd)
 {
 	struct sock_filter code[16];
@@ -109,6 +110,8 @@ static void attach_udp_bpf(int fd)
 	(void)setsockopt(fd, SOL_SOCKET, SO_ATTACH_FILTER, &prog, sizeof(prog));
 }
 
+/* Active DHCPv4 DISCOVER probe on a local-breakout VLAN (RFC 2131 §4.1,
+ * RFC 2132 §2/§9); parses the first matching server reply. */
 static int dhcp_probe_iface(const char *iface, int vlan, uint8_t offered[4],
 			    uint8_t server[4], uint8_t dns[4][4], int *dns_count,
 			    uint8_t *msg_type, long *latency_ms)
@@ -187,6 +190,8 @@ static int dhcp_probe_iface(const char *iface, int vlan, uint8_t offered[4],
 	return ok;
 }
 
+/* Active DNS A query probe against a learned DHCP DNS server (RFC 1035
+ * §4.1.1/§4.1.2/§4.1.3). */
 static int dns_probe_server(const uint8_t server[4], const char *domain,
 			    uint8_t out[4], long *latency_ms)
 {
@@ -227,6 +232,7 @@ static int dns_probe_server(const uint8_t server[4], const char *domain,
 static int lldp_fd = -1;
 static int lldp_idx;
 
+/* LLDP receive socket on Ethernet (IEEE 802.1AB, EtherType 0x88cc). */
 static void lldp_init(void)
 {
 	if (lldp_fd >= 0) return;
@@ -275,6 +281,8 @@ static int collect_lldp_hex(char *out, size_t outlen)
 	return got;
 }
 
+/* Path-MTU probe via ICMP echo with DF and padded payload (RFC 791 §3.1,
+ * RFC 792 Echo Request/Reply). */
 static int mtu_ping_once(int fd, struct sockaddr_in *dst, int mtu, uint16_t seq)
 {
 	if (mtu < 1280) mtu = 1280;

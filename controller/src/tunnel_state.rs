@@ -665,6 +665,8 @@ const CONTROLLER_INTERNAL_OFFSET_BASE: u32 = 2;
 const OVERLAY_OCTET_BASE: u8 = 44;
 const ANYCAST_GATEWAY_MAC_HEAD: [u8; 2] = [0x7a, 0x5e];
 const ANYCAST_GATEWAY_MAC_TAIL: [u8; 2] = [0x1e, 0x5a];
+// RFC 4861 §6.2.3/§6.2.4 Router Advertisement format and periodic sending;
+// RFC 6106 §5.1 RDNSS option (type 25) lifetime.
 const RADVD_RDNSS_LIFETIME_S: u32 = 3600;
 const VXLAN_DEV: &str = "vxlan100";
 const BRIDGE_DEV: &str = "br100";

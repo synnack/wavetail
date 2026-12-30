@@ -6,6 +6,9 @@
  * support and hostapd rejects mode 2 for them. Fall back to active mode (1),
  * then passive mode (0), on the serving channel so those clients still report
  * neighboring BSSes.
+ *
+ * Protocol references: 802.11-2020 §11.10.9.1 (Beacon report request/
+ * response), §9.4.2.21.7 (Measurement Report field), §9.4.2.37 (RCPI).
  */
 #ifndef WAVETAIL_LOCATE_REQ_H
 #define WAVETAIL_LOCATE_REQ_H

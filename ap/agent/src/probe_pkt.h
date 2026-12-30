@@ -6,7 +6,8 @@
 #include <time.h>
 #include <linux/filter.h>
 
-/* Build an Ethernet/IPv4/UDP DHCPDISCOVER. Returns frame length or -1. */
+/* Build an Ethernet/IPv4/UDP DHCPDISCOVER (RFC 2131 §4.1, RFC 2132 §2/§9).
+ * Returns frame length or -1. */
 int probe_build_dhcp_discover(uint8_t *buf, size_t cap,
 			      const uint8_t mac[6], uint32_t xid);
 
@@ -18,13 +19,13 @@ int probe_parse_dhcp_reply(const uint8_t *frame, size_t len,
 			   uint8_t server_ip[4], uint8_t dns[4][4],
 			   int *dns_count);
 
-/* Build a DNS A query for name. Returns length or -1. */
+/* Build a DNS A query for name (RFC 1035 §4.1.1/§4.1.2). Returns length or -1. */
 int probe_build_dns_a(uint8_t *buf, size_t cap, uint16_t id, const char *name);
 
 /* Parse a DNS response for id; returns 1 and writes first A answer to out[4]. */
 int probe_parse_dns_a(const uint8_t *buf, size_t len, uint16_t id, uint8_t out[4]);
 
-/* 16-bit ones-complement checksum helper (IP/ICMP). */
+/* 16-bit ones-complement checksum helper (RFC 1071 §1; IP/ICMP). */
 uint16_t probe_csum16(const void *data, size_t len, uint32_t init);
 
 /* Elapsed milliseconds between two CLOCK_MONOTONIC timestamps (saturating). */

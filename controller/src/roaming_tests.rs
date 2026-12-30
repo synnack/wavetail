@@ -7,6 +7,11 @@
 //! the controller-injected raw M1/M3 frames (captured from the test
 //! dataplane sink). The client side is a small independent 802.11r/OKC peer
 //! that verifies the controller's M3 contents and derives its own TK.
+//!
+//! Protocol references: 802.11-2020 §9.3.2.1.1/§9.3.2.1.4 (data frame/
+//! LLC-SNAP `EAPoL`), §11.3.5.2/§11.3.5.3 l)/p) (association/PTKSA deletion),
+//! §12.7.1.6 (FT key hierarchy), §12.7.2/§12.7.3 (EAPOL-Key), §12.7.6.4/
+//! §12.7.6.5 (4-way handshake M3/M4), and RFC 3394/4493.
 
 use crate::ft_keys::*;
 use crate::ptk::{self, EapolKey};

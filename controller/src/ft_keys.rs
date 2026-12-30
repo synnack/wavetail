@@ -6,6 +6,12 @@
 //! The KDFs and layouts here match hostapd's `wpa_derive_pmk_r0`,
 //! `wpa_derive_pmk_r1`, `wpa_pmk_r1_to_ptk`, `wpa_write_mdie`,
 //! `wpa_write_ftie`, and `rsn_pmkid`.
+//!
+//! Protocol references: 802.11-2020 §12.7.1.3 (pairwise key hierarchy /
+//! PMKID), §12.7.1.6.2 (FT KDF), §12.7.1.6.3 (PMK-R0/PMK-R0Name),
+//! §12.7.1.6.4 (PMK-R1/PMK-R1Name), §9.4.2.46 (Mobility Domain element),
+//! §9.4.2.47 (Fast BSS Transition element), §9.4.2.48 (Timeout Interval
+//! element), and §12.7.2/§12.7.3 (EAPOL-Key frames/key descriptor version).
 
 use ring::digest;
 
@@ -93,7 +99,8 @@ pub const AKM_FT_SAE_EXT_KEY: u8 = 25;
         != 0
 }
 
-/// PMKID derivation matching hostapd `rsn_pmkid`.
+/// PMKID derivation matching hostapd `rsn_pmkid` (802.11-2020 §12.7.1.3,
+/// §12.7.1.6.3): Truncate-128(HMAC-SHA1/SHA256(PMK, "PMK Name" || AA || SPA)).
 #[must_use] pub fn rsn_pmkid(pmk: &[u8], aa: &[u8; 6], spa: &[u8; 6], akmp: u32) -> [u8; 16] {
     let mut out = [0u8; 16];
     if akmp_uses_sha256(akmp) {
@@ -129,6 +136,10 @@ fn sha256(parts: &[&[u8]]) -> [u8; 32] {
 
 /// Derive PMK-R0 and `PMKR0Name` from `XXKey` (hostapd `wpa_derive_pmk_r0`).
 /// Returns (PMK-R0, `PMKR0Name`) for the 256-bit SHA-256 hierarchy.
+/// 802.11-2020 §12.7.1.6.3: R0-Key-Data = KDF-Hash("FT-R0", `SSIDlength` ||
+/// SSID || MDID || `R0KHlength` || R0KH-ID || S0KH-ID), PMK-R0 = L(0,Q),
+/// PMK-R0Name-Salt = L(Q,128), `PMKR0Name` = Truncate-128(SHA256("FT-R0N" ||
+/// salt)).
 #[must_use] pub fn derive_pmk_r0(
     xxkey: &[u8],
     ssid: &str,
@@ -158,6 +169,8 @@ fn sha256(parts: &[&[u8]]) -> [u8; 32] {
 }
 
 /// Derive PMK-R1 and `PMKR1Name` from PMK-R0 (hostapd `wpa_derive_pmk_r1`).
+/// 802.11-2020 §12.7.1.6.4: PMK-R1 = KDF-Hash("FT-R1", R1KH-ID || S1KH-ID),
+/// `PMKR1Name` = Truncate-128(SHA256("FT-R1N" || `PMKR0Name` || R1KH-ID || S1KH-ID)).
 #[must_use] pub fn derive_pmk_r1(
     pmk_r0: &[u8; 32],
     pmk_r0_name: &[u8; 16],
@@ -177,6 +190,8 @@ fn sha256(parts: &[&[u8]]) -> [u8; 32] {
 
 /// Derive the FT PTK from PMK-R1 (hostapd `wpa_pmk_r1_to_ptk`).
 /// `data = SNonce || ANonce || BSSID || STA-ADDR`, label "FT-PTK".
+/// 802.11-2020 §12.7.1.6.2/§12.7.1.3 KDF; KCK||KEK||TK length follows the
+/// negotiated cipher suite (48 bytes for CCMP/GCMP-128).
 #[must_use] pub fn derive_ft_ptk(
     pmk_r1: &[u8; 32],
     snonce: &[u8; 32],
@@ -200,11 +215,13 @@ fn sha256(parts: &[&[u8]]) -> [u8; 32] {
 }
 
 /// MDIE with FT-over-DS capability clear (matches agent `ft_over_ds=0`).
+/// 802.11-2020 §9.4.2.46 Mobility Domain element.
 #[must_use] pub fn mdie(md: &[u8; 2]) -> Vec<u8> {
     vec![EID_MDIE, MDIE_BODY_LEN, md[0], md[1], 0]
 }
 
-/// FTIE matching hostapd's `wpa_write_ftie` for the 16-byte MIC hierarchy.
+/// FTIE matching hostapd's `wpa_write_ftie` for the 16-byte MIC hierarchy
+/// (802.11-2020 §9.4.2.47: nonces, R1KH-ID subelement 1, R0KH-ID subelement 3).
 /// For initial mobility domain association the nonces/MIC are zero; hostapd
 /// copies the same IE shape into the association response and M3.
 #[must_use] pub fn ftie(
@@ -229,6 +246,7 @@ fn sha256(parts: &[&[u8]]) -> [u8; 32] {
     out
 }
 
+/// Timeout Interval element (802.11-2020 §9.4.2.48): type + 32-bit LE value.
 #[must_use] pub fn tie(kind: u8, value: u32) -> Vec<u8> {
     let mut out = vec![EID_TIE, TIE_BODY_LEN, kind];
     out.extend_from_slice(&value.to_le_bytes());
@@ -243,6 +261,7 @@ pub struct RsnIeInfo {
 
 /// Parse an RSN element (including tag and length) and extract AKM selectors
 /// and PMKIDs. Returns None on malformed/truncated input.
+/// 802.11-2020 §9.4.2.24/§9.4.2.24.5 (RSNE fields and PMKID List).
 #[must_use] pub fn parse_rsn_ie(elem: &[u8]) -> Option<RsnIeInfo> {
     if elem.len() < 2 + 2 + 4 + 2 || elem[0] != EID_RSN {
         return None;
@@ -297,7 +316,8 @@ pub struct RsnIeInfo {
     Some(RsnIeInfo { akms, pmkids })
 }
 
-/// Walk TLVs in EAPOL-Key key data (RSN IE, MDIE, FTIE, KDEs).
+/// Walk TLVs in EAPOL-Key key data (RSN IE, MDIE, FTIE, KDEs)
+/// (802.11-2020 §12.7.2/§12.7.3; KDE format §12.7.2).
 #[must_use] pub fn find_ie(key_data: &[u8], tag: u8) -> Option<&[u8]> {
     let mut i = 0usize;
     while i + 2 <= key_data.len() {
@@ -317,7 +337,8 @@ pub struct RsnIeInfo {
     None
 }
 
-/// Key descriptor version hostapd uses for a profile/client combination.
+/// Key descriptor version hostapd uses for a profile/client combination
+/// (802.11-2020 §12.7.2 Figure 12-34/Table 12-10).
 /// FT always uses AES-CMAC (version 3) except FT-SAE which uses AKM-defined
 /// (version 0, AES-CMAC MIC); SAE also uses version 0; WPA3-EAP uses 3;
 /// WPA2-EAP/PSK uses 2.

@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* RFC 5880 §4.1 BFD Control packet fields/§6.2 state values. */
 #define BFD_STATE_ADMIN_DOWN 0
 #define BFD_STATE_DOWN 1
 #define BFD_STATE_INIT 2

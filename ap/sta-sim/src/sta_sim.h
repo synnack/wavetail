@@ -26,6 +26,11 @@
  *                   [-n clients] [-r start-ms] [-k suite] [-m cmac|sha1]
  *
  * Build: ap/build-package.sh sta-sim <sdk>  (host tests: tests/unit.sh)
+ *
+ * Protocol references: 802.11-2020 §9.3.3.5/§9.3.3.11 (Association/
+ * Authentication), §9.4.2.24 (RSNE), §12.5.3/§12.5.5 (CCMP/GCMP),
+ * §12.7.1.3/§12.7.2/§12.7.6.4/§12.7.6.5 (keys/EAPOL-Key/4-way),
+ * RFC 3394/3610/4106/4493, RFC 2131/2132, RFC 4861/4862/6106, RFC 4291.
  */
 #ifndef WAVETAIL_STA_SIM_H
 #define WAVETAIL_STA_SIM_H

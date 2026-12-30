@@ -4,6 +4,12 @@
 //! Wire format on the GRE tunnel: an Ethernet frame with `EtherType`
 //! `WAVETAIL_ETH_P` whose payload is a complete 802.11 MPDU (header +
 //! CCMP/GCMP header + ciphertext + MIC). The AP does no pairwise crypto.
+//!
+//! Protocol references: 802.11-2020 §9.2.4.1.3 (Type/Subtype/Protected),
+//! §9.2.4.1.4 (ToDS/FromDS), §9.2.4.3 (Address fields), §9.2.4.4 (Sequence
+//! Control), §9.2.4.5 (`QoS` Control/TID/A-MSDU present), §9.2.4.6 (HT
+//! Control), §9.3.2.1 (Data frame format/LLC-SNAP), §9.3.2.2 (A-MSDU),
+//! §12.5.3 (CCMP), §12.5.5 (GCMP), and RFC 3610/4106 for CCM/GCM.
 
 use crate::ptk;
 use crate::wire::{ETH_ALEN, ETH_ETHERTYPE_OFFSET, ETH_HDR_LEN, IPV4_MIN_HDR_LEN, IPV6_HDR_LEN, UDP_HDR_LEN};
@@ -550,7 +556,8 @@ pub fn list_open(store: &StateStore, at_ms: u64) -> Vec<(String, OpenEntry)> {
     out
 }
 
-/// Wrap a raw 802.11 frame in the split-MAC Ethernet frame. Destination is
+/// Wrap a raw 802.11 MPDU (802.11-2020 §9.3.2.1.1) in the split-MAC Ethernet
+/// frame (custom `EtherType` 0x88B5). Destination is
 /// broadcast so the AP bridge floods it to the wavetail netdev (and never
 /// loops back to the GRE ingress port).
 #[must_use] pub fn wrap_raw_80211(frame: &[u8], src: &[u8; 6]) -> Vec<u8> {
@@ -575,7 +582,8 @@ fn is_qos(fc: u16) -> bool {
         && (fc & IEEE80211_FC_SUBTYPE_QOS) != 0
 }
 
-/// Extract the client MAC from an uplink raw 802.11 data frame.
+/// Extract the client MAC from an uplink raw 802.11 data frame
+/// (802.11-2020 §9.2.4.1.4 ToDS/FromDS address mapping, §9.2.4.3).
 #[must_use] pub fn uplink_client_mac(raw: &[u8]) -> Option<[u8; 6]> {
     if raw.len() < IEEE80211_HDR_LEN {
         return None;
@@ -598,6 +606,8 @@ fn is_qos(fc: u16) -> bool {
     }
 }
 
+/// Split an A-MSDU into Ethernet frames (802.11-2020 §9.3.2.2: 6-byte DA/SA,
+/// 2-byte length, LLC/SNAP payload, 4-byte subframe padding).
 #[inline]
 fn split_amsdu_subframes(plaintext: &[u8], frames: &mut Vec<Vec<u8>>) -> Result<(), String> {
     let mut off = 0usize;
@@ -628,7 +638,8 @@ fn split_amsdu_subframes(plaintext: &[u8], frames: &mut Vec<Vec<u8>>) -> Result<
     Ok(())
 }
 
-/// Decrypt an uplink raw 802.11 frame using a known TK entry.
+/// Decrypt an uplink raw 802.11 frame using a known TK entry
+/// (802.11-2020 §12.5.3.4 CCMP/§12.5.5.4 GCMP decapsulation).
 /// Returns (`ethernet_frames`, `client_mac`, tid, pn).
 /// # Errors
 ///
@@ -647,6 +658,8 @@ pub fn decrypt_uplink_frames_with_entry(
 
 /// Hot-path protected uplink decrypt. `kind` is already resolved in the
 /// per-client cache; no suite string parsing or state lookup happens here.
+/// Parses QoS/ToDS/FromDS/Protected fields per 802.11-2020 §9.2.4.1.3-§9.2.4.5
+/// and calls the CCMP/GCMP decapsulation (§12.5.3.4/§12.5.5.4).
 /// # Errors
 ///
 /// Returns an error when the operation fails or input is invalid.
@@ -955,7 +968,9 @@ pub fn decrypt_uplink_frames(
 }
 
 /// Convert an unprotected uplink 802.11 data MPDU (open BSS) into Ethernet
-/// frame(s). Returns (frames, `client_mac`, tid).
+/// frame(s). Returns (frames, `client_mac`, tid). 802.11-2020 §9.2.4.1.3
+/// Protected bit, §9.2.4.1.4 `ToDS`, §9.2.4.5 `QoS` Control, §9.2.4.6 HT Control,
+/// §9.3.2.1.4 LLC/SNAP, §9.3.2.2 A-MSDU.
 /// # Errors
 ///
 /// Returns an error when the operation fails or input is invalid.
@@ -1052,7 +1067,9 @@ pub fn decode_open_uplink(
     Some(parse_unprotected_uplink(raw))
 }
 
-/// Build an unprotected downlink `QoS` 802.11 MPDU for an open BSS client.
+/// Build an unprotected downlink `QoS` 802.11 MPDU for an open BSS client
+/// (802.11-2020 §9.3.2.1.1 `FromDS` data frame, §9.2.4.5 `QoS` Control,
+/// §9.3.2.1.4 LLC/SNAP).
 /// # Errors
 ///
 /// Returns an error when the operation fails or input is invalid.
@@ -1077,7 +1094,8 @@ pub fn encrypt_downlink_open(
 
 /// Hot-path downlink encrypt using the per-client crypto cache entry.
 /// Dispatches once on the cached `CryptoKind`; no store lookup or suite string
-/// parsing is performed per packet.
+/// parsing is performed per packet. Frame construction per 802.11-2020
+/// §9.3.2.1.1/§9.2.4.5 and §12.5.3.3 CCMP / §12.5.5.3 GCMP encapsulation.
 /// # Errors
 ///
 /// Returns an error when the operation fails or input is invalid.
@@ -1278,8 +1296,9 @@ pub fn encrypt_downlink_amsdu_for_crypto(
 }
 
 /// Encrypt an Ethernet frame for downlink to a specific client using its TK.
-/// `sc` is the full 16-bit 802.11 Sequence Control field (sequence << 4);
-/// `tid` is the `QoS` TID. Returns the raw 802.11 MPDU.
+/// `sc` is the full 16-bit 802.11 Sequence Control field (sequence << 4,
+/// 802.11-2020 §9.2.4.4); `tid` is the `QoS` TID (§9.2.4.5). Returns the raw
+/// 802.11 MPDU.
 /// # Errors
 ///
 /// Returns an error when the operation fails or input is invalid.
@@ -1336,7 +1355,7 @@ pub fn encrypt_downlink_for_client(
 }
 
 /// Encrypt several Ethernet frames for the same client into one A-MSDU
-/// MPDU. Returns the raw 802.11 MPDU.
+/// MPDU (802.11-2020 §9.3.2.2, §12.5.3.3/§12.5.5.3). Returns the raw MPDU.
 /// # Errors
 ///
 /// Returns an error when the operation fails or input is invalid.

@@ -35,6 +35,8 @@ static int l3_offset(const unsigned char *buf, int n, uint16_t want)
 	return 0;
 }
 
+/* Parse an Ethernet ARP request/reply sender binding (RFC 826 packet
+ * format: htype=1 Ethernet, ptype=0x0800 IPv4, hlen=6, plen=4, op 1/2). */
 int arp_parse_frame(const unsigned char *buf, int n, char *mac, int macsz,
 		    char *ip, int ipsz)
 {
@@ -55,6 +57,9 @@ int arp_parse_frame(const unsigned char *buf, int n, char *mac, int macsz,
 	return 1;
 }
 
+/* Parse an Ethernet IPv6 Neighbor Solicitation/Advertisement (RFC 4861
+ * §4.3/§4.4, ICMPv6 type 135/136); skip DAD probes whose source is the
+ * unspecified address (RFC 4862 §5.4.2). */
 int nd_parse_frame(const unsigned char *buf, int n, char *mac, int macsz,
 		   char *ip6, int ipsz)
 {

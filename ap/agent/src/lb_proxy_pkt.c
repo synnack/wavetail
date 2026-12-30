@@ -1,3 +1,11 @@
+/* Local-breakout proxy packet helpers.
+ * Protocol references: RFC 826 (ARP), RFC 4861 §4.3/§4.4/§6.1.1/§6.1.2/
+ * §7.2.3/§7.2.4/§7.2.8 (ND/Proxy NA), RFC 4862 §5.4.2 (DAD), RFC 2131
+ * §4.1/RFC 2132 §2/§9 (DHCPv4), RFC 3046 §2.1/§2.2/§3.1/§3.2 (option 82),
+ * RFC 8415 §7.2/§7.3/§8/§9/§21.18 (DHCPv6/Interface-ID), RFC 6762 §5/§18
+ * and RFC 6763 §4.1.2/§5 (mDNS/DNS-SD), RFC 1035 §4.1.4 (DNS name
+ * compression), and RFC 791/768/8200/4443/1071 (IP/UDP/ICMPv6 checksums).
+ */
 #include "lb_proxy_pkt.h"
 #include "arp_snoop_pkt.h"
 
@@ -462,6 +470,7 @@ bool lb_ip_is_local(const struct lb_table *t, int family, const uint8_t *addr)
 	return false;
 }
 
+/* Parse an Ethernet ARP packet (RFC 826 packet format/opcodes). */
 bool lb_parse_arp(const uint8_t *buf, size_t len, uint16_t *op,
 		  uint8_t sha[6], uint8_t spa[4], uint8_t tha[6], uint8_t tpa[4])
 {
@@ -484,6 +493,7 @@ bool lb_parse_arp(const uint8_t *buf, size_t len, uint16_t *op,
 	return true;
 }
 
+/* Build a unicast ARP reply preserving the target's real MAC (RFC 826). */
 size_t lb_build_arp_reply(uint8_t *out, size_t outlen,
 			  const uint8_t dst_mac[6], const uint8_t src_mac[6],
 			  const uint8_t sender_ip[4], const uint8_t target_mac[6],
@@ -515,6 +525,7 @@ static uint16_t udp4_checksum(const uint8_t src[4], const uint8_t dst[4],
 static uint16_t udp6_checksum(const uint8_t src[16], const uint8_t dst[16],
 			      const uint8_t *udp, size_t len);
 
+/* Parse a DHCPv4 server reply (RFC 2131 §4.1 BOOTREPLY, RFC 2132 §2/§9). */
 bool lb_parse_dhcp_reply(const uint8_t *buf, size_t len, uint8_t *msgtype,
 			 uint8_t yiaddr[4], uint8_t chaddr[6])
 {
@@ -583,6 +594,7 @@ bool lb_parse_dhcp_reply(const uint8_t *buf, size_t len, uint8_t *msgtype,
 	return true;
 }
 
+/* Parse a DHCPACK (RFC 2131 §4.3.2 msg type 5) for yiaddr/chaddr. */
 bool lb_parse_dhcp_ack(const uint8_t *buf, size_t len, uint8_t yiaddr[4], uint8_t chaddr[6])
 {
 	uint8_t mtype = 0;
@@ -612,6 +624,8 @@ static bool parse_nd_options(const uint8_t *opt, size_t optlen,
 	return false;
 }
 
+/* Parse an IPv6 Neighbor Solicitation/Advertisement or RA (RFC 4861
+ * §4.2/§4.3/§4.4, §6.1.1/§6.1.2; ICMPv6 checksum RFC 4443 §2.3). */
 bool lb_parse_nd(const uint8_t *buf, size_t len, uint8_t *type,
 		 uint8_t eth_src[6], uint8_t src_ip6[16], uint8_t dst_ip6[16],
 		 uint8_t target_ip6[16], uint8_t lladdr[6], bool *has_lladdr)
@@ -680,6 +694,7 @@ static uint32_t sum16(const uint8_t *p, size_t len, uint32_t sum)
 	return sum;
 }
 
+/* ICMPv6 checksum with IPv6 pseudo-header (RFC 4443 §2.3, RFC 8200 §8.1). */
 uint16_t lb_icmp6_checksum(const uint8_t src6[16], const uint8_t dst6[16],
 			   const uint8_t *icmp, size_t len)
 {
@@ -700,6 +715,7 @@ uint16_t lb_icmp6_checksum(const uint8_t src6[16], const uint8_t dst6[16],
 	return (uint16_t)(~sum & 0xffff);
 }
 
+/* Build a Neighbor Advertisement (RFC 4861 §4.4/§7.2.4/§7.2.6). */
 size_t lb_build_na(uint8_t *out, size_t outlen,
 		   const uint8_t dst_mac[6], const uint8_t src_mac[6],
 		   const uint8_t src_ip6[16], const uint8_t dst_ip6[16],
@@ -737,6 +753,8 @@ size_t lb_build_na(uint8_t *out, size_t outlen,
 	return total;
 }
 
+/* Select local-wifi recipients for a multicast RA/NS/NA (RFC 4861 §4.2/
+ * §4.3/§4.4); replies/relays stay unicast to avoid wireless flooding. */
 int lb_nd_multicast_relay_targets(const struct lb_table *t, const uint8_t *buf,
 				  size_t len, uint8_t dsts[][6], int max_dsts,
 				  bool *is_ra)
@@ -794,6 +812,8 @@ int lb_nd_multicast_relay_targets(const struct lb_table *t, const uint8_t *buf,
 	return n;
 }
 
+/* Proxy ARP decision (RFC 826): answer only for a learned local-wifi
+ * client, preserving its real MAC. */
 int lb_handle_arp_frame(struct lb_table *t, const uint8_t *buf, size_t len,
 			uint8_t *out, size_t outlen, size_t *out_len, time_t now)
 {
@@ -829,6 +849,8 @@ int lb_handle_arp_frame(struct lb_table *t, const uint8_t *buf, size_t len,
 	return 1;
 }
 
+/* Proxy ND decision (RFC 4861 §7.2.8): answer NS for a learned local-wifi
+ * client with a unicast NA; DAD handling per RFC 4862 §5.4.2. */
 int lb_handle_nd_frame(struct lb_table *t, const uint8_t *buf, size_t len,
 		       uint8_t *out, size_t outlen, size_t *out_len, time_t now)
 {
@@ -880,6 +902,7 @@ int lb_handle_nd_frame(struct lb_table *t, const uint8_t *buf, size_t len,
 	return 1;
 }
 
+/* Learn the client IPv4 binding from a DHCPACK (RFC 2131 §4.3.2). */
 int lb_handle_dhcp_frame(struct lb_table *t, const uint8_t *buf, size_t len, time_t now)
 {
 	uint8_t yiaddr[4], chaddr[6];
@@ -893,6 +916,7 @@ int lb_handle_dhcp_frame(struct lb_table *t, const uint8_t *buf, size_t len, tim
 
 /* ---- DHCPv4 / DHCPv6 local-breakout relay helpers ---- */
 
+/* One's-complement Internet checksum (RFC 1071 §1). */
 static uint16_t csum16(const uint8_t *p, size_t n)
 {
 	uint32_t sum = 0;
@@ -908,6 +932,7 @@ static uint16_t csum16(const uint8_t *p, size_t n)
 	return (uint16_t)~sum;
 }
 
+/* UDP over IPv6 checksum with IPv6 pseudo-header (RFC 768, RFC 8200 §8.1). */
 static uint16_t udp6_checksum(const uint8_t src[16], const uint8_t dst[16],
 			      const uint8_t *udp, size_t len)
 {
@@ -929,6 +954,7 @@ static uint16_t udp6_checksum(const uint8_t src[16], const uint8_t dst[16],
 	return out ? out : 0xffff;
 }
 
+/* UDP over IPv4 checksum with IPv4 pseudo-header (RFC 768, RFC 1071). */
 static uint16_t udp4_checksum(const uint8_t src[4], const uint8_t dst[4],
 			      const uint8_t *udp, size_t len)
 {
@@ -950,6 +976,8 @@ static uint16_t udp4_checksum(const uint8_t src[4], const uint8_t dst[4],
 	return out ? out : 0xffff;
 }
 
+/* Recompute IPv4 total length/header checksum and UDP length/checksum after
+ * an option insert/strip (RFC 791 §3.1, RFC 768, RFC 1071). */
 static bool adjust_v4_lengths(uint8_t *frame, size_t len, int delta)
 {
 	if (len < 14 + 20 || frame[12] != 0x08 || frame[13] != 0x00)
@@ -980,6 +1008,7 @@ static bool adjust_v4_lengths(uint8_t *frame, size_t len, int delta)
 	return true;
 }
 
+/* Parse DHCPv4 BOOTP header/options (RFC 2131 §4.1, RFC 2132 §2). */
 static bool parse_dhcpv4_common(const uint8_t *buf, size_t len, uint8_t want_op,
 				uint8_t *msgtype, uint8_t yiaddr[4], uint8_t chaddr[6])
 {
@@ -1033,6 +1062,7 @@ static bool parse_dhcpv4_common(const uint8_t *buf, size_t len, uint8_t want_op,
 	return true;
 }
 
+/* Parse a DHCPv4 client request (RFC 2131 §4.1 BOOTREQUEST). */
 bool lb_parse_dhcp_request(const uint8_t *buf, size_t len, uint8_t *msgtype,
 			   uint8_t chaddr[6])
 {
@@ -1050,6 +1080,8 @@ bool lb_parse_dhcp_request(const uint8_t *buf, size_t len, uint8_t *msgtype,
 	return parse_dhcpv4_common(buf, len, 1, msgtype, NULL, chaddr);
 }
 
+/* Insert Relay Agent Information option 82 (RFC 3046 §2.1/§3.1/§3.2):
+ * Circuit ID and Remote ID suboptions, never a second option. */
 int lb_insert_dhcpv4_option82(const uint8_t *in, size_t inlen,
 			      const char *circuit_id, const char *remote_id,
 			      uint8_t *out, size_t outcap, size_t *outlen)
@@ -1145,6 +1177,7 @@ int lb_insert_dhcpv4_option82(const uint8_t *in, size_t inlen,
 	return 1;
 }
 
+/* Strip option 82 from a server reply (RFC 3046 §2.2 server/relay removal). */
 bool lb_strip_dhcpv4_option82(const uint8_t *in, size_t inlen,
 			      uint8_t *out, size_t outcap, size_t *outlen)
 {
@@ -1217,6 +1250,8 @@ bool lb_strip_dhcpv4_option82(const uint8_t *in, size_t inlen,
 	return true;
 }
 
+/* Parse a DHCPv6 client/server message and Client Identifier (RFC 8415
+ * §8/§9/§21.2, DUID §11). */
 bool lb_parse_dhcpv6(const uint8_t *buf, size_t len, uint8_t *msgtype,
 		     uint8_t *client_id, size_t *client_id_len,
 		     uint8_t src_mac[6], uint8_t src_ip6[16])
@@ -1261,6 +1296,8 @@ bool lb_parse_dhcpv6(const uint8_t *buf, size_t len, uint8_t *msgtype,
 	return true;
 }
 
+/* Insert Interface-ID option 18 into a DHCPv6 client message (RFC 8415
+ * §21.18; L2-proxy analogue of option 82 as in the controller proxy). */
 int lb_insert_dhcpv6_interface_id(const uint8_t *in, size_t inlen,
 				  const char *interface_id,
 				  uint8_t *out, size_t outcap, size_t *outlen)
@@ -1350,6 +1387,8 @@ int lb_insert_dhcpv6_interface_id(const uint8_t *in, size_t inlen,
 	return 1;
 }
 
+/* Rewrite a DHCPv6 server reply for the client link-local address and MAC
+ * (RFC 8415 §8/§9/§18, UDP checksum RFC 8200 §8.1). */
 bool lb_rewrite_dhcpv6_reply(const uint8_t *in, size_t inlen,
 			     const uint8_t client_mac[6],
 			     const uint8_t client_ll[16],
@@ -1413,6 +1452,7 @@ static bool mdns_service_from_name(const char *name, char out[32])
 	return false;
 }
 
+/* Decode a DNS name with compression pointers (RFC 1035 §4.1.4). */
 static bool dns_read_name(const uint8_t *buf, size_t len, size_t off,
 			  char *out, size_t outcap, size_t *next)
 {
@@ -1456,6 +1496,8 @@ static void mdns_add_service(char services[][32], int max, int *n, const char *n
 	if (*n < max) snprintf(services[(*n)++], 32, "%s", svc);
 }
 
+/* Extract mDNS/DNS-SD service types and response flag (RFC 6762 §18,
+ * RFC 1035 §4.1, RFC 6763 §4.1.2/§5). */
 bool lb_mdns_services(const uint8_t *buf, size_t len, bool *is_response,
 		      char services[][32], int max_services, int *nservices)
 {

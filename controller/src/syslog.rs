@@ -1,4 +1,8 @@
 //! RFC 5424 formatting/parsing and nonblocking syslog-TLS forwarder helpers.
+//!
+//! Protocol references: RFC 5424 §6.1-§6.4 (message length, HEADER/PRI/
+//! VERSION/TIMESTAMP/HOSTNAME/APP-NAME/PROCID/MSGID/STRUCTURED-DATA/MSG),
+//! §6.2.1 (facility/severity PRI), and RFC 5425 §4.2 (TLS transport framing).
 
 use serde::Deserialize;
 use std::path::Path;
@@ -7,7 +11,8 @@ use tokio::net::TcpStream;
 use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::TlsConnector;
 
-/// Connect to a syslog-TLS receiver with certificate/hostname verification.
+/// Connect to a syslog-TLS receiver with certificate/hostname verification
+/// (RFC 5425 §3/§4: syslog over TLS, certificate-verified peer).
 /// Client cert/key are optional (mutual TLS when both are supplied).
 /// # Errors
 ///
@@ -40,7 +45,8 @@ pub async fn connect_tls(
         .map_err(|e| e.to_string())
 }
 
-/// Write one already-formatted RFC 5424 record over an established TLS stream.
+/// Write one already-formatted RFC 5424 record over an established TLS stream
+/// (RFC 5425 §4.2 octet-counted/line-framed transport; newline delimited here).
 /// # Errors
 ///
 /// Returns an error when the operation fails or input is invalid.
@@ -55,6 +61,7 @@ pub fn try_enqueue<T>(tx: &tokio::sync::mpsc::Sender<T>, msg: T) -> bool {
     tx.try_send(msg).is_ok()
 }
 
+/// Syslog facility codes used in PRI (RFC 5424 §6.2.1/Table 1; local0=16..local7=23).
 #[must_use] pub fn facility_code(name: &str) -> u8 {
     match name {
         "kern" => 0, "user" => 1, "mail" => 2, "daemon" => 3, "auth" => 4,
@@ -65,6 +72,8 @@ pub fn try_enqueue<T>(tx: &tokio::sync::mpsc::Sender<T>, msg: T) -> bool {
     }
 }
 
+/// Header field sanitizer: NILVALUE "-" when empty, otherwise PRINTUSASCII
+/// (RFC 5424 §6.2.4-§6.2.7/§6.2.8: 33..126, non-ASCII replaced).
 fn rfc5424_header_field(s: &str) -> String {
     if s.is_empty() {
         return "-".into();
@@ -74,6 +83,9 @@ fn rfc5424_header_field(s: &str) -> String {
         .collect()
 }
 
+/// Format one RFC 5424 message (RFC 5424 §6: <PRI>1 TIMESTAMP HOSTNAME
+/// APP-NAME PROCID MSGID STRUCTURED-DATA MSG); NILVALUE "-" for absent
+/// PROCID/MSGID/STRUCTURED-DATA, CR/LF flattened in MSG.
 #[must_use] pub fn format_rfc5424(ts_us: i64, hostname: &str, app: &str, facility: &str, severity: u8, msg: &str) -> String {
     let ts_us = ts_us.max(0);
     let secs = ts_us / 1_000_000;
@@ -102,6 +114,9 @@ struct JournalLine {
     priority: Option<String>,
 }
 
+/// Convert a journald JSON line (MESSAGE, _HOSTNAME, `SYSLOG_IDENTIFIER`,
+/// __`REALTIME_TIMESTAMP`, PRIORITY) to RFC 5424, falling back to a plain
+/// message with the default host/facility.
 #[must_use] pub fn journal_to_syslog(line: &str, default_host: &str, facility: &str) -> String {
     if let Ok(j) = serde_json::from_str::<JournalLine>(line) {
         let ts = j.ts_us.and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);

@@ -1,6 +1,8 @@
 //! Thin MD5 wrapper over OpenSSL's assembly-accelerated implementation.
 //! Only the RADIUS hot path uses MD5; the FFI surface is limited to the
 //! stable `MD5_CTX` layout and the three MD5_* entry points.
+//! Algorithm per RFC 1321 §3/§4 (MD5 message-digest algorithm); used by
+//! RADIUS authenticators/Message-Authenticator (RFC 2865 §3, RFC 3579 §3.2).
 
 use std::ffi::c_void;
 use std::os::raw::{c_int, c_uchar};
@@ -30,6 +32,7 @@ pub struct Md5 {
     ctx: Md5Ctx,
 }
 
+/// Incremental MD5 hasher (RFC 1321 §4 MD5Init/MD5Update/MD5Final).
 impl Md5 {
     #[must_use] pub fn new() -> Self {
         let mut ctx = Md5Ctx {
