@@ -124,18 +124,37 @@ fn is_hostname(name: &str) -> bool {
     std::path::Path::new(&lower).extension().is_some_and(|e| e.eq_ignore_ascii_case("local")) && !lower.split('.').any(|l| l.starts_with('_'))
 }
 
+fn l3_offset(frame: &[u8]) -> (usize, u16) {
+    let mut off = 12usize;
+    for _ in 0..2 {
+        if frame.len() < off + 2 {
+            return (off + 2, 0);
+        }
+        let et = u16::from_be_bytes([frame[off], frame[off + 1]]);
+        if !crate::wire::is_vlan_ethertype(et) {
+            return (off + 2, et);
+        }
+        off += 4;
+    }
+    if frame.len() < off + 2 {
+        (off + 2, 0)
+    } else {
+        (off + 2, u16::from_be_bytes([frame[off], frame[off + 1]]))
+    }
+}
+
 /// Locate an mDNS UDP payload (RFC 6762 §5/§18: port 5353 over IPv4/IPv6).
 fn mdns_payload(frame: &[u8]) -> Option<&[u8]> {
     if frame.len() < 14 { return None; }
-    let et = u16::from_be_bytes([frame[12], frame[13]]);
+    let (base, et) = l3_offset(frame);
     let (udp_off, payload_off) = if et == 0x0800 {
-        if frame.len() < 14 + 20 + 8 { return None; }
-        let ihl = (frame[14] & 0x0f) as usize * 4;
-        if ihl < 20 || frame[14 + 9] != 17 { return None; }
-        (14 + ihl, 14 + ihl + 8)
+        if frame.len() < base + 20 + 8 { return None; }
+        let ihl = (frame[base] & 0x0f) as usize * 4;
+        if ihl < 20 || frame[base + 9] != 17 { return None; }
+        (base + ihl, base + ihl + 8)
     } else if et == 0x86dd {
-        if frame.len() < 14 + 40 + 8 || frame[14 + 6] != 17 { return None; }
-        (14 + 40, 14 + 40 + 8)
+        if frame.len() < base + 40 + 8 || frame[base + 6] != 17 { return None; }
+        (base + 40, base + 40 + 8)
     } else {
         return None;
     };
@@ -151,14 +170,15 @@ fn mdns_payload(frame: &[u8]) -> Option<&[u8]> {
 
 fn source_ip(frame: &[u8]) -> Option<String> {
     if frame.len() < 14 { return None; }
-    match u16::from_be_bytes([frame[12], frame[13]]) {
-        0x0800 if frame.len() >= 14 + 20 => {
-            let ip = &frame[14..];
+    let (base, et) = l3_offset(frame);
+    match et {
+        0x0800 if frame.len() >= base + 20 => {
+            let ip = &frame[base..];
             if ip[0] >> 4 != 4 { return None; }
             Some(Ipv4Addr::new(ip[12], ip[13], ip[14], ip[15]).to_string())
         }
-        0x86dd if frame.len() >= 14 + 40 => {
-            let ip = &frame[14..];
+        0x86dd if frame.len() >= base + 40 => {
+            let ip = &frame[base..];
             if ip[0] >> 4 != 6 { return None; }
             let mut a = [0u8; 16];
             a.copy_from_slice(&ip[8..24]);
@@ -515,6 +535,21 @@ mod tests {
         assert_eq!(canonical_service("_AirPlay._TCP.local").unwrap(), "_airplay._tcp");
         assert!(canonical_service("_ipp").is_err());
         assert!(canonical_service("_ipp._sctp").is_err());
+    }
+
+    #[test]
+    fn mdns_parses_qinq_and_8021ad_tagged_frames() {
+        let frame = mdns_response([0x02, 0, 0, 0, 0, 9], "_ipp._tcp", "QinQ", "qinq.local", "a=b");
+        let mut tagged = Vec::new();
+        tagged.extend_from_slice(&frame[..12]);
+        tagged.extend_from_slice(&0x88a8u16.to_be_bytes());
+        tagged.extend_from_slice(&0x0064u16.to_be_bytes());
+        tagged.extend_from_slice(&0x8100u16.to_be_bytes());
+        tagged.extend_from_slice(&0x0005u16.to_be_bytes());
+        tagged.extend_from_slice(&frame[12..]);
+        let obs = parse_frame(&tagged).expect("QinQ mDNS parses");
+        assert!(obs.services.contains("_ipp._tcp"));
+        assert_eq!(source_ip(&tagged).as_deref(), Some("10.0.100.5"));
     }
 
     #[test]

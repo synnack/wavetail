@@ -13,7 +13,7 @@
 
 use crate::ha;
 use crate::proxy::ProxyEngine;
-use crate::wire::{BROADCAST_MAC, DHCPV4_CLIENT_PORT, DHCPV4_SERVER_PORT, DHCPV6_CLIENT_PORT, DHCPV6_SERVER_PORT, ETH_ALEN, ETH_ETHERTYPE_OFFSET, ETH_HDR_LEN, ETH_P_8021Q, ETH_P_ARP, ETH_P_IPV4, ETH_P_IPV6, ETH_TAGGED_HDR_LEN, ICMPV6_TYPE_NA, ICMPV6_TYPE_NS, ICMPV6_TYPE_RA, ICMPV6_TYPE_RS, IPPROTO_ICMPV6, IPPROTO_UDP, IPV4_DST_OFFSET, IPV4_FRAGMENT_MASK, IPV4_MIN_HDR_LEN, IPV4_PROTO_OFFSET, IPV4_SRC_OFFSET, IPV4_VERSION, IPV6_ADDR_LEN, IPV6_DST_OFFSET, IPV6_HDR_LEN, IPV6_NEXT_HEADER_OFFSET, IPV6_PAYLOAD_LEN_OFFSET, IPV6_SRC_OFFSET, IPV6_VERSION, IPV6_VERSION_SHIFT, MAC_MULTICAST_BIT, MDNS_PORT, UDP_HDR_LEN, VLAN_TAG_LEN, VLAN_VID_MASK, ZERO_MAC, checksum_fold, checksum_sum, ipv4_header_checksum, ipv4_header_checksum_valid, ipv4_ihl, udp_checksum_v4, udp_checksum_v6};
+use crate::wire::{BROADCAST_MAC, DHCPV4_CLIENT_PORT, DHCPV4_SERVER_PORT, DHCPV6_CLIENT_PORT, DHCPV6_SERVER_PORT, ETH_ALEN, ETH_ETHERTYPE_OFFSET, ETH_HDR_LEN, ETH_P_8021AD, ETH_P_8021Q, ETH_P_ARP, ETH_P_IPV4, ETH_P_IPV6, ETH_P_QINQ, ETH_TAGGED_HDR_LEN, is_vlan_ethertype, ICMPV6_TYPE_NA, ICMPV6_TYPE_NS, ICMPV6_TYPE_RA, ICMPV6_TYPE_RS, IPPROTO_ICMPV6, IPPROTO_UDP, IPV4_DST_OFFSET, IPV4_FRAGMENT_MASK, IPV4_MIN_HDR_LEN, IPV4_PROTO_OFFSET, IPV4_SRC_OFFSET, IPV4_VERSION, IPV6_ADDR_LEN, IPV6_DST_OFFSET, IPV6_HDR_LEN, IPV6_NEXT_HEADER_OFFSET, IPV6_PAYLOAD_LEN_OFFSET, IPV6_SRC_OFFSET, IPV6_VERSION, IPV6_VERSION_SHIFT, MAC_MULTICAST_BIT, MDNS_PORT, UDP_HDR_LEN, VLAN_TAG_LEN, VLAN_VID_MASK, ZERO_MAC, checksum_fold, checksum_sum, ipv4_header_checksum, ipv4_header_checksum_valid, ipv4_ihl, udp_checksum_v4, udp_checksum_v6};
 use crate::{StateKey, StateStore};
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
@@ -26,7 +26,7 @@ const ETH_P_ALL: u16 = 0x0003;
 
 #[must_use] pub fn vlan_from_frame(frame: &[u8]) -> u16 {
     if frame.len() >= ETH_TAGGED_HDR_LEN
-        && u16::from_be_bytes([frame[12], frame[13]]) == ETH_P_8021Q
+        && is_vlan_ethertype(u16::from_be_bytes([frame[12], frame[13]]))
     {
         u16::from_be_bytes([frame[14], frame[15]]) & VLAN_VID_MASK
     } else {
@@ -101,38 +101,53 @@ const BPF_ACCEPT_ALL: u32 = u32::MAX;
 
 fn build_proxy_bpf() -> Vec<libc::sock_filter> {
     const ETH_TYPE_OFFSET: u32 = ETH_ETHERTYPE_OFFSET as u32;
-    const VLAN_TYPE_OFFSET: u32 = (ETH_ETHERTYPE_OFFSET + VLAN_TAG_LEN) as u32;
+    const VLAN1_TYPE_OFFSET: u32 = (ETH_ETHERTYPE_OFFSET + VLAN_TAG_LEN) as u32;
+    const VLAN2_TYPE_OFFSET: u32 = (ETH_ETHERTYPE_OFFSET + 2 * VLAN_TAG_LEN) as u32;
     let mut b = BpfBuilder::new();
-    // Ethernet type at offset 12; handle 802.1Q by re-reading at 16.
+    // Ethernet type at offset 12; accept 802.1Q, 802.1ad and legacy QinQ
+    // outer tags, plus a second inner tag.
     b.emit(BPF_LD | BPF_H | BPF_ABS, ETH_TYPE_OFFSET);
-    b.jeq(u32::from(ETH_P_8021Q), Some("vlan"), Some("novlan"));
+    b.jeq(u32::from(ETH_P_8021Q), Some("vlan1"), None);
+    b.jeq(u32::from(ETH_P_8021AD), Some("vlan1"), None);
+    b.jeq(u32::from(ETH_P_QINQ), Some("vlan1"), None);
     b.label("novlan");
     b.jeq(u32::from(ETH_P_ARP), Some("accept"), None);
     b.jeq(u32::from(ETH_P_IPV6), Some("ipv6_novlan"), None);
     b.jeq(u32::from(ETH_P_IPV4), Some("ipv4_novlan"), None);
     b.emit(BPF_RET | BPF_K, 0);
-    b.label("vlan");
-    b.emit(BPF_LD | BPF_H | BPF_ABS, VLAN_TYPE_OFFSET);
+    b.label("vlan1");
+    b.emit(BPF_LD | BPF_H | BPF_ABS, VLAN1_TYPE_OFFSET);
+    b.jeq(u32::from(ETH_P_8021Q), Some("vlan2"), None);
+    b.jeq(u32::from(ETH_P_8021AD), Some("vlan2"), None);
+    b.jeq(u32::from(ETH_P_QINQ), Some("vlan2"), None);
     b.jeq(u32::from(ETH_P_ARP), Some("accept"), None);
-    b.jeq(u32::from(ETH_P_IPV6), Some("ipv6_vlan"), None);
-    b.jeq(u32::from(ETH_P_IPV4), Some("ipv4_vlan"), None);
+    b.jeq(u32::from(ETH_P_IPV6), Some("ipv6_vlan1"), None);
+    b.jeq(u32::from(ETH_P_IPV4), Some("ipv4_vlan1"), None);
+    b.emit(BPF_RET | BPF_K, 0);
+    b.label("vlan2");
+    b.emit(BPF_LD | BPF_H | BPF_ABS, VLAN2_TYPE_OFFSET);
+    b.jeq(u32::from(ETH_P_ARP), Some("accept"), None);
+    b.jeq(u32::from(ETH_P_IPV6), Some("ipv6_vlan2"), None);
+    b.jeq(u32::from(ETH_P_IPV4), Some("ipv4_vlan2"), None);
     b.emit(BPF_RET | BPF_K, 0);
 
     // IPv6: only ICMPv6 (next header 58) types RS/RA/NS/NA, or UDP
     // 546/547/5353.
-    for (label, base) in [
-        ("ipv6_novlan", ETH_HDR_LEN as u32),
-        ("ipv6_vlan", ETH_TAGGED_HDR_LEN as u32),
+    for (label, base, icmp_label, udp_label) in [
+        ("ipv6_novlan", ETH_HDR_LEN as u32, "icmp6_novlan", "udp6_novlan"),
+        ("ipv6_vlan1", ETH_TAGGED_HDR_LEN as u32, "icmp6_vlan1", "udp6_vlan1"),
+        ("ipv6_vlan2", (ETH_TAGGED_HDR_LEN + VLAN_TAG_LEN) as u32, "icmp6_vlan2", "udp6_vlan2"),
     ] {
         b.label(label);
         b.emit(BPF_LD | BPF_B | BPF_ABS, base + IPV6_NEXT_HEADER_OFFSET as u32);
-        b.jeq(u32::from(IPPROTO_ICMPV6), Some(if base == ETH_HDR_LEN as u32 { "icmp6_novlan" } else { "icmp6_vlan" }), None);
-        b.jeq(u32::from(IPPROTO_UDP), Some(if base == ETH_HDR_LEN as u32 { "udp6_novlan" } else { "udp6_vlan" }), None);
+        b.jeq(u32::from(IPPROTO_ICMPV6), Some(icmp_label), None);
+        b.jeq(u32::from(IPPROTO_UDP), Some(udp_label), None);
         b.emit(BPF_RET | BPF_K, 0);
     }
     for (label, base) in [
         ("icmp6_novlan", ETH_HDR_LEN as u32),
-        ("icmp6_vlan", ETH_TAGGED_HDR_LEN as u32),
+        ("icmp6_vlan1", ETH_TAGGED_HDR_LEN as u32),
+        ("icmp6_vlan2", (ETH_TAGGED_HDR_LEN + VLAN_TAG_LEN) as u32),
     ] {
         b.label(label);
         b.emit(BPF_LD | BPF_B | BPF_ABS, base + IPV6_HDR_LEN as u32);
@@ -144,7 +159,8 @@ fn build_proxy_bpf() -> Vec<libc::sock_filter> {
     }
     for (label, base) in [
         ("udp6_novlan", ETH_HDR_LEN as u32),
-        ("udp6_vlan", ETH_TAGGED_HDR_LEN as u32),
+        ("udp6_vlan1", ETH_TAGGED_HDR_LEN as u32),
+        ("udp6_vlan2", (ETH_TAGGED_HDR_LEN + VLAN_TAG_LEN) as u32),
     ] {
         b.label(label);
         b.emit(BPF_LD | BPF_H | BPF_ABS, base + IPV6_HDR_LEN as u32);
@@ -161,7 +177,8 @@ fn build_proxy_bpf() -> Vec<libc::sock_filter> {
     // IPv4: UDP only, ports 67/68/5353; X = IHL bytes for options support.
     for (label, base, udp_label) in [
         ("ipv4_novlan", ETH_HDR_LEN as u32, "udp4_novlan"),
-        ("ipv4_vlan", ETH_TAGGED_HDR_LEN as u32, "udp4_vlan"),
+        ("ipv4_vlan1", ETH_TAGGED_HDR_LEN as u32, "udp4_vlan1"),
+        ("ipv4_vlan2", (ETH_TAGGED_HDR_LEN + VLAN_TAG_LEN) as u32, "udp4_vlan2"),
     ] {
         b.label(label);
         b.emit(BPF_LD | BPF_B | BPF_ABS, base + IPV4_PROTO_OFFSET as u32);
@@ -170,7 +187,8 @@ fn build_proxy_bpf() -> Vec<libc::sock_filter> {
     }
     for (label, base) in [
         ("udp4_novlan", ETH_HDR_LEN as u32),
-        ("udp4_vlan", ETH_TAGGED_HDR_LEN as u32),
+        ("udp4_vlan1", ETH_TAGGED_HDR_LEN as u32),
+        ("udp4_vlan2", (ETH_TAGGED_HDR_LEN + VLAN_TAG_LEN) as u32),
     ] {
         b.label(label);
         b.emit(BPF_LDX | BPF_B | BPF_MSH, base);
@@ -188,7 +206,6 @@ fn build_proxy_bpf() -> Vec<libc::sock_filter> {
     b.emit(BPF_RET | BPF_K, BPF_ACCEPT_ALL);
     b.finish()
 }
-
 fn attach_proxy_filter(fd: RawFd) -> bool {
     let filter = build_proxy_bpf();
     let prog = libc::sock_fprog {
@@ -265,22 +282,8 @@ fn send_frame(fd: RawFd, ifindex: i32, frame: &[u8]) {
 }
 
 fn icmpv6_type(frame: &[u8]) -> Option<u8> {
-    let base = if frame.len() >= ETH_TAGGED_HDR_LEN
-        && u16::from_be_bytes([frame[12], frame[13]]) == ETH_P_8021Q
-    {
-        ETH_TAGGED_HDR_LEN
-    } else {
-        ETH_HDR_LEN
-    };
-    if frame.len() < base + IPV6_HDR_LEN + 1 {
-        return None;
-    }
-    let ethertype = if base == ETH_TAGGED_HDR_LEN {
-        u16::from_be_bytes([frame[16], frame[17]])
-    } else {
-        u16::from_be_bytes([frame[base - 2], frame[base - 1]])
-    };
-    if ethertype != ETH_P_IPV6 {
+    let (base, ethertype) = l3_offset(frame);
+    if ethertype != ETH_P_IPV6 || frame.len() < base + IPV6_HDR_LEN + 1 {
         return None;
     }
     if frame[base] >> IPV6_VERSION_SHIFT != IPV6_VERSION
@@ -379,12 +382,11 @@ fn frame_vlan(frame: &[u8], default_vlan: u16) -> u16 {
 }
 
 fn strip_outer_vlan(frame: &[u8]) -> Vec<u8> {
-    if frame.len() >= ETH_TAGGED_HDR_LEN
-        && u16::from_be_bytes([frame[12], frame[13]]) == ETH_P_8021Q
-    {
-        let mut out = Vec::with_capacity(frame.len() - VLAN_TAG_LEN);
+    let (l3, _) = l3_offset(frame);
+    if l3 > ETH_HDR_LEN && frame.len() >= l3 {
+        let mut out = Vec::with_capacity(frame.len() - (l3 - ETH_HDR_LEN));
         out.extend_from_slice(&frame[..ETH_ETHERTYPE_OFFSET]);
-        out.extend_from_slice(&frame[ETH_ETHERTYPE_OFFSET + VLAN_TAG_LEN..]);
+        out.extend_from_slice(&frame[l3 - 2..]);
         out
     } else {
         frame.to_vec()
@@ -476,7 +478,7 @@ impl ProxyShared {
     /// 802.1Q tags for every VLAN except the default untagged PVID.
     pub(crate) fn send_to_client_iface(&self, iface: &str, vlan: u16, frame: &[u8]) {
         let already_tagged = frame.len() >= ETH_TAGGED_HDR_LEN
-            && u16::from_be_bytes([frame[12], frame[13]]) == ETH_P_8021Q;
+            && is_vlan_ethertype(u16::from_be_bytes([frame[12], frame[13]]));
         if iface.starts_with("split")
             && self.split_default_vlan != 0
             && vlan != 0
@@ -580,14 +582,21 @@ pub(crate) fn emit_ownership_announcements(
 }
 
 fn l3_offset(frame: &[u8]) -> (usize, u16) {
-    if frame.len() >= ETH_TAGGED_HDR_LEN
-        && u16::from_be_bytes([frame[12], frame[13]]) == ETH_P_8021Q
-    {
-        (ETH_TAGGED_HDR_LEN, u16::from_be_bytes([frame[16], frame[17]]))
-    } else if frame.len() >= ETH_HDR_LEN {
-        (ETH_HDR_LEN, u16::from_be_bytes([frame[12], frame[13]]))
+    let mut off = ETH_ETHERTYPE_OFFSET;
+    for _ in 0..2 {
+        if frame.len() < off + 2 {
+            return (off + 2, 0);
+        }
+        let et = u16::from_be_bytes([frame[off], frame[off + 1]]);
+        if !is_vlan_ethertype(et) {
+            return (off + 2, et);
+        }
+        off += VLAN_TAG_LEN;
+    }
+    if frame.len() < off + 2 {
+        (off + 2, 0)
     } else {
-        (ETH_HDR_LEN, 0)
+        (off + 2, u16::from_be_bytes([frame[off], frame[off + 1]]))
     }
 }
 
@@ -666,10 +675,11 @@ fn udp6_checksum_valid(ip6: &[u8], udp: &[u8], udp_len: usize) -> bool {
 /// header and checksum, ports 67/68, op=BOOTREQUEST/BOOTREPLY, chaddr and
 /// sender/receiver MAC consistency.
 pub(crate) fn valid_dhcpv4_timing_frame(frame: &[u8], msg: &crate::ha::DhcpV4Message) -> bool {
-    if frame.len() < ETH_HDR_LEN || frame[12..14] != ETH_P_IPV4.to_be_bytes() {
+    let (base, ethertype) = l3_offset(frame);
+    if ethertype != ETH_P_IPV4 || frame.len() < base {
         return false;
     }
-    let ip = &frame[ETH_HDR_LEN..];
+    let ip = &frame[base..];
     if ip.len() < IPV4_MIN_HDR_LEN || ip[0] >> 4 != IPV4_VERSION || ip[IPV4_PROTO_OFFSET] != IPPROTO_UDP {
         return false;
     }
@@ -719,12 +729,11 @@ pub(crate) fn valid_dhcpv6_timing_frame(
     frame: &[u8], msg: &crate::ha::DhcpV6Message, client_mac: impl std::borrow::Borrow<[u8; 6]>,
 ) -> bool {
         let client_mac = std::borrow::Borrow::<[u8; 6]>::borrow(&client_mac);
-    if frame.len() < ETH_HDR_LEN + IPV6_HDR_LEN + UDP_HDR_LEN
-        || frame[12..14] != ETH_P_IPV6.to_be_bytes()
-    {
+    let (base, ethertype) = l3_offset(frame);
+    if ethertype != ETH_P_IPV6 || frame.len() < base + IPV6_HDR_LEN + UDP_HDR_LEN {
         return false;
     }
-    let ip6 = &frame[ETH_HDR_LEN..];
+    let ip6 = &frame[base..];
     if ip6[0] >> IPV6_VERSION_SHIFT != IPV6_VERSION
         || ip6[IPV6_NEXT_HEADER_OFFSET] != IPPROTO_UDP
     {
@@ -770,14 +779,10 @@ const DHCP_MAGIC_COOKIE: [u8; 4] = [99, 130, 83, 99];
 /// Recognize the controller's own `DHCPv4` DISCOVER probe (RFC 2131 §4.1):
 /// BOOTREQUEST, UDP 68->67, magic cookie, option 53=1, probe MAC prefix.
 pub(crate) fn is_vlan_probe_frame(frame: &[u8]) -> bool {
-    let (base, ethertype) = if frame.len() >= 18 && frame[12..14] == ETH_P_8021Q.to_be_bytes() {
-        (18, &frame[16..18])
-    } else {
-        (14, &frame[12..14])
-    };
+    let (base, ethertype) = l3_offset(frame);
     if frame.len() < base + IPV4_MIN_HDR_LEN + UDP_HDR_LEN + BOOTP_MIN_LEN
         || frame[6..10] != VLAN_PROBE_MAC_PREFIX
-        || ethertype != ETH_P_IPV4.to_be_bytes()
+        || ethertype != ETH_P_IPV4
     {
         return false;
     }
@@ -814,15 +819,10 @@ fn worker_accepts_frame(_iface: &str, is_wired: bool, pkttype: u8, frame: &[u8])
 /// types, hlen 6/plen 4, request/reply opcode, unicast sender MAC matching
 /// the Ethernet source.
 pub(crate) fn valid_arp_sender_frame(frame: &[u8]) -> Option<[u8; 6]> {
-    let l3 = if frame.len() >= 42 && frame[12..14] == ETH_P_ARP.to_be_bytes() {
-        14
-    } else if frame.len() >= 46 && frame[12..14] == ETH_P_8021Q.to_be_bytes()
-        && frame[16..18] == ETH_P_ARP.to_be_bytes()
-    {
-        18
-    } else {
+    let (l3, ethertype) = l3_offset(frame);
+    if ethertype != ETH_P_ARP {
         return None;
-    };
+    }
     let arp = &frame[l3..];
     if arp.len() < 28
         || u16::from_be_bytes([arp[0], arp[1]]) != 1
@@ -842,15 +842,10 @@ pub(crate) fn valid_arp_sender_frame(frame: &[u8]) -> Option<[u8; 6]> {
 /// Validate a client NS/NA timing frame (RFC 4861 §4.3/§4.4/§6.1.1):
 /// hop limit 255, `ICMPv6` type 135/136/code 0, checksum (RFC 4443 §2.3).
 pub(crate) fn valid_client_nd_timing_frame(frame: &[u8]) -> Option<[u8; 6]> {
-    let l3 = if frame.len() >= 14 + 40 + 8 && frame[12..14] == ETH_P_IPV6.to_be_bytes() {
-        14
-    } else if frame.len() >= 18 + 40 + 8 && frame[12..14] == ETH_P_8021Q.to_be_bytes()
-        && frame[16..18] == ETH_P_IPV6.to_be_bytes()
-    {
-        18
-    } else {
+    let (l3, ethertype) = l3_offset(frame);
+    if ethertype != ETH_P_IPV6 || frame.len() < l3 + 40 + 8 {
         return None;
-    };
+    }
     let mac: [u8; 6] = frame[6..12].try_into().ok()?;
     if mac == [0; 6] || (mac[0] & 1) != 0 {
         return None;
@@ -880,10 +875,11 @@ pub(crate) fn valid_client_nd_timing_frame(frame: &[u8]) -> Option<[u8; 6]> {
 /// and MAC direction matching the client.
 pub(crate) fn valid_nd_timing_frame(frame: &[u8], reply: bool, mac: impl std::borrow::Borrow<[u8; 6]>) -> bool {
         let mac = std::borrow::Borrow::<[u8; 6]>::borrow(&mac);
-    if frame.len() < 14 + 40 + 8 || frame[12..14] != [0x86, 0xdd] {
+    let (l3, ethertype) = l3_offset(frame);
+    if ethertype != ETH_P_IPV6 || frame.len() < l3 + 40 + 8 {
         return false;
     }
-    let ip6 = &frame[14..];
+    let ip6 = &frame[l3..];
     if ip6[0] >> 4 != 6 || ip6[6] != 58 || ip6[7] != 255 || ip6[40 + 1] != 0 {
         return false;
     }
@@ -915,9 +911,9 @@ pub(crate) fn udp_ports(frame: &[u8]) -> Option<(u16, u16)> {
     if frame.len() < ETH_HDR_LEN {
         return None;
     }
-    let et = u16::from_be_bytes([frame[12], frame[13]]);
+    let (base, et) = l3_offset(frame);
     if et == ETH_P_IPV4 {
-        let ip = &frame[ETH_HDR_LEN..];
+        let ip = frame.get(base..)?;
         if ip.len() < IPV4_MIN_HDR_LEN
             || ip[0] >> 4 != IPV4_VERSION
             || ip[IPV4_PROTO_OFFSET] != IPPROTO_UDP
@@ -931,7 +927,7 @@ pub(crate) fn udp_ports(frame: &[u8]) -> Option<(u16, u16)> {
         let udp = &ip[ihl..];
         Some((u16::from_be_bytes([udp[0], udp[1]]), u16::from_be_bytes([udp[2], udp[3]])))
     } else if et == ETH_P_IPV6 {
-        let ip = &frame[ETH_HDR_LEN..];
+        let ip = frame.get(base..)?;
         if ip.len() < IPV6_HDR_LEN + UDP_HDR_LEN
             || ip[0] >> IPV6_VERSION_SHIFT != IPV6_VERSION
             || ip[IPV6_NEXT_HEADER_OFFSET] != IPPROTO_UDP
@@ -2148,11 +2144,27 @@ mod tests {
         assert!(!accepted(&v4));
         v4[23] = 6;
         assert!(!accepted(&v4));
-        // 802.1Q tagged ARP.
-        let mut tagged = vec![0u8; 64];
-        tagged[12..14].copy_from_slice(&0x8100u16.to_be_bytes());
-        tagged[16..18].copy_from_slice(&0x0806u16.to_be_bytes());
-        assert!(accepted(&tagged));
+        // 802.1Q / 802.1ad / legacy QinQ tagged ARP.
+        for outer in [0x8100u16, 0x88a8, 0x9100] {
+            let mut tagged = vec![0u8; 64];
+            tagged[12..14].copy_from_slice(&outer.to_be_bytes());
+            tagged[16..18].copy_from_slice(&0x0806u16.to_be_bytes());
+            assert!(accepted(&tagged), "outer {outer:#x}");
+        }
+        // Double-tagged QinQ ARP and IPv4 UDP 68->67.
+        let mut qinq = vec![0u8; 64];
+        qinq[12..14].copy_from_slice(&0x88a8u16.to_be_bytes());
+        qinq[16..18].copy_from_slice(&0x8100u16.to_be_bytes());
+        qinq[20..22].copy_from_slice(&0x0806u16.to_be_bytes());
+        assert!(accepted(&qinq));
+        let mut qinq4 = vec![0u8; 64];
+        qinq4[12..14].copy_from_slice(&0x88a8u16.to_be_bytes());
+        qinq4[16..18].copy_from_slice(&0x8100u16.to_be_bytes());
+        qinq4[20..22].copy_from_slice(&0x0800u16.to_be_bytes());
+        qinq4[22] = 0x45;
+        qinq4[31] = 17;
+        qinq4[42..44].copy_from_slice(&68u16.to_be_bytes());
+        assert!(accepted(&qinq4));
         assert!(!accepted(&eth(0x88b5)));
     }
 
@@ -2176,14 +2188,41 @@ mod tests {
         tcp[14] = 0x60;
         tcp[20] = 6;
         assert_eq!(icmpv6_type(&tcp), None);
+        // QinQ double-tagged IPv6 RS.
+        let mut qinq = vec![0u8; 72];
+        qinq[12..14].copy_from_slice(&0x88a8u16.to_be_bytes());
+        qinq[16..18].copy_from_slice(&0x8100u16.to_be_bytes());
+        qinq[20..22].copy_from_slice(&0x86ddu16.to_be_bytes());
+        qinq[22] = 0x60;
+        qinq[28] = 58;
+        qinq[62] = 133;
+        assert_eq!(icmpv6_type(&qinq), Some(133));
+        assert_eq!(vlan_from_frame(&qinq), 0);
     }
 
     #[test]
     fn vlan_tag_is_extracted_from_8021q_frames() {
-        let mut f = vec![0u8; 18];
-        f[12..14].copy_from_slice(&0x8100u16.to_be_bytes());
-        f[14..16].copy_from_slice(&0x0064u16.to_be_bytes());
-        assert_eq!(vlan_from_frame(&f), 100);
+        for et in [0x8100u16, 0x88a8, 0x9100] {
+            let mut f = vec![0u8; 22];
+            f[12..14].copy_from_slice(&et.to_be_bytes());
+            f[14..16].copy_from_slice(&0x0064u16.to_be_bytes());
+            assert_eq!(vlan_from_frame(&f), 100);
+        }
+        let mut qinq = vec![0u8; 22];
+        qinq[12..14].copy_from_slice(&0x88a8u16.to_be_bytes());
+        qinq[14..16].copy_from_slice(&0x00c8u16.to_be_bytes());
+        qinq[16..18].copy_from_slice(&0x8100u16.to_be_bytes());
+        qinq[18..20].copy_from_slice(&0x0005u16.to_be_bytes());
+        assert_eq!(vlan_from_frame(&qinq), 200, "outer S-tag VID");
+        let clean = strip_outer_vlan(&qinq);
+        assert_eq!(clean.len(), 14);
+        // Double-tagged frame strips both service/customer tags for L3 parsing.
+        let mut payload = vec![0u8; 64];
+        payload[12..14].copy_from_slice(&0x88a8u16.to_be_bytes());
+        payload[16..18].copy_from_slice(&0x8100u16.to_be_bytes());
+        payload[20..22].copy_from_slice(&0x0806u16.to_be_bytes());
+        let clean = strip_outer_vlan(&payload);
+        assert_eq!(&clean[12..14], &0x0806u16.to_be_bytes());
         let untagged = vec![0u8; 18];
         assert_eq!(vlan_from_frame(&untagged), 0);
         assert_eq!(vlan_from_frame(&[0u8; 10]), 0);
