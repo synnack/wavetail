@@ -20,8 +20,13 @@ use std::sync::{Mutex, OnceLock};
 const SAE_GROUP_P256: u16 = 19;
 const WLAN_STATUS_SUCCESS: u16 = 0;
 const WLAN_STATUS_UNSPECIFIED_FAILURE: u16 = 1;
+const WLAN_STATUS_CHALLENGE_FAILURE: u16 = 15;
+const WLAN_STATUS_UNSUPPORTED_FINITE_CYCLIC_GROUP: u16 = 77;
 const WLAN_STATUS_SAE_HASH_TO_ELEMENT: u16 = 126;
 const WLAN_AUTH_SAE: u16 = 3;
+const IEEE80211_EID_EXTENSION: u8 = 255;
+const IEEE80211_EID_EXT_REJECTED_GROUPS: u8 = 92;
+const SAE_H2E_SALT_LEN: usize = 32;
 const IEEE80211_AUTH_FRAME_LEN: usize = 30;
 const IEEE80211_FC_TYPE_MASK: u16 = 0x000c;
 const IEEE80211_FC_TYPE_AUTH: u16 = 11;
@@ -568,23 +573,57 @@ fn failure_frame(client: impl std::borrow::Borrow<[u8; 6]>, bssid: impl std::bor
     build_auth_frame(client, bssid, tx, WLAN_STATUS_UNSPECIFIED_FAILURE, &[])
 }
 
+/// Parse the optional elements trailing an H2E SAE Commit body (802.11-2020
+/// §12.4.7.4, Table 9-41). Returns the Rejected Groups element payload in the
+/// exact wire order, which is retained for the KDF salt (§12.4.5.4).
+fn parse_h2e_commit_elements(mut elems: &[u8]) -> Result<Vec<u8>, String> {
+    let mut rejected = Vec::new();
+    let mut seen_rejected = false;
+    while !elems.is_empty() {
+        if elems.len() < 2 {
+            return Err("SAE: truncated commit element".into());
+        }
+        let id = elems[0];
+        let len = usize::from(elems[1]);
+        if elems.len() < 2 + len {
+            return Err("SAE: truncated commit element body".into());
+        }
+        let body = &elems[2..2 + len];
+        if id == IEEE80211_EID_EXTENSION {
+            if body.is_empty() {
+                return Err("SAE: empty extension element".into());
+            }
+            if body[0] == IEEE80211_EID_EXT_REJECTED_GROUPS {
+                if seen_rejected || body.len() < 3 || (body.len() - 1) % 2 != 0 {
+                    return Err("SAE: malformed Rejected Groups element".into());
+                }
+                seen_rejected = true;
+                rejected.extend_from_slice(&body[1..]);
+            }
+        }
+        elems = &elems[2 + len..];
+    }
+    Ok(rejected)
+}
+
 /// Derive SAE KCK/PMK from the shared secret K = scalar-op(rand, elem-op(
-/// scalar-op(peer-scalar, PWE), peer-elem)): keyseed = HKDF(zeros, K),
+/// scalar-op(peer-scalar, PWE), peer-elem)): keyseed = HKDF(salt, K),
 /// KCK||PMK = KDF-Hash("SAE KCK and PMK", scalar-sum) (802.11-2020 §12.4.5.4).
+/// `salt` is either 32 zero octets or the concatenated Rejected Groups lists.
 fn derive_shared(
     own_scalar: &BigUint,
     peer_scalar: &BigUint,
     peer_elem: &Point,
     pwe: &Point,
     rand: &BigUint,
+    salt: &[u8],
 ) -> Result<([u8; 32], [u8; 32]), String> {
     let n = n();
     let sp = point_mul(peer_scalar, pwe).ok_or("SAE: peer scalar * PWE infinity")?;
     let sum = point_add(Some(&sp), Some(peer_elem)).ok_or("SAE: element sum infinity")?;
     let k_point = point_mul(rand, &sum).ok_or("SAE: K infinity")?;
     let k = big_to_32(&k_point.x);
-    let zeros = [0u8; 32];
-    let keyseed = hkdf_extract(&zeros, &[&k]);
+    let keyseed = hkdf_extract(salt, &[&k]);
     let sum_scalar = mod_add(own_scalar, peer_scalar, n);
     let val = big_to_32(&sum_scalar);
     let keys = sha256_prf(&keyseed, b"SAE KCK and PMK", &val, 64);
@@ -678,11 +717,27 @@ pub fn handle_auth_frame(
     }
     let sk = (client, bssid);
     if tx == 1 {
-        if variable.len() < SAE_COMMIT_LEN {
+        if variable.len() < 2 {
             return Ok(SaeAuthReply { client, bssid, response_frame: failure_frame(client, bssid, tx), matched: None });
         }
         let group = u16::from_le_bytes([variable[0], variable[1]]);
+        // 802.11-2020 §12.4.7.6: unsupported group is rejected with status
+        // UNSUPPORTED_FINITE_CYCLIC_GROUP and the rejected group echoed.
         if group != SAE_GROUP_P256 {
+            return Ok(SaeAuthReply {
+                client,
+                bssid,
+                response_frame: build_auth_frame(
+                    client,
+                    bssid,
+                    1,
+                    WLAN_STATUS_UNSUPPORTED_FINITE_CYCLIC_GROUP,
+                    &variable[..2],
+                ),
+                matched: None,
+            });
+        }
+        if variable.len() < SAE_COMMIT_LEN {
             return Ok(SaeAuthReply { client, bssid, response_frame: failure_frame(client, bssid, tx), matched: None });
         }
         let peer_scalar = big_from_32(&variable[2..34]);
@@ -698,6 +753,33 @@ pub fn handle_auth_frame(
             WLAN_STATUS_SAE_HASH_TO_ELEMENT => true,
             _ => return Ok(SaeAuthReply { client, bssid, response_frame: failure_frame(client, bssid, tx), matched: None }),
         };
+        let peer_rejected_groups = if h2e {
+            match parse_h2e_commit_elements(&variable[SAE_COMMIT_LEN..]) {
+                Ok(groups) => groups,
+                Err(_) => {
+                    return Ok(SaeAuthReply {
+                        client,
+                        bssid,
+                        response_frame: failure_frame(client, bssid, tx),
+                        matched: None,
+                    });
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        // 802.11-2020 §12.4.5.4: every group listed as rejected must be one
+        // this STA would reject. Group 19 is the only supported group here.
+        if peer_rejected_groups.chunks_exact(2).any(|g| {
+            u16::from_le_bytes([g[0], g[1]]) == SAE_GROUP_P256
+        }) {
+            return Ok(SaeAuthReply {
+                client,
+                bssid,
+                response_frame: failure_frame(client, bssid, tx),
+                matched: None,
+            });
+        }
         let (mut failed, mut selected) = {
             let mut map = sessions().lock().map_err(|_| "SAE: session lock".to_string())?;
             prune_sessions(&mut map, now);
@@ -749,7 +831,13 @@ pub fn handle_auth_frame(
         }
         let mask_pwe = point_mul(&mask, &pwe).ok_or("SAE: mask*PWE infinity")?;
         let own_elem = point_neg(&mask_pwe);
-        let (kck, pmk) = derive_shared(&own_scalar, &peer_scalar, &peer_elem, &pwe, &rand)?;
+        let zero_salt = [0u8; SAE_H2E_SALT_LEN];
+        let salt: &[u8] = if h2e && !peer_rejected_groups.is_empty() {
+            &peer_rejected_groups
+        } else {
+            &zero_salt
+        };
+        let (kck, pmk) = derive_shared(&own_scalar, &peer_scalar, &peer_elem, &pwe, &rand, salt)?;
         let mut var = Vec::with_capacity(98);
         var.extend_from_slice(&SAE_GROUP_P256.to_le_bytes());
         var.extend_from_slice(&big_to_32(&own_scalar));
@@ -829,7 +917,14 @@ pub fn handle_auth_frame(
         sess.candidate = None;
         sess.last_peer_commit.clear();
         sess.last_commit_resp.clear();
-        return Ok(SaeAuthReply { client, bssid, response_frame: failure_frame(client, bssid, tx), matched: None });
+        // 802.11-2020 §12.4.7.6: a Confirm that fails verification is
+        // rejected with an SAE Confirm carrying CHALLENGE_FAILURE.
+        return Ok(SaeAuthReply {
+            client,
+            bssid,
+            response_frame: build_auth_frame(client, bssid, 2, WLAN_STATUS_CHALLENGE_FAILURE, &[]),
+            matched: None,
+        });
     }
     sess.send_confirm = sess.send_confirm.wrapping_add(1);
     let sc_ap = sess.send_confirm.to_le_bytes();
@@ -866,6 +961,7 @@ pub(crate) struct TestSaeClient {
     server_elem: Option<Point>,
     kck: Option<[u8; 32]>,
     pub pmk: Option<[u8; 32]>,
+    rejected_groups: Vec<u8>,
 }
 
 #[cfg(test)]
@@ -918,6 +1014,13 @@ impl TestSaeClient {
             server_elem: None,
             kck: None,
             pmk: None,
+            rejected_groups: Vec::new(),
+        }
+    }
+    pub(crate) fn set_rejected_groups(&mut self, groups: &[u16]) {
+        self.rejected_groups.clear();
+        for g in groups {
+            self.rejected_groups.extend_from_slice(&g.to_le_bytes());
         }
     }
     pub(crate) fn commit_frame(&self) -> Vec<u8> {
@@ -925,6 +1028,12 @@ impl TestSaeClient {
         var.extend_from_slice(&SAE_GROUP_P256.to_le_bytes());
         var.extend_from_slice(&big_to_32(&self.scalar));
         var.extend_from_slice(&point_to_bytes(&self.elem));
+        if self.h2e && !self.rejected_groups.is_empty() {
+            var.push(IEEE80211_EID_EXTENSION);
+            var.push((1 + self.rejected_groups.len()) as u8);
+            var.push(IEEE80211_EID_EXT_REJECTED_GROUPS);
+            var.extend_from_slice(&self.rejected_groups);
+        }
         build_auth_request(
             self.sta,
             self.ap,
@@ -949,7 +1058,13 @@ impl TestSaeClient {
         }
         let ss = big_from_32(&var[2..34]);
         let se = point_from_bytes(&var[34..98]).ok_or("bad server element")?;
-        let (kck, pmk) = derive_shared(&self.scalar, &ss, &se, &self.pwe, &self.rand)?;
+        let zero_salt = [0u8; SAE_H2E_SALT_LEN];
+        let salt: &[u8] = if self.h2e && !self.rejected_groups.is_empty() {
+            &self.rejected_groups
+        } else {
+            &zero_salt
+        };
+        let (kck, pmk) = derive_shared(&self.scalar, &ss, &se, &self.pwe, &self.rand, salt)?;
         self.server_scalar = Some(ss);
         self.server_elem = Some(se);
         self.kck = Some(kck);
@@ -1050,8 +1165,9 @@ mod tests {
         let mask_s = BigUint::parse_bytes(b"4444444444444444444444444444444444444444444444444444444444444444", 16).unwrap();
         let scalar_s = mod_add(&rand_s, &mask_s, n);
         let elem_s = point_neg(&point_mul(&mask_s, &pwe).unwrap());
-        let (kck_c, pmk_c) = derive_shared(&scalar_c, &scalar_s, &elem_s, &pwe, &rand_c).unwrap();
-        let (kck_s, pmk_s) = derive_shared(&scalar_s, &scalar_c, &elem_c, &pwe, &rand_s).unwrap();
+        let zero_salt = [0u8; SAE_H2E_SALT_LEN];
+        let (kck_c, pmk_c) = derive_shared(&scalar_c, &scalar_s, &elem_s, &pwe, &rand_c, &zero_salt).unwrap();
+        let (kck_s, pmk_s) = derive_shared(&scalar_s, &scalar_c, &elem_c, &pwe, &rand_s, &zero_salt).unwrap();
         assert_eq!(kck_c, kck_s);
         assert_eq!(pmk_c, pmk_s);
         let sc = 1u16.to_le_bytes();
@@ -1165,7 +1281,7 @@ mod tests {
         c.absorb_server_commit(&r.response_frame).unwrap();
         let confirm = c.confirm_frame(1);
         let r2 = handle_auth_frame(&store, "ap1", "phy0-ap0", &confirm).unwrap();
-        assert_eq!(r2.response_frame[28..30], [1, 0], "confirm failure status");
+        assert_eq!(r2.response_frame[28..30], [15, 0], "CHALLENGE_FAILURE confirm status");
         // New commit: controller should select the next candidate (named).
         let mut c = TestSaeClient::new(ap, alice, "ppsk-ssid", b"named-pass", true);
         let commit = c.commit_frame();
@@ -1177,5 +1293,70 @@ mod tests {
         let m = r2.matched.expect("matched named");
         assert_eq!(m.psk.as_ref().unwrap().name, "named");
         let _ = other;
+    }
+
+    #[test]
+    fn controller_sae_unsupported_group_returns_status_77_with_group() {
+        let _guard = SAE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        clear_sessions();
+        let store = ppsk_store();
+        let ap = [0x02u8, 0, 0, 0, 0, 0x22];
+        let sta = [0x02u8, 0, 0, 0, 0, 0x77];
+        let mut var = Vec::new();
+        var.extend_from_slice(&20u16.to_le_bytes());
+        var.extend_from_slice(&[0u8; 32]);
+        var.extend_from_slice(&[0u8; 64]);
+        let frame = build_auth_request(sta, ap, 1, 0, &var);
+        let r = handle_auth_frame(&store, "ap1", "phy0-ap0", &frame).unwrap();
+        assert_eq!(r.response_frame[26..28], [1, 0], "tx 1");
+        assert_eq!(r.response_frame[28..30], [77, 0], "UNSUPPORTED_FINITE_CYCLIC_GROUP");
+        assert_eq!(&r.response_frame[30..32], &20u16.to_le_bytes(), "echo rejected group");
+        assert!(r.matched.is_none());
+    }
+
+    #[test]
+    fn controller_sae_h2e_rejected_groups_salt_matches_peer() {
+        let _guard = SAE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        clear_sessions();
+        let store = ppsk_store();
+        let ap = [0x02u8, 0, 0, 0, 0, 0x22];
+        let sta = [0x02u8, 0, 0, 0, 0, 0x77];
+        // 802.11-2020 §12.4.5.4: a peer that rejected group 20 includes it in
+        // Rejected Groups; both sides use that list as the KDF salt.
+        let mut c = TestSaeClient::new(ap, sta, "ppsk-ssid", b"named-pass", true);
+        c.set_rejected_groups(&[20]);
+        let commit = c.commit_frame();
+        let r = handle_auth_frame(&store, "ap1", "phy0-ap0", &commit).unwrap();
+        assert_eq!(r.response_frame[28..30], [126, 0]);
+        c.absorb_server_commit(&r.response_frame).unwrap();
+        let confirm = c.confirm_frame(1);
+        let r2 = handle_auth_frame(&store, "ap1", "phy0-ap0", &confirm).unwrap();
+        assert!(c.verify_server_confirm(&r2.response_frame, 1));
+        let m = r2.matched.expect("matched with rejected-groups salt");
+        assert_eq!(m.pmk, c.pmk.unwrap());
+    }
+
+    #[test]
+    fn controller_sae_h2e_rejects_invalid_or_enabled_rejected_groups() {
+        let _guard = SAE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        clear_sessions();
+        let store = ppsk_store();
+        let ap = [0x02u8, 0, 0, 0, 0, 0x22];
+        let sta = [0x02u8, 0, 0, 0, 0, 0x78];
+        // Group 19 is enabled, so listing it as rejected is invalid.
+        let mut c = TestSaeClient::new(ap, sta, "ppsk-ssid", b"named-pass", true);
+        c.set_rejected_groups(&[SAE_GROUP_P256]);
+        let commit = c.commit_frame();
+        let r = handle_auth_frame(&store, "ap1", "phy0-ap0", &commit).unwrap();
+        assert_eq!(r.response_frame[28..30], [1, 0]);
+        assert!(r.matched.is_none());
+
+        // Odd-length Rejected Groups payload is malformed.
+        let c = TestSaeClient::new(ap, sta, "ppsk-ssid", b"named-pass", true);
+        let mut commit = c.commit_frame();
+        commit.extend_from_slice(&[IEEE80211_EID_EXTENSION, 2, IEEE80211_EID_EXT_REJECTED_GROUPS, 0]);
+        let r = handle_auth_frame(&store, "ap1", "phy0-ap0", &commit).unwrap();
+        assert_eq!(r.response_frame[28..30], [1, 0]);
+        assert!(r.matched.is_none());
     }
 }
