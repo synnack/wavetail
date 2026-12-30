@@ -440,8 +440,15 @@ impl DhcpTimingBatch {
 
     pub(crate) fn flush(self, batch: &mut crate::StateBatch<'_>) {
         for entry in self.entries.into_values() {
+            let v4_done = entry.dirty[V4_ACK] && entry.values[V4_ACK].is_some();
+            let v6_done = entry.dirty[V6_REPLY] && entry.values[V6_REPLY].is_some();
             for (idx, field) in DHCP_TIMING_FIELDS.iter().enumerate() {
                 if !entry.dirty[idx] {
+                    continue;
+                }
+                // A completed handshake in this batch no longer needs the
+                // transaction id for matching follow-up packets.
+                if (v4_done && idx == V4_XID) || (v6_done && idx == V6_XID) {
                     continue;
                 }
                 if let Some(value) = entry.values[idx] {
@@ -1878,7 +1885,7 @@ mod tests {
         let _ = batch.commit();
         assert_eq!(getf(&store, mac, "dhcpv4_start", now), Some(json!(t)));
         assert_eq!(getf(&store, mac, "dhcpv4_requests", now), Some(json!(2)));
-        assert_eq!(getf(&store, mac, "dhcpv4_xid", now), Some(json!(0x1234)));
+        assert_eq!(getf(&store, mac, "dhcpv4_xid", now), None);
         assert_eq!(getf(&store, mac, "dhcpv4_offer", now), Some(json!(t + 1)));
         assert_eq!(getf(&store, mac, "dhcpv4_ack", now), Some(json!(t + 3)));
         assert_eq!(getf(&store, mac, "first_ipv4", now), Some(json!(t + 3)));

@@ -806,6 +806,11 @@ fn client_relevant_key(key: &StateKey) -> bool {
 
 /// In-memory live state. Updates are LWW per key (timestamp, controller id,
 /// sequence) and queued for the peer publisher. No consensus / no persistence.
+/// Field-index maps hold one entry per distinct field name (~30 total), so
+/// the default CPU-scaled DashMap shard count (8 on a 2-core controller)
+/// collides many fields on one lock. More shards keeps hot lookups and new
+/// key inserts from blocking unrelated fields.
+const FIELD_INDEX_SHARDS: usize = 256;
 const PERSIST_QUEUE_SHARDS: usize = 16;
 type PersistQueue = Mutex<VecDeque<Arc<StateKey>>>;
 const PENDING_QUEUE_SHARDS: usize = 16;
@@ -1212,8 +1217,8 @@ impl StateStore {
             pmk_key_index: FastMap::with_hasher(FastBuild::default()),
             pmksa_key_index: FastMap::with_hasher(FastBuild::default()),
             control_entries: FastMap::with_hasher(FastBuild::default()),
-            field_keys: FastMap::with_hasher(FastBuild::default()),
-            field_key_index: FastMap::with_hasher(FastBuild::default()),
+            field_keys: FastMap::with_hasher_and_shard_amount(FastBuild::default(), FIELD_INDEX_SHARDS),
+            field_key_index: FastMap::with_hasher_and_shard_amount(FastBuild::default(), FIELD_INDEX_SHARDS),
             crypto_dirty: Mutex::new(HashSet::new()),
             acl_dirty: Mutex::new(HashSet::new()),
             acl_roles_dirty: AtomicBool::new(false),
@@ -3283,13 +3288,24 @@ impl StateStore {
     /// Drain up to `limit` dirty persistence entries, keeping the latest
     /// coalesced value per key. Returns typed updates to avoid JSON work for
     /// the entire state map on each flush interval.
+    fn queue_shard_index(key: &StateKey) -> usize {
+        let (first, last) = match key {
+            StateKey::UserField { client, field } => (client.as_bytes(), field.as_bytes()),
+            StateKey::Pmk { client, pmkid } => (client.as_bytes(), pmkid.as_bytes()),
+        };
+        usize::from(last.last().copied().unwrap_or(0))
+            ^ (usize::from(first.first().copied().unwrap_or(0)) << 3)
+            ^ (usize::from(first.last().copied().unwrap_or(0)) << 6)
+            ^ (usize::from(last.first().copied().unwrap_or(0)) << 9)
+    }
+
     fn persist_shard(&self, key: &Arc<StateKey>) -> &PersistQueue {
-        let idx = (Arc::as_ptr(key) as usize >> 4) & (PERSIST_QUEUE_SHARDS - 1);
+        let idx = Self::queue_shard_index(key) & (PERSIST_QUEUE_SHARDS - 1);
         &self.persist_queue[idx]
     }
 
     fn pending_shard(&self, key: &Arc<StateKey>) -> &PendingQueue {
-        let idx = (Arc::as_ptr(key) as usize >> 4) & (PENDING_QUEUE_SHARDS - 1);
+        let idx = Self::queue_shard_index(key) & (PENDING_QUEUE_SHARDS - 1);
         &self.pending[idx]
     }
 

@@ -3589,15 +3589,15 @@ pub fn invalidate_client_handshake(store: &StateStore, client: &str) {
         serde_json::json!({"kck_verified": false, "at_ms": now}),
         None,
     );
-    let prev_rc = store
-        .get_hot_user_field("eapol:m1", client, now)
-        .and_then(|v| v.get("rc").and_then(serde_json::Value::as_u64))
-        .unwrap_or(0);
-    store.set_local(
-        StateKey::UserField { client: format!("eapol:{client}"), field: "m1".into() },
-        serde_json::json!({"at_ms": 0, "rc": prev_rc}),
-        None,
-    );
+    if let Some(prev_rc) = store.with_hot_user_field("eapol:m1", client, now, |v| {
+        v.get_u64("rc").unwrap_or(0)
+    }) {
+        store.set_local(
+            StateKey::UserField { client: format!("eapol:{client}"), field: "m1".into() },
+            serde_json::json!({"at_ms": 0, "rc": prev_rc}),
+            None,
+        );
+    }
     // A new association starts a new EAP exchange. Drop cached RADIUS PMKs
     // for this client so handle_assoc_keyed doesn't send M1 with the
     // previous session's PMK before the new EAP-Success arrives.
@@ -3625,15 +3625,15 @@ pub fn invalidate_client_handshake_keep_pmk(
         serde_json::json!({"kck_verified": false, "at_ms": now}),
         None,
     );
-    let prev_rc = store
-        .get_hot_user_field("eapol:m1", client, now)
-        .and_then(|v| v.get("rc").and_then(serde_json::Value::as_u64))
-        .unwrap_or(0);
-    store.set_local(
-        StateKey::UserField { client: format!("eapol:{client}"), field: "m1".into() },
-        serde_json::json!({"at_ms": 0, "rc": prev_rc}),
-        None,
-    );
+    if let Some(prev_rc) = store.with_hot_user_field("eapol:m1", client, now, |v| {
+        v.get_u64("rc").unwrap_or(0)
+    }) {
+        store.set_local(
+            StateKey::UserField { client: format!("eapol:{client}"), field: "m1".into() },
+            serde_json::json!({"at_ms": 0, "rc": prev_rc}),
+            None,
+        );
+    }
     for key in store.pmk_keys_for_client(client, now) {
         let StateKey::Pmk { pmkid, .. } = &key else { continue };
         let keep = ssid.is_some_and(|s| pmkid == s || pmkid.is_empty());
@@ -7227,6 +7227,19 @@ mod ft_controller_tests {
         );
         let got = crate::splitmac::lookup_tk(&s, &mac_str(&CLIENT), now).unwrap();
         assert_eq!(got.tk, ptk[32..48]);
+    }
+
+    #[test]
+    fn invalidate_without_existing_m1_does_not_write_a_tombstone() {
+        let s = StateStore::new("invalidate-no-m1");
+        let now = crate::now_ms();
+        let c = mac_str(&CLIENT);
+        store_tk(&s, &c, &mac_str(&BSSID), SSID, true, &[1u8; 16], &[2u8; 16], "ccmp");
+        let _ = s.drain_pending(10);
+        invalidate_client_handshake_keep_pmk(&s, &c, Some(SSID));
+        let m1_key = StateKey::UserField { client: format!("eapol:{c}"), field: "m1".into() };
+        assert_eq!(s.get(&m1_key, now), None);
+        assert_eq!(s.pending_len(), 1, "only the TK tombstone should be queued");
     }
 
     #[test]
