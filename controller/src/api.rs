@@ -661,7 +661,7 @@ fn handle_agent_binding(
 
 fn handle_agent_client(
     store: &StateStore,
-    req: ClientAssocRequest,
+    req: &ClientAssocRequest,
     client_cn: Option<&str>,
     proto: bool,
 ) -> Vec<u8> {
@@ -1520,7 +1520,7 @@ pub(crate) async fn route_proto(
                 akm: (req.akm != 0).then_some(req.akm),
                 psk_name: (!req.psk_name.is_empty()).then_some(req.psk_name),
             };
-            handle_agent_client(store, conv, client_cn, true)
+            handle_agent_client(store, &conv, client_cn, true)
         }
         ("POST", "/v1/agent/binding") => {
             let req = match crate::agent_bus_pb::BindingReport::decode(body) {
@@ -2332,7 +2332,7 @@ fn process_fingerprint_events<I: IntoIterator<Item = FingerprintInput>>(
         match ev.kind {
             FingerprintKind::Dhcpv4 => {
                 let Some(msg) = crate::ha::parse_dhcpv4(frame) else { continue };
-                if !recorded_mac.as_ref().is_some_and(|(m, _)| *m == msg.client_mac) {
+                if recorded_mac.as_ref().is_none_or(|(m, _)| *m != msg.client_mac) {
                     let mac_s = crate::splitmac::mac_str(&msg.client_mac);
                     crate::fingerprint::record_mac_staged_with_str(&mut batch, msg.client_mac, &mac_s);
                     recorded_mac = Some((msg.client_mac, mac_s));
@@ -2357,7 +2357,7 @@ fn process_fingerprint_events<I: IntoIterator<Item = FingerprintInput>>(
                 let Some(msg) = crate::ha::parse_dhcpv6(frame) else { continue };
                 let Some(cid) = msg.client_id.as_ref() else { continue };
                 let Some(macb) = crate::ha::dhcpv6_client_mac(cid) else { continue };
-                if !recorded_mac.as_ref().is_some_and(|(m, _)| *m == macb) {
+                if recorded_mac.as_ref().is_none_or(|(m, _)| *m != macb) {
                     let mac_s = crate::splitmac::mac_str(&macb);
                     crate::fingerprint::record_mac_staged_with_str(&mut batch, macb, &mac_s);
                     recorded_mac = Some((macb, mac_s));
@@ -2411,7 +2411,7 @@ fn process_fingerprint_events<I: IntoIterator<Item = FingerprintInput>>(
                 let mut macb = [0u8; 6];
                 macb.copy_from_slice(&frame[6..12]);
                 let mac = crate::splitmac::mac_str(&macb);
-                if !recorded_mac.as_ref().is_some_and(|(m, _)| *m == macb) {
+                if recorded_mac.as_ref().is_none_or(|(m, _)| *m != macb) {
                     crate::fingerprint::record_mac(store, macb);
                     recorded_mac = Some((macb, mac.clone()));
                 }
@@ -3164,7 +3164,7 @@ async fn route_inner(
                 Ok(r) => r,
                 Err(e) => return error_response("400 Bad Request", e.to_string()),
             };
-            handle_agent_client(store, req, client_cn, false)
+            handle_agent_client(store, &req, client_cn, false)
         }
         ("POST", "/v1/agent/bss") => {
             // Agent reports every BSS netdev MAC after a profile apply, so

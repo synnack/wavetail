@@ -807,7 +807,7 @@ fn client_relevant_key(key: &StateKey) -> bool {
 /// In-memory live state. Updates are LWW per key (timestamp, controller id,
 /// sequence) and queued for the peer publisher. No consensus / no persistence.
 /// Field-index maps hold one entry per distinct field name (~30 total), so
-/// the default CPU-scaled DashMap shard count (8 on a 2-core controller)
+/// the default CPU-scaled `DashMap` shard count (8 on a 2-core controller)
 /// collides many fields on one lock. More shards keeps hot lookups and new
 /// key inserts from blocking unrelated fields.
 const FIELD_INDEX_SHARDS: usize = 256;
@@ -875,7 +875,7 @@ pub struct StateStore {
     /// Field name -> set of client ids for the few fields that are enumerated
     /// on the hot path (crypto, ACL, ...). Values stay in `map`; this index
     /// only avoids scanning all client fields to find one field.
-    field_keys: FastMap<String, std::collections::HashMap<String, (), FastBuild>>,
+    field_keys: FastMap<String, HashSet<String, FastBuild>>,
     /// Field name -> client id -> canonical Arc<StateKey>. Lets hot getters
     /// and repeated setters avoid allocating client/field Strings just to
     /// probe the main map. EAPOL-scoped keys (`eapol:<mac>`) are indexed under
@@ -942,7 +942,7 @@ impl StateBatch<'_> {
         }
     }
 
-    fn staged_key_matches(&self, hot: Option<&Arc<StateKey>>, key: &Arc<StateKey>, client: &str, field: &str) -> bool {
+    fn staged_key_matches(hot: Option<&Arc<StateKey>>, key: &Arc<StateKey>, client: &str, field: &str) -> bool {
         if let Some(hot) = hot {
             Arc::ptr_eq(key, hot) || key == hot
         } else {
@@ -958,7 +958,7 @@ impl StateBatch<'_> {
     ) -> Option<serde_json::Value> {
         let hot = self.store.hot_user_key(field, client);
         for (key, value, expires_at_ms) in self.updates.iter().rev() {
-            if self.staged_key_matches(hot.as_ref(), key, client, field) {
+            if Self::staged_key_matches(hot.as_ref(), key, client, field) {
                 if expires_at_ms.is_some_and(|exp| exp <= at_ms) {
                     return None;
                 }
@@ -977,7 +977,7 @@ impl StateBatch<'_> {
     ) -> bool {
         let hot = self.store.hot_user_key(field, client);
         for (key, value, expires_at_ms) in self.updates.iter().rev() {
-            if self.staged_key_matches(hot.as_ref(), key, client, field) {
+            if Self::staged_key_matches(hot.as_ref(), key, client, field) {
                 if expires_at_ms.is_some_and(|exp| exp <= at_ms) {
                     return false;
                 }
@@ -995,7 +995,7 @@ impl StateBatch<'_> {
     ) -> Option<u64> {
         let hot = self.store.hot_user_key(field, client);
         for (key, value, expires_at_ms) in self.updates.iter().rev() {
-            if self.staged_key_matches(hot.as_ref(), key, client, field) {
+            if Self::staged_key_matches(hot.as_ref(), key, client, field) {
                 if expires_at_ms.is_some_and(|exp| exp <= at_ms) {
                     return None;
                 }
@@ -1017,15 +1017,14 @@ impl StateBatch<'_> {
     ) {
         let hot = self.store.hot_user_key(field, client);
         if let Some(pos) = self.updates.iter().position(|(k, _, _)| {
-            self.staged_key_matches(hot.as_ref(), k, client, field)
+            Self::staged_key_matches(hot.as_ref(), k, client, field)
         }) {
-            match &mut self.updates[pos].1 {
-                StateValue::Json(serde_json::Value::Object(map)) => f(map),
-                _ => {
-                    let mut map = serde_json::Map::new();
-                    f(&mut map);
-                    self.updates[pos].1 = StateValue::Json(serde_json::Value::Object(map));
-                }
+            if let StateValue::Json(serde_json::Value::Object(map)) = &mut self.updates[pos].1 {
+                f(map);
+            } else {
+                let mut map = serde_json::Map::new();
+                f(&mut map);
+                self.updates[pos].1 = StateValue::Json(serde_json::Value::Object(map));
             }
             self.updates[pos].2 = expires_at_ms;
             return;
@@ -2205,12 +2204,12 @@ impl StateStore {
                     }
                     if snapshot_client_field(field) {
                         if let Some(mut set) = self.field_keys.get_mut(field_str) {
-                            set.insert(client.clone(), ());
+                            set.insert(client.clone());
                         } else {
                             self.field_keys
                                 .entry(field.clone())
                                 .or_default()
-                                .insert(client.clone(), ());
+                                .insert(client.clone());
                         }
                     }
                     if track {
@@ -2485,7 +2484,7 @@ impl StateStore {
     pub fn client_field_snapshot(&self, field: &str, at_ms: u64) -> Vec<StateUpdate> {
         let mut out = Vec::new();
         let Some(clients) = self.field_keys.get(field) else { return out };
-        let clients: Vec<String> = clients.keys().cloned().collect();
+        let clients: Vec<String> = clients.iter().cloned().collect();
         for client in clients {
             let key = StateKey::UserField { client, field: field.to_string() };
             if let Some(entry) = self.map.get(&key) {
