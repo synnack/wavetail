@@ -772,10 +772,11 @@ pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
             continue;
         }
         let activity = activities.get(&mac).map_or(0, super::ClientActivity::activity_ms);
-        // 802.11-2020 11.3.1: association is per STA-AP pair. The AP poll
-        // refreshes client liveness every 30 s; without any activity for a
-        // full window the row is stale even if no disconnect event arrived
-        // or the serving AP disappeared.
+        // 802.11-2020 11.3.1: association is per STA-AP pair. State 3/4 is
+        // inferred (assoc_at vs last_disconnect, plus tk/open_bss), not stored
+        // explicitly. The AP poll refreshes client liveness every 30 s;
+        // without any activity for a full window the row is stale even if no
+        // disconnect event arrived or the serving AP disappeared.
         if at_ms.saturating_sub(activity) > ACTIVE_WINDOW_MS {
             continue;
         }

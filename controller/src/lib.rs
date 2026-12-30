@@ -3010,7 +3010,15 @@ impl StateStore {
     /// `stale_ms`. Activity is the newest write to any of the client's
     /// association entries: a refreshed `last_seen` value where present, else
     /// the entry version timestamp. RADIUS accounting refreshes (`acct`,
-    /// `radius_session`) do not extend the window. Removes the client's
+    /// `radius_session`) do not extend the window.
+    ///
+    /// The controller does not store an explicit 802.11 State 3/4 variable:
+    /// association is inferred from `assoc_at` being newer than
+    /// `last_disconnect`, with `tk`/`open_bss` distinguishing RSNA-established
+    /// (State 4) from pending RSNA (State 3). Expiry is driven by AP-reported
+    /// liveness rather than that inferred state, so an incomplete record with
+    /// no serving AP cannot live forever.
+    /// Removes the client's
     /// `UserField` entries (bindings, TK, identity, sessions — everything),
     /// its PMKs, its `eapol:` handshake state and the AP-scoped `pmksa:`
     /// entries targeting it. Orphaned AP PMKSA/EAPOL entries and GTKs for
