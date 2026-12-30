@@ -195,11 +195,11 @@ impl<'a, 'b, 'm> ConnectTiming<'a, 'b, 'm> {
 
     fn value(&self, field: &str) -> Option<u64> {
         if let Some(batch) = self.batch.as_ref() {
-            if let Some(v) = batch.get_user_field(self.mac, field, self.now) {
-                return v.as_u64();
+            if let Some(v) = batch.get_user_field_u64(self.mac, field, self.now) {
+                return Some(v);
             }
         }
-        self.store.get_hot_user_field(field, self.mac, self.now)?.as_u64()
+        self.store.user_field_u64(self.mac, field, "", self.now)
     }
 
     fn packet(store: &'a StateStore, mac: &'m str, vlan: u16, at: u64) -> Option<Self> {
@@ -431,27 +431,24 @@ pub(crate) fn bump_counter(store: &StateStore, mac: &str, field: &str) {
 /// Events observed during the AP reporting delay belong to the new join.
 pub(crate) fn reset_session_telemetry(store: &StateStore, mac: &str, assoc: u64) {
     let now = crate::now_ms();
-    let values: [Option<serde_json::Value>; SESSION_TIMING_FIELDS.len()] =
+    // Most timing fields are numeric; read them without materializing JSON.
+    let values: [Option<u64>; SESSION_TIMING_FIELDS.len()] =
         std::array::from_fn(|i| {
             let field = SESSION_TIMING_FIELDS[i];
-            if field == "assoc_at" {
+            if matches!(field, "assoc_at" | "assoc_clock" | "auth_method") {
                 None
             } else {
-                store.get_hot_user_field(field, mac, now)
+                store.user_field_u64(mac, field, "", now)
             }
         });
-    let value_at = |field: &str| {
+    let current = |field: &str| {
         SESSION_TIMING_FIELDS
             .iter()
             .position(|&f| f == field)
-            .and_then(|i| values[i].as_ref())
-    };
-    let current = |field: &str| {
-        value_at(field)
-            .and_then(serde_json::Value::as_u64)
+            .and_then(|i| values[i])
             .is_some_and(|t| t >= assoc)
     };
-    let provisional = store.get_hot_user_field("assoc_at", mac, now).is_none();
+    let provisional = store.user_field_u64(mac, "assoc_at", "", now).is_none();
     for (i, &field) in SESSION_TIMING_FIELDS.iter().enumerate() {
         let keep = match field {
             "assoc_at" => continue,
@@ -470,12 +467,22 @@ pub(crate) fn reset_session_telemetry(store: &StateStore, mac: &str, assoc: u64)
             // the past would be filtered out of snapshot() and never reach
             // ClickHouse, letting an older non-null row resurrect on restart.
             // Skip absent fields: there is no stale row to suppress.
-            if values[i].as_ref().is_some_and(|v| !v.is_null()) {
+            let present = if matches!(field, "auth_method" | "assoc_clock") {
+                store.get_hot_user_field(field, mac, now).is_some_and(|v| !v.is_null())
+            } else {
+                values[i].is_some()
+            };
+            if present {
                 store.set_user_field_state_if_changed(mac, field, crate::StateValue::Null, None);
             }
         } else if provisional && !matches!(field, "auth_method" | "eap_auth_at") {
-            if let Some(value) = values[i].clone() {
-                store.set_user_field_json_if_changed(mac, field, value, None);
+            if let Some(value) = values[i] {
+                store.set_user_field_state_if_changed(
+                    mac,
+                    field,
+                    crate::StateValue::U64(value),
+                    None,
+                );
             }
         }
     }

@@ -219,23 +219,6 @@ fn set_if_changed_staged(batch: &mut crate::StateBatch<'_>, mac: &str, field: &s
     batch.set_user_field_json_if_changed(mac, field, value, Some(now.saturating_add(FP_TTL_MS)));
 }
 
-fn load_obj_staged(batch: &crate::StateBatch<'_>, mac: &str, field: &str, now: u64) -> Map<String, Value> {
-    match batch.get_user_field(mac, field, now) {
-        Some(Value::Object(map)) => map,
-        _ => Map::new(),
-    }
-}
-
-fn store_obj_staged(batch: &mut crate::StateBatch<'_>, mac: &str, field: &str, obj: Map<String, Value>) {
-    let now = now_ms();
-    batch.set_user_field_json_if_changed(
-        mac,
-        field,
-        Value::Object(obj),
-        Some(now.saturating_add(FP_TTL_MS)),
-    );
-}
-
 pub(crate) fn record_mac_staged(batch: &mut crate::StateBatch<'_>, mac: [u8; 6]) {
     let mac_s = format!("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
         mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
@@ -254,41 +237,42 @@ pub fn record_mac(store: &StateStore, mac: [u8; 6]) {
 
 pub(crate) fn record_dhcpv4_staged(batch: &mut crate::StateBatch<'_>, mac: &str, msg: &crate::ha::DhcpV4Message) {
     let now = now_ms();
-    let mut obj = load_obj_staged(batch, mac, "dhcp_fingerprint", now);
-    if !msg.option55.is_empty() {
-        let opt55: Vec<u8> = msg.option55.iter().take(64).copied().collect();
-        let v = json!(opt55);
-        merge_scalar(&mut obj, "option55", v.clone());
-        merge_seen(&mut obj, "option55_seen", v, 4);
-    }
-    if let Some(vc) = msg.vendor_class.as_deref().map(|s| clean_text(s.as_bytes(), 128)) {
-        if !vc.is_empty() {
-            let v = json!(vc);
-            merge_scalar(&mut obj, "vendor_class", v.clone());
-            merge_seen(&mut obj, "vendor_class_seen", v, 4);
+    let expires = Some(now.saturating_add(FP_TTL_MS));
+    batch.update_user_json_field(mac, "dhcp_fingerprint", now, expires, |obj| {
+        if !msg.option55.is_empty() {
+            let opt55: Vec<u8> = msg.option55.iter().take(64).copied().collect();
+            let v = json!(opt55);
+            merge_scalar(obj, "option55", v.clone());
+            merge_seen(obj, "option55_seen", v, 4);
         }
-    }
-    if let Some(h) = msg.hostname.as_deref().map(|s| clean_text(s.as_bytes(), 128)) {
-        if !h.is_empty() {
-            let v = json!(h);
-            merge_scalar(&mut obj, "hostname", v.clone());
-            merge_seen(&mut obj, "hostname_seen", v, 4);
+        if let Some(vc) = msg.vendor_class.as_deref().map(|s| clean_text(s.as_bytes(), 128)) {
+            if !vc.is_empty() {
+                let v = json!(vc);
+                merge_scalar(obj, "vendor_class", v.clone());
+                merge_seen(obj, "vendor_class_seen", v, 4);
+            }
         }
-    }
-    if let Some(t) = msg.client_id_type {
-        merge_scalar(&mut obj, "client_id_type", json!(t));
-    }
-    if let Some(m) = msg.max_msg_size {
-        merge_scalar(&mut obj, "max_msg_size", json!(m));
-    }
-    if let Some(t) = msg.msg_type {
-        merge_scalar(&mut obj, "msg_type", json!(t));
-    }
-    if !msg.option_order.is_empty() {
-        let order: Vec<u8> = msg.option_order.iter().take(128).copied().collect();
-        merge_scalar(&mut obj, "option_order", json!(order));
-    }
-    store_obj_staged(batch, mac, "dhcp_fingerprint", obj);
+        if let Some(h) = msg.hostname.as_deref().map(|s| clean_text(s.as_bytes(), 128)) {
+            if !h.is_empty() {
+                let v = json!(h);
+                merge_scalar(obj, "hostname", v.clone());
+                merge_seen(obj, "hostname_seen", v, 4);
+            }
+        }
+        if let Some(t) = msg.client_id_type {
+            merge_scalar(obj, "client_id_type", json!(t));
+        }
+        if let Some(m) = msg.max_msg_size {
+            merge_scalar(obj, "max_msg_size", json!(m));
+        }
+        if let Some(t) = msg.msg_type {
+            merge_scalar(obj, "msg_type", json!(t));
+        }
+        if !msg.option_order.is_empty() {
+            let order: Vec<u8> = msg.option_order.iter().take(128).copied().collect();
+            merge_scalar(obj, "option_order", json!(order));
+        }
+    });
 }
 
 pub fn record_dhcpv4(store: &StateStore, mac: &str, msg: &crate::ha::DhcpV4Message) {
@@ -299,42 +283,43 @@ pub fn record_dhcpv4(store: &StateStore, mac: &str, msg: &crate::ha::DhcpV4Messa
 
 pub(crate) fn record_dhcpv6_staged(batch: &mut crate::StateBatch<'_>, mac: &str, msg: &crate::ha::DhcpV6Message) {
     let now = now_ms();
-    let mut obj = load_obj_staged(batch, mac, "dhcpv6_fingerprint", now);
-    if let Some(t) = msg.duid_type {
-        merge_scalar(&mut obj, "duid_type", json!(t));
-    }
-    if !msg.oro.is_empty() {
-        let oro: Vec<u16> = msg.oro.iter().take(64).copied().collect();
-        merge_scalar(&mut obj, "oro", json!(oro));
-    }
-    if let Some(uc) = msg.user_class.as_deref().map(|b| clean_text(b, 128)) {
-        if !uc.is_empty() {
-            let v = json!(uc);
-            merge_scalar(&mut obj, "user_class", v.clone());
-            merge_seen(&mut obj, "user_class_seen", v, 4);
+    let expires = Some(now.saturating_add(FP_TTL_MS));
+    batch.update_user_json_field(mac, "dhcpv6_fingerprint", now, expires, |obj| {
+        if let Some(t) = msg.duid_type {
+            merge_scalar(obj, "duid_type", json!(t));
         }
-    }
-    if let Some((ent, data)) = &msg.vendor_class {
-        let vc = json!({
-            "enterprise": ent,
-            "data": clean_text(data, 128),
-            "data_hex": crate::dp_protocol::hex_encode(&data[..data.len().min(128)]),
-        });
-        merge_scalar(&mut obj, "vendor_class", vc.clone());
-        merge_seen(&mut obj, "vendor_class_seen", vc, 4);
-    }
-    if let Some(fqdn) = msg.fqdn.as_deref().map(|s| clean_text(s.as_bytes(), 128)) {
-        if !fqdn.is_empty() {
-            let v = json!(fqdn);
-            merge_scalar(&mut obj, "fqdn", v.clone());
-            merge_seen(&mut obj, "fqdn_seen", v, 4);
+        if !msg.oro.is_empty() {
+            let oro: Vec<u16> = msg.oro.iter().take(64).copied().collect();
+            merge_scalar(obj, "oro", json!(oro));
         }
-    }
-    if !msg.option_order.is_empty() {
-        let order: Vec<u16> = msg.option_order.iter().take(64).copied().collect();
-        merge_scalar(&mut obj, "option_order", json!(order));
-    }
-    store_obj_staged(batch, mac, "dhcpv6_fingerprint", obj);
+        if let Some(uc) = msg.user_class.as_deref().map(|b| clean_text(b, 128)) {
+            if !uc.is_empty() {
+                let v = json!(uc);
+                merge_scalar(obj, "user_class", v.clone());
+                merge_seen(obj, "user_class_seen", v, 4);
+            }
+        }
+        if let Some((ent, data)) = &msg.vendor_class {
+            let vc = json!({
+                "enterprise": ent,
+                "data": clean_text(data, 128),
+                "data_hex": crate::dp_protocol::hex_encode(&data[..data.len().min(128)]),
+            });
+            merge_scalar(obj, "vendor_class", vc.clone());
+            merge_seen(obj, "vendor_class_seen", vc, 4);
+        }
+        if let Some(fqdn) = msg.fqdn.as_deref().map(|s| clean_text(s.as_bytes(), 128)) {
+            if !fqdn.is_empty() {
+                let v = json!(fqdn);
+                merge_scalar(obj, "fqdn", v.clone());
+                merge_seen(obj, "fqdn_seen", v, 4);
+            }
+        }
+        if !msg.option_order.is_empty() {
+            let order: Vec<u16> = msg.option_order.iter().take(64).copied().collect();
+            merge_scalar(obj, "option_order", json!(order));
+        }
+    });
 }
 
 pub fn record_dhcpv6(store: &StateStore, mac: &str, msg: &crate::ha::DhcpV6Message) {
@@ -1916,6 +1901,40 @@ mod tests {
         assert_eq!(v["hostname"], "phone");
         assert_eq!(v["client_id_type"], 1);
         assert_eq!(v["max_msg_size"], 1500);
+        assert_eq!(v["vendor_class_seen"], json!(["android-dhcp-14"]));
+    }
+
+    #[test]
+    fn staged_dhcp_fingerprint_merges_within_one_batch() {
+        let s = StateStore::new("fp");
+        let mac = "02:00:00:00:00:01";
+        let msg1 = crate::ha::DhcpV4Message {
+            op: 1, xid: 1, client_mac: [2, 0, 0, 0, 0, 1], ciaddr: [0; 4], yiaddr: [0; 4],
+            msg_type: Some(1), option55: vec![1, 3, 6], vendor_class: Some("android-dhcp-14".into()),
+            hostname: None, client_id_type: None, max_msg_size: None,
+            option_order: vec![53, 55, 60, 255],
+        };
+        let msg2 = crate::ha::DhcpV4Message {
+            op: 1, xid: 2, client_mac: [2, 0, 0, 0, 0, 1], ciaddr: [0; 4], yiaddr: [0; 4],
+            msg_type: Some(3), option55: vec![], vendor_class: None,
+            hostname: Some("phone".into()), client_id_type: Some(1), max_msg_size: Some(1500),
+            option_order: vec![53, 12, 61, 57, 255],
+        };
+        let mut batch = s.batch();
+        record_dhcpv4_staged(&mut batch, mac, &msg1);
+        record_dhcpv4_staged(&mut batch, mac, &msg2);
+        let applied = batch.commit();
+        assert!(applied >= 1);
+        let v = s.get(
+            &StateKey::UserField { client: mac.into(), field: "dhcp_fingerprint".into() },
+            now_ms(),
+        ).unwrap();
+        assert_eq!(v["vendor_class"], "android-dhcp-14");
+        assert_eq!(v["option55"], json!([1, 3, 6]));
+        assert_eq!(v["hostname"], "phone");
+        assert_eq!(v["client_id_type"], 1);
+        assert_eq!(v["max_msg_size"], 1500);
+        assert_eq!(v["msg_type"], 3);
         assert_eq!(v["vendor_class_seen"], json!(["android-dhcp-14"]));
     }
 

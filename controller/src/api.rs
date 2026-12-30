@@ -712,9 +712,10 @@ fn handle_agent_client(
                 }
             }
         }
-        store.set_local_if_changed(
-            StateKey::UserField { client: req.mac.clone(), field: "ap".into() },
-            serde_json::json!(ap_id),
+        store.set_user_field_state_if_changed_refresh(
+            &req.mac,
+            "ap",
+            crate::StateValue::Json(serde_json::Value::String(ap_id)),
             expires,
         );
         let profile = req

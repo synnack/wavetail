@@ -793,10 +793,10 @@ pub struct StateStore {
     seq: AtomicU64,
     pending: Mutex<VecDeque<PendingUpdate>>,
     pending_notify: tokio::sync::Notify,
-    /// Latest unpersisted value per changed key. Coalesces repeated updates
-    /// so persistence flushes only dirty keys instead of snapshotting the
-    /// entire state map on every interval.
-    persist_dirty: FastMap<Arc<StateKey>, StoredValue>,
+    /// Unpersisted changed keys. Values are read from `map` at flush time so
+    /// every state write does not clone a full `StoredValue` into a second
+    /// map; repeated updates coalesce by key.
+    persist_dirty: FastMap<Arc<StateKey>, ()>,
     dirty: AtomicBool,
     mutation_seq: AtomicU64,
     config_mutation_seq: AtomicU64,
@@ -911,6 +911,14 @@ impl StateBatch<'_> {
         }
     }
 
+    fn staged_key_matches(&self, hot: Option<&Arc<StateKey>>, key: &Arc<StateKey>, client: &str, field: &str) -> bool {
+        if let Some(hot) = hot {
+            Arc::ptr_eq(key, hot) || key == hot
+        } else {
+            matches!(key.as_ref(), StateKey::UserField { client: c, field: f } if c == client && f == field)
+        }
+    }
+
     pub(crate) fn get_user_field(
         &self,
         client: &str,
@@ -919,12 +927,7 @@ impl StateBatch<'_> {
     ) -> Option<serde_json::Value> {
         let hot = self.store.hot_user_key(field, client);
         for (key, value, expires_at_ms) in self.updates.iter().rev() {
-            let matches = if let Some(hot) = &hot {
-                Arc::ptr_eq(key, hot) || key == hot
-            } else {
-                matches!(key.as_ref(), StateKey::UserField { client: c, field: f } if c == client && f == field)
-            };
-            if matches {
+            if self.staged_key_matches(hot.as_ref(), key, client, field) {
                 if expires_at_ms.is_some_and(|exp| exp <= at_ms) {
                     return None;
                 }
@@ -932,6 +935,62 @@ impl StateBatch<'_> {
             }
         }
         self.store.get_hot_user_field(field, client, at_ms)
+    }
+
+    pub(crate) fn get_user_field_u64(
+        &self,
+        client: &str,
+        field: &str,
+        at_ms: u64,
+    ) -> Option<u64> {
+        let hot = self.store.hot_user_key(field, client);
+        for (key, value, expires_at_ms) in self.updates.iter().rev() {
+            if self.staged_key_matches(hot.as_ref(), key, client, field) {
+                if expires_at_ms.is_some_and(|exp| exp <= at_ms) {
+                    return None;
+                }
+                return value.as_u64();
+            }
+        }
+        self.store.user_field_u64(client, field, "", at_ms)
+    }
+
+    /// Mutate a staged JSON object field in place. Avoids cloning the whole
+    /// fingerprint object for every DHCP packet in the same report batch.
+    pub(crate) fn update_user_json_field(
+        &mut self,
+        client: &str,
+        field: &str,
+        at_ms: u64,
+        expires_at_ms: Option<u64>,
+        f: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>),
+    ) {
+        let hot = self.store.hot_user_key(field, client);
+        if let Some(pos) = self.updates.iter().position(|(k, _, _)| {
+            self.staged_key_matches(hot.as_ref(), k, client, field)
+        }) {
+            match &mut self.updates[pos].1 {
+                StateValue::Json(serde_json::Value::Object(map)) => f(map),
+                _ => {
+                    let mut map = serde_json::Map::new();
+                    f(&mut map);
+                    self.updates[pos].1 = StateValue::Json(serde_json::Value::Object(map));
+                }
+            }
+            self.updates[pos].2 = expires_at_ms;
+            return;
+        }
+        let mut map = match self.store.get_hot_user_field(field, client, at_ms) {
+            Some(serde_json::Value::Object(map)) => map,
+            _ => serde_json::Map::new(),
+        };
+        f(&mut map);
+        self.set_user_field_json_if_changed(
+            client,
+            field,
+            serde_json::Value::Object(map),
+            expires_at_ms,
+        );
     }
 
     pub(crate) fn set_user_field_json_if_changed(
@@ -1852,7 +1911,7 @@ impl StateStore {
         };
         if should_apply {
             if track {
-                self.persist_dirty.insert(key_arc.clone(), stored.clone());
+                self.persist_dirty.insert(key_arc.clone(), ());
             }
             if queue {
                 self.pending.lock().unwrap().push_back(PendingUpdate {
@@ -1978,34 +2037,15 @@ impl StateStore {
         if updates.is_empty() {
             return 0;
         }
-        // Preserve last-write-wins for duplicate keys within the same batch
-        // without allocating a second vector in the common unique-key case.
-        let has_duplicate = updates
-            .iter()
-            .enumerate()
-            .any(|(i, u)| updates[..i].iter().any(|x| x.0 == u.0));
-        let deduped = if has_duplicate {
-            let mut out: Vec<(Arc<StateKey>, StateValue, Option<u64>)> =
-                Vec::with_capacity(updates.len());
-            for update in updates {
-                if let Some(pos) = out.iter().position(|x| x.0 == update.0) {
-                    out[pos] = update;
-                } else {
-                    out.push(update);
-                }
-            }
-            out
-        } else {
-            updates
-        };
+        // StateBatch coalesces duplicate keys when staging updates.
         let version = Arc::new(Version {
             timestamp_ms: now_ms(),
             controller_id: self.controller_id.clone(),
             seq: self.seq.fetch_add(1, Ordering::SeqCst) + 1,
         });
         let mut applied = 0usize;
-        let mut pending_updates = Vec::new();
-        for (key_arc, value, expires_at_ms) in deduped {
+        let mut pending_updates = Vec::with_capacity(updates.len());
+        for (key_arc, value, expires_at_ms) in updates {
             let stored = StoredValue {
                 value: Arc::new(value),
                 version: version.clone(),
@@ -2945,7 +2985,10 @@ impl StateStore {
             .collect();
         let mut out = Vec::with_capacity(keys.len());
         for key in keys {
-            if let Some((key, stored)) = self.persist_dirty.remove(&key) {
+            if self.persist_dirty.remove(&key).is_none() {
+                continue;
+            }
+            if let Some(stored) = self.map.get(&key) {
                 out.push(TypedStateUpdate {
                     key: (*key).clone(),
                     value: (*stored.value).clone(),
@@ -2959,22 +3002,7 @@ impl StateStore {
 
     pub(crate) fn requeue_persist_dirty(&self, updates: Vec<TypedStateUpdate>) {
         for u in updates {
-            let stored = StoredValue {
-                value: Arc::new(u.value),
-                version: Arc::new(u.version),
-                expires_at_ms: u.expires_at_ms,
-            };
-            let key = Arc::new(u.key);
-            match self.persist_dirty.entry(key) {
-                dashmap::mapref::entry::Entry::Occupied(mut e) => {
-                    if *stored.version > *e.get().version {
-                        e.insert(stored);
-                    }
-                }
-                dashmap::mapref::entry::Entry::Vacant(e) => {
-                    e.insert(stored);
-                }
-            }
+            self.persist_dirty.insert(Arc::new(u.key), ());
         }
     }
 
@@ -3490,6 +3518,28 @@ mod state_tests {
         assert_eq!(s.expire_stale_clients(now, crate::CLIENT_STALE_MS), 0);
         let rows = crate::users::build_users(&s, now);
         assert_eq!(rows.len(), 1, "recent-but-idle client stays in the table");
+    }
+
+    #[test]
+    fn ttl_refresh_slack_skips_redundant_expiry_rewrites() {
+        let s = StateStore::new("a");
+        let client = "02:00:00:00:00:01";
+        let field = "ap";
+        let now = now_ms();
+        assert!(s.set_user_field_state_if_changed_refresh(
+            client, field, StateValue::Json(serde_json::json!("ap1")), Some(now + 3_600_000),
+        ));
+        let seq = s.seq.load(Ordering::Relaxed);
+        // Same value with an expiry extension inside the refresh slack must
+        // not churn a new version or peer update.
+        assert!(!s.set_user_field_state_if_changed_refresh(
+            client, field, StateValue::Json(serde_json::json!("ap1")), Some(now + 3_600_010),
+        ));
+        assert_eq!(s.seq.load(Ordering::Relaxed), seq);
+        // A real change still writes.
+        assert!(s.set_user_field_state_if_changed_refresh(
+            client, field, StateValue::Json(serde_json::json!("ap2")), Some(now + 3_600_010),
+        ));
     }
 
     #[test]
