@@ -6408,6 +6408,66 @@ fn build_eapol_group_m1(group: &GroupKeyRetx, replay_counter: u64) -> Result<Vec
     Ok(out)
 }
 
+/// Verify a client EAPOL-Key Request (group or pairwise) against the
+/// installed PTK's KCK, enforce a strictly increasing request replay counter
+/// (802.11-2020 §12.7.10.3), and record the counter in the TK state.
+fn validate_eapol_request(
+    store: &StateStore,
+    client: &str,
+    bssid: &str,
+    ek: &EapolKey,
+    now: u64,
+) -> Result<(), &'static str> {
+    let tk_v = store
+        .get(
+            &StateKey::UserField { client: client.to_string(), field: "tk".into() },
+            now,
+        )
+        .ok_or("without verified ptk")?;
+    if tk_v.get("kck_verified").and_then(serde_json::Value::as_bool) != Some(true)
+        || tk_v.get("pending_m4").and_then(serde_json::Value::as_bool) == Some(true)
+    {
+        return Err("without verified ptk");
+    }
+    if !tk_v
+        .get("aa")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|aa| aa.eq_ignore_ascii_case(bssid))
+    {
+        return Err("bssid mismatch");
+    }
+    let kck = tk_v
+        .get("kck")
+        .and_then(serde_json::Value::as_str)
+        .and_then(parse_hex16)
+        .ok_or("missing kck")?;
+    let mic_kind = tk_v
+        .get("mic")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("hmac-sha1");
+    if !verify_mic_kind(&kck, &ek.frame_mic_zeroed, &ek.mic, mic_kind) {
+        return Err("mic mismatch");
+    }
+    let request_rc = u64::from_be_bytes(ek.replay);
+    if tk_v
+        .get("req_replay")
+        .and_then(serde_json::Value::as_u64)
+        .is_some_and(|last| request_rc <= last)
+    {
+        return Err("replayed counter");
+    }
+    let mut tk_v = tk_v;
+    if let Some(obj) = tk_v.as_object_mut() {
+        obj.insert("req_replay".into(), serde_json::json!(request_rc));
+    }
+    store.set_local(
+        StateKey::UserField { client: client.to_string(), field: "tk".into() },
+        tk_v,
+        Some(now.saturating_add(crate::DAY_MS)),
+    );
+    Ok(())
+}
+
 fn next_eapol_tx_replay(store: &StateStore, client: &str, now: u64) -> u64 {
     let tx_rc = store.eapol_tx_replay(client, now).unwrap_or(0);
     let m1_rc = store
@@ -6624,6 +6684,7 @@ pub fn handle_eapol(
     let secure_bit = ek.key_info & EAPOL_KEY_INFO_SECURE != 0;
     let error_bit = ek.key_info & EAPOL_KEY_INFO_ERROR != 0;
     let is_group_request = !pairwise && request_bit && secure_bit && mic_bit && !ack_bit;
+    let is_pairwise_request = pairwise && request_bit && secure_bit && mic_bit && !ack_bit;
     let is_group_m2 = !pairwise
         && !ack_bit
         && mic_bit
@@ -6631,66 +6692,35 @@ pub fn handle_eapol(
         && !mic_is_zero
         && ek.nonce.iter().all(|&b| b == 0);
 
-    if is_group_request {
+    if is_group_request || is_pairwise_request {
         let client = mac_str(src);
         let bssid = mac_str(dst);
-        let tk_v = store.get(
-            &StateKey::UserField { client: client.clone(), field: "tk".into() },
-            now,
-        );
-        let Some(mut tk_v) = tk_v else {
-            return Ok(report(false, "group request without verified ptk"));
-        };
-        if tk_v.get("kck_verified").and_then(serde_json::Value::as_bool) != Some(true)
-            || tk_v.get("pending_m4").and_then(serde_json::Value::as_bool) == Some(true)
-        {
-            return Ok(report(false, "group request without verified ptk"));
+        let label = if is_group_request { "group request" } else { "ptk request" };
+        if let Err(e) = validate_eapol_request(store, &client, &bssid, &ek, now) {
+            return Ok(report(false, &format!("{label} {e}")));
         }
-        if !tk_v
-            .get("aa")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|aa| aa.eq_ignore_ascii_case(&bssid))
-        {
-            return Ok(report(false, "group request bssid mismatch"));
-        }
-        let Some(kck) = tk_v
-            .get("kck")
-            .and_then(serde_json::Value::as_str)
-            .and_then(parse_hex16)
-        else {
-            return Ok(report(false, "group request missing kck"));
-        };
-        let mic_kind = tk_v
-            .get("mic")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("hmac-sha1");
-        if !verify_mic_kind(&kck, &ek.frame_mic_zeroed, &ek.mic, mic_kind) {
-            return Ok(report(false, "group request mic mismatch"));
-        }
-        let request_rc = u64::from_be_bytes(ek.replay);
-        if tk_v
-            .get("req_replay")
-            .and_then(serde_json::Value::as_u64)
-            .is_some_and(|last| request_rc <= last)
-        {
-            return Ok(report(false, "group request replayed counter"));
-        }
-        if let Some(obj) = tk_v.as_object_mut() {
-            obj.insert("req_replay".into(), serde_json::json!(request_rc));
-        }
-        store.set_local(
-            StateKey::UserField { client: client.clone(), field: "tk".into() },
-            tk_v,
-            Some(now.saturating_add(crate::DAY_MS)),
-        );
         if error_bit {
-            return Ok(report(true, "group request error noted"));
+            return Ok(report(true, &format!("{label} error noted")));
         }
-        let count = start_group_key_rekey(store, *dst, &bssid, now);
-        if count == 0 {
-            return Ok(report(false, "group request no active clients"));
+        if is_group_request {
+            let count = start_group_key_rekey(store, *dst, &bssid, now);
+            if count == 0 {
+                return Ok(report(false, "group request no active clients"));
+            }
+            return Ok(report(true, "group key rekey initiated"));
         }
-        return Ok(report(true, "group key rekey initiated"));
+        // Pairwise Request (802.11-2020 §12.7.7.1/§12.7.10.2): replace the
+        // PTKSA with a fresh 4-way handshake while preserving the PMK.
+        invalidate_client_tk(store, &client);
+        if let Some(frame) = handle_assoc_keyed(store, ap_cn, src, iface.unwrap_or(""), now) {
+            let is_m1 = frame.get(33) == Some(&3);
+            crate::dataplane::send_raw_client_frame(frame);
+            return Ok(report(
+                true,
+                if is_m1 { "ptk rekey initiated" } else { "ptk rekey identity requested" },
+            ));
+        }
+        return Ok(report(false, "ptk request no pmk"));
     }
 
     if is_group_m2 {
@@ -8738,6 +8768,66 @@ mod enterprise_eap_tests {
             )
             .unwrap();
         assert_eq!(tk["kck_verified"], false, "group key timeout kicks the STA");
+    }
+
+    fn pairwise_request_frame(
+        kck: &[u8; 16],
+        client: [u8; 6],
+        bssid: [u8; 6],
+        replay: u64,
+    ) -> Vec<u8> {
+        let mut eth = build_eapol_key(
+            2 | EAPOL_KEY_INFO_PAIRWISE
+                | EAPOL_KEY_INFO_SECURE
+                | EAPOL_KEY_INFO_MIC
+                | EAPOL_KEY_INFO_REQUEST,
+            0,
+            replay,
+            &[0u8; 32],
+            &[],
+            None,
+            bssid,
+            client,
+        );
+        let mic = sign_mic_kind(kck, &eth[14..], "hmac-sha1");
+        eth[14 + 81..14 + 97].copy_from_slice(&mic);
+        eth[14..].to_vec()
+    }
+
+    #[test]
+    fn pairwise_rekey_request_verifies_mic_and_starts_new_m1() {
+        let store = keyed_group_store("ptk-rekey-test");
+        let client = [0x02u8, 0, 0, 0, 0, 0x33];
+        let (kck, _, m3_rc) = complete_keyed_handshake(&store, client, false);
+        let now = crate::now_ms();
+        let tk_key = StateKey::UserField { client: mac_str(client), field: "tk".into() };
+        let old_tk = store.get(&tk_key, now).unwrap()["tk"].as_str().unwrap().to_string();
+
+        let mut bad = pairwise_request_frame(&kck, client, BSSID, 1);
+        bad[81] ^= 1;
+        let r = handle_eapol(&store, "ap2", &client, &BSSID, &bad, Some("phy0-ap0")).unwrap();
+        assert_eq!(r["ok"], false, "{r}");
+        assert_eq!(r["detail"], "ptk request mic mismatch", "{r}");
+        assert!(crate::dataplane::take_test_raw_frames().is_empty());
+        assert_eq!(store.get(&tk_key, now).unwrap()["tk"], old_tk);
+
+        let req = pairwise_request_frame(&kck, client, BSSID, 2);
+        let r = handle_eapol(&store, "ap2", &client, &BSSID, &req, Some("phy0-ap0")).unwrap();
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(r["detail"], "ptk rekey initiated", "{r}");
+        let frames = crate::dataplane::take_test_raw_frames();
+        assert_eq!(frames.len(), 1, "new M1 injected");
+        let m1 = EapolKey::parse(&frames[0][32..]).unwrap();
+        assert_ne!(m1.key_info & EAPOL_KEY_INFO_PAIRWISE, 0);
+        assert_ne!(m1.key_info & EAPOL_KEY_INFO_ACK, 0);
+        assert_eq!(m1.key_info & EAPOL_KEY_INFO_MIC, 0);
+        assert!(m1.nonce.iter().any(|&b| b != 0));
+        assert!(u64::from_be_bytes(m1.replay) > m3_rc);
+        let (pending, _, attempts) = four_way_retx_snapshot(&store, client).expect("M1 scheduled");
+        assert_eq!(pending, frames[0]);
+        assert_eq!(attempts, 1);
+        let tk = store.get(&tk_key, now).unwrap();
+        assert_eq!(tk["kck_verified"], false, "old PTKSA invalidated for rekey");
     }
 }
 
