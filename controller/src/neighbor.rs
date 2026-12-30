@@ -878,6 +878,17 @@ mod tests {
         assert_eq!(i5 & 0x1000, 0);
         assert_eq!(&b5[13..], &[6, 3, 0, 0, 0]);
 
+        // EHT20 on 6 GHz carries HE+EHT and no HT/VHT capability bits.
+        let eht20 = NeighborEntry { mode: "be".into(), htmode: "EHT20".into(), ..ch5 };
+        let b20 = hex_bytes(&neighbor_report_hex(&eht20));
+        assert_eq!(b20[12], 4);
+        let i20 = u32::from_le_bytes([b20[6], b20[7], b20[8], b20[9]]);
+        assert_eq!(i20 & 0x800, 0);
+        assert_eq!(i20 & 0x1000, 0);
+        assert_eq!(i20 & 0x4000, 0x4000);
+        assert_eq!(i20 & (1 << 21), 1 << 21);
+        assert_eq!(&b20[13..], &[6, 3, 0, 0, 0]);
+
         // 6 GHz 80 MHz block 49..61 center 55.
         let e80 = NeighborEntry { op_class: 133, channel: 49, mode: "be".into(), htmode: "EHT80".into(), ..base };
         let b80 = hex_bytes(&neighbor_report_hex(&e80));

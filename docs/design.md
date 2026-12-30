@@ -162,7 +162,9 @@ The validated 6 GHz AP target is the Zyxel NWA130BE (`zyxel-00`,
 `ath12k_wifi7` on OpenWrt): AP-mode 6 GHz EHT160 (`ieee80211ax=1`,
 `ieee80211be=1`), NL 5945-6425 MHz LPI regulatory limits (23 dBm EIRP,
 channels 1-93), and RNR advertising the co-located 6 GHz BSS on 2.4/5 GHz
-BSSes. Multi-link operation (MLO) link management remains open.
+BSSes. 6 GHz planning supports 20 MHz (high-density) through 320 MHz widths;
+NL LPI exposes 20 MHz channels 1-93. Multi-link operation (MLO) link
+management remains open.
 
 6 GHz target requirements:
 

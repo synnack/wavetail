@@ -3652,12 +3652,41 @@ mod tests {
         };
         assert_eq!(channels_for_ap(&mk("6g", "EHT320", "NL"), None), vec![1]);
         assert_eq!(channels_for_ap(&mk("6g", "EHT160", "NL"), None), vec![1, 33, 65]);
+        // High-density 20 MHz 6 GHz: all 24 NL 20 MHz channels are candidates
+        // (no block collapse), and both HE20 and EHT20 validate.
+        let ch20 = channels_for_ap(&mk("6g", "HE20", "NL"), None);
+        assert_eq!(ch20.len(), 24, "{ch20:?}");
+        assert!(ch20.contains(&1) && ch20.contains(&5) && ch20.contains(&93));
+        assert!(validate_channel_for_width("6g", Some("HE20"), Some("NL"), 1).is_ok());
+        assert!(validate_channel_for_width("6g", Some("EHT20"), Some("NL"), 93).is_ok());
+        assert!(validate_channel_for_width("6g", Some("HE20"), Some("NL"), 97).is_err());
         // US full 6 GHz: 5925-7125 MHz, 320 MHz blocks 1, 65 and 129 fit.
         let us = channels_for_band("6g", Some("US"));
         assert_eq!(us.len(), 59, "{us:?}");
         assert_eq!(us.last(), Some(&233));
         assert_eq!(channels_for_ap(&mk("6g", "EHT320", "US"), None), vec![1, 65, 129]);
         assert!(validate_channel_for_width("6g", Some("EHT320"), Some("US"), 193).is_err());
+        // A dense 20 MHz 6 GHz plan keeps separate non-overlapping primaries.
+        let mut a1 = mk("6g", "HE20", "NL"); a1.ap = "a1".into(); a1.channel = Some(1);
+        let mut a2 = mk("6g", "HE20", "NL"); a2.ap = "a2".into(); a2.channel = Some(5);
+        let mut a3 = mk("6g", "HE20", "NL"); a3.ap = "a3".into(); a3.channel = Some(9);
+        let fp = Floorplan {
+            floor: "1".into(), site: String::new(), holes: vec![], name: "Ground".into(),
+            width_m: 20.0, height_m: 10.0, image_svg: None, scale_m_per_unit: 1.0,
+            scale_source: "explicit".into(), scale_confidence: 1.0, walls: vec![],
+            ap_placements: vec![], areas: Vec::new(), default_wall_profile: None,
+            default_wall_attenuation_db: 3.0, floor_attenuation_db: 12.0, z_m: Some(0.0),
+        };
+        let profs: HashMap<String, WallProfile> = default_profiles().into_iter().map(|p| (p.name.clone(), p)).collect();
+        let mats: HashMap<String, Material> = default_materials().into_iter().map(|m| (m.id.clone(), m)).collect();
+        let plan = plan_channels_and_power(&[fp], &profs, &mats, &[a1, a2, a3], 4.0, -67.0).unwrap();
+        let assigned: Vec<u32> = ["a1", "a2", "a3"].iter()
+            .map(|name| plan.changes.iter().find(|c| c.ap == *name && c.band == "6g")
+                .map_or(0, |c| c.recommended_channel))
+            .collect();
+        assert!(assigned.iter().all(|&ch| ch > 0), "{assigned:?}");
+        let unique: std::collections::HashSet<u32> = assigned.iter().copied().collect();
+        assert_eq!(unique.len(), 3, "20 MHz 6 GHz APs must not overlap: {assigned:?}");
     }
 
     #[test]
