@@ -630,6 +630,8 @@ pub struct DesiredBtm {
     pub target: ::prost::alloc::string::String,
     #[prost(string, tag = "3")]
     pub neighbor_report: ::prost::alloc::string::String,
+    #[prost(string, repeated, tag = "4")]
+    pub neighbor_reports: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct DesiredLocReq {

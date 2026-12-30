@@ -460,6 +460,8 @@ typedef struct _wavetail_DesiredBtm {
     char mac[18];
     char target[18];
     char neighbor_report[256];
+    pb_size_t neighbor_reports_count;
+    char neighbor_reports[8][256];
 } wavetail_DesiredBtm;
 
 typedef struct _wavetail_DesiredLocReq {
@@ -596,7 +598,7 @@ extern "C" {
 #define wavetail_DesiredVlanEntry_init_default   {"", false, wavetail_DesiredVlan_init_default}
 #define wavetail_DesiredNeighbor_init_default    {"", "", ""}
 #define wavetail_DesiredNeighborList_init_default {"", 0, {wavetail_DesiredNeighbor_init_default, wavetail_DesiredNeighbor_init_default, wavetail_DesiredNeighbor_init_default, wavetail_DesiredNeighbor_init_default, wavetail_DesiredNeighbor_init_default, wavetail_DesiredNeighbor_init_default, wavetail_DesiredNeighbor_init_default, wavetail_DesiredNeighbor_init_default, wavetail_DesiredNeighbor_init_default, wavetail_DesiredNeighbor_init_default, wavetail_DesiredNeighbor_init_default, wavetail_DesiredNeighbor_init_default, wavetail_DesiredNeighbor_init_default, wavetail_DesiredNeighbor_init_default, wavetail_DesiredNeighbor_init_default, wavetail_DesiredNeighbor_init_default, wavetail_DesiredNeighbor_init_default, wavetail_DesiredNeighbor_init_default, wavetail_DesiredNeighbor_init_default, wavetail_DesiredNeighbor_init_default, wavetail_DesiredNeighbor_init_default, wavetail_DesiredNeighbor_init_default, wavetail_DesiredNeighbor_init_default, wavetail_DesiredNeighbor_init_default, wavetail_DesiredNeighbor_init_default, wavetail_DesiredNeighbor_init_default, wavetail_DesiredNeighbor_init_default, wavetail_DesiredNeighbor_init_default, wavetail_DesiredNeighbor_init_default, wavetail_DesiredNeighbor_init_default, wavetail_DesiredNeighbor_init_default, wavetail_DesiredNeighbor_init_default}}
-#define wavetail_DesiredBtm_init_default         {"", "", ""}
+#define wavetail_DesiredBtm_init_default         {"", "", "", 0, {"", "", "", "", "", "", "", ""}}
 #define wavetail_DesiredLocReq_init_default      {"", 0, ""}
 #define wavetail_DesiredBlacklist_init_default   {""}
 #define wavetail_DesiredClientAction_init_default {"", "", 0}
@@ -657,7 +659,7 @@ extern "C" {
 #define wavetail_DesiredVlanEntry_init_zero      {"", false, wavetail_DesiredVlan_init_zero}
 #define wavetail_DesiredNeighbor_init_zero       {"", "", ""}
 #define wavetail_DesiredNeighborList_init_zero   {"", 0, {wavetail_DesiredNeighbor_init_zero, wavetail_DesiredNeighbor_init_zero, wavetail_DesiredNeighbor_init_zero, wavetail_DesiredNeighbor_init_zero, wavetail_DesiredNeighbor_init_zero, wavetail_DesiredNeighbor_init_zero, wavetail_DesiredNeighbor_init_zero, wavetail_DesiredNeighbor_init_zero, wavetail_DesiredNeighbor_init_zero, wavetail_DesiredNeighbor_init_zero, wavetail_DesiredNeighbor_init_zero, wavetail_DesiredNeighbor_init_zero, wavetail_DesiredNeighbor_init_zero, wavetail_DesiredNeighbor_init_zero, wavetail_DesiredNeighbor_init_zero, wavetail_DesiredNeighbor_init_zero, wavetail_DesiredNeighbor_init_zero, wavetail_DesiredNeighbor_init_zero, wavetail_DesiredNeighbor_init_zero, wavetail_DesiredNeighbor_init_zero, wavetail_DesiredNeighbor_init_zero, wavetail_DesiredNeighbor_init_zero, wavetail_DesiredNeighbor_init_zero, wavetail_DesiredNeighbor_init_zero, wavetail_DesiredNeighbor_init_zero, wavetail_DesiredNeighbor_init_zero, wavetail_DesiredNeighbor_init_zero, wavetail_DesiredNeighbor_init_zero, wavetail_DesiredNeighbor_init_zero, wavetail_DesiredNeighbor_init_zero, wavetail_DesiredNeighbor_init_zero, wavetail_DesiredNeighbor_init_zero}}
-#define wavetail_DesiredBtm_init_zero            {"", "", ""}
+#define wavetail_DesiredBtm_init_zero            {"", "", "", 0, {"", "", "", "", "", "", "", ""}}
 #define wavetail_DesiredLocReq_init_zero         {"", 0, ""}
 #define wavetail_DesiredBlacklist_init_zero      {""}
 #define wavetail_DesiredClientAction_init_zero   {"", "", 0}
@@ -896,6 +898,7 @@ extern "C" {
 #define wavetail_DesiredBtm_mac_tag              1
 #define wavetail_DesiredBtm_target_tag           2
 #define wavetail_DesiredBtm_neighbor_report_tag  3
+#define wavetail_DesiredBtm_neighbor_reports_tag 4
 #define wavetail_DesiredLocReq_mac_tag           1
 #define wavetail_DesiredLocReq_seq_tag           2
 #define wavetail_DesiredLocReq_iface_tag         3
@@ -1396,7 +1399,8 @@ X(a, STATIC,   REPEATED, MESSAGE,  entries,           2)
 #define wavetail_DesiredBtm_FIELDLIST(X, a) \
 X(a, STATIC,   SINGULAR, STRING,   mac,               1) \
 X(a, STATIC,   SINGULAR, STRING,   target,            2) \
-X(a, STATIC,   SINGULAR, STRING,   neighbor_report,   3)
+X(a, STATIC,   SINGULAR, STRING,   neighbor_report,   3) \
+X(a, STATIC,   REPEATED, STRING,   neighbor_reports,  4)
 #define wavetail_DesiredBtm_CALLBACK NULL
 #define wavetail_DesiredBtm_DEFAULT NULL
 
@@ -1628,7 +1632,7 @@ extern const pb_msgdesc_t wavetail_DesiredState_msg;
 #define wavetail_ClientResponse_size             99
 #define wavetail_DesiredBlacklist_size           19
 #define wavetail_DesiredBoolEntry_size           67
-#define wavetail_DesiredBtm_size                 296
+#define wavetail_DesiredBtm_size                 2360
 #define wavetail_DesiredClientAction_size        47
 #define wavetail_DesiredLocReq_size              63
 #define wavetail_DesiredMdnsDevice_size          2099
@@ -1636,7 +1640,7 @@ extern const pb_msgdesc_t wavetail_DesiredState_msg;
 #define wavetail_DesiredNeighbor_size            311
 #define wavetail_DesiredPrivatePsk_size          188
 #define wavetail_DesiredProfile_size             76504
-#define wavetail_DesiredState_size               6567542
+#define wavetail_DesiredState_size               8681078
 #define wavetail_DesiredUciEntry_size            388
 #define wavetail_DesiredVlanEntry_size           55
 #define wavetail_DesiredVlan_size                36

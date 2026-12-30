@@ -97,26 +97,106 @@ static void test_take_group_splits_and_compacts(void)
 static void test_btm_args(void)
 {
 	char out[512];
+	const char *one[] = {"0200000000020080248100006c02012c00"};
+	const char *two[] = {
+		"0200000000020080248100006c02012c00",
+		"0200000000030080248100006c02012d00",
+	};
 
-	/* With candidate neighbor report: abridged + neighbors array, canonical MAC. */
-	CHECK(steer_btm_args("AA:BB:CC:DD:EE:01",
-			     "0200000000020080248100006c02012c00", out, sizeof(out)));
+	/* One candidate: abridged + neighbors array, canonical MAC. */
+	CHECK(steer_btm_args("AA:BB:CC:DD:EE:01", one, 1, out, sizeof(out)));
 	CHECK(strstr(out, "\"addr\":\"aa:bb:cc:dd:ee:01\""));
 	CHECK(strstr(out, "\"abridged\":true"));
 	CHECK(strstr(out, "\"neighbors\":[\"0200000000020080248100006c02012c00\"]"));
 	/* The blob is single-quoted for shell-safe ubus invocation. */
 	CHECK(out[0] == '\'' && out[strlen(out) - 1] == '\'');
 
-	/* Without a neighbor report (empty or NULL): plain abridged request. */
-	CHECK(steer_btm_args("aa:bb:cc:dd:ee:02", "", out, sizeof(out)));
+	/* Multiple candidates preserve controller preference order. */
+	CHECK(steer_btm_args("aa:bb:cc:dd:ee:01", two, 2, out, sizeof(out)));
+	CHECK(strstr(out,
+		     "\"neighbors\":[\"0200000000020080248100006c02012c00\","
+		     "\"0200000000030080248100006c02012d00\"]"));
+
+	/* Without a neighbor report (empty/NULL list): plain abridged request. */
+	CHECK(steer_btm_args("aa:bb:cc:dd:ee:02", NULL, 0, out, sizeof(out)));
 	CHECK(strstr(out, "\"addr\":\"aa:bb:cc:dd:ee:02\""));
 	CHECK(!strstr(out, "neighbors"));
-	CHECK(steer_btm_args("aa:bb:cc:dd:ee:02", NULL, out, sizeof(out)));
+	const char *empty[] = {""};
+	CHECK(steer_btm_args("aa:bb:cc:dd:ee:02", empty, 0, out, sizeof(out)));
+	CHECK(!strstr(out, "neighbors"));
 
-	/* Invalid inputs rejected: bad MAC, odd-length hex, too-short report. */
-	CHECK(!steer_btm_args("zz", NULL, out, sizeof(out)));
-	CHECK(!steer_btm_args("aa:bb:cc:dd:ee:03", "abcde", out, sizeof(out)));
-	CHECK(!steer_btm_args("aa:bb:cc:dd:ee:03", "aabb", out, sizeof(out)));
+	/* Invalid inputs rejected: bad MAC, odd-length hex, too-short report,
+	 * too many candidates, output buffer too small. */
+	CHECK(!steer_btm_args("zz", NULL, 0, out, sizeof(out)));
+	const char *odd[] = {"abcde"};
+	const char *shorthex[] = {"aabb"};
+	const char *bad[] = {NULL};
+	CHECK(!steer_btm_args("aa:bb:cc:dd:ee:03", odd, 1, out, sizeof(out)));
+	CHECK(!steer_btm_args("aa:bb:cc:dd:ee:03", shorthex, 1, out, sizeof(out)));
+	CHECK(!steer_btm_args("aa:bb:cc:dd:ee:03", bad, 1, out, sizeof(out)));
+	CHECK(!steer_btm_args("aa:bb:cc:dd:ee:03", NULL, 1, out, sizeof(out)));
+	CHECK(!steer_btm_args("aa:bb:cc:dd:ee:03", two, 2, out, 64));
+	const char *many[STEER_MAX_CANDIDATES + 1];
+	for (size_t i = 0; i <= STEER_MAX_CANDIDATES; i++)
+		many[i] = one[0];
+	CHECK(!steer_btm_args("aa:bb:cc:dd:ee:03", many,
+			      STEER_MAX_CANDIDATES + 1, out, sizeof(out)));
+}
+
+static void test_btm_reports_from_json(void)
+{
+	const char *reports[STEER_MAX_CANDIDATES];
+	const char *r1 = "0200000000020080248100006c02012c00";
+	const char *r2 = "0200000000030080248100006c02012d00";
+
+	/* Preferred full list is extracted in order. */
+	json_object *e = json_tokener_parse(
+		"{\"mac\":\"aa:bb:cc:dd:ee:01\",\"target\":\"02:00:00:00:00:02\","
+		"\"neighbor_report\":\"bad\","
+		"\"neighbor_reports\":[\"0200000000020080248100006c02012c00\","
+		"\"not-hex\",\"0200000000030080248100006c02012d00\"]}");
+	CHECK(e != NULL);
+	size_t n = steer_btm_reports_from_json(e, reports, STEER_MAX_CANDIDATES);
+	CHECK(n == 2);
+	CHECK(n == 2 && !strcmp(reports[0], r1));
+	CHECK(n == 2 && !strcmp(reports[1], r2));
+	json_object_put(e);
+
+	/* Legacy single-report desired entries still work. */
+	e = json_tokener_parse(
+		"{\"mac\":\"aa:bb:cc:dd:ee:01\",\"target\":\"02:00:00:00:00:02\","
+		"\"neighbor_report\":\"0200000000020080248100006c02012c00\"}");
+	CHECK(e != NULL);
+	n = steer_btm_reports_from_json(e, reports, STEER_MAX_CANDIDATES);
+	CHECK(n == 1 && !strcmp(reports[0], r1));
+	json_object_put(e);
+
+	/* Invalid full list falls back to the legacy singular report. */
+	e = json_tokener_parse(
+		"{\"mac\":\"aa:bb:cc:dd:ee:01\",\"target\":\"02:00:00:00:00:02\","
+		"\"neighbor_report\":\"0200000000020080248100006c02012c00\","
+		"\"neighbor_reports\":[\"bad\"]}");
+	CHECK(e != NULL);
+	n = steer_btm_reports_from_json(e, reports, STEER_MAX_CANDIDATES);
+	CHECK(n == 1 && !strcmp(reports[0], r1));
+	json_object_put(e);
+
+	/* Missing or invalid reports yield none. */
+	e = json_tokener_parse("{\"mac\":\"aa:bb:cc:dd:ee:01\",\"neighbor_reports\":[]}");
+	CHECK(e != NULL);
+	CHECK(steer_btm_reports_from_json(e, reports, STEER_MAX_CANDIDATES) == 0);
+	json_object_put(e);
+
+	/* More than STEER_MAX_CANDIDATES entries are capped safely. */
+	e = json_object_new_object();
+	CHECK(e != NULL);
+	json_object *arr = json_object_new_array();
+	for (int i = 0; i < STEER_MAX_CANDIDATES + 2; i++)
+		json_object_array_add(arr, json_object_new_string(r1));
+	json_object_object_add(e, "neighbor_reports", arr);
+	n = steer_btm_reports_from_json(e, reports, STEER_MAX_CANDIDATES);
+	CHECK(n == STEER_MAX_CANDIDATES);
+	json_object_put(e);
 }
 
 int main(void)
@@ -124,6 +204,7 @@ int main(void)
 	test_push_validation_and_dedup();
 	test_take_group_splits_and_compacts();
 	test_btm_args();
+	test_btm_reports_from_json();
 	if (failures) {
 		printf("%d failure(s)\n", failures);
 		return 1;

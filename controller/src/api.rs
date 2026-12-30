@@ -303,16 +303,36 @@ fn xml_escape(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
-/// One BTM action per client: keep the strongest target.
+fn btm_report_count(v: &serde_json::Value) -> usize {
+    v.get("neighbor_reports")
+        .and_then(|n| n.as_array())
+        .map_or(0, Vec::len)
+}
+
+fn cmp_btm_rcpi(a: Option<u32>, b: Option<u32>) -> std::cmp::Ordering {
+    match (a, b) {
+        (Some(ra), Some(rb)) => rb.cmp(&ra),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    }
+}
+
+/// One BTM action per client: keep the entry with the richest candidate list
+/// (or, for legacy single-candidate entries, the longer neighbor report).
 fn dedupe_btm(list: &[serde_json::Value]) -> Vec<serde_json::Value> {
     let mut best: std::collections::HashMap<String, serde_json::Value> = std::collections::HashMap::new();
     for v in list {
         let Some(mac) = v.get("mac").and_then(|m| m.as_str()) else { continue };
         match best.get(mac) {
             Some(prev) => {
+                let prev_count = btm_report_count(prev);
+                let this_count = btm_report_count(v);
                 let prev_report = prev.get("neighbor_report").and_then(|n| n.as_str()).unwrap_or("");
                 let this_report = v.get("neighbor_report").and_then(|n| n.as_str()).unwrap_or("");
-                if this_report.len() > prev_report.len() {
+                if this_count > prev_count
+                    || (this_count == prev_count && this_report.len() > prev_report.len())
+                {
                     best.insert(mac.to_string(), v.clone());
                 }
             }
@@ -722,7 +742,8 @@ fn handle_agent_client(
             if let Some(last) = store.get_hot_user_field("btm_last", &req.mac, assoc_now) {
                 let from = last.get("from").and_then(|v| v.as_str());
                 let to = last.get("to").and_then(|v| v.as_str());
-                if from == Some(cn) && to == prev_ap.as_deref() {
+                // Same-AP band steering has from == to; it is not a roam-back.
+                if from == Some(cn) && to == prev_ap.as_deref() && to != Some(cn) {
                         store.set_local(
                             StateKey::UserField {
                                 client: req.mac.clone(),
@@ -1417,6 +1438,14 @@ fn desired_profile_to_pb(v: &serde_json::Value) -> crate::agent_bus_pb::DesiredP
     }
 }
 
+fn pb_string_limited(s: &str, max_bytes: usize) -> String {
+    let mut end = s.len().min(max_bytes);
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
+}
+
 fn desired_value_to_pb(v: &serde_json::Value) -> crate::agent_bus_pb::DesiredState {
     let ob = |k: &str| v.get(k).and_then(serde_json::Value::as_bool);
     let oi = |k: &str| v.get(k).and_then(serde_json::Value::as_i64).map(|n| n as i32);
@@ -1469,6 +1498,12 @@ fn desired_value_to_pb(v: &serde_json::Value) -> crate::agent_bus_pb::DesiredSta
                 mac: o.get("mac").and_then(|y| y.as_str()).unwrap_or("").to_string(),
                 target: o.get("target").and_then(|y| y.as_str()).unwrap_or("").to_string(),
                 neighbor_report: o.get("neighbor_report").and_then(|y| y.as_str()).unwrap_or("").to_string(),
+                neighbor_reports: o.get("neighbor_reports").and_then(|y| y.as_array())
+                    .map(|a| a.iter()
+                        .filter_map(|x| x.as_str().map(|s| pb_string_limited(s, 255)))
+                        .take(crate::neighbor::MAX_BTM_CANDIDATES)
+                        .collect())
+                    .unwrap_or_default(),
             })
         }).collect()).unwrap_or_default(),
         loc_req: v.get("loc_req").filter(|x| x.is_object()).and_then(|x| {
@@ -2767,31 +2802,36 @@ fn build_desired_state(store: &StateStore, cn: &str) -> Vec<u8> {
                 }
             }
         }
-        // 11k neighbor reports: same-SSID RF neighbors per BSS, from the
-        // controller-known BSS inventory and floorplan geometry. The
-        // agent pushes these into hostapd's neighbor DB (rrm_nr_set).
-        let mut neighbor_positions = std::collections::HashMap::new();
-        for (name, (floor, p)) in
-            crate::ui::ap_placements_snapshot(store, at)
-        {
-            neighbor_positions.insert(name, (floor, p.x, p.y));
-        }
+        // 11k neighbor reports: same-SSID neighbors per BSS (including
+        // same-AP other-band BSSes), from the controller-known BSS inventory
+        // and floorplan geometry. The agent pushes these into hostapd's
+        // neighbor DB (rrm_nr_set).
+        let placements = crate::ui::ap_placements_snapshot(store, at);
+        let neighbor_positions: std::collections::HashMap<String, (String, f64, f64)> = placements
+            .iter()
+            .map(|(name, (floor, p))| (name.clone(), (floor.clone(), p.x, p.y)))
+            .collect();
         let floor_z: std::collections::HashMap<String, f64> = crate::rf::load_floorplans(store, at)
             .iter()
             .map(|f| (f.floor.clone(), crate::rf::floor_number(f)))
             .collect();
         let neighbors = crate::neighbor::desired_neighbors_json(store, cn, &neighbor_positions, &floor_z, at);
         // 11v BTM steering: clients on this AP that hear a same-SSID
-        // neighbor better than any local BSS while the local signal is
-        // weak (RCPI units; dBm = rcpi/2 - 110). Decisions use beacon
-        // table reports only — the AP never leaves its channel. Fleet
-        // steer_btm gates it (default on).
+        // candidate better than their serving BSS while the serving signal
+        // is weak (RCPI units; dBm = rcpi/2 - 110). Decisions use beacon
+        // table reports only — the AP never leaves its channel. The BTM
+        // candidate list carries every eligible same-SSID BSS with a BSS
+        // Transition Candidate Preference subelement: 6 GHz > 5 GHz > 2.4 GHz,
+        // and within a band ranked by rough client position (or observed
+        // RCPI when no position fix is available). Fleet steer_btm gates it
+        // (default on).
         let steer = ap_fleet.get("steer_btm").and_then(serde_json::Value::as_bool).unwrap_or(true);
         let mut btm: Vec<serde_json::Value> = Vec::new();
-        let mut own_bssids: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for e in crate::neighbor::ap_bss(store, cn, at) {
-            own_bssids.insert(e.bssid.to_ascii_lowercase());
-        }
+        let own_bsses = crate::neighbor::ap_bss(store, cn, at);
+        let own_by_bssid: std::collections::HashMap<String, &crate::neighbor::BssEntry> = own_bsses
+            .iter()
+            .map(|b| (b.bssid.to_ascii_lowercase(), b))
+            .collect();
         // Steering candidate metadata by BSSID: op_class/channel (band
         // gate + the NR IE inside the BTM, so the client knows where to
         // probe the target), the owning AP (ping-pong record) and the
@@ -2809,7 +2849,32 @@ fn build_desired_state(store: &StateStore, cn: &str) -> Vec<u8> {
                 cand_meta.insert(b.bssid.to_ascii_lowercase(), (b, ht, ap.clone()));
             }
         }
+        // Anchor table for the rough client position used to rank candidates
+        // within a band (locate::laterate over the same observations).
+        let mut anchors: std::collections::HashMap<String, (String, f64, f64, f64)> =
+            std::collections::HashMap::new();
+        for (key, (_, _, ap)) in &cand_meta {
+            let Some((floor, p)) = placements.get(ap) else { continue };
+            let gain = p.antenna_gain_dbi.unwrap_or_else(|| {
+                p.antenna_profile.as_deref()
+                    .and_then(crate::rf::AntennaProfile::parse)
+                    .map_or(3.0, crate::rf::AntennaProfile::default_gain_dbi)
+            });
+            let eirp = p.tx_power_dbm.unwrap_or(20.0) + gain;
+            anchors.insert(key.clone(), (floor.clone(), p.x, p.y, eirp));
+        }
         let band_rank = crate::neighbor::band_rank;
+        const WEAK_RCPI: u32 = 76; // -72 dBm
+        const BETTER_BY_RCPI: u32 = 16; // 8 dB — steer only on certainty
+        const GOOD_RCPI: u32 = 88; // -66 dBm
+        struct BtmCandidate {
+            bssid: String,
+            ap: String,
+            neighbor: crate::neighbor::NeighborEntry,
+            band_rank: u8,
+            distance_m: Option<f64>,
+            rcpi: Option<u32>,
+        }
         for (client, ()) in store.client_field_snapshot("ap", at).iter().filter_map(|u| {
             let StateKey::UserField { client, .. } = &u.key else { return None };
             u.value.as_str().filter(|a| a == &cn).map(|_| (client.clone(), ()))
@@ -2828,23 +2893,41 @@ fn build_desired_state(store: &StateStore, cn: &str) -> Vec<u8> {
                 }
             }
             let obs = crate::locate::client_observations(store, &client, at);
-            let best_own = obs
-                .iter()
-                .filter(|o| own_bssids.contains(&o.bssid))
-                .map(|o| o.rcpi)
-                .max();
-            let best_other = obs
-                .iter()
-                .filter(|o| !own_bssids.contains(&o.bssid))
-                .max_by_key(|o| o.rcpi);
-            const WEAK_RCPI: u32 = 76; // -72 dBm
-            const BETTER_BY_RCPI: u32 = 16; // 8 dB — steer only on certainty
-            const GOOD_RCPI: u32 = 88; // -66 dBm
-            let (Some(own), Some(other)) = (best_own, best_other) else { continue };
-            if own >= WEAK_RCPI || other.rcpi < GOOD_RCPI || other.rcpi < own + BETTER_BY_RCPI {
+            if obs.is_empty() {
                 continue;
             }
-            let Some((b, ht, to_ap)) = cand_meta.get(&other.bssid) else { continue };
+            // Serving BSS: the client's associated iface when known, else the
+            // strongest own BSS in the beacon report, else a single-BSS AP.
+            let client_iface = store
+                .get(&StateKey::UserField { client: client.clone(), field: "iface".into() }, at)
+                .and_then(|v| v.as_str().map(String::from));
+            let serving = client_iface.as_deref()
+                .and_then(|iface| own_bsses.iter().find(|b| b.iface == iface))
+                .or_else(|| obs.iter()
+                    .filter(|o| own_by_bssid.contains_key(&o.bssid.to_ascii_lowercase()))
+                    .max_by_key(|o| o.rcpi)
+                    .and_then(|o| own_by_bssid.get(&o.bssid.to_ascii_lowercase()).copied()))
+                .or_else(|| if own_bsses.len() == 1 { own_bsses.first() } else { None });
+            let Some(serving) = serving else { continue };
+            let serving_bssid = serving.bssid.to_ascii_lowercase();
+            let Some(own_rcpi) = obs
+                .iter()
+                .find(|o| o.bssid.eq_ignore_ascii_case(&serving_bssid))
+                .map(|o| o.rcpi)
+            else { continue };
+            if own_rcpi >= WEAK_RCPI {
+                continue;
+            }
+            let serving_ssid = if serving.ssid.is_empty() {
+                store.get(&StateKey::UserField { client: client.clone(), field: "ssid".into() }, at)
+                    .and_then(|v| v.as_str().map(String::from))
+                    .unwrap_or_default()
+            } else {
+                serving.ssid.clone()
+            };
+            if serving_ssid.is_empty() {
+                continue;
+            }
             // Band gate: never steer down (2g < 5g < 6g). A client seen
             // on 5/6 GHz never gets a 2.4 GHz candidate; 6 GHz targets
             // are discoverable via the beacon RNR (built from the same
@@ -2852,32 +2935,112 @@ fn build_desired_state(store: &StateStore, cn: &str) -> Vec<u8> {
             let client_rank = store
                 .get(&StateKey::UserField { client: client.clone(), field: "band".into() }, at)
                 .and_then(|v| v.as_str().map(band_rank))
-                .unwrap_or(0);
-            if band_rank(crate::neighbor::op_class_band(b.op_class)) < client_rank {
+                .unwrap_or_else(|| band_rank(crate::neighbor::op_class_band(serving.op_class)));
+            let fix = crate::locate::laterate(&obs, &anchors);
+            let obs_map: std::collections::HashMap<String, u32> = obs
+                .iter()
+                .map(|o| (o.bssid.to_ascii_lowercase(), o.rcpi))
+                .collect();
+            let mut candidates: Vec<BtmCandidate> = Vec::new();
+            for (key, (b, ht, ap)) in &cand_meta {
+                if b.bssid.is_empty() || b.channel == 0 || b.op_class == 0 {
+                    continue;
+                }
+                if key == &serving_bssid || b.ssid != serving_ssid {
+                    continue;
+                }
+                let target_rank = band_rank(crate::neighbor::op_class_band(b.op_class));
+                if target_rank < client_rank {
+                    continue;
+                }
+                let distance_m = fix.as_ref().and_then(|f| {
+                    placements.get(ap).map(|(floor, p)| {
+                        let dz = (floor_z.get(&f.floor).copied().unwrap_or(0.0)
+                            - floor_z.get(floor).copied().unwrap_or(0.0))
+                            .abs();
+                        ((f.x - p.x).powi(2) + (f.y - p.y).powi(2) + dz * dz).sqrt()
+                    })
+                });
+                let rcpi = obs_map.get(key).copied();
+                let neighbor = crate::neighbor::NeighborEntry {
+                    bssid: b.bssid.clone(),
+                    ssid: b.ssid.clone(),
+                    op_class: b.op_class,
+                    channel: b.channel,
+                    mode: crate::neighbor::mode_from_htmode(ht),
+                    htmode: ht.clone(),
+                };
+                candidates.push(BtmCandidate {
+                    bssid: key.clone(),
+                    ap: ap.clone(),
+                    neighbor,
+                    band_rank: target_rank,
+                    distance_m,
+                    rcpi,
+                });
+            }
+            // Require at least one candidate the client demonstrably hears
+            // well above the serving BSS.
+            if !candidates.iter().any(|c| {
+                c.rcpi.is_some_and(|r| r >= GOOD_RCPI && r >= own_rcpi + BETTER_BY_RCPI)
+            }) {
                 continue;
             }
-            let neighbor = crate::neighbor::NeighborEntry {
-                bssid: b.bssid.clone(),
-                ssid: b.ssid.clone(),
-                op_class: b.op_class,
-                channel: b.channel,
-                mode: crate::neighbor::mode_from_htmode(ht),
-                htmode: ht.clone(),
-            };
+            let has_fix = fix.is_some();
+            candidates.sort_by(|a, b| {
+                b.band_rank.cmp(&a.band_rank)
+                    .then_with(|| {
+                        if has_fix {
+                            match (a.distance_m, b.distance_m) {
+                                (Some(da), Some(db)) => da
+                                    .partial_cmp(&db)
+                                    .unwrap_or(std::cmp::Ordering::Equal),
+                                (Some(_), None) => std::cmp::Ordering::Less,
+                                (None, Some(_)) => std::cmp::Ordering::Greater,
+                                (None, None) => cmp_btm_rcpi(a.rcpi, b.rcpi),
+                            }
+                        } else {
+                            cmp_btm_rcpi(a.rcpi, b.rcpi)
+                        }
+                    })
+                    .then_with(|| a.bssid.cmp(&b.bssid))
+            });
+            let mut reports: Vec<String> = Vec::new();
+            let mut primary: Option<(String, String)> = None;
+            for (idx, cand) in candidates
+                .iter()
+                .take(crate::neighbor::MAX_BTM_CANDIDATES)
+                .enumerate()
+            {
+                // Preference values 1–255, 255 most preferred; 0 is excluded
+                // (802.11-2020 §11.21.7.3). Candidates are already sorted in
+                // descending preference order, so index 0 gets 255.
+                let preference = u8::try_from(255usize - idx).unwrap_or(1);
+                let report = crate::neighbor::neighbor_report_hex_with_preference(
+                    &cand.neighbor,
+                    preference,
+                );
+                if report.is_empty() {
+                    continue;
+                }
+                if primary.is_none() {
+                    primary = Some((cand.neighbor.bssid.clone(), cand.ap.clone()));
+                }
+                reports.push(report);
+            }
+            let Some((target, to_ap)) = primary else { continue };
             btm.push(serde_json::json!({
-                "mac": client,
-                "target": neighbor.bssid,
-                "neighbor_report": crate::neighbor::neighbor_report_hex(&neighbor),
+                "mac": client.clone(),
+                "target": target,
+                "neighbor_report": reports[0].clone(),
+                "neighbor_reports": reports,
             }));
             // Record the steer for roam-back detection (assoc route).
-            {
-                let to_ap = to_ap.clone();
-                store.set_local(
-                    StateKey::UserField { client: client.clone(), field: "btm_last".into() },
-                    serde_json::json!({"from": cn, "to": to_ap, "at": now_ms()}),
-                    Some(now_ms() + 3_600_000),
-                );
-            }
+            store.set_local(
+                StateKey::UserField { client: client.clone(), field: "btm_last".into() },
+                serde_json::json!({"from": cn, "to": to_ap.clone(), "at": now_ms()}),
+                Some(now_ms() + 3_600_000),
+            );
         }
         let btm = dedupe_btm(&btm);
         // Per-AP globals from the fleet entry
@@ -4894,6 +5057,193 @@ ap "a1" {
         }).to_string();
         route(&store, "POST", "/v1/agent/beacon-report", rep.as_bytes(), false, Some("ap1"), None).await;
         assert!(desired_btm(&store, "ap1").await.is_empty(), "6g client must not be steered to 5g");
+    }
+
+    fn btm_report_bssid_and_pref(hex: &str) -> (String, u8) {
+        let bytes: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect();
+        let bssid = bytes[..6]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<Vec<_>>()
+            .join(":");
+        let mut pref = 0;
+        let mut i = 13;
+        while i + 1 < bytes.len() {
+            let id = bytes[i];
+            let len = bytes[i + 1] as usize;
+            if i + 2 + len > bytes.len() {
+                break;
+            }
+            if id == 3 && len == 1 {
+                pref = bytes[i + 2];
+            }
+            i += 2 + len;
+        }
+        (bssid, pref)
+    }
+
+    /// Multi-band client on ap1's 2.4 GHz BSS with same-SSID 2.4/5/6 GHz
+    /// candidates at known floorplan positions. Each AP has 0 dBm TX and
+    /// 3 dBi gain so the synthetic RCPIs produce a weak serving signal and
+    /// strong neighbor signals.
+    async fn btm_multi_band_setup(tag: &str, with_placements: bool) -> StateStore {
+        let store = StateStore::new(tag);
+        for (ap, ifname, bssid, oc, ch) in [
+            ("ap1", "w2", "02:00:00:00:20:01", 81, 6),
+            ("ap2", "w5n", "02:00:00:00:20:02", 128, 36),
+            ("ap3", "w5f", "02:00:00:00:20:03", 128, 40),
+            ("ap4", "w6n", "02:00:00:00:20:04", 134, 49),
+            ("ap5", "w2n", "02:00:00:00:20:05", 81, 11),
+            ("ap6", "w6f", "02:00:00:00:20:06", 134, 53),
+        ] {
+            let body = serde_json::json!([{
+                "ifname": ifname, "bssid": bssid, "ssid": "net",
+                "op_class": oc, "channel": ch,
+            }]).to_string();
+            let r = route(&store, "POST", "/v1/agent/bss-inventory", body.as_bytes(), false, Some(ap), None).await;
+            assert!(r.starts_with(b"HTTP/1.1 200"));
+        }
+        if with_placements {
+            let mut placed = Vec::new();
+            for (ap, x, y) in [
+                ("ap1", 2.0, 5.0),
+                ("ap2", 22.0, 5.0),
+                ("ap3", 40.0, 5.0),
+                ("ap4", 25.0, 5.0),
+                ("ap5", 23.0, 5.0),
+                ("ap6", 45.0, 5.0),
+            ] {
+                let mut p = placement(ap, x, y);
+                p.tx_power_dbm = Some(0.0);
+                p.antenna_gain_dbi = Some(3.0);
+                placed.push(p);
+            }
+            let fp = crate::rf::Floorplan {
+                floor: "1".into(), site: "s".into(), holes: vec![], name: "F".into(),
+                width_m: 50.0, height_m: 50.0, image_svg: None, scale_m_per_unit: 1.0,
+                scale_source: String::new(), scale_confidence: 1.0, walls: vec![],
+                ap_placements: placed,
+                areas: Vec::new(),
+                default_wall_profile: None, default_wall_attenuation_db: 3.0,
+                floor_attenuation_db: 12.0, z_m: Some(0.0),
+            };
+            crate::rf::save_floorplan(&store, &fp).unwrap();
+        }
+        store.set_local(
+            StateKey::UserField { client: "02:00:00:00:00:21".into(), field: "ap".into() },
+            serde_json::json!("ap1"), None,
+        );
+        store.set_local(
+            StateKey::UserField { client: "02:00:00:00:00:21".into(), field: "band".into() },
+            serde_json::json!("2g"), None,
+        );
+        // Client near (20, 5): ap1 2.4 serving weak (70), ap2 5g near (128),
+        // ap3 5g far (68), ap4 6g near (104), ap5 2.4 near (118),
+        // ap6 6g far (62).
+        let rep = serde_json::json!({
+            "ifname": "w2", "client": "02:00:00:00:00:21",
+            "reports": [
+                {"bssid": "02:00:00:00:20:01", "rcpi": 70},
+                {"bssid": "02:00:00:00:20:02", "rcpi": 128},
+                {"bssid": "02:00:00:00:20:03", "rcpi": 68},
+                {"bssid": "02:00:00:00:20:04", "rcpi": 104},
+                {"bssid": "02:00:00:00:20:05", "rcpi": 118},
+                {"bssid": "02:00:00:00:20:06", "rcpi": 62},
+            ],
+        }).to_string();
+        let r = route(&store, "POST", "/v1/agent/beacon-report", rep.as_bytes(), false, Some("ap1"), None).await;
+        assert!(r.starts_with(b"HTTP/1.1 200"));
+        store
+    }
+
+    #[tokio::test]
+    async fn btm_candidates_prefer_6g_then_5g_then_2g_and_position() {
+        let store = btm_multi_band_setup("btm-multi-pos", true).await;
+        let btm = desired_btm(&store, "ap1").await;
+        assert_eq!(btm.len(), 1, "{btm:?}");
+        let reports: Vec<&str> = btm[0]["neighbor_reports"]
+            .as_array()
+            .expect("neighbor_reports array")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(reports.len(), 5, "one candidate per other same-SSID BSS: {reports:?}");
+        let parsed: Vec<(String, u8)> = reports
+            .iter()
+            .map(|r| btm_report_bssid_and_pref(r))
+            .collect();
+        // 6 GHz band first, nearest first; then 5 GHz nearest first; then 2.4.
+        assert_eq!(
+            parsed,
+            vec![
+                ("02:00:00:00:20:04".to_string(), 255),
+                ("02:00:00:00:20:06".to_string(), 254),
+                ("02:00:00:00:20:02".to_string(), 253),
+                ("02:00:00:00:20:03".to_string(), 252),
+                ("02:00:00:00:20:05".to_string(), 251),
+            ],
+            "{parsed:?}"
+        );
+        assert_eq!(btm[0]["target"], "02:00:00:00:20:04");
+        assert_eq!(btm[0]["neighbor_report"], reports[0]);
+    }
+
+    #[tokio::test]
+    async fn btm_candidates_without_position_fallback_to_rcpi_within_band() {
+        // No floorplan placements: no laterate fix, so within a band observed
+        // RCPI breaks ties while band priority still dominates.
+        let store = btm_multi_band_setup("btm-multi-nofix", false).await;
+        let btm = desired_btm(&store, "ap1").await;
+        assert_eq!(btm.len(), 1, "{btm:?}");
+        let parsed: Vec<(String, u8)> = btm[0]["neighbor_reports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(btm_report_bssid_and_pref)
+            .collect();
+        assert_eq!(
+            parsed,
+            vec![
+                ("02:00:00:00:20:04".to_string(), 255),
+                ("02:00:00:00:20:06".to_string(), 254),
+                ("02:00:00:00:20:02".to_string(), 253),
+                ("02:00:00:00:20:03".to_string(), 252),
+                ("02:00:00:00:20:05".to_string(), 251),
+            ],
+            "{parsed:?}"
+        );
+    }
+
+    #[test]
+    fn desired_btm_proto_carries_candidate_reports() {
+        let long = "ab".repeat(200);
+        let mut reports = vec![
+            "0200000000200400000000".to_string(),
+            "0200000000200200000000".to_string(),
+        ];
+        reports.push(long.clone());
+        for _ in 0..10 {
+            reports.push("0200000000200300000000".to_string());
+        }
+        let v = serde_json::json!({
+            "btm": [{
+                "mac": "02:00:00:00:00:21",
+                "target": "02:00:00:00:20:04",
+                "neighbor_report": "0200000000200400000000",
+                "neighbor_reports": reports
+            }]
+        });
+        let pb = desired_value_to_pb(&v);
+        assert_eq!(pb.btm.len(), 1);
+        assert_eq!(pb.btm[0].neighbor_report, "0200000000200400000000");
+        assert_eq!(pb.btm[0].neighbor_reports.len(), crate::neighbor::MAX_BTM_CANDIDATES);
+        assert_eq!(pb.btm[0].neighbor_reports[0], "0200000000200400000000");
+        assert_eq!(pb.btm[0].neighbor_reports[2].len(), 255);
+        assert!(long.starts_with(&pb.btm[0].neighbor_reports[2]));
     }
 
     #[test]

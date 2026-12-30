@@ -150,6 +150,7 @@ wavetail.DesiredNeighborList.entries max_count:32
 wavetail.DesiredBtm.mac max_size:18
 wavetail.DesiredBtm.target max_size:18
 wavetail.DesiredBtm.neighbor_report max_size:256
+wavetail.DesiredBtm.neighbor_reports max_count:8 max_size:256
 wavetail.DesiredLocReq.mac max_size:18
 wavetail.DesiredLocReq.iface max_size:32
 wavetail.DesiredBlacklist.mac max_size:18

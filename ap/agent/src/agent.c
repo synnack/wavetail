@@ -6325,9 +6325,10 @@ static void run_loc_req(json_object *root)
 }
 
 /* 11v BTM steering from desired: {"btm":[{"mac":..,"target":..,
- * "neighbor_report":hex}]}. The candidate list carries the controller-built
- * Neighbor Report element. Same (client,target) is not repeated for 10
- * minutes. */
+ * "neighbor_report":hex,"neighbor_reports":[hex,...]}]}. The candidate list
+ * carries the controller-built Neighbor Report element bodies with
+ * preference subelements, in descending preference order. Same
+ * (client,target) is not repeated for 10 minutes. */
 static void run_btm(json_object *root)
 {
 	json_object *arr;
@@ -6340,7 +6341,6 @@ static void run_btm(json_object *root)
 		json_object *e = json_object_array_get_idx(arr, i);
 		const char *mac = json_get_string(e, "mac");
 		const char *target = json_get_string(e, "target");
-		const char *neighbor_report = json_get_string(e, "neighbor_report");
 		unsigned int m[6];
 		char extra[2], cmac[18], ctgt[18];
 		if (!mac || !target ||
@@ -6358,7 +6358,10 @@ static void run_btm(json_object *root)
 			continue;
 		snprintf(ctgt, sizeof(ctgt), "%02x:%02x:%02x:%02x:%02x:%02x",
 			 m[0], m[1], m[2], m[3], m[4], m[5]);
-		if (neighbor_report && !steer_neighbor_report_ok(neighbor_report))
+		const char *reports[STEER_MAX_CANDIDATES];
+		size_t n_reports = steer_btm_reports_from_json(
+			e, reports, STEER_MAX_CANDIDATES);
+		if (n_reports == 0)
 			continue;
 		/* 10-minute per-(client,target) dedupe. */
 		static struct { char mac[18]; char tgt[18]; time_t at; } last[AP_MAX_STAS * 4];
@@ -6373,11 +6376,11 @@ static void run_btm(json_object *root)
 		if (slot >= 0 && now - last[slot].at < 600)
 			continue;
 		bool sent = false;
-		char list[512];
-		if (!steer_btm_args(cmac, neighbor_report, list, sizeof(list)))
+		char list[4608];
+		if (!steer_btm_args(cmac, reports, n_reports, list, sizeof(list)))
 			continue;
 		for (int j = 0; j < g_iface_count && !sent; j++) {
-			char cmd[640];
+			char cmd[4800];
 			fmt_buf(cmd, sizeof(cmd),
 				 "ubus call hostapd.%s bss_transition_request %s 2>/dev/null",
 				 g_ifaces[j].name, list);
@@ -7293,6 +7296,11 @@ static json_object *desired_pb_to_json(const wavetail_DesiredState *m)
 		pb_obj_add_str(e, "mac", m->btm[i].mac, true);
 		pb_obj_add_str(e, "target", m->btm[i].target, true);
 		pb_obj_add_str(e, "neighbor_report", m->btm[i].neighbor_report, true);
+		json_object *reports = json_object_new_array();
+		for (pb_size_t j = 0; j < m->btm[i].neighbor_reports_count; j++)
+			json_object_array_add(reports,
+					      json_object_new_string(m->btm[i].neighbor_reports[j]));
+		json_object_object_add(e, "neighbor_reports", reports);
 		json_object_array_add(arr, e);
 	}
 	json_object_object_add(root, "btm", arr);

@@ -397,7 +397,11 @@ message DesiredNeighborList {
 message DesiredBtm {
   string mac = 1;
   string target = 2;
+  // Legacy single candidate (most preferred), kept for older agents.
   string neighbor_report = 3;
+  // Full candidate list in descending preference order; each entry carries
+  // its BSS Transition Candidate Preference subelement.
+  repeated string neighbor_reports = 4;
 }
 
 message DesiredLocReq {
