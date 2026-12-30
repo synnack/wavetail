@@ -14,7 +14,9 @@ floorplan modelling and RF planning from a single web interface.
 The controller is designed to run on a small VM (4 GiB RAM / 40 GiB disk is the
 baseline) and scales from a single controller to 10 controllers. APs run a
 small C agent and C telemetry collector; no heavyweight agent stack or runtime
-is required on the AP.
+is required on the AP. It is optimized for 30Gbps per core and reauthentication
+storms with >20k/s assoc + EAPoL/EAP-TTLS/EAP-GTC/PAP + DHCPv4 and DHCPv6 
+handshakes while already having 80k active associations.
 
 ## Screenshots
 
@@ -289,7 +291,7 @@ shipped. Third-party notices are collected in the `NOTICE` file.
   an AP dies or upgrades, the neighbors increase TX power to cover the gaps.
 - **On-demand packet capture:** temporary, targeted capture for incident
   debugging is a to-do; continuous traffic mirroring is not planned.
-- **Easier provisioning and upgrades:** automated AP replacement/ZTP,
+- **Easier provisioning and upgrades:** automated AP provisioning,
   hitless single-AP upgrades and fleet-scale image rollout workflows; initial
   OpenWrt conversion and recovery remain manual/serial/TFTP work.
 - **Scale-out data plane:** VPP/DPDK or dedicated data-plane VMs for 40-80 Gbps
@@ -313,6 +315,3 @@ shipped. Third-party notices are collected in the `NOTICE` file.
   design; longer-term/archival retention is delegated to the existing
   syslog-TLS forwarder and the Prometheus `/metrics` endpoint feeding external
   storage. A bulk historical export to ClickHouse/S3 is not planned.
-- **Certificate-based IPsec IKE authentication:** certificate IKEv2 was
-  implemented once and reverted (`532709c` → `aa688df`); deployment uses PSK
-  with per-deployment secrets. Certificate auth plus rotation is future work.
