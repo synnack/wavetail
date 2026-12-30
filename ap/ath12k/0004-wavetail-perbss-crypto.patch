@@ -1,3 +1,17 @@
+diff --git a/drivers/net/wireless/ath/ath12k/core.c b/drivers/net/wireless/ath/ath12k/core.c
+--- a/drivers/net/wireless/ath/ath12k/core.c
++++ b/drivers/net/wireless/ath/ath12k/core.c
+@@ -1693,7 +1693,9 @@
+ 		break;
+ 	case ATH12K_CRYPT_MODE_HW:
+ 		clear_bit(ATH12K_GROUP_FLAG_HW_CRYPTO_DISABLED, &ag->flags);
+-		clear_bit(ATH12K_GROUP_FLAG_RAW_MODE, &ag->flags);
++		/* Raw split-MAC needs raw 802.11 decap/encap; per-BSS
++		 * hw_crypto_disabled in WMI disables hardware crypto only for raw BSSes. */
++		set_bit(ATH12K_GROUP_FLAG_RAW_MODE, &ag->flags);
+ 		break;
+ 	default:
+ 		ath12k_info(NULL, "invalid crypto_mode: %d\n", ath12k_crypto_mode);
 diff --git a/drivers/net/wireless/ath/ath12k/wmi.h b/drivers/net/wireless/ath/ath12k/wmi.h
 --- a/drivers/net/wireless/ath/ath12k/wmi.h
 +++ b/drivers/net/wireless/ath/ath12k/wmi.h

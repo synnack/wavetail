@@ -2033,6 +2033,8 @@ fn ath12k_uses_hw_crypto_with_per_bss_override_and_ghash_ce() {
     assert!(patch.contains("arg->hw_crypto_disabled = ath12k_wavetail_bssid_is_raw(arvif->bssid)") &&
             patch.contains("arg.hw_crypto_disabled = ath12k_wavetail_bssid_is_raw(arvif->bssid)"),
             "raw split-MAC BSSes must disable hardware crypto per BSS");
+    assert!(patch.contains("set_bit(ATH12K_GROUP_FLAG_RAW_MODE, &ag->flags)"),
+            "hardware crypto mode must keep RAW_MODE set for wavetail raw split-MAC");
 }
 
 #[test]
