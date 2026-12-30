@@ -1,8 +1,9 @@
+{%- set ctl_ip = wavetail_ip6 | default(wavetail_ip) -%}
 controller_id = "{{ inventory_hostname }}"
 controllers = [{% for ctl in groups["controllers"] | default([]) %}"{{ ctl }}"{% if not loop.last %}, {% endif %}{% endfor %}]
 listen = "[::]:7443"
 api_listen = "[::]:7444"
-api_url = "https://{% if ':' in wavetail_ip %}[{{ wavetail_ip }}]{% else %}{{ wavetail_ip }}{% endif %}:7444"
+api_url = "https://{% if ':' in ctl_ip %}[{{ ctl_ip }}]{% else %}{{ ctl_ip }}{% endif %}:7444"
 bus_listen = "[::]:7446"
 peer = "{{ wavetail_peer }}"
 peer_name = "{{ wavetail_peer_name }}"

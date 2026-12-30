@@ -728,8 +728,10 @@ ipsec_config() {
     while read -r ctl secret; do
         src=$(detect_underlay_ip "$ctl")
         [ -n "$src" ] || return 1
-        case "$src" in *:*) apts="[$src]/128" ;; *) apts="$src/32" ;; esac
-        case "$ctl" in *:*) ctlts="[$ctl]/128" ;; *) ctlts="$ctl/32" ;; esac
+        # strongSwan swanctl traffic selectors are CIDR[proto/port]: IPv6
+        # addresses stay bare because brackets delimit the protocol selector.
+        case "$src" in *:*) apts="$src/128" ;; *) apts="$src/32" ;; esac
+        case "$ctl" in *:*) ctlts="$ctl/128" ;; *) ctlts="$ctl/32" ;; esac
         # These reqids identify the two permitted SAs for this l2tun slot.
         req=$((18000 + 2 * i))
         cat <<CONF

@@ -1,5 +1,5 @@
 # wavetail-agent configuration (TOML)
-controllers = [{% for ctl in groups["controllers"] | default([]) %}{% set ip = hostvars[ctl].wavetail_ip6 | default(hostvars[ctl].wavetail_ip) %}"https://{% if ':' in ip %}[{{ ip }}]{% else %}{{ ip }}{% endif %}:7444"{% if not loop.last %}, {% endif %}{% endfor %}]
+controllers = [{% for ctl in groups["controllers"] | default([]) %}{% set ctl_ip = hostvars[ctl].wavetail_ip6 | default(hostvars[ctl].wavetail_ip) %}"https://{% if ':' in ctl_ip %}[{{ ctl_ip }}]{% else %}{{ ctl_ip }}{% endif %}:7444"{% if not loop.last %}, {% endif %}{% endfor %}]
 cert = "/etc/wavetail/pki/ap.crt"
 key = "/etc/wavetail/pki/ap.key"
 ca = "/etc/wavetail/pki/ca.crt"

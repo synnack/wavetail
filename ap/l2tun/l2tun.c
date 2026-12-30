@@ -44,6 +44,7 @@
 #include <linux/jiffies.h>
 #include <net/rtnetlink.h>
 #include <net/net_namespace.h>
+#include <net/ipv6.h>
 #include <net/checksum.h>
 #include <net/gso.h>
 #include <net/gre.h>
@@ -1069,6 +1070,58 @@ static unsigned int l2tun_nf4_hook(void *priv, struct sk_buff *skb,
 	return l2tun_decap_l3(skb, ihl, proto);
 }
 
+/* Walk IPv6 extension headers (RFC 8200 §4) to the upper-layer header.
+ * Linux ip6gretap inserts a destination-options header for encaplimit by
+ * default, so the GRE/UDP header is not always at offset 40. */
+static int l2tun_ipv6_l4_offset(struct sk_buff *skb, u8 *proto)
+{
+	size_t off = sizeof(struct ipv6hdr);
+	u8 nexthdr;
+	int i;
+
+	if (!pskb_may_pull(skb, sizeof(struct ipv6hdr)))
+		return -1;
+	nexthdr = ipv6_hdr(skb)->nexthdr;
+	for (i = 0; i < 8; i++) {
+		const u8 *hdr;
+		size_t len;
+
+		switch (nexthdr) {
+		case IPPROTO_HOPOPTS:
+		case IPPROTO_ROUTING:
+		case IPPROTO_DSTOPTS:
+			if (!pskb_may_pull(skb, off + 2))
+				return -1;
+			hdr = skb->data + off;
+			len = ((size_t)hdr[1] + 1) * 8;
+			nexthdr = hdr[0];
+			off += len;
+			break;
+		case IPPROTO_FRAGMENT:
+			if (!pskb_may_pull(skb, off + sizeof(struct frag_hdr)))
+				return -1;
+			hdr = skb->data + off;
+			nexthdr = hdr[0];
+			off += sizeof(struct frag_hdr);
+			break;
+		case IPPROTO_AH:
+			if (!pskb_may_pull(skb, off + 2))
+				return -1;
+			hdr = skb->data + off;
+			len = ((size_t)hdr[1] + 2) * 4;
+			nexthdr = hdr[0];
+			off += len;
+			break;
+		default:
+			if (!pskb_may_pull(skb, off))
+				return -1;
+			*proto = nexthdr;
+			return (int)off;
+		}
+	}
+	return -1;
+}
+
 static unsigned int l2tun_nf6_hook(void *priv, struct sk_buff *skb,
 				   const struct nf_hook_state *state)
 {
@@ -1076,16 +1129,19 @@ static unsigned int l2tun_nf6_hook(void *priv, struct sk_buff *skb,
 	(void)state;
 	struct ipv6hdr *ip6;
 	u8 proto;
+	int l3_len;
 
 	if (!pskb_may_pull(skb, sizeof(*ip6)))
 		return NF_ACCEPT;
 	ip6 = (struct ipv6hdr *)skb->data;
 	if (ip6->version != 6)
 		return NF_ACCEPT;
-	proto = ip6->nexthdr;
+	l3_len = l2tun_ipv6_l4_offset(skb, &proto);
+	if (l3_len < 0)
+		return NF_ACCEPT;
 	if (proto != IPPROTO_GRE && proto != IPPROTO_UDP)
 		return NF_ACCEPT;
-	return l2tun_decap_l3(skb, sizeof(*ip6), proto);
+	return l2tun_decap_l3(skb, l3_len, proto);
 }
 
 static const struct nf_hook_ops l2tun_nf4_ops = {

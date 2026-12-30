@@ -1,4 +1,5 @@
-api_url = "https://{% if ':' in wavetail_ip %}[{{ wavetail_ip }}]{% else %}{{ wavetail_ip }}{% endif %}:7444"
+{%- set ctl_ip = wavetail_ip6 | default(wavetail_ip) -%}
+api_url = "https://{% if ':' in ctl_ip %}[{{ ctl_ip }}]{% else %}{{ ctl_ip }}{% endif %}:7444"
 cert = "/etc/wavetail/pki/controller.crt"
 key = "/etc/wavetail/pki/controller.key"
 ca = "/etc/wavetail/pki/ca.crt"

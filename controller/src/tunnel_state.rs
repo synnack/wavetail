@@ -205,9 +205,11 @@ pub(crate) fn safe_ipsec_name(name: &str) -> bool {
 }
 
 fn ipsec_ts(ip: std::net::IpAddr) -> String {
+    // strongSwan swanctl traffic selectors are CIDR[proto/port]: brackets
+    // delimit only the protocol selector, not an IPv6 address.
     match ip {
         std::net::IpAddr::V4(v) => format!("{v}/32"),
-        std::net::IpAddr::V6(v) => format!("[{v}]/128"),
+        std::net::IpAddr::V6(v) => format!("{v}/128"),
     }
 }
 
@@ -1488,7 +1490,7 @@ mod tests {
         assert!(cfg.contains("local_addrs = 2001:db8::44"), "{cfg}");
         assert!(cfg.contains("remote_addrs = 10.0.0.43"), "{cfg}");
         assert!(cfg.contains("local_ts = 10.0.0.44/32"), "{cfg}");
-        assert!(cfg.contains("remote_ts = [2001:db8::43]/128[udp/4789]"), "{cfg}");
+        assert!(cfg.contains("remote_ts = 2001:db8::43/128[udp/4789]"), "{cfg}");
         assert!(cfg.contains("local_ts = 10.0.0.44/32[47]"), "{cfg}");
         // IKE authenticates with the fleet PKI: pubkey on both sides, the
         // controller presents controller.crt, the AP is pinned by name, and

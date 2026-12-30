@@ -293,6 +293,9 @@ fn l2tun_fast_path_covers_gre_vxlan_and_dual_l2_hash() {
     assert!(src.contains("l2tun_rx_handler"), "decap reinjection missing");
     assert!(src.contains("l2tun_nf4_hook") && src.contains("l2tun_nf6_hook"),
             "direct IPv4/IPv6 decap hooks missing");
+    assert!(src.contains("l2tun_ipv6_l4_offset") && src.contains("IPPROTO_DSTOPTS") &&
+            src.contains("IPPROTO_ROUTING") && src.contains("IPPROTO_AH"),
+            "IPv6 decap must walk extension headers (ip6gretap encaplimit DSTOPTS)");
     assert!(src.contains("nf_register_net_hook"), "netfilter decap hooks not registered");
     assert!(src.contains("NF_STOLEN"), "direct decap must consume outer packet");
     assert!(src.contains("l2tun_deliver"), "decapsulated frame delivery missing");
@@ -729,8 +732,9 @@ fn controller_handshake_uci_layer_is_wired() {
             "both transport exchange paths must normalize IPv4-mapped IPv6 endpoints for the AP");
     let agent_bus = include_str!("../src/agent_bus.rs");
     assert!(agent_bus.contains("route_proto_changed") &&
-            agent_bus.contains("tunnel_state::reconcile"),
-            "protobuf agent-bus transport changes must trigger a tunnel reconcile");
+            agent_bus.contains("tunnel_state::reconcile") &&
+            agent_bus.contains("endpoint_changed"),
+            "protobuf agent-bus transport and endpoint changes must trigger a tunnel reconcile");
     assert!(api.contains("new_assoc") &&
             api.contains("invalidate_client_tk") &&
             api.contains("802.11-2020 11.3.5.3 l)/p)"),
@@ -1994,6 +1998,28 @@ fn controller_deploys_restart_serially_with_a_gap() {
             body.contains("sleep 35") &&
             body.contains("groups['controllers'] | length"),
             "controller restarts must wait at least 35 seconds between controllers");
+}
+
+#[test]
+fn internal_certificates_and_control_urls_default_to_ipv6() {
+    let pki = include_str!("../../ansible/roles/pki/tasks/main.yml");
+    assert!(pki.contains("wavetail_ip6"), "controller certificate SAN must include IPv6");
+    assert!(pki.contains("hostvars[item].wavetail_ip6"),
+            "AP certificate SAN must include IPv6");
+    assert!(pki.contains("pki_regen_leaf") && pki.contains("/etc/wavetail/pki/aps/"),
+            "leaf regeneration must refresh AP certificates with the new SANs");
+    let inv = include_str!("../../ansible/inventory.yml.example");
+    assert!(inv.contains("wavetail_ip6:"), "inventory example must carry IPv6 endpoints");
+    for (name, tmpl) in [
+        ("controller.toml.j2", include_str!("../../ansible/roles/wavetail/templates/controller.toml.j2")),
+        ("syslog.toml.j2", include_str!("../../ansible/roles/wavetail/templates/syslog.toml.j2")),
+        ("ui.toml.j2", include_str!("../../ansible/roles/wavetail/templates/ui.toml.j2")),
+        ("agent.conf.j2", include_str!("../../ansible/roles/ap/templates/agent.conf.j2")),
+    ] {
+        assert!(tmpl.contains("wavetail_ip6 | default("),
+                "{name} must prefer IPv6 over IPv4");
+        assert!(tmpl.contains("':' in "), "{name} must bracket IPv6 URLs");
+    }
 }
 
 #[test]

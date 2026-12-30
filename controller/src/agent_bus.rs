@@ -614,14 +614,14 @@ fn record_bus_endpoint(
     is_admin: bool,
     remote_ip: Option<std::net::IpAddr>,
     local_ip: Option<std::net::IpAddr>,
-) {
+) -> bool {
     if is_admin {
-        return;
+        return false;
     }
-    if let Some(remote_ip) = remote_ip {
-        crate::api::record_ap_endpoint(store, cn, remote_ip, local_ip);
-        crate::api::touch_ap_contact(store, cn, crate::now_ms());
-    }
+    let Some(remote_ip) = remote_ip else { return false };
+    let changed = crate::api::record_ap_endpoint(store, cn, remote_ip, local_ip);
+    crate::api::touch_ap_contact(store, cn, crate::now_ms());
+    changed
 }
 
 /// # Errors
@@ -651,7 +651,15 @@ pub async fn run_bus_server(
                 return; // bus requires a client certificate
             };
             let is_admin = cn.starts_with("controller");
-            record_bus_endpoint(&store, &cn, is_admin, remote_ip, local_ip);
+            let endpoint_changed = record_bus_endpoint(&store, &cn, is_admin, remote_ip, local_ip);
+            if endpoint_changed {
+                if let Some(local_ip) = local_ip {
+                    let lan = crate::api::normalize_endpoint_ip(local_ip);
+                    if let Err(e) = crate::tunnel_state::reconcile(&store, &lan).await {
+                        eprintln!("agent bus endpoint tunnel reconcile failed: {e}");
+                    }
+                }
+            }
             let (r, w) = tokio::io::split(tls);
             let joined = FramedStream::new(r, w);
             serve_session_ctx(joined, store, cn, is_admin, local_ip).await;
@@ -725,7 +733,7 @@ mod endpoint_tests {
         let store = crate::StateStore::new("controller0");
         let remote: std::net::IpAddr = "10.0.0.5".parse().unwrap();
         let local: std::net::IpAddr = "10.0.0.44".parse().unwrap();
-        record_bus_endpoint(&store, "ap1", false, Some(remote), Some(local));
+        assert!(record_bus_endpoint(&store, "ap1", false, Some(remote), Some(local)));
         assert_eq!(user_field(&store, "ap:ap1", "endpoint"), Some("10.0.0.5".into()));
         assert_eq!(
             user_field(&store, "ap:ap1", "local_endpoint:controller0"),
@@ -738,14 +746,21 @@ mod endpoint_tests {
                 .is_some(),
             "bus connection must seed the AP heartbeat"
         );
+        assert!(!record_bus_endpoint(&store, "ap1", false, Some(remote), Some(local)),
+                "unchanged bus endpoint must not reconcile tunnels");
+        let remote6: std::net::IpAddr = "2001:db8::5".parse().unwrap();
+        let local6: std::net::IpAddr = "2001:db8::44".parse().unwrap();
+        assert!(record_bus_endpoint(&store, "ap1", false, Some(remote6), Some(local6)),
+                "IPv6 endpoint change must trigger tunnel reconcile");
+        assert_eq!(user_field(&store, "ap:ap1", "endpoint"), Some("2001:db8::5".into()));
     }
 
     #[test]
     fn bus_connection_ignores_admin_and_missing_remote() {
         let store = crate::StateStore::new("controller0");
         let remote: std::net::IpAddr = "10.0.0.5".parse().unwrap();
-        record_bus_endpoint(&store, "controller1", true, Some(remote), None);
-        record_bus_endpoint(&store, "ap2", false, None, None);
+        assert!(!record_bus_endpoint(&store, "controller1", true, Some(remote), None));
+        assert!(!record_bus_endpoint(&store, "ap2", false, None, None));
         assert!(user_field(&store, "ap:controller1", "endpoint").is_none());
         assert!(user_field(&store, "ap:ap2", "endpoint").is_none());
     }

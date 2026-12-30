@@ -1,3 +1,4 @@
+{%- set ctl_ip = wavetail_ip6 | default(wavetail_ip) -%}
 listen = "[::]:443"
 # Public ACME certificate for {{ pki_dns_name | default(inventory_hostname) }};
 # renewed in place by certbot (systemd timer). Falls back to the internal
@@ -10,7 +11,7 @@ listen = "[::]:7445"
 cert = "/etc/wavetail/pki/controller.crt"
 key = "/etc/wavetail/pki/controller.key"
 {% endif %}
-controller_url = "https://{{ wavetail_ip }}:7444"
+controller_url = "https://{% if ':' in ctl_ip %}[{{ ctl_ip }}]{% else %}{{ ctl_ip }}{% endif %}:7444"
 controller_cert = "/etc/wavetail/pki/controller.crt"
 controller_key = "/etc/wavetail/pki/controller.key"
 controller_ca = "/etc/wavetail/pki/ca.crt"

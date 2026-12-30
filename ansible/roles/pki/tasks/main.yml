@@ -90,7 +90,7 @@
       basicConstraints=CA:FALSE
       keyUsage=critical,digitalSignature,keyEncipherment
       extendedKeyUsage=serverAuth,clientAuth
-      subjectAltName=DNS:{{ pki_dns_name | default(inventory_hostname) }},IP:{{ ansible_facts.default_ipv4.address }}
+      subjectAltName=DNS:{{ pki_dns_name | default(inventory_hostname) }}{% if wavetail_ip6 is defined %},IP:{{ wavetail_ip6 }}{% endif %},IP:{{ ansible_facts.default_ipv4.address }}
 
 - name: Generate controller CSR
   ansible.builtin.command:
@@ -153,9 +153,18 @@
       basicConstraints=CA:FALSE
       keyUsage=critical,digitalSignature,keyEncipherment
       extendedKeyUsage=clientAuth
-      subjectAltName=DNS:{{ hostvars[item].pki_dns_name | default(item) }},IP:{{ hostvars[item].ansible_host }}
+      subjectAltName=DNS:{{ hostvars[item].pki_dns_name | default(item) }}{% if hostvars[item].wavetail_ip6 is defined %},IP:{{ hostvars[item].wavetail_ip6 }}{% endif %},IP:{{ hostvars[item].ansible_host }}
   loop: "{{ groups['aps'] | default([]) }}"
   when: inventory_hostname == (groups['controllers'][0])
+
+- name: Optionally remove existing AP leaf certificates for regeneration on CA host
+  ansible.builtin.file:
+    path: "/etc/wavetail/pki/aps/{{ item.0 }}.{{ item.1 }}"
+    state: absent
+  loop: "{{ (groups['aps'] | default([])) | product(['csr', 'crt']) | list }}"
+  when:
+    - inventory_hostname == (groups['controllers'][0])
+    - pki_regen_leaf | default(false) | bool
 
 - name: Generate AP certificate CSRs on CA host
   ansible.builtin.command:
