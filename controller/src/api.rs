@@ -2283,19 +2283,24 @@ fn observed_event_time(
     cache: &mut Option<ObservedClock>,
 ) -> Option<u64> {
     if cache.as_ref().is_none_or(|c| c.mac != mac) {
-        let ap_ok = store
-            .get_hot_user_field("ap", mac, at)
-            .and_then(|v| v.as_str().map(|a| a == cn))
-            .unwrap_or(false);
-        let clock = store.get_hot_user_field("assoc_clock", mac, at);
-        let assoc_at = store.get_hot_user_field("assoc_at", mac, at).and_then(|v| v.as_u64());
-        let (mono_ms, clock_matches) = match (ap_ok, clock, assoc_at) {
-            (true, Some(c), Some(a)) => {
-                let matches = c.get("ap").and_then(serde_json::Value::as_str) == Some(cn)
-                    && c.get("at_ms").and_then(serde_json::Value::as_u64) == Some(a);
-                (c.get("mono_ms").and_then(serde_json::Value::as_u64), matches)
+        let ap_ok = store.user_field_str_eq(mac, "ap", "", cn, at);
+        let assoc_at = store.user_field_u64(mac, "assoc_at", "", at);
+        let (mono_ms, clock_matches) = if ap_ok {
+            let clock = store.with_hot_user_field("assoc_clock", mac, at, |v| {
+                (
+                    v.get_str("ap") == Some(cn),
+                    v.get_u64("mono_ms"),
+                    v.get_u64("at_ms"),
+                )
+            });
+            match (clock, assoc_at) {
+                (Some((ap_matches, mono, clock_at)), Some(a)) => {
+                    (mono, ap_matches && clock_at == Some(a))
+                }
+                _ => (None, false),
             }
-            _ => (None, false),
+        } else {
+            (None, false)
         };
         *cache = Some(ObservedClock {
             mac: mac.to_string(),
@@ -2339,12 +2344,11 @@ fn process_fingerprint_events<I: IntoIterator<Item = FingerprintInput>>(
         return error_response("403 Forbidden", "client certificate CN required");
     };
     let at = now_ms();
-    let ap_key = StateKey::UserField { client: format!("ap:{cn}"), field: "fleet".into() };
-    let area = store.get(&ap_key, at)
-        .and_then(|v| v.get("area").and_then(|x| x.as_str()).map(String::from));
+    let mut area: Option<Option<String>> = None;
     let mut accepted = 0usize;
     let mut observed_cache: Option<ObservedClock> = None;
-    let mut recorded_mac: Option<[u8; 6]> = None;
+    let mut recorded_mac: Option<([u8; 6], String)> = None;
+    let mut dhcp_timings = crate::users::DhcpTimingBatch::new();
     let mut batch = store.batch();
     for ev in events.into_iter().take(64) {
         let frame = &ev.frame;
@@ -2352,21 +2356,23 @@ fn process_fingerprint_events<I: IntoIterator<Item = FingerprintInput>>(
         match ev.kind {
             FingerprintKind::Dhcpv4 => {
                 let Some(msg) = crate::ha::parse_dhcpv4(frame) else { continue };
-                let mac = crate::splitmac::mac_str(&msg.client_mac);
-                if recorded_mac != Some(msg.client_mac) {
-                    crate::fingerprint::record_mac_staged(&mut batch, msg.client_mac);
-                    recorded_mac = Some(msg.client_mac);
+                if !recorded_mac.as_ref().is_some_and(|(m, _)| *m == msg.client_mac) {
+                    let mac_s = crate::splitmac::mac_str(&msg.client_mac);
+                    crate::fingerprint::record_mac_staged_with_str(&mut batch, msg.client_mac, &mac_s);
+                    recorded_mac = Some((msg.client_mac, mac_s));
                 }
+                let Some((_, mac)) = recorded_mac.as_ref() else { continue };
+                let mac = mac.as_str();
                 let valid = crate::proxy_io::valid_dhcpv4_timing_frame(frame, &msg);
-                if let Some(t) = observed_event_time(store, cn, &mac, ev.observed_mono_ms, at, &mut observed_cache).filter(|_| valid) {
-                    crate::users::record_dhcpv4_timing_staged(store, &mut batch, &mac, vlan, &msg, t);
+                if let Some(t) = observed_event_time(store, cn, mac, ev.observed_mono_ms, at, &mut observed_cache).filter(|_| valid) {
+                    dhcp_timings.record_dhcpv4(store, &batch, mac, msg.client_mac, vlan, &msg, t);
                 }
                 if msg.op == 1 {
-                    crate::fingerprint::record_dhcpv4_staged(&mut batch, &mac, &msg);
+                    crate::fingerprint::record_dhcpv4_staged(&mut batch, mac, &msg);
                 } else if msg.op == 2 && msg.msg_type == Some(5) && msg.yiaddr != [0; 4] {
                     let ip = std::net::Ipv4Addr::from(msg.yiaddr);
                     crate::bindings::record_client_addr_staged(
-                        &mut batch, &mac, "ipv4", &ip.to_string(), Some(at.saturating_add(3_600_000)),
+                        &mut batch, mac, "ipv4", &ip.to_string(), Some(at.saturating_add(3_600_000)),
                     );
                 }
                 accepted += 1;
@@ -2375,17 +2381,19 @@ fn process_fingerprint_events<I: IntoIterator<Item = FingerprintInput>>(
                 let Some(msg) = crate::ha::parse_dhcpv6(frame) else { continue };
                 let Some(cid) = msg.client_id.as_ref() else { continue };
                 let Some(macb) = crate::ha::dhcpv6_client_mac(cid) else { continue };
-                let mac = crate::splitmac::mac_str(&macb);
-                if recorded_mac != Some(macb) {
-                    crate::fingerprint::record_mac_staged(&mut batch, macb);
-                    recorded_mac = Some(macb);
+                if !recorded_mac.as_ref().is_some_and(|(m, _)| *m == macb) {
+                    let mac_s = crate::splitmac::mac_str(&macb);
+                    crate::fingerprint::record_mac_staged_with_str(&mut batch, macb, &mac_s);
+                    recorded_mac = Some((macb, mac_s));
                 }
+                let Some((_, mac)) = recorded_mac.as_ref() else { continue };
+                let mac = mac.as_str();
                 let valid = crate::proxy_io::valid_dhcpv6_timing_frame(frame, &msg, macb);
-                if let Some(t) = observed_event_time(store, cn, &mac, ev.observed_mono_ms, at, &mut observed_cache).filter(|_| valid) {
-                    crate::users::record_dhcpv6_timing_staged(store, &mut batch, &mac, vlan, &msg, t);
+                if let Some(t) = observed_event_time(store, cn, mac, ev.observed_mono_ms, at, &mut observed_cache).filter(|_| valid) {
+                    dhcp_timings.record_dhcpv6(store, &batch, mac, macb, vlan, &msg, t);
                 }
                 if matches!(msg.msg_type, 1 | 3 | 4 | 5 | 6 | 11) {
-                    crate::fingerprint::record_dhcpv6_staged(&mut batch, &mac, &msg);
+                    crate::fingerprint::record_dhcpv6_staged(&mut batch, mac, &msg);
                 }
                 accepted += 1;
             }
@@ -2427,17 +2435,26 @@ fn process_fingerprint_events<I: IntoIterator<Item = FingerprintInput>>(
                 let mut macb = [0u8; 6];
                 macb.copy_from_slice(&frame[6..12]);
                 let mac = crate::splitmac::mac_str(&macb);
-                if recorded_mac != Some(macb) {
+                if !recorded_mac.as_ref().is_some_and(|(m, _)| *m == macb) {
                     crate::fingerprint::record_mac(store, macb);
-                    recorded_mac = Some(macb);
+                    recorded_mac = Some((macb, mac.clone()));
                 }
+                let area_value = area.get_or_insert_with(|| {
+                    let ap_client = format!("ap:{cn}");
+                    store
+                        .with_hot_user_field("fleet", &ap_client, at, |v| {
+                            v.get_str("area").map(String::from)
+                        })
+                        .flatten()
+                });
                 crate::fingerprint::record_mdns(store, &mac, frame);
-                crate::mdns::record_frame(store, vlan, frame, Some(cn), area.as_deref(), at);
+                crate::mdns::record_frame(store, vlan, frame, Some(cn), area_value.as_deref(), at);
                 accepted += 1;
             }
             FingerprintKind::Other => {}
         }
     }
+    dhcp_timings.flush(&mut batch);
     let _ = batch.commit();
     if proto {
         let msg = crate::agent_bus_pb::GenericResponse { ok: true, ignored: String::new(), count: accepted as u32, m1_sent: false };

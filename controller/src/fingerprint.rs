@@ -171,6 +171,9 @@ fn load_oui_db() -> &'static OuiDb {
 }
 
 #[must_use] pub fn oui_vendor(mac: [u8; 6]) -> Option<String> {
+    if mac[0] & 0x02 != 0 {
+        return None;
+    }
     load_oui_db().lookup(mac)
 }
 
@@ -219,14 +222,21 @@ fn set_if_changed_staged(batch: &mut crate::StateBatch<'_>, mac: &str, field: &s
     batch.set_user_field_json_if_changed(mac, field, value, Some(now.saturating_add(FP_TTL_MS)));
 }
 
-pub(crate) fn record_mac_staged(batch: &mut crate::StateBatch<'_>, mac: [u8; 6]) {
-    let mac_s = format!("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
-        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+pub(crate) fn record_mac_staged_with_str(
+    batch: &mut crate::StateBatch<'_>,
+    mac: [u8; 6],
+    mac_s: &str,
+) {
     let randomized = mac[0] & 0x02 != 0;
-    set_if_changed_staged(batch, &mac_s, "mac_randomized", json!(randomized));
+    set_if_changed_staged(batch, mac_s, "mac_randomized", json!(randomized));
     if let Some(vendor) = oui_vendor(mac) {
-        set_if_changed_staged(batch, &mac_s, "oui_vendor", json!(vendor));
+        set_if_changed_staged(batch, mac_s, "oui_vendor", json!(vendor));
     }
+}
+
+pub(crate) fn record_mac_staged(batch: &mut crate::StateBatch<'_>, mac: [u8; 6]) {
+    let mac_s = crate::splitmac::mac_str(&mac);
+    record_mac_staged_with_str(batch, mac, &mac_s);
 }
 
 pub fn record_mac(store: &StateStore, mac: [u8; 6]) {

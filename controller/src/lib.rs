@@ -497,6 +497,13 @@ impl StateValue {
         }
     }
 
+    #[must_use] pub fn as_str(&self) -> Option<&str> {
+        match self {
+            StateValue::Json(serde_json::Value::String(s)) => Some(s),
+            _ => None,
+        }
+    }
+
     #[must_use] pub fn as_u64(&self) -> Option<u64> {
         match self {
             StateValue::U64(n) | StateValue::EapAuthAt(n) | StateValue::TxReplay(n) => Some(*n),
@@ -941,6 +948,25 @@ impl StateBatch<'_> {
         self.store.get_hot_user_field(field, client, at_ms)
     }
 
+    pub(crate) fn user_field_str_eq(
+        &self,
+        client: &str,
+        field: &str,
+        at_ms: u64,
+        expected: &str,
+    ) -> bool {
+        let hot = self.store.hot_user_key(field, client);
+        for (key, value, expires_at_ms) in self.updates.iter().rev() {
+            if self.staged_key_matches(hot.as_ref(), key, client, field) {
+                if expires_at_ms.is_some_and(|exp| exp <= at_ms) {
+                    return false;
+                }
+                return value.as_str() == Some(expected);
+            }
+        }
+        self.store.user_field_str_eq(client, field, "", expected, at_ms)
+    }
+
     pub(crate) fn get_user_field_u64(
         &self,
         client: &str,
@@ -1261,6 +1287,39 @@ impl StateStore {
             return None;
         }
         Some(entry.value.to_json())
+    }
+
+    pub(crate) fn with_hot_user_field<R>(
+        &self,
+        field: &str,
+        client: &str,
+        at_ms: u64,
+        f: impl FnOnce(&StateValue) -> R,
+    ) -> Option<R> {
+        let key = self.hot_user_key(field, client)?;
+        let entry = self.map.get(&key)?;
+        if entry.expires_at_ms.is_some_and(|exp| exp <= at_ms) {
+            return None;
+        }
+        Some(f(&entry.value))
+    }
+
+    pub(crate) fn user_field_str_eq(
+        &self,
+        client: &str,
+        field: &str,
+        sub: &str,
+        expected: &str,
+        at_ms: u64,
+    ) -> bool {
+        self.with_hot_user_field(field, client, at_ms, |v| {
+            if sub.is_empty() {
+                v.as_str() == Some(expected)
+            } else {
+                v.get_str(sub) == Some(expected)
+            }
+        })
+        .unwrap_or(false)
     }
 
     pub(crate) fn set_user_field_json_if_changed(

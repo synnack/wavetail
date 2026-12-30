@@ -27,6 +27,9 @@ pub(crate) fn record_client_addr_staged(
 ) {
     let cap = if field == "ipv6" { MAX_V6_PER_CLIENT } else { MAX_V4_PER_CLIENT };
     let now = crate::now_ms();
+    if batch.user_field_str_eq(mac, field, now, addr) {
+        return;
+    }
     let existing = batch.get_user_field(mac, field, now);
     let already_present = match existing.as_ref() {
         Some(serde_json::Value::Array(a)) => a.iter().any(|v| v.as_str() == Some(addr)),

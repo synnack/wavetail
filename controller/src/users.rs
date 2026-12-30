@@ -150,55 +150,27 @@ pub(crate) fn record_auth(store: &StateStore, mac: &str, ap: &str, method: &str,
 /// Packets and key events can race the delayed association notification.
 /// Provisional observations are retained only if they belong to the join
 /// when its timestamp arrives. No association is inferred from traffic.
-struct ConnectTiming<'a, 'b, 'm> {
+struct ConnectTiming<'a, 'm> {
     store: &'a StateStore,
-    batch: Option<&'b mut crate::StateBatch<'a>>,
     mac: &'m str,
     assoc: u64,
     at: u64,
     now: u64,
 }
 
-impl<'a, 'b, 'm> ConnectTiming<'a, 'b, 'm> {
+impl<'a, 'm> ConnectTiming<'a, 'm> {
     fn new(store: &'a StateStore, mac: &'m str, at: u64) -> Option<Self> {
-        Self::from_parts(store, None, mac, at)
-    }
-
-    fn new_batch(
-        store: &'a StateStore,
-        batch: &'b mut crate::StateBatch<'a>,
-        mac: &'m str,
-        at: u64,
-    ) -> Option<Self> {
-        Self::from_parts(store, Some(batch), mac, at)
-    }
-
-    fn from_parts(
-        store: &'a StateStore,
-        batch: Option<&'b mut crate::StateBatch<'a>>,
-        mac: &'m str,
-        at: u64,
-    ) -> Option<Self> {
         let now = crate::now_ms();
-        let assoc = if let Some(batch) = batch.as_ref() {
-            batch.get_user_field(mac, "assoc_at", now).and_then(|v| v.as_u64())
-        } else {
-            store.get_hot_user_field("assoc_at", mac, now).and_then(|v| v.as_u64())
-        };
+        let assoc = store.user_field_u64(mac, "assoc_at", "", now);
         if let Some(start) = assoc {
             if at.checked_sub(start)? > CONNECT_WINDOW_MS {
                 return None;
             }
         }
-        Some(Self { store, batch, mac, assoc: assoc.unwrap_or(0), at, now })
+        Some(Self { store, mac, assoc: assoc.unwrap_or(0), at, now })
     }
 
     fn value(&self, field: &str) -> Option<u64> {
-        if let Some(batch) = self.batch.as_ref() {
-            if let Some(v) = batch.get_user_field_u64(self.mac, field, self.now) {
-                return Some(v);
-            }
-        }
         self.store.user_field_u64(self.mac, field, "", self.now)
     }
 
@@ -212,20 +184,6 @@ impl<'a, 'b, 'm> ConnectTiming<'a, 'b, 'm> {
         Some(timing)
     }
 
-    fn packet_batch(
-        store: &'a StateStore,
-        batch: &'b mut crate::StateBatch<'a>,
-        mac: &'m str,
-        vlan: u16,
-        at: u64,
-    ) -> Option<Self> {
-        let timing = Self::new_batch(store, batch, mac, at)?;
-        if timing.value("vlan").is_some_and(|v| v != 0 && v != u64::from(vlan)) {
-            return None;
-        }
-        Some(timing)
-    }
-
     fn current(&self, field: &str) -> Option<u64> {
         self.value(field).filter(|&t| t >= self.assoc)
     }
@@ -233,21 +191,12 @@ impl<'a, 'b, 'm> ConnectTiming<'a, 'b, 'm> {
     fn set(&mut self, field: &str, value: u64) {
         // expire_stale_clients withdraws these with the association.
         let expires = (self.assoc == 0).then(|| self.at.saturating_add(CONNECT_WINDOW_MS));
-        if let Some(batch) = self.batch.as_deref_mut() {
-            batch.set_user_field_state_if_changed(
-                self.mac,
-                field,
-                crate::StateValue::U64(value),
-                expires,
-            );
-        } else {
-            self.store.set_user_field_state_if_changed_refresh(
-                self.mac,
-                field,
-                crate::StateValue::U64(value),
-                expires,
-            );
-        }
+        self.store.set_user_field_state_if_changed_refresh(
+            self.mac,
+            field,
+            crate::StateValue::U64(value),
+            expires,
+        );
     }
 
     fn first(&mut self, field: &str) {
@@ -297,6 +246,217 @@ impl<'a, 'b, 'm> ConnectTiming<'a, 'b, 'm> {
     }
 }
 
+const DHCP_TIMING_FIELDS: [&str; 13] = [
+    "dhcpv4_start", "dhcpv4_requests", "dhcpv4_xid", "dhcpv4_offer", "dhcpv4_ack", "dhcpv4_nak",
+    "dhcpv6_start", "dhcpv6_requests", "dhcpv6_xid", "dhcpv6_adv", "dhcpv6_reply", "dhcpv6_nolease",
+    "first_ipv4",
+];
+const V4_START: usize = 0;
+const V4_REQUESTS: usize = 1;
+const V4_XID: usize = 2;
+const V4_OFFER: usize = 3;
+const V4_ACK: usize = 4;
+const V4_NAK: usize = 5;
+const V6_START: usize = 6;
+const V6_REQUESTS: usize = 7;
+const V6_XID: usize = 8;
+const V6_ADV: usize = 9;
+const V6_REPLY: usize = 10;
+const V6_NOLEASE: usize = 11;
+const FIRST_IPV4: usize = 12;
+
+struct DhcpTimingEntry {
+    mac: String,
+    assoc: Option<u64>,
+    vlan: Option<u64>,
+    loaded: [bool; DHCP_TIMING_FIELDS.len()],
+    values: [Option<u64>; DHCP_TIMING_FIELDS.len()],
+    dirty: [bool; DHCP_TIMING_FIELDS.len()],
+    expires: [Option<u64>; DHCP_TIMING_FIELDS.len()],
+}
+
+impl DhcpTimingEntry {
+    fn load(batch: &crate::StateBatch<'_>, mac: &str, now: u64) -> Self {
+        Self {
+            mac: mac.to_string(),
+            assoc: batch.get_user_field_u64(mac, "assoc_at", now),
+            vlan: batch.get_user_field_u64(mac, "vlan", now),
+            loaded: [false; DHCP_TIMING_FIELDS.len()],
+            values: [None; DHCP_TIMING_FIELDS.len()],
+            dirty: [false; DHCP_TIMING_FIELDS.len()],
+            expires: [None; DHCP_TIMING_FIELDS.len()],
+        }
+    }
+
+    fn event_ok(&self, at: u64) -> bool {
+        if let Some(start) = self.assoc {
+            if at.checked_sub(start).is_none_or(|d| d > CONNECT_WINDOW_MS) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn vlan_ok(&self, vlan: u16) -> bool {
+        self.vlan.is_none_or(|v| v == 0 || v == u64::from(vlan))
+    }
+
+    fn value(&mut self, store: &StateStore, now: u64, idx: usize) -> Option<u64> {
+        if !self.loaded[idx] {
+            self.loaded[idx] = true;
+            self.values[idx] = store.user_field_u64(&self.mac, DHCP_TIMING_FIELDS[idx], "", now);
+        }
+        self.values[idx]
+    }
+
+    fn current(&mut self, store: &StateStore, now: u64, idx: usize) -> Option<u64> {
+        let assoc = self.assoc.unwrap_or(0);
+        self.value(store, now, idx).filter(|&t| t >= assoc)
+    }
+
+    fn set(&mut self, idx: usize, value: u64, at: u64) {
+        self.loaded[idx] = true;
+        self.values[idx] = Some(value);
+        self.dirty[idx] = true;
+        self.expires[idx] = (self.assoc.unwrap_or(0) == 0)
+            .then(|| at.saturating_add(CONNECT_WINDOW_MS));
+    }
+
+    fn first(&mut self, store: &StateStore, now: u64, idx: usize, at: u64) {
+        if self.current(store, now, idx).is_none() {
+            self.set(idx, at, at);
+        }
+    }
+
+    fn request(&mut self, store: &StateStore, now: u64, start: usize, count: usize, at: u64) {
+        self.first(store, now, start, at);
+        let next = self.value(store, now, count).unwrap_or(0).saturating_add(1);
+        self.set(count, next, at);
+    }
+
+    fn dhcp(&mut self, store: &StateStore, now: u64, v6: bool, xid: u32, kind: u8, no_addrs: bool, at: u64) -> bool {
+        let (start, count, transaction, offer, done, failed) = if v6 {
+            (V6_START, V6_REQUESTS, V6_XID, V6_ADV, V6_REPLY, V6_NOLEASE)
+        } else {
+            (V4_START, V4_REQUESTS, V4_XID, V4_OFFER, V4_ACK, V4_NAK)
+        };
+        if self.current(store, now, done).is_some() {
+            return false;
+        }
+        let xid = u64::from(xid);
+        if matches!(kind, 1 | 3) || (v6 && matches!(kind, 4 | 11)) {
+            self.request(store, now, start, count, at);
+            if self.value(store, now, transaction) != Some(xid) {
+                self.set(transaction, xid, at);
+            }
+        } else if self.current(store, now, start).is_some_and(|t| t <= at)
+            && self.value(store, now, transaction) == Some(xid)
+        {
+            match (v6, kind) {
+                (_, 2) => self.first(store, now, offer, at),
+                (false, 6) => self.first(store, now, failed, at),
+                (true, 7) if no_addrs => self.first(store, now, failed, at),
+                (false, 5) | (true, 7) => {
+                    self.first(store, now, done, at);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+}
+
+/// Per-report DHCP timing accumulator. Loads each timing field once instead
+/// of re-scanning staged updates for every packet in a DORA/SARR burst.
+pub(crate) struct DhcpTimingBatch {
+    entries: HashMap<[u8; 6], DhcpTimingEntry>,
+}
+
+impl DhcpTimingBatch {
+    pub(crate) fn new() -> Self {
+        Self { entries: HashMap::new() }
+    }
+
+    fn entry<'a>(&'a mut self, batch: &crate::StateBatch<'_>, mac: &str, raw: [u8; 6], now: u64) -> &'a mut DhcpTimingEntry {
+        self.entries
+            .entry(raw)
+            .or_insert_with(|| DhcpTimingEntry::load(batch, mac, now))
+    }
+
+    pub(crate) fn record_dhcpv4(
+        &mut self,
+        store: &StateStore,
+        batch: &crate::StateBatch<'_>,
+        mac: &str,
+        raw: [u8; 6],
+        vlan: u16,
+        msg: &crate::ha::DhcpV4Message,
+        at: u64,
+    ) {
+        let Some(kind) = msg.msg_type else { return };
+        if !matches!((msg.op, kind), (1, 1 | 3) | (2, 2 | 5 | 6))
+            || (msg.op == 1 && msg.ciaddr != [0; 4])
+        {
+            return;
+        }
+        let now = crate::now_ms();
+        let entry = self.entry(batch, mac, raw, now);
+        if !entry.event_ok(at) || !entry.vlan_ok(vlan) {
+            return;
+        }
+        let done = entry.dhcp(store, now, false, msg.xid, kind, false, at);
+        if done && msg.yiaddr != [0; 4] {
+            entry.first(store, now, FIRST_IPV4, at);
+        }
+    }
+
+    pub(crate) fn record_dhcpv6(
+        &mut self,
+        store: &StateStore,
+        batch: &crate::StateBatch<'_>,
+        mac: &str,
+        raw: [u8; 6],
+        vlan: u16,
+        msg: &crate::ha::DhcpV6Message,
+        at: u64,
+    ) {
+        let now = crate::now_ms();
+        let entry = self.entry(batch, mac, raw, now);
+        if !entry.event_ok(at) || !entry.vlan_ok(vlan) {
+            return;
+        }
+        let [a, b, c] = msg.xid;
+        entry.dhcp(
+            store,
+            now,
+            true,
+            u32::from_be_bytes([0, a, b, c]),
+            msg.msg_type,
+            msg.no_addrs_avail,
+            at,
+        );
+    }
+
+    pub(crate) fn flush(self, batch: &mut crate::StateBatch<'_>) {
+        for entry in self.entries.into_values() {
+            for (idx, field) in DHCP_TIMING_FIELDS.iter().enumerate() {
+                if !entry.dirty[idx] {
+                    continue;
+                }
+                if let Some(value) = entry.values[idx] {
+                    batch.set_user_field_state_if_changed(
+                        &entry.mac,
+                        field,
+                        crate::StateValue::U64(value),
+                        entry.expires[idx],
+                    );
+                }
+            }
+        }
+    }
+}
+
 pub(crate) fn record_dhcpv4_timing(
     store: &StateStore, mac: &str, vlan: u16, msg: &crate::ha::DhcpV4Message, at: u64,
 ) {
@@ -314,47 +474,10 @@ pub(crate) fn record_dhcpv4_timing(
     }
 }
 
-pub(crate) fn record_dhcpv4_timing_staged<'a>(
-    store: &'a StateStore,
-    batch: &mut crate::StateBatch<'a>,
-    mac: &str,
-    vlan: u16,
-    msg: &crate::ha::DhcpV4Message,
-    at: u64,
-) {
-    let Some(kind) = msg.msg_type else { return };
-    if !matches!((msg.op, kind), (1, 1 | 3) | (2, 2 | 5 | 6))
-        || (msg.op == 1 && msg.ciaddr != [0; 4])
-    {
-        return;
-    }
-    let done = match ConnectTiming::packet_batch(store, batch, mac, vlan, at) {
-        Some(mut timing) => timing.dhcp(false, msg.xid, kind, false),
-        None => false,
-    };
-    if done && msg.yiaddr != [0; 4] {
-        record_first_addr_staged(store, batch, mac, "first_ipv4", at);
-    }
-}
-
 pub(crate) fn record_dhcpv6_timing(
     store: &StateStore, mac: &str, vlan: u16, msg: &crate::ha::DhcpV6Message, at: u64,
 ) {
     if let Some(mut timing) = ConnectTiming::packet(store, mac, vlan, at) {
-        let [a, b, c] = msg.xid;
-        timing.dhcp(true, u32::from_be_bytes([0, a, b, c]), msg.msg_type, msg.no_addrs_avail);
-    }
-}
-
-pub(crate) fn record_dhcpv6_timing_staged<'a>(
-    store: &'a StateStore,
-    batch: &mut crate::StateBatch<'a>,
-    mac: &str,
-    vlan: u16,
-    msg: &crate::ha::DhcpV6Message,
-    at: u64,
-) {
-    if let Some(mut timing) = ConnectTiming::packet_batch(store, batch, mac, vlan, at) {
         let [a, b, c] = msg.xid;
         timing.dhcp(true, u32::from_be_bytes([0, a, b, c]), msg.msg_type, msg.no_addrs_avail);
     }
@@ -389,20 +512,6 @@ pub(crate) fn record_local_nd(store: &StateStore, mac: &str, vlan: u16, at: u64,
 /// A retained address belongs to the network session, even across a roam.
 pub(crate) fn record_first_addr(store: &StateStore, mac: &str, field: &str, at: u64) {
     if let Some(mut timing) = ConnectTiming::new(store, mac, at) {
-        if timing.value(field).is_none() {
-            timing.set(field, at);
-        }
-    }
-}
-
-pub(crate) fn record_first_addr_staged<'a>(
-    store: &'a StateStore,
-    batch: &mut crate::StateBatch<'a>,
-    mac: &str,
-    field: &str,
-    at: u64,
-) {
-    if let Some(mut timing) = ConnectTiming::new_batch(store, batch, mac, at) {
         if timing.value(field).is_none() {
             timing.set(field, at);
         }
@@ -1732,6 +1841,52 @@ mod tests {
         store
             .get(&StateKey::UserField { client: mac.into(), field: field.into() }, now)
             .filter(|v| !v.is_null())
+    }
+
+    #[test]
+    fn staged_dhcp_timing_accumulates_dora_and_sarr_once() {
+        let store = StateStore::new("controller0");
+        let mac = "02:00:00:00:00:88";
+        let raw = [2, 0, 0, 0, 0, 0x88];
+        let now = crate::now_ms();
+        let assoc = now - 500;
+        put(&store, mac, "assoc_at", json!(assoc));
+        put(&store, mac, "vlan", json!(100));
+        let v4 = |op: u8, kind: u8, xid: u32, yiaddr: [u8; 4]| crate::ha::DhcpV4Message {
+            op, xid, client_mac: raw, ciaddr: [0; 4], yiaddr, msg_type: Some(kind),
+            option55: vec![], vendor_class: None, hostname: None, client_id_type: None,
+            max_msg_size: None, option_order: vec![],
+        };
+        let v6 = |kind: u8, xid: [u8; 3]| crate::ha::DhcpV6Message {
+            msg_type: kind, xid, client_id: None, duid_type: None, oro: vec![],
+            user_class: None, vendor_class: None, fqdn: None, option_order: vec![],
+            no_addrs_avail: false,
+        };
+        let mut timings = DhcpTimingBatch::new();
+        let mut batch = store.batch();
+        let t = assoc + 10;
+        timings.record_dhcpv4(&store, &batch, mac, raw, 100, &v4(1, 1, 0x1234, [0; 4]), t);
+        timings.record_dhcpv4(&store, &batch, mac, raw, 100, &v4(2, 2, 0x1234, [0; 4]), t + 1);
+        timings.record_dhcpv4(&store, &batch, mac, raw, 100, &v4(1, 3, 0x1234, [0; 4]), t + 2);
+        timings.record_dhcpv4(&store, &batch, mac, raw, 100, &v4(2, 5, 0x1234, [10, 0, 0, 5]), t + 3);
+        timings.record_dhcpv6(&store, &batch, mac, raw, 100, &v6(1, [0, 0, 1]), t + 4);
+        timings.record_dhcpv6(&store, &batch, mac, raw, 100, &v6(2, [0, 0, 1]), t + 5);
+        timings.record_dhcpv6(&store, &batch, mac, raw, 100, &v6(3, [0, 0, 1]), t + 6);
+        timings.record_dhcpv6(&store, &batch, mac, raw, 100, &v6(7, [0, 0, 1]), t + 7);
+        // Wrong VLAN must not update timing.
+        timings.record_dhcpv6(&store, &batch, mac, raw, 200, &v6(3, [0, 0, 1]), t + 8);
+        timings.flush(&mut batch);
+        let _ = batch.commit();
+        assert_eq!(getf(&store, mac, "dhcpv4_start", now), Some(json!(t)));
+        assert_eq!(getf(&store, mac, "dhcpv4_requests", now), Some(json!(2)));
+        assert_eq!(getf(&store, mac, "dhcpv4_xid", now), Some(json!(0x1234)));
+        assert_eq!(getf(&store, mac, "dhcpv4_offer", now), Some(json!(t + 1)));
+        assert_eq!(getf(&store, mac, "dhcpv4_ack", now), Some(json!(t + 3)));
+        assert_eq!(getf(&store, mac, "first_ipv4", now), Some(json!(t + 3)));
+        assert_eq!(getf(&store, mac, "dhcpv6_start", now), Some(json!(t + 4)));
+        assert_eq!(getf(&store, mac, "dhcpv6_requests", now), Some(json!(2)));
+        assert_eq!(getf(&store, mac, "dhcpv6_adv", now), Some(json!(t + 5)));
+        assert_eq!(getf(&store, mac, "dhcpv6_reply", now), Some(json!(t + 7)));
     }
 
     #[test]

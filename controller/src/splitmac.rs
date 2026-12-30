@@ -226,7 +226,16 @@ impl ChunkReassembler {
 }
 
 #[must_use] pub fn mac_str(m: &[u8; 6]) -> String {
-    format!("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}", m[0], m[1], m[2], m[3], m[4], m[5])
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(17);
+    for (i, b) in m.iter().enumerate() {
+        if i != 0 {
+            out.push(':');
+        }
+        out.push(char::from(HEX[usize::from(b >> 4)]));
+        out.push(char::from(HEX[usize::from(b & 0x0f)]));
+    }
+    out
 }
 
 #[must_use] pub fn parse_mac(s: &str) -> Option<[u8; 6]> {
@@ -1137,6 +1146,13 @@ pub fn encrypt_downlink_frame(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mac_str_formats_lowercase_hex_with_colons() {
+        assert_eq!(super::mac_str(&[0x02, 0x0a, 0xff, 0x10, 0x00, 0xab]), "02:0a:ff:10:00:ab");
+        let s = super::mac_str(&[0x02, 0x0a, 0xff, 0x10, 0x00, 0xab]);
+        assert_eq!(super::parse_mac(&s), Some([0x02, 0x0a, 0xff, 0x10, 0x00, 0xab]));
+    }
+
     use super::*;
     use crate::ptk::store_tk;
     use crate::StateStore;
