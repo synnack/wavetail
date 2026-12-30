@@ -164,7 +164,9 @@ The validated 6 GHz AP target is the Zyxel NWA130BE (`zyxel-00`,
 channels 1-93), and RNR advertising the co-located 6 GHz BSS on 2.4/5 GHz
 BSSes. 6 GHz planning supports 20 MHz (high-density) through 320 MHz widths;
 NL LPI exposes 20 MHz channels 1-93. Multi-link operation (MLO) link
-management remains open.
+management remains open and must default to disabled: it is only supported
+with hostapd-authenticated BSSes in local-breakout mode, and not across
+roaming.
 
 6 GHz target requirements:
 
