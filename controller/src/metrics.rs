@@ -368,7 +368,7 @@ pub fn prometheus(store: &StateStore) -> String {
     let mut ap_offline = 0u64;
     for ap in &aps {
         let bfd_down = ap_bfd.iter().any(|((a, _), up)| a == &ap.name && !up);
-        let status = if ap.endpoint.is_none() && ap.total_clients == 0 {
+        let status = if ap.status == "offline" {
             ap_offline += 1;
             "offline"
         } else if bfd_down {
@@ -800,13 +800,18 @@ mod tests {
     #[test]
     fn prometheus_exposes_all_health_states_without_keys() {
         let store = StateStore::new("controller0");
+        let now = now_ms();
         store.set_local(StateKey::UserField { client: "ap:ap1".into(), field: "endpoint".into() }, serde_json::json!("10.0.0.1"), None);
+        store.set_local(StateKey::UserField { client: "ap:ap1".into(), field: "last_contact".into() }, serde_json::json!(now), None);
         store.set_local(StateKey::UserField { client: "ap:ap1".into(), field: "pair".into() }, serde_json::json!(["controller0","controller1"]), None);
         store.set_local(StateKey::UserField { client: "ap:ap1".into(), field: "bfd:controller0".into() }, serde_json::json!(true), None);
         store.set_local(StateKey::UserField { client: "ap:ap1".into(), field: "bfd:controller1".into() }, serde_json::json!(false), None);
         store.set_local(StateKey::UserField { client: "ap:ap2".into(), field: "endpoint".into() }, serde_json::json!("10.0.0.3"), None);
+        store.set_local(StateKey::UserField { client: "ap:ap2".into(), field: "last_contact".into() }, serde_json::json!(now), None);
         store.set_local(StateKey::UserField { client: "ap:ap2".into(), field: "pair".into() }, serde_json::json!(["controller0","controller1"]), None);
         store.set_local(StateKey::UserField { client: "ap:ap2".into(), field: "bfd:controller0".into() }, serde_json::json!(true), None);
+        store.set_local(StateKey::UserField { client: "ap:ap3".into(), field: "endpoint".into() }, serde_json::json!("10.0.0.4"), None);
+        store.set_local(StateKey::UserField { client: "ap:ap3".into(), field: "last_contact".into() }, serde_json::json!(now - crate::ops::AP_DOWN_MS - 1), None);
         store.set_local(StateKey::UserField { client: "controller:controller0".into(), field: "local_ip".into() }, serde_json::json!("10.0.0.2"), None);
         store.set_local(StateKey::UserField { client: "controller:controller0".into(), field: "uplink".into() }, serde_json::json!(true), None);
         store.set_local(StateKey::UserField { client: "02:00:00:00:00:01".into(), field: "owner".into() }, serde_json::json!("controller0"), None);
@@ -822,6 +827,7 @@ mod tests {
             assert!(text.contains(m), "missing metric {m}:\n{text}");
         }
         assert!(text.contains("status=\"warning\""));
+        assert!(text.contains("wavetail_ap_status{ap=\"ap3\",status=\"offline\"} 1"), "{text}");
         assert!(!text.contains("secret"));
         assert!(!text.contains("02:00:00:00:00:01")); // no per-client cardinality/labels
     }
@@ -829,7 +835,9 @@ mod tests {
     #[test]
     fn prometheus_exposes_dashboard_dimensions_and_host_metrics() {
         let store = StateStore::new("controller0");
+        let now = now_ms();
         store.set_local(StateKey::UserField { client: "ap:ap1".into(), field: "endpoint".into() }, serde_json::json!("10.0.0.1"), None);
+        store.set_local(StateKey::UserField { client: "ap:ap1".into(), field: "last_contact".into() }, serde_json::json!(now), None);
         store.set_local(StateKey::UserField { client: "ap:ap1".into(), field: "pair".into() }, serde_json::json!(["controller0","controller1"]), None);
         store.set_local(StateKey::UserField { client: "ap:ap1".into(), field: "bfd:controller0".into() }, serde_json::json!(true), None);
         store.set_local(StateKey::UserField { client: "ap:ap1".into(), field: "bfd:controller1".into() }, serde_json::json!(true), None);

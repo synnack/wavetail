@@ -341,6 +341,31 @@ pub(crate) fn normalize_endpoint_ip(ip: IpAddr) -> String {
     }
 }
 
+/// Refresh the AP heartbeat timestamp from any authenticated agent request.
+/// Throttled to one state write per second so EAP/DHCP bursts do not queue
+/// writes per frame. The timestamp outlives the offline threshold so status
+/// and issue reporting can still show how long an AP has been gone.
+pub(crate) fn touch_ap_contact(store: &StateStore, cn: &str, now: u64) {
+    if cn.is_empty() || cn.starts_with("controller") {
+        return;
+    }
+    let fresh = store
+        .ap_field_get(cn, "last_contact", now)
+        .and_then(|v| v.as_u64())
+        .is_some_and(|last| now.saturating_sub(last) < 1_000);
+    if fresh {
+        return;
+    }
+    store.set_local(
+        StateKey::UserField {
+            client: format!("ap:{cn}"),
+            field: "last_contact".into(),
+        },
+        serde_json::json!(now),
+        None,
+    );
+}
+
 /// Record the AP's last-seen remote endpoint and the controller's local
 /// address for that authenticated agent connection. Returns true when either
 /// value changed.
@@ -1541,6 +1566,9 @@ async fn route_proto_impl(
     changed: &mut bool,
 ) -> Vec<u8> {
     use prost::Message as _;
+    if let Some(cn) = client_cn {
+        touch_ap_contact(store, cn, now_ms());
+    }
     match (method, path) {
         ("POST", "/v1/agent/eapol") => {
             let Some(cn) = client_cn else {
@@ -2981,23 +3009,7 @@ async fn route_inner(
     }
     if path.starts_with("/v1/agent/") {
         if let Some(cn) = client_cn {
-            if !cn.starts_with("controller") {
-                let now = now_ms();
-                // Heartbeat freshness only needs one write per second per AP;
-                // per-EAP-frame updates would queue a state write for every
-                // association round at scale.
-                let fresh = store
-                    .ap_field_get(cn, "last_contact", now)
-                    .and_then(|v| v.as_u64())
-                    .is_some_and(|last| now.saturating_sub(last) < 1_000);
-                if !fresh {
-                    let key = StateKey::UserField {
-                        client: format!("ap:{cn}"),
-                        field: "last_contact".into(),
-                    };
-                    store.set_local(key, serde_json::json!(now), Some(now.saturating_add(300_000)));
-                }
-            }
+            touch_ap_contact(store, cn, now_ms());
         }
     }
     if method == "GET" {
@@ -4295,6 +4307,35 @@ mod tests {
 #[cfg(test)]
 mod agent_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn proto_agent_request_refreshes_last_contact() {
+        use prost::Message as _;
+        let store = StateStore::new("controller0");
+        let before = now_ms();
+        let body = crate::agent_bus_pb::BfdReport {
+            peer: "10.0.0.45".into(),
+            up: true,
+        }
+        .encode_to_vec();
+        let resp = route_proto(
+            &store,
+            "POST",
+            "/v1/agent/bfd",
+            &body,
+            false,
+            Some("ap1"),
+            Some("10.0.0.43".parse().unwrap()),
+            None,
+        )
+        .await;
+        assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200"));
+        let last = store
+            .ap_field_get("ap1", "last_contact", now_ms())
+            .and_then(|v| v.as_u64())
+            .expect("protobuf agent request must refresh last_contact");
+        assert!(last >= before);
+    }
 
     #[tokio::test]
     async fn ap_gets_own_desired_profile_only() {

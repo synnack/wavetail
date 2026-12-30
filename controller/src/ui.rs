@@ -2662,6 +2662,7 @@ ap "ap1" {
         let (mgr, _dir) = manager("apdetail");
         let store = mgr.store.clone();
         store.set_local(StateKey::UserField { client: "ap:ap1".into(), field: "endpoint".into() }, serde_json::json!("10.0.0.1"), None);
+        store.set_local(StateKey::UserField { client: "ap:ap1".into(), field: "last_contact".into() }, serde_json::json!(now_ms()), None);
         store.set_local(StateKey::UserField { client: "ap:ap1".into(), field: "pair".into() }, serde_json::json!(["controller0","controller1"]), None);
         store.set_local(StateKey::UserField { client: "ap:ap1".into(), field: "bfd:controller0".into() }, serde_json::json!(true), None);
         store.set_local(StateKey::UserField { client: "ap:ap1".into(), field: "bfd:controller1".into() }, serde_json::json!(false), None);

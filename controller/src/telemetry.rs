@@ -64,7 +64,6 @@ pub fn overview(store: &StateStore, at_ms: u64) -> Overview {
     let mut controllers: Vec<ControllerHealth> = Vec::new();
     let mut ctrl_ips: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let mut ctrl_health: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
-    let mut ap_endpoints: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     for u in &snap {
         if let StateKey::UserField { client, field } = &u.key {
             if let Some(cid) = client.strip_prefix("controller:") {
@@ -73,9 +72,6 @@ pub fn overview(store: &StateStore, at_ms: u64) -> Overview {
                 } else if field == "uplink" {
                     if let Some(h) = u.value.as_bool() { ctrl_health.insert(cid.to_string(), h); }
                 }
-            }
-            if client.starts_with("ap:") && field == "endpoint" {
-                if let Some(ip) = u.value.as_str() { ap_endpoints.insert(client.clone(), ip.to_string()); }
             }
         }
     }
@@ -89,18 +85,7 @@ pub fn overview(store: &StateStore, at_ms: u64) -> Overview {
             uplink_healthy: ctrl_health.get(&cid).copied().unwrap_or(true),
         });
     }
-    let recent_aps: std::collections::HashSet<&str> = users
-        .iter()
-        .filter(|u| {
-            u.last_seen_ms
-                .is_some_and(|t| at_ms.saturating_sub(t) <= crate::ops::AP_DOWN_MS)
-        })
-        .filter_map(|u| u.ap.as_deref())
-        .collect();
-    let aps_online = aps
-        .iter()
-        .filter(|a| a.endpoint.is_some() || recent_aps.contains(a.name.as_str()))
-        .count();
+    let aps_online = aps.iter().filter(|a| a.status == "online").count();
     let mut c2 = 0; let mut c5 = 0; let mut c6 = 0;
     for u in &users {
         match u.band.as_deref() {
@@ -117,6 +102,7 @@ pub fn overview(store: &StateStore, at_ms: u64) -> Overview {
                 "name": a.name,
                 "model": a.model,
                 "endpoint": a.endpoint,
+                "status": a.status,
                 "clients_2g": a.clients_2g,
                 "clients_5g": a.clients_5g,
                 "clients_6g": a.clients_6g,
@@ -893,6 +879,7 @@ pub async fn ap_detail(store: &StateStore, ap_name: &str, at_ms: u64, range_s: u
     let mut lldp: Option<serde_json::Value> = None;
     let mut link: Option<serde_json::Value> = None;
     let mut mtu_probe: Option<serde_json::Value> = None;
+    let mut last_contact: Option<u64> = None;
     let mut radios: Vec<ApRadioRow> = Vec::new();
     let mut bsses: Vec<ApBssRow> = Vec::new();
     let mut found = false;
@@ -924,6 +911,8 @@ pub async fn ap_detail(store: &StateStore, ap_name: &str, at_ms: u64, range_s: u
                     link = Some(u.value.clone());
                 } else if field == "mtu_probe" {
                     mtu_probe = Some(u.value.clone());
+                } else if field == "last_contact" {
+                    last_contact = u.value.as_u64();
                 } else if field == "ap_info" {
                     if let Some(arr) = u.value.get("radios").and_then(serde_json::Value::as_array) {
                         for r in arr {
@@ -974,8 +963,15 @@ pub async fn ap_detail(store: &StateStore, ap_name: &str, at_ms: u64, range_s: u
         .and_then(|v| v.get("degraded"))
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
-    let status = if endpoint.is_none() && clients_count == 0 {
-        status_reasons.push("No AP endpoint reported and no clients associated".into());
+    let status = if !crate::ops::ap_contact_fresh(last_contact, at_ms) {
+        if let Some(t) = last_contact {
+            status_reasons.push(format!(
+                "AP has not contacted the controller for {}s",
+                at_ms.saturating_sub(t) / 1000
+            ));
+        } else {
+            status_reasons.push("No AP heartbeat received".into());
+        }
         "offline"
     } else if mtu_degraded || bfd.values().any(|up| !up) {
         for (cid, up) in &bfd {
@@ -1283,13 +1279,11 @@ pub async fn dashboard(store: &StateStore, at_ms: u64, range_s: u64) -> Dashboar
     // warning when BFD reports a down peer, otherwise online.
     let snap = store.snapshot(at_ms);
     let mut bfd_down: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut bfd_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for u in &snap {
         if let StateKey::UserField { client, field } = &u.key {
             if let Some(ap) = client.strip_prefix("ap:") {
                 if field.starts_with("bfd:") {
                     if let Some(up) = u.value.as_bool() {
-                        bfd_seen.insert(ap.to_string());
                         if !up { bfd_down.insert(ap.to_string()); }
                     }
                 }
@@ -1303,7 +1297,7 @@ pub async fn dashboard(store: &StateStore, at_ms: u64, range_s: u64) -> Dashboar
         let name = a["name"].as_str().unwrap_or("").to_string();
         let endpoint = a["endpoint"].as_str().map(String::from);
         let clients = a["total_clients"].as_u64().unwrap_or(0) as u32;
-        let status = if endpoint.is_none() && clients == 0 {
+        let status = if a["status"].as_str() == Some("offline") {
             offline += 1; "offline"
         } else if bfd_down.contains(&name) {
             warning += 1; "warning"
@@ -2901,7 +2895,9 @@ mod tests {
     #[tokio::test]
     async fn ap_detail_explains_warning_and_lists_clients() {
         let store = StateStore::new("ctl");
+        let now = now_ms();
         store.set_local(StateKey::UserField { client: "ap:ap1".into(), field: "endpoint".into() }, serde_json::json!("10.0.0.1"), None);
+        store.set_local(StateKey::UserField { client: "ap:ap1".into(), field: "last_contact".into() }, serde_json::json!(now), None);
         store.set_local(StateKey::UserField { client: "ap:ap1".into(), field: "pair".into() }, serde_json::json!(["controller0","controller1"]), None);
         store.set_local(StateKey::UserField { client: "ap:ap1".into(), field: "bfd:controller0".into() }, serde_json::json!(true), None);
         store.set_local(StateKey::UserField { client: "ap:ap1".into(), field: "bfd:controller1".into() }, serde_json::json!(false), None);
@@ -2910,7 +2906,7 @@ mod tests {
         store.set_local(StateKey::UserField { client: mac.into(), field: "ap".into() }, serde_json::json!("ap1"), None);
         store.set_local(StateKey::UserField { client: mac.into(), field: "ssid".into() }, serde_json::json!("lab"), None);
         store.set_local(StateKey::UserField { client: mac.into(), field: "band".into() }, serde_json::json!("5g"), None);
-        let d = ap_detail(&store, "ap1", now_ms(), 3600).await;
+        let d = ap_detail(&store, "ap1", now, 3600).await;
         assert!(d.found);
         assert_eq!(d.status, "warning");
         assert!(d.status_reasons.iter().any(|r| r.contains("controller1")));
@@ -2918,14 +2914,25 @@ mod tests {
         assert_eq!(d.clients[0]["mac"], mac);
         assert_eq!(d.clients[0]["ssid"], "lab");
         assert_eq!(d.bfd.get("controller1"), Some(&false));
+
+        // A stale endpoint must not keep a silent AP online.
+        store.set_local(StateKey::UserField { client: "ap:ap1".into(), field: "last_contact".into() }, serde_json::json!(now - crate::ops::AP_DOWN_MS - 1), None);
+        let d = ap_detail(&store, "ap1", now, 3600).await;
+        assert_eq!(d.status, "offline");
+        assert!(d.status_reasons.iter().any(|r| r.contains("has not contacted")), "{:?}", d.status_reasons);
     }
 
     #[tokio::test]
     async fn dashboard_state_only_has_pies_and_ap_status() {
         let store = StateStore::new("ctl");
+        let now = now_ms();
         store.set_local(
             StateKey::UserField { client: "ap:ap1".into(), field: "endpoint".into() },
             serde_json::json!("10.0.0.1"), None,
+        );
+        store.set_local(
+            StateKey::UserField { client: "ap:ap1".into(), field: "last_contact".into() },
+            serde_json::json!(now), None,
         );
         store.set_local(
             StateKey::UserField { client: "ap:ap1".into(), field: "ap_info".into() },
@@ -2947,7 +2954,7 @@ mod tests {
             StateKey::UserField { client: "02:00:00:00:00:01".into(), field: "identity".into() },
             serde_json::json!({"outer_identity": "anon@example.org", "radius_user": "alice"}), None,
         );
-        let d = dashboard(&store, now_ms(), 3600).await;
+        let d = dashboard(&store, now, 3600).await;
         assert_eq!(d.clients_total, 1);
         assert_eq!(d.clients_2g, 0);
         assert_eq!(d.clients_5g, 1);
@@ -2957,6 +2964,16 @@ mod tests {
         assert!(d.ap_status_pie.iter().any(|s| s.label == "online" && s.value == 1));
         assert_eq!(d.users[0]["outer_identity"], "anon@example.org");
         assert_eq!(d.users[0]["user"], "alice");
+
+        store.set_local(
+            StateKey::UserField { client: "ap:ap1".into(), field: "last_contact".into() },
+            serde_json::json!(now - crate::ops::AP_DOWN_MS - 1),
+            None,
+        );
+        let d = dashboard(&store, now, 3600).await;
+        assert!(d.ap_status.iter().any(|a| a.name == "ap1" && a.status == "offline"));
+        assert_eq!(d.aps_offline, 1);
+        assert_eq!(d.aps_online, 0);
     }
 
     #[test]

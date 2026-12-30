@@ -21,6 +21,12 @@ use std::time::{Duration, Instant};
 
 const PROBE_TTL_MS: u64 = 300_000;
 pub(crate) const AP_DOWN_MS: u64 = 120_000;
+
+/// An AP is online only while its authenticated agent heartbeat is fresh.
+/// Endpoint presence is sticky (NAT/underlay address) and is not liveness.
+pub(crate) fn ap_contact_fresh(last_contact_ms: Option<u64>, at_ms: u64) -> bool {
+    last_contact_ms.is_some_and(|t| at_ms.saturating_sub(t) <= AP_DOWN_MS)
+}
 /// DHCP probe for a controller-routed VLAN: one full DISCOVER round trip.
 const DHCP_PROBE_TIMEOUT_MS: u64 = 3000;
 /// HTTPS connectivity probe: single TCP connect to :443.
@@ -1106,6 +1112,15 @@ mod tests {
         }, now).unwrap();
         assert!(probe.get("dns").is_none(), "stale DNS result must be cleared: {probe}");
         assert_eq!(probe["dhcp"]["ok"], false);
+    }
+
+    #[test]
+    fn ap_contact_freshness_requires_a_recent_heartbeat() {
+        let now = 1_000_000u64;
+        assert!(ap_contact_fresh(Some(now), now));
+        assert!(ap_contact_fresh(Some(now - AP_DOWN_MS), now));
+        assert!(!ap_contact_fresh(Some(now - AP_DOWN_MS - 1), now));
+        assert!(!ap_contact_fresh(None, now));
     }
 
     #[test]

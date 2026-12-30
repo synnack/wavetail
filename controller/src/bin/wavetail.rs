@@ -1356,7 +1356,7 @@ fn render_aligned(headers: &[String], rows: &[Vec<String>]) -> String {
 }
 
 fn render_aps_table(aps: &[serde_json::Value]) -> String {
-    let headers: Vec<String> = ["AP", "MODEL", "ENDPOINT", "2G", "5G", "6G", "TOTAL"]
+    let headers: Vec<String> = ["AP", "MODEL", "ENDPOINT", "STATUS", "2G", "5G", "6G", "TOTAL"]
         .into_iter()
         .map(String::from)
         .collect();
@@ -1368,6 +1368,7 @@ fn render_aps_table(aps: &[serde_json::Value]) -> String {
             s("name").unwrap_or_default(),
             s("model").unwrap_or_else(|| "-".into()),
             s("endpoint").unwrap_or_else(|| "-".into()),
+            s("status").unwrap_or_else(|| "-".into()),
             n("clients_2g").unwrap_or_else(|| "0".into()),
             n("clients_5g").unwrap_or_else(|| "0".into()),
             n("clients_6g").unwrap_or_else(|| "0".into()),
@@ -4506,6 +4507,7 @@ ap "ap1" {
             "name": "ap1",
             "model": "Test AP",
             "endpoint": "10.0.0.43",
+            "status": "offline",
             "clients_2g": 1,
             "clients_5g": 2,
             "clients_6g": 0,
@@ -4515,9 +4517,11 @@ ap "ap1" {
         assert!(out.contains("AP"), "{out}");
         assert!(out.contains("MODEL"), "{out}");
         assert!(out.contains("ENDPOINT"), "{out}");
+        assert!(out.contains("STATUS"), "{out}");
         assert!(out.contains("ap1"), "{out}");
         assert!(out.contains("Test AP"), "{out}");
         assert!(out.contains("10.0.0.43"), "{out}");
+        assert!(out.contains("offline"), "{out}");
         assert!(out.contains("TOTAL"), "{out}");
         assert_eq!(render_aps_table(&[]), "(none)\n");
     }

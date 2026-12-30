@@ -1764,22 +1764,27 @@ pub struct ApRow {
     pub name: String,
     pub model: Option<String>,
     pub endpoint: Option<String>,
+    /// Heartbeat-derived liveness; `endpoint` alone is sticky and never expires.
+    pub status: String,
     pub clients_2g: u32,
     pub clients_5g: u32,
     pub clients_6g: u32,
     pub total_clients: u32,
 }
 
+type ApInventoryInfo = (Option<String>, Option<String>, bool, bool, Option<u64>);
+
 pub fn build_aps(store: &StateStore, at_ms: u64) -> Vec<ApRow> {
     let snap = store.snapshot(at_ms);
-    let mut info: HashMap<String, (Option<String>, Option<String>, bool, bool)> = HashMap::new();
+    let mut info: HashMap<String, ApInventoryInfo> = HashMap::new();
     for u in &snap {
         if let StateKey::UserField { client, field } = &u.key {
             let Some(name) = client.strip_prefix("ap:") else { continue };
-            let ent = info.entry(name.to_string()).or_insert((None, None, false, false));
+            let ent = info.entry(name.to_string()).or_insert((None, None, false, false, None));
             match field.as_str() {
                 "endpoint" => ent.1 = u.value.as_str().map(String::from),
                 "fleet" => ent.2 = true,
+                "last_contact" => ent.4 = u.value.as_u64(),
                 "ap_info" => {
                     if let Some(m) = u.value.get("model").and_then(|v| v.as_str()) {
                         ent.0 = Some(m.to_string());
@@ -1794,7 +1799,7 @@ pub fn build_aps(store: &StateStore, at_ms: u64) -> Vec<ApRow> {
     }
     let users = build_users(store, at_ms);
     let mut out = Vec::new();
-    for (name, (model, endpoint, has_fleet, has_radios)) in info {
+    for (name, (model, endpoint, has_fleet, has_radios, last_contact)) in info {
         if !(has_fleet || endpoint.is_some() || has_radios) {
             continue;
         }
@@ -1818,6 +1823,11 @@ pub fn build_aps(store: &StateStore, at_ms: u64) -> Vec<ApRow> {
             name,
             model,
             endpoint,
+            status: if crate::ops::ap_contact_fresh(last_contact, at_ms) {
+                "online".into()
+            } else {
+                "offline".into()
+            },
             clients_2g: c2,
             clients_5g: c5,
             clients_6g: c6,
@@ -2272,7 +2282,9 @@ mod tests {
     #[test]
     fn aps_table_lists_ap_model_endpoint_and_per_radio_clients() {
         let store = StateStore::new("controller0");
+        let now = crate::now_ms();
         put(&store, "ap:ap1", "endpoint", json!("10.0.0.43"));
+        put(&store, "ap:ap1", "last_contact", json!(now));
         put(&store, "ap:ap1", "pair", json!(["controller0", "controller1"]));
         put(&store, "ap:ap1", "fleet", json!({"groups": ["dev-multimode"]}));
         put(&store, "ap:ap1", "ap_info", json!({"model": "Test AP", "radios": [{"phy": "phy0"}]}));
@@ -2282,16 +2294,21 @@ mod tests {
         put(&store, m1, "tk", json!({"tk": "aa", "ssid": "wavetail-gre-2g", "suite": "ccmp", "at_ms": 1000u64}));
         let m2 = "02:00:00:00:00:02";
         put(&store, m2, "tk", json!({"tk": "bb", "ssid": "wavetail-gre-5g", "suite": "ccmp", "at_ms": 1000u64}));
-        let rows = build_aps(&store, crate::now_ms());
+        let rows = build_aps(&store, now);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].name, "ap1");
         assert_eq!(rows[0].model.as_deref(), Some("Test AP"));
         assert_eq!(rows[0].endpoint.as_deref(), Some("10.0.0.43"));
+        assert_eq!(rows[0].status, "online");
         assert_eq!(rows[0].clients_2g, 1);
         assert_eq!(rows[0].clients_5g, 1);
         assert_eq!(rows[0].total_clients, 2);
-        let users = build_users(&store, crate::now_ms());
+        let users = build_users(&store, now);
         assert!(users.iter().all(|u| u.owner.is_some()));
+
+        // Stale heartbeat overrides a sticky endpoint.
+        put(&store, "ap:ap1", "last_contact", json!(now - crate::ops::AP_DOWN_MS - 1));
+        assert_eq!(build_aps(&store, now)[0].status, "offline");
     }
 
     #[test]

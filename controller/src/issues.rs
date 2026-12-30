@@ -149,7 +149,6 @@ pub fn collect_issues(store: &StateStore, at: u64) -> Vec<Issue> {
     // AP-level state: unreachable, link down, BFD down, degraded path MTU.
     let aps = crate::users::build_aps(store, at);
     let mut ap_last_contact: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
-    let mut ap_endpoint: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut ap_bfd_down: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut ap_carrier: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
     let mut ap_mtu: std::collections::HashMap<String, serde_json::Value> = std::collections::HashMap::new();
@@ -160,7 +159,6 @@ pub fn collect_issues(store: &StateStore, at: u64) -> Vec<Issue> {
                 "last_contact" => {
                     if let Some(t) = u.value.as_u64() { ap_last_contact.insert(ap.to_string(), t); }
                 }
-                "endpoint" => { ap_endpoint.insert(ap.to_string()); }
                 "mtu_probe" => { ap_mtu.insert(ap.to_string(), u.value.clone()); }
                 "link" => {
                     if let Some(c) = u.value.get("carrier").and_then(serde_json::Value::as_bool) {
@@ -176,8 +174,9 @@ pub fn collect_issues(store: &StateStore, at: u64) -> Vec<Issue> {
         }
     }
     for ap in &aps {
-        if let Some(&t) = ap_last_contact.get(&ap.name) {
-            if at.saturating_sub(t) > crate::ops::AP_DOWN_MS {
+        let last_contact = ap_last_contact.get(&ap.name).copied();
+        if let Some(t) = last_contact {
+            if !crate::ops::ap_contact_fresh(Some(t), at) {
                 push_issue(
                     &mut out,
                     "critical",
@@ -188,18 +187,18 @@ pub fn collect_issues(store: &StateStore, at: u64) -> Vec<Issue> {
                     Some(t),
                 );
             }
-        } else if !ap_endpoint.contains(&ap.name) && ap.total_clients == 0 {
+        } else {
             push_issue(
                 &mut out,
                 "warning",
-                0,
+                clients_by_ap.get(&ap.name).copied().unwrap_or(0),
                 "ap_offline",
                 ap.name.clone(),
-                format!("AP {} has no endpoint and no associated clients", ap.name),
+                format!("AP {} has not contacted the controller (no heartbeat)", ap.name),
                 None,
             );
         }
-        if ap_bfd_down.contains(&ap.name) {
+        if ap_bfd_down.contains(&ap.name) && crate::ops::ap_contact_fresh(last_contact, at) {
             push_issue(
                 &mut out,
                 "warning",
@@ -321,6 +320,26 @@ mod tests {
 
     fn put(s: &StateStore, client: &str, field: &str, value: serde_json::Value) {
         s.set_local(StateKey::UserField { client: client.into(), field: field.into() }, value, None);
+    }
+
+    #[test]
+    fn stale_or_missing_ap_heartbeat_is_reported_offline() {
+        let s = StateStore::new("issues-ap-offline");
+        let now = crate::now_ms();
+        put(&s, "ap:stale", "fleet", json!({"groups": []}));
+        put(&s, "ap:stale", "endpoint", json!("10.0.0.43"));
+        put(&s, "ap:stale", "last_contact", json!(now - crate::ops::AP_DOWN_MS - 1_000));
+        put(&s, "ap:stale", "bfd:controller0", json!(false));
+        put(&s, "ap:never", "fleet", json!({"groups": []}));
+        put(&s, "ap:never", "endpoint", json!("10.0.0.44"));
+        let issues = collect_issues(&s, now);
+        let stale = issues.iter().find(|i| i.kind == "ap_unreachable" && i.subject == "stale").unwrap();
+        assert_eq!(stale.severity, "critical");
+        assert!(stale.message.contains("has not contacted the controller"), "{stale:?}");
+        let never = issues.iter().find(|i| i.kind == "ap_offline" && i.subject == "never").unwrap();
+        assert!(never.message.contains("no heartbeat"), "{never:?}");
+        assert!(!issues.iter().any(|i| i.kind == "ap_bfd_down" && i.subject == "stale"),
+            "offline AP should not also emit a stale BFD issue: {issues:?}");
     }
 
     #[test]

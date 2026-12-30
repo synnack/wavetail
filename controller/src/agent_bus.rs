@@ -620,6 +620,7 @@ fn record_bus_endpoint(
     }
     if let Some(remote_ip) = remote_ip {
         crate::api::record_ap_endpoint(store, cn, remote_ip, local_ip);
+        crate::api::touch_ap_contact(store, cn, crate::now_ms());
     }
 }
 
@@ -729,6 +730,13 @@ mod endpoint_tests {
         assert_eq!(
             user_field(&store, "ap:ap1", "local_endpoint:controller0"),
             Some("10.0.0.44".into())
+        );
+        assert!(
+            store
+                .ap_field_get("ap1", "last_contact", crate::now_ms())
+                .and_then(|v| v.as_u64())
+                .is_some(),
+            "bus connection must seed the AP heartbeat"
         );
     }
 
