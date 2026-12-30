@@ -337,7 +337,7 @@ fn normalize_endpoint_ip(ip: IpAddr) -> String {
 /// Record the AP's last-seen remote endpoint and the controller's local
 /// address for that authenticated agent connection. Returns true when either
 /// value changed.
-fn record_ap_endpoint(
+pub(crate) fn record_ap_endpoint(
     store: &StateStore,
     cn: &str,
     remote_ip: IpAddr,
@@ -825,10 +825,13 @@ fn handle_agent_client(
         // Periodic get_clients snapshots are evidence of liveness only.
         // The AP can cancel the delayed new_assoc control action when
         // the port opens early, but still reports the original event.
+        // An association is only accepted with both AP monotonic clocks;
+        // without them the anchor would be the controller's now, which
+        // silently corrupts the auth-latency timeline.
         let clock = req.assoc_mono_ms.zip(req.sent_mono_ms);
-        let legacy = req.assoc_mono_ms.is_none() && req.sent_mono_ms.is_none();
-        if !blacklisted && ((req.new_assoc && legacy)
-            || ((req.new_assoc || req.authorized) && clock.is_some()))
+        if !blacklisted
+            && (req.new_assoc || req.authorized)
+            && clock.is_some()
         {
             crate::users::record_association(store, &req.mac, cn, assoc_now, clock, req.boot_id.as_deref());
         }
@@ -1205,7 +1208,7 @@ fn handle_agent_auth_raw(
         let raw = raw.as_ref();
         let now = now_ms();
         let Some(bssid) = crate::ptk::keyed_bssid_for(store, cn, iface, now) else {
-            return error_response("400 Bad Request", "not a controller-keyed BSS");
+            return error_response("400 Bad Request", "not a controller-handshake BSS");
         };
         let mut frame_mac = [0u8; 6];
         frame_mac.copy_from_slice(&raw[10..16]);
@@ -1252,8 +1255,8 @@ fn handle_agent_auth_raw(
                     Some(now + crate::DAY_MS),
                 );
                 crate::okc::on_pmk_available(store, &mac_s, now);
-                if profile.controller_keyed && profile.ft {
-                    crate::okc::update_keyed_pmksa(store, &mac_s, now);
+                if profile.controller_handshake && profile.ft {
+                    crate::okc::update_ft_pmksa(store, &mac_s, now);
                 }
             }
             if let Some(psk) = &matched.psk {
@@ -1311,13 +1314,11 @@ fn desired_profile_to_pb(v: &serde_json::Value) -> crate::agent_bus_pb::DesiredP
         dae_client: s("dae_client"),
         dae_port: s("dae_port"),
         dae_secret: s("dae_secret"),
-        radius_server: s("radius_server"),
-        radius_secret: s("radius_secret"),
         tunnel_mode: s("tunnel_mode"),
         vlan: oi("vlan"),
         dynamic_vlan: ob("dynamic_vlan"),
         dynamic_vlans: arr("dynamic_vlans").map(|a| a.iter().filter_map(|x| x.as_u64().map(|n| n as u32)).collect()).unwrap_or_default(),
-        controller_keyed: ob("controller_keyed"),
+        controller_handshake: ob("controller_handshake"),
         client_isolation: ob("client_isolation"),
         ft: ob("ft"),
         okc: ob("okc"),
@@ -1365,7 +1366,6 @@ fn desired_value_to_pb(v: &serde_json::Value) -> crate::agent_bus_pb::DesiredSta
         probe_vlans: arr("probe_vlans").map(|a| a.iter().filter_map(|x| x.as_u64().map(|n| n as u32)).collect()).unwrap_or_default(),
         uci: obj("uci").map(|m| m.iter().filter_map(|(k, x)| x.as_str().map(|s| crate::agent_bus_pb::DesiredUciEntry { key: k.clone(), value: s.to_string() })).collect()).unwrap_or_default(),
         profiles: arr("profiles").map(|a| a.iter().map(desired_profile_to_pb).collect()).unwrap_or_default(),
-        profile: v.get("profile").filter(|x| x.is_object()).map(desired_profile_to_pb),
         vlans: obj("vlans").map(|m| m.iter().filter_map(|(k, x)| {
             let o = x.as_object()?;
             Some(crate::agent_bus_pb::DesiredVlanEntry {
@@ -1373,7 +1373,6 @@ fn desired_value_to_pb(v: &serde_json::Value) -> crate::agent_bus_pb::DesiredSta
                 value: Some(crate::agent_bus_pb::DesiredVlan {
                     tunnel_mode: o.get("tunnel_mode").and_then(|y| y.as_str()).unwrap_or("").to_string(),
                     vni: o.get("vni").and_then(serde_json::Value::as_i64).map(|n| n as i32),
-                    tagged: o.get("tagged").and_then(serde_json::Value::as_bool),
                 }),
             })
         }).collect()).unwrap_or_default(),
@@ -1948,7 +1947,7 @@ fn handle_agent_tk(store: &StateStore, req: impl std::borrow::Borrow<KeyedTkRepo
             return response("200 OK", &serde_json::json!({"ok": true, "ignored": "blacklisted"}));
         }
         let Some(bssid) = crate::ptk::keyed_bssid_for(store, cn, &req.iface, now) else {
-            return error_response("400 Bad Request", "not a controller-keyed BSS");
+            return error_response("400 Bad Request", "not a controller-handshake BSS");
         };
         let tk_bytes = match crate::okc::hex_decode(&req.tk) {
             Some(v) if v.len() == 16 => v,
@@ -2016,7 +2015,7 @@ fn handle_agent_xxkey(store: &StateStore, req: impl std::borrow::Borrow<XxKeyRep
         };
         let is_sae = crate::encryption::is_sae(&profile.encryption);
         let is_owe = crate::encryption::is_owe(&profile.encryption);
-        if !(is_sae || is_owe || (profile.controller_keyed && profile.ft)) {
+        if !(is_sae || is_owe || (profile.controller_handshake && profile.ft)) {
             return error_response("400 Bad Request", "not an SAE/OWE/FT BSS");
         }
         let Some(xxkey) = crate::okc::hex_decode(&req.xxkey) else {
@@ -2051,11 +2050,11 @@ fn handle_agent_xxkey(store: &StateStore, req: impl std::borrow::Borrow<XxKeyRep
             );
             crate::okc::on_pmk_available(store, &mac_s, now);
         }
-        if profile.controller_keyed && profile.ft {
-            crate::okc::update_keyed_pmksa(store, &mac_s, now);
+        if profile.controller_handshake && profile.ft {
+            crate::okc::update_ft_pmksa(store, &mac_s, now);
         }
         let mut m1_sent = false;
-        if profile.controller_keyed {
+        if profile.controller_handshake {
             if let Some(f) = crate::ptk::handle_assoc_keyed(
                 store, cn, &mac, &req.iface, now,
             ) {
@@ -2207,9 +2206,8 @@ fn handle_agent_fingerprint(store: &StateStore, events: Vec<serde_json::Value>, 
                 }
                 match ev.get("observed_mono_ms") {
                     Some(t) => crate::users::ap_event_time(store, mac, cn, t.as_u64()?, at),
-                    // Only legacy associations lack an AP clock. Never
-                    // mix batch receipt times into a timestamped join.
-                    None if field("assoc_clock").is_none() => Some(at),
+                    // A join without an AP clock has no anchored timeline;
+                    // never mix batch receipt times into a timestamped join.
                     None => None,
                 }
             };
@@ -2329,10 +2327,10 @@ fn handle_agent_ap_info(store: &StateStore, value: serde_json::Value, client_cn:
         response("200 OK", &serde_json::json!({"ok": true}))
 }
 
-fn strip_controller_keyed_secrets(v: &mut serde_json::Value) {
+fn strip_controller_handshake_secrets(v: &mut serde_json::Value) {
     let Some(obj) = v.as_object_mut() else { return };
     if !obj
-        .get("controller_keyed")
+        .get("controller_handshake")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false)
     {
@@ -2350,7 +2348,7 @@ fn strip_controller_keyed_secrets(v: &mut serde_json::Value) {
         obj.remove("private_psks");
     }
     if crate::encryption::is_enterprise(&enc) {
-        // The controller is the NAS for controller-keyed enterprise BSSes,
+        // The controller is the NAS for controller-handshake enterprise BSSes,
         // so the untrusted AP never needs any RADIUS settings.
         for field in [
             "radius_server", "radius_secret",
@@ -2399,7 +2397,6 @@ fn build_desired_state(store: &StateStore, cn: &str) -> Vec<u8> {
             .iter()
             .map(|e| serde_json::json!({"mac": e.mac}))
             .collect();
-        let mut profile = serde_json::Value::Null;
         let mut profiles: Vec<serde_json::Value> = Vec::new();
         let mut ap_info = serde_json::Value::Null;
         let mut all_vlans: std::collections::HashMap<String, serde_json::Value> = std::collections::HashMap::new();
@@ -2431,17 +2428,9 @@ fn build_desired_state(store: &StateStore, cn: &str) -> Vec<u8> {
                     obj.insert("ifaces".into(), serde_json::json!(iface));
                 }
                 crate::ft::apply_profile_peers(store, cn, &mut v, at);
-                strip_controller_keyed_secrets(&mut v);
+                strip_controller_handshake_secrets(&mut v);
                 profiles.push(v);
             }
-        }
-        if let Some(mut v) = store.get(
-            &StateKey::UserField { client: client.clone(), field: "profile".into() },
-            at,
-        ) {
-            crate::ft::apply_profile_peers(store, cn, &mut v, at);
-            strip_controller_keyed_secrets(&mut v);
-            profile = v;
         }
         if let Some(v) = store.get(
             &StateKey::UserField { client: client.clone(), field: "ap_info".into() },
@@ -2449,13 +2438,7 @@ fn build_desired_state(store: &StateStore, cn: &str) -> Vec<u8> {
         ) {
             ap_info = v;
         }
-        // Legacy single profile = first resolved binding (compat)
-        if profile.is_null() {
-            if let Some(first) = profiles.first() {
-                profile = first.clone();
-            }
-        }
-        let assigned = !profile.is_null();
+        let assigned = !profiles.is_empty();
         let ap_fleet = store.get(
             &StateKey::UserField { client: client.clone(), field: "fleet".into() },
             at,
@@ -2467,7 +2450,7 @@ fn build_desired_state(store: &StateStore, cn: &str) -> Vec<u8> {
             )
             .unwrap_or(serde_json::Value::Null);
         // Clients associated to this AP with a KCK-verified TK: the agent
-        // authorizes these on its controller-keyed BSSes (MAC→BSS mapping
+        // authorizes these on its controller-handshake BSSes (MAC→BSS mapping
         // is agent-side). Clients on other APs must not leak into this
         // AP's template.
         let authorize: Vec<serde_json::Value> = store
@@ -2533,9 +2516,6 @@ fn build_desired_state(store: &StateStore, cn: &str) -> Vec<u8> {
                     let mut entry = serde_json::Map::new();
                     if let Some(v) = vc.get("vni") {
                         entry.insert("vni".into(), v.clone());
-                    }
-                    if let Some(v) = vc.get("tagged") {
-                        entry.insert("tagged".into(), v.clone());
                     }
                     let mode = profile_mode
                         .or_else(|| vc.get("tunnel_mode").and_then(|v| v.as_str()))
@@ -2713,7 +2693,6 @@ fn build_desired_state(store: &StateStore, cn: &str) -> Vec<u8> {
         serde_json::to_vec(&serde_json::json!({
                 "ap": cn,
                 "ap_info": ap_info,
-                "profile": profile,
                 "profiles": profiles,
                 "vlans": used_vlans,
                 "profile_state": if assigned { "assigned" } else { "unassigned" },
@@ -3106,7 +3085,7 @@ async fn route_inner(
         }
         ("POST", "/v1/agent/xxkey") => {
             // Agent reports the SAE PMK (XXKey) from hostapd after SAE auth.
-            // For controller-keyed FT-SAE this seeds the PMKSA/PMK-R0
+            // For controller-handshake FT-SAE this seeds the PMKSA/PMK-R0
             // material on every keyed BSS of the SSID; for non-keyed SAE it
             // lets the controller track the derived TK and OKC PMKSA.
             let req: XxKeyReport = match serde_json::from_slice(body) {
@@ -3116,7 +3095,7 @@ async fn route_inner(
             handle_agent_xxkey(store, req, client_cn, false)
         }
         ("POST", "/v1/agent/keyed") => {
-            // Agent reports its controller-keyed BSSes (ifname → BSS MAC)
+            // Agent reports its controller-handshake BSSes (ifname → BSS MAC)
             // after each desired-state apply. Drives the M1/M3 triggers.
             let req: Vec<KeyedBssReport> = match serde_json::from_slice(body) {
                 Ok(r) => r,
@@ -4038,7 +4017,7 @@ mod agent_tests {
     async fn ap_gets_own_desired_profile_only() {
         let store = StateStore::new("controller0");
         store.set_local(
-            StateKey::UserField { client: "ap:ap1".into(), field: "profile".into() },
+            StateKey::UserField { client: "ap:ap1".into(), field: "profile:default_radio0".into() },
             serde_json::json!({"ssid": "wavetail-lab", "encryption": "psk2", "key": "secret"}),
             None,
         );
@@ -4047,7 +4026,7 @@ mod agent_tests {
         assert!(text.contains("200 OK"));
         assert!(text.contains("wavetail-lab"));
         let other = route(&store, "GET", "/v1/agent/desired", b"", false, Some("other-ap"), None).await;
-        assert!(String::from_utf8_lossy(&other).contains("\"profile\":null"));
+        assert!(!String::from_utf8_lossy(&other).contains("wavetail-lab"));
     }
 }
 
@@ -4353,7 +4332,7 @@ ap "a1" {
     async fn desired_profile_includes_all_fields() {
         let store = StateStore::new("ctl");
         store.set_local(
-            StateKey::UserField { client: "ap:dev1".into(), field: "profile".into() },
+            StateKey::UserField { client: "ap:dev1".into(), field: "profile:default_radio0".into() },
             serde_json::json!({"ifaces": "default_radio0", "ssid": "net1", "encryption": "psk2", "key": "hunter2", "enabled": true}),
             None,
         );
@@ -4883,9 +4862,10 @@ ap "a1" {
         f[14 + 20 + 4..14 + 20 + 6].copy_from_slice(&udp_len.to_be_bytes());
         finish_ipv4(&mut f);
         let hex: String = crate::dp_protocol::hex_encode(&f);
-        let legacy = serde_json::json!({"mac":mac, "new_assoc":true, "vlan":5}).to_string();
-        route(&store, "POST", "/v1/agent/client", legacy.as_bytes(), false, Some("ap1"), None).await;
-        let body = serde_json::json!([{"type":"dhcpv4","vlan":5,"frame":hex}]).to_string();
+        let assoc = serde_json::json!({"mac":mac, "new_assoc":true, "vlan":5,
+            "assoc_mono_ms":5000, "sent_mono_ms":5300}).to_string();
+        route(&store, "POST", "/v1/agent/client", assoc.as_bytes(), false, Some("ap1"), None).await;
+        let body = serde_json::json!([{"type":"dhcpv4","vlan":5,"observed_mono_ms":5020,"frame":hex}]).to_string();
         let resp = route(&store, "POST", "/v1/agent/fingerprint", body.as_bytes(), false, Some("ap1"), None).await;
         assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200"), "{}", String::from_utf8_lossy(&resp));
         let fp = store.get(
@@ -5222,7 +5202,7 @@ ap "a1" {
             StateKey::UserField { client: "ap:ap2".into(), field: "profile:default_radio0".into() },
             serde_json::json!({"ifaces": "default_radio0", "ifname": "phy0-ap0",
                                "ssid": "open-net", "encryption": "open", "key": "",
-                               "controller_keyed": true, "splitmac": true}),
+                               "controller_handshake": true, "splitmac": true}),
             None,
         );
         let _ = crate::dataplane::take_test_raw_frames();
@@ -5246,7 +5226,7 @@ ap "a1" {
             StateKey::UserField { client: "ap:ap2".into(), field: "profile:default_radio0".into() },
             serde_json::json!({"ifaces": "default_radio0", "ifname": "phy0-ap0",
                                "ssid": "open-net", "encryption": "wpa2-psk", "key": "k",
-                               "controller_keyed": true, "splitmac": true}),
+                               "controller_handshake": true, "splitmac": true}),
             None,
         );
         let body = br#"{"mac":"02:00:00:00:00:01","vlan":100,"band":"2g","iface":"phy0-ap0","new_assoc":true}"#;
@@ -5264,7 +5244,7 @@ ap "a1" {
             StateKey::UserField { client: "ap:ap2".into(), field: "profile:default_radio0".into() },
             serde_json::json!({"ifaces": "default_radio0", "ifname": "phy0-ap0",
                                "ssid": "owe-net", "encryption": "enhanced-open", "key": "",
-                               "controller_keyed": true, "splitmac": true}),
+                               "controller_handshake": true, "splitmac": true}),
             None,
         );
         let _ = crate::dataplane::take_test_raw_frames();
@@ -5304,7 +5284,7 @@ ap "a1" {
                                "ssid": "trans", "encryption": "open", "key": "",
                                "owe_transition_ifname": "w5v102_owe",
                                "transition_role": "open",
-                               "controller_keyed": true, "splitmac": true}),
+                               "controller_handshake": true, "splitmac": true}),
             None,
         );
         store.set_local(
@@ -5313,7 +5293,7 @@ ap "a1" {
                                "ssid": "transOWE", "encryption": "enhanced-open", "key": "",
                                "owe_transition_ifname": "w5v102",
                                "transition_role": "owe", "hidden_ssid": true,
-                               "controller_keyed": true, "splitmac": true}),
+                               "controller_handshake": true, "splitmac": true}),
             None,
         );
         let _ = crate::dataplane::take_test_raw_frames();
@@ -5427,7 +5407,7 @@ ap "a1" {
         let store = StateStore::new("ctl");
         let resp = route(&store, "GET", "/v1/agent/desired", b"", false, Some("ghost"), None).await;
         let body = String::from_utf8_lossy(&resp);
-        assert!(body.contains("\"profile\":null"), "got: {body}");
+        assert!(body.contains("\"profiles\":[]"), "got: {body}");
         assert!(body.contains("unassigned"), "got: {body}");
     }
 
@@ -5443,13 +5423,13 @@ ap "a1" {
         let body = String::from_utf8_lossy(&resp);
         assert!(body.contains("unassigned"));
         assert!(body.contains("test"));
-        assert!(body.contains("\"profile\":null"));
+        assert!(body.contains("\"profiles\":[]"));
     }
 
     #[tokio::test]
     async fn admin_cert_can_set_profile() {
         let store = StateStore::new("ctl");
-        let body = br#"{"key":{"kind":"user_field","client":"ap:x","field":"profile"},"value":{"ssid":"s"}}"#;
+        let body = br#"{"key":{"kind":"user_field","client":"ap:x","field":"profile:default_radio0"},"value":{"ssid":"s"}}"#;
         let resp = route(&store, "POST", "/v1/state/set", body, true, Some("controller0"), None).await;
         assert!(String::from_utf8_lossy(&resp).contains("200"));
         let get = route(&store, "GET", "/v1/agent/desired", b"", false, Some("x"), None).await;
@@ -5598,7 +5578,7 @@ ap "a1" {
     }
 
     #[tokio::test]
-    async fn desired_state_strips_radius_secrets_for_controller_keyed_enterprise() {
+    async fn desired_state_strips_radius_secrets_for_controller_handshake_enterprise() {
         let store = StateStore::new("ctl");
         for (ap, keyed, secret) in [
             ("keyed-ap", true, "should-not-leak"),
@@ -5611,7 +5591,7 @@ ap "a1" {
                 },
                 serde_json::json!({
                     "ifname": "w2v5", "ssid": "corp", "encryption": "wpa3-enterprise",
-                    "controller_keyed": keyed,
+                    "controller_handshake": keyed,
                     "radius_server": "10.0.0.44", "radius_secret": secret,
                     "auth_server": "10.0.0.44", "auth_port": "1812", "auth_secret": secret,
                     "acct_server": "10.0.0.44", "acct_port": "1813", "acct_secret": secret,
@@ -5620,16 +5600,6 @@ ap "a1" {
                 None,
             );
         }
-        // The legacy single-profile field must be stripped too.
-        store.set_local(
-            StateKey::UserField { client: "ap:legacy-ap".into(), field: "profile".into() },
-            serde_json::json!({
-                "ssid": "corp", "encryption": "wpa3-enterprise",
-                "controller_keyed": true,
-                "radius_secret": "legacy-secret", "auth_secret": "legacy-secret",
-            }),
-            None,
-        );
         let radius_fields = [
             "radius_server", "radius_secret",
             "auth_server", "auth_port", "auth_secret",
@@ -5653,11 +5623,6 @@ ap "a1" {
                 assert_eq!(p["radius_server"], "10.0.0.44");
             }
         }
-        let resp = route(&store, "GET", "/v1/agent/desired", b"", false, Some("legacy-ap"), None).await;
-        let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
-        let v: serde_json::Value = serde_json::from_slice(&resp[split + 4..]).unwrap();
-        assert!(v["profile"].get("radius_secret").is_none(), "{}", v["profile"]);
-        assert!(v["profile"].get("auth_secret").is_none(), "{}", v["profile"]);
     }
 }
 
@@ -5866,8 +5831,9 @@ ap "ap1" {
         assert_eq!(p["mobility_domain"], crate::ft::mobility_domain_hex("ft-ssid"));
         assert_eq!(p["r0kh_id"], "ap1-w2v5");
         assert_eq!(p["ft_iface"], "br100");
-        assert_eq!(p["r1kh"].as_array().unwrap().len(), 1);
-        assert!(p["r1kh"][0].as_str().unwrap().contains("02:00:00:00:11:02"));
+        assert!(p.get("rrb_key").is_none(), "no RRB key in desired state");
+        assert!(p.get("r0kh").is_none(), "no RRB peers in desired state");
+        assert!(p.get("r1kh").is_none(), "no RRB peers in desired state");
         // Association refreshes peer config state for the anchor and neighbor.
         let assoc = serde_json::json!({
             "mac": "02:00:00:00:00:30", "vlan": 5, "band": "2g",
@@ -6007,7 +5973,7 @@ ap "ap1" {
         assert_eq!(list_v["entries"].as_array().unwrap().len(), 1);
 
         // A verified TK for a blacklisted client must not be authorized on
-        // controller-keyed BSSes, and the desired state carries the block.
+        // controller-handshake BSSes, and the desired state carries the block.
         for client in [mac, "02:00:00:00:00:72"] {
             store.set_local(
                 StateKey::UserField { client: client.into(), field: "ap".into() },
@@ -6093,7 +6059,7 @@ ap "ap1" {
             serde_json::json!({
                 "ifaces": "default_radio0", "ifname": "w2v5", "ssid": "ft-sae",
                 "encryption": "sae", "key": "k", "ft": true, "okc": true,
-                "controller_keyed": true,
+                "controller_handshake": true,
             }),
             None,
         );
@@ -6126,7 +6092,7 @@ ap "ap1" {
         assert!(r.starts_with(b"HTTP/1.1 400"), "{}", String::from_utf8_lossy(&r));
 
         // SAE PMK reported by the agent: stored for SAE/FT-SAE derivation and
-        // used to build the initial M1 on a controller-keyed SAE BSS.
+        // used to build the initial M1 on a controller-handshake SAE BSS.
         let xx = serde_json::json!({
             "mac": "02:00:00:00:00:61", "iface": "w2v5", "xxkey": "55".repeat(32),
         }).to_string();
@@ -6524,7 +6490,7 @@ mod private_psk_api_tests {
                 "vlan": 105,
                 "dynamic_vlan": true,
                 "dynamic_vlans": [105, 106],
-                "controller_keyed": true,
+                "controller_handshake": true,
                 "private_psks": [
                     {"name": "alice", "mac": "02:00:00:00:00:11", "key": "alice-pass",
                      "vlan": 105, "client_role": "iot"}
@@ -6576,6 +6542,13 @@ mod private_psk_api_tests {
         let prof = &desired["profiles"][0];
         assert_eq!(prof["key"], "");
         assert!(prof.get("private_psks").is_none(), "{prof}");
+        assert!(prof.get("rrb_key").is_none(), "no RRB key in desired state: {prof}");
+        assert!(prof.get("r0kh").is_none(), "no RRB peers in desired state: {prof}");
+        assert!(prof.get("r1kh").is_none(), "no RRB peers in desired state: {prof}");
+        assert!(prof.get("ft_key").is_none(), "no FT key in desired state: {prof}");
+        assert_eq!(prof["mobility_domain"], crate::ft::mobility_domain_hex("ppsk-wpa2"));
+        assert_eq!(prof["r0kh_id"], crate::ft::controller_handshake_r0kh_id("ppsk-wpa2"));
+        assert_eq!(prof["ft_iface"], "br100");
 
         // Association report must preserve the SAE-matched PPSK policy.
         let assoc = serde_json::json!({
@@ -6606,7 +6579,8 @@ mod private_psk_api_tests {
                 "ssid": "ppsk-wpa2",
                 "encryption": "wpa2-psk",
                 "key": "fallback-pass",
-                "controller_keyed": true,
+                "controller_handshake": true,
+                "ft": true,
                 "private_psks": [
                     {"name": "alice", "key": "alice-pass", "mac": "02:00:00:00:00:11"}
                 ],
@@ -6646,7 +6620,7 @@ mod private_psk_api_tests {
                     "encryption": enc,
                     "key": "fallback-pass",
                     "tunnel_mode": "local-breakout",
-                    "controller_keyed": false,
+                    "controller_handshake": false,
                     "private_psks": [
                         {"name": "alice", "key": "alice-pass", "mac": "02:00:00:00:00:11",
                          "vlan": 105, "client_role": "iot"}
