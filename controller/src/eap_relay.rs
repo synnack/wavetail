@@ -291,19 +291,20 @@ static SESSIONS: OnceLock<DashMap<[u8; 6], Arc<EapSession>>> = OnceLock::new();
 /// generation at entry and drops its result if a new association, EAPOL-
 /// Start, kick/blacklist or forced reauth reset the session meanwhile.
 /// `DashMap` keeps this off the global mutex on the concurrent EAP hot path.
-static GENERATIONS: OnceLock<DashMap<[u8; 6], u64>> = OnceLock::new();
+const MAX_EAP_GENERATIONS: usize = 4096;
+static GENERATIONS: OnceLock<DashMap<[u8; 6], (u64, u64)>> = OnceLock::new();
 
 fn sessions() -> &'static DashMap<[u8; 6], Arc<EapSession>> {
     SESSIONS.get_or_init(DashMap::new)
 }
 
-fn generations() -> &'static DashMap<[u8; 6], u64> {
+fn generations() -> &'static DashMap<[u8; 6], (u64, u64)> {
     GENERATIONS.get_or_init(DashMap::new)
 }
 
 fn generation_of(client: impl std::borrow::Borrow<[u8; 6]>) -> u64 {
         let client = std::borrow::Borrow::<[u8; 6]>::borrow(&client);
-    generations().get(client).map_or(0, |v| *v)
+    generations().get(client).map_or(0, |v| v.0)
 }
 
 /// Current reset generation for a client. Used by the RADIUS proxy to
@@ -317,8 +318,14 @@ fn generation_of(client: impl std::borrow::Borrow<[u8; 6]>) -> u64 {
 pub fn reset_session(client: &[u8; 6]) {
     sessions().remove(client);
     drop_session_socket(client);
-    let mut g = generations().entry(*client).or_insert(0);
-    *g = g.wrapping_add(1);
+    let now = crate::now_ms();
+    let gens = generations();
+    if gens.len() >= MAX_EAP_GENERATIONS {
+        gens.retain(|_, (_, at)| now.saturating_sub(*at) < crate::CLIENT_STALE_MS);
+    }
+    let mut g = gens.entry(*client).or_insert((0, now));
+    g.0 = g.0.wrapping_add(1);
+    g.1 = now;
 }
 
 /// True while an EAP exchange is in flight for this client (a RADIUS
@@ -3830,6 +3837,21 @@ pub(crate) mod eap_relay_tests {
         assert_eq!(generation_of(c), g0.wrapping_add(1));
         reset_session(&c);
         assert_eq!(generation_of(c), g0.wrapping_add(2));
+    }
+
+    #[test]
+    fn reset_session_prunes_stale_generation_entries() {
+        let gens = generations();
+        for i in 0..MAX_EAP_GENERATIONS {
+            let mut c = [0xfe, 0xee, 0, 0, 0, 0];
+            c[4] = (i >> 8) as u8;
+            c[5] = i as u8;
+            gens.insert(c, (1, 0));
+        }
+        let c = [0x02, 0xaa, 0xbb, 0x00, 0x00, 0x7e];
+        reset_session(&c);
+        assert!(gens.get(&[0xfe, 0xee, 0, 0, 0, 0]).is_none(), "stale generations pruned");
+        assert_eq!(generation_of(c), 1);
     }
 
     #[test]
