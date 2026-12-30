@@ -140,3 +140,77 @@ IPsec enabled (`ap-ipsec enable`, current fleet-PKI certificates), rates in Mbit
   gre is back in the protected ~320/330 range (236.8/286.0).
 - `ap-ipsec` is left disabled on `u6plus-01` after this check; it had only been
   enabled during the fleet-PKI certificate conversion.
+
+## ath12k/NWA130BE (zyxel-00, 2026-12-30)
+
+Platform: `zyxel-00` (Qualcomm NWA130BE, ath12k/ath12k_wifi7, 4 CPU cores),
+dual-controller active/active with controller0 (`10.255.5.44`) and controller1
+(`10.255.5.45`); benchmark target is controller0. Wifi: 2G = HE40, 5G = HE80,
+DTIM 2, min_rate 24. Method: four client STAs simultaneously (`cudy-00` and
+`cudy-01`, each on 2g/5g), iperf3 `-t 10 -O 2 -P 4` per STA, UP = STA→controller0,
+DOWN = controller0→STA (`-R`). Rates in Mbit/s (`sum_received`). Raw logs:
+`/tmp/opencode/bench-ath12k/{plain,ipsec,wireguard}-run.log` and
+`/tmp/opencode/bench-ath12k/plain-recheck-greplain.log`.
+
+### Plain underlay (no IPsec / no WireGuard)
+
+| Mode | UP A2g | UP A5g | UP B2g | UP B5g | **UP agg** | DOWN A2g | DOWN A5g | DOWN B2g | DOWN B5g | **DOWN agg** |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| local-breakout | 56.7 | 295.7 | 55.8 | 337.8 | **746.0** | 37.9 | 391.6 | 34.2 | 365.0 | **828.6** |
+| vxlan | 37.7 | 279.9 | 75.5 | 298.6 | **691.8** | 39.8 | 383.7 | 41.5 | 394.2 | **859.3** |
+| greplain (gre-decrypted) | 61.2 | 301.0 | 66.3 | 319.6 | **748.0** | 60.9 | 181.8 | 71.5 | 165.1 | **479.4** |
+| gre (gre-raw-crypted / split-MAC) | 81.5 | 236.2 | 49.8 | 360.2 | **727.7** | 53.6 | 306.1 | 76.8 | 426.0 | **862.4** |
+
+Plain `greplain` DOWN was re-measured after returning to plain protection:
+UP **742.8**, DOWN **479.6** (A2g 61.7, A5g 253.8, B2g 66.4, B5g 97.8). The
+~480 Mbit/s DOWN ceiling is reproducible, not transient: AP CPU2 was 100% busy
+in softirq during the 4-STA DOWN run (per-CPU `/proc/stat` delta: 399/400
+softirq ticks on CPU2, other CPUs idle), while a single A5g DOWN flow reached
+523 Mbit/s. `greplain` DOWN is therefore CPU-bound in GRE decap/forwarding on
+one core (unlike VXLAN, which benefits from outer UDP GRO); UP and the other
+modes reach ~690–860 Mbit/s aggregate.
+
+### IPsec (ESP transport, aes128gcm16 / rfc4106-gcm-aes-ce)
+
+| Mode | UP A2g | UP A5g | UP B2g | UP B5g | **UP agg** | DOWN A2g | DOWN A5g | DOWN B2g | DOWN B5g | **DOWN agg** |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| local-breakout | 53.3 | 297.9 | 61.4 | 334.9 | **747.5** | 38.3 | 436.0 | 35.3 | 377.8 | **887.5** |
+| vxlan | 53.2 | 22.0 | 31.9 | 23.1 | **130.2** | 39.6 | 81.6 | 32.0 | 64.1 | **217.3** |
+| greplain (gre-decrypted) | 65.3 | 22.0 | 21.9 | 21.3 | **130.5** | 28.4 | 78.3 | 37.2 | 74.9 | **218.8** |
+| gre (gre-raw-crypted / split-MAC) | 8.9 | 27.8 | 63.4 | 42.7 | **142.8** | 34.8 | 99.3 | 28.8 | 108.1 | **271.1** |
+
+- IPsec tunnel modes are AP CPU-bound: during a single A5g tunnel run AP CPU0
+  was ~100% busy in softirq (0 idle ticks over the sample) while CPUs 1–3 were
+  mostly idle.
+- All `pci1_wlan_dp_*` ath12k PCIe data-path MSI counts land on CPU0 (no
+  `irqbalance` running; `/proc/irq/*/smp_affinity_list` allows `0-3`), and the
+  uplink `xfrm_output()` ESP encryption runs synchronously in that same softirq
+  context.
+- Offload/config finding: `/proc/crypto` shows `rfc4106(gcm(aes))` as
+  `ctr(aes-ce)` + **`ghash-generic`** because `CONFIG_CRYPTO_GHASH_ARM64_CE` is
+  not set; `CONFIG_INET_ESP_OFFLOAD` is also not set. No XFRM replay/error
+  counters or interface drops were observed.
+- `local-breakout` stays on `br-lan` and is not tunnel-encrypted, so it is
+  unaffected by IPsec.
+- AP l2tun peer0/peer1 active/active hashing and BFD failover are preserved;
+  the AP peer active bits converge after a controller restart.
+
+### WireGuard (UDP/51820)
+
+| Mode | UP A2g | UP A5g | UP B2g | UP B5g | **UP agg** | DOWN A2g | DOWN A5g | DOWN B2g | DOWN B5g | **DOWN agg** |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| local-breakout | 60.5 | 313.0 | 67.6 | 322.9 | **764.0** | 38.9 | 404.2 | 37.7 | 411.5 | **892.4** |
+| vxlan | 26.5 | 355.7 | 85.5 | 83.4 | **551.2** | 45.6 | 107.7 | 22.4 | 157.4 | **333.1** |
+| greplain (gre-decrypted) | 36.0 | 319.2 | 84.3 | 156.0 | **595.6** | 36.0 | 205.0 | 60.5 | 79.6 | **381.1** |
+| gre (gre-raw-crypted / split-MAC) | 50.8 | 189.1 | 67.8 | 286.8 | **594.5** | 123.7 | 21.4 | 7.9 | 415.6 | **568.5** |
+
+- WireGuard tunnel modes show high run-to-run variance on this shared lab radio,
+  especially 5G DOWN; the table is the measured `sum_received` from the captured
+  run.
+- The controller protobuf `/v1/agent/transport` route previously discarded the
+  `changed` flag, so the AP's WireGuard public key was stored without triggering
+  `tunnel_state::reconcile()` and the controller never added the AP peer. Fixed
+  by propagating `changed` and reconciling in the agent bus (`proto_transport`
+  regression test); both controllers now show the AP peer and an established
+  WireGuard handshake.
+- `local-breakout` remains on `br-lan` and is not WireGuard-encrypted.
