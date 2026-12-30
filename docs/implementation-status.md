@@ -42,7 +42,10 @@ Two parts:
   User-Password re-encryption, MS-MPPE key extraction, PMK/PMKID capture.
 - **EAP relay** for controller-keyed BSSes: the controller terminates the
   4-way handshake, drives EAP-TLS/TTLS/PEAP conversations, and injects M1/M3
-  directly.
+  directly. EAP/RADIUS exchanges run on the async agent bus and Tokio UDP
+  reactor with per-session sockets, per-server RADIUS identifiers, 1 s
+  doubling-backoff EAP-Request retransmission, idle-session expiry,
+  Framed-MTU negotiation and RFC 5176 DAS/CoA disconnect support.
 - **EVPN**: FRR 10.3, BGP EVPN between controllers, Type-2 MAC/IP route
   origination from the binding registry, ForwardVia redirects on uplink
   failure, binding expiry.
@@ -516,3 +519,14 @@ Decision reaffirmed: EAP (then RADIUS) moves to the async agent message bus
 (framed, multiplexed, push-capable — the controller-controller peer wire
 pattern); desired-state polling follows. The synchronous POST channel stays
 only for classic non-keyed APs.
+
+## EAP relay async architecture supersedes 2026-12-26 ceiling (2026-12-31)
+
+The single global upstream socket, per-exchange RADIUS identifier and
+blocking recv constraints recorded above are historical. The current
+`eap_relay.rs` runs on the async agent message bus with a Tokio UDP reactor,
+per-session sockets and per-server identifier spaces, persistent State
+tracking, RFC 3748/3579 retransmission and backoff, idle expiry, and async
+accounting/DAS handling. The 1024-client storm contract is exercised by the
+concurrent EAP tests; the synchronous POST path remains only for classic
+non-keyed APs.
