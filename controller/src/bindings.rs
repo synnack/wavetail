@@ -1692,13 +1692,13 @@ fn client_blacklist_and_kick_reauth_are_wired() {
         assert!(agent.contains(m), "agent must forward hostapd real-time disconnect event: {m}");
     }
     let users_src = include_str!("users.rs");
-    assert!(users_src.contains("fn session_associated") &&
-            users_src.contains("!session_associated(&f)"),
-            "idle associated clients must stay visible without a poll timer");
+    assert!(users_src.contains("at_ms.saturating_sub(activity) > ACTIVE_WINDOW_MS") &&
+            !users_src.contains("fn session_associated"),
+            "client visibility must expire stale rows without an association exemption");
     let lib_src = include_str!("lib.rs");
-    assert!(lib_src.contains("assoc_at") && lib_src.contains("last_disconnect") &&
-            lib_src.contains("!associated && at_ms.saturating_sub"),
-            "expiry must preserve associated clients until a real disconnect event");
+    assert!(lib_src.contains("at_ms.saturating_sub(act.activity_ms()) > stale_ms") &&
+            !lib_src.contains("!associated && at_ms.saturating_sub"),
+            "stale expiry must not exempt associations without AP/liveness evidence");
     let users = include_str!("users.rs");
     assert!(users.contains("push_pb_to_agents(") &&
             users.contains("\"/v1/agent/client_action\"") &&

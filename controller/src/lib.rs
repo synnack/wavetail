@@ -3018,25 +3018,13 @@ impl StateStore {
     /// Returns the number of keys removed.
     pub fn expire_stale_clients(&self, at_ms: u64, stale_ms: u64) -> usize {
         let mut activities: std::collections::HashMap<String, ClientActivity> = std::collections::HashMap::new();
-        let mut assoc_at: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
-        let mut last_disconnect: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
         for e in &self.map {
             match e.key().as_ref() {
                 StateKey::UserField { client, field } if is_client_mac(client) => {
-                    let lc = client.to_ascii_lowercase();
                     activities
-                        .entry(lc.clone())
+                        .entry(client.to_ascii_lowercase())
                         .or_default()
                         .record(field, e.value.as_u64(), e.version.timestamp_ms);
-                    if field == "assoc_at" {
-                        if let Some(v) = e.value.as_u64() {
-                            assoc_at.insert(lc.clone(), v);
-                        }
-                    } else if field == "last_disconnect" {
-                        if let Some(v) = e.value.get_u64("at_ms") {
-                            last_disconnect.insert(lc, v);
-                        }
-                    }
                 }
                 StateKey::Pmk { client, .. } if is_client_mac(client) => {
                     activities
@@ -3048,14 +3036,14 @@ impl StateStore {
             }
         }
         let known: std::collections::HashSet<String> = activities.keys().cloned().collect();
+        // 802.11-2020 11.3.1 defines association per STA-AP pair and
+        // 11.3.5.1/11.3.5.8/11.3.5.9 end it on disassociation; AP polling
+        // refreshes `last_seen`/`ap` every 30 s. If no association evidence
+        // arrives for a full stale window, drop the record even if the
+        // disconnect event was lost or the serving AP disappeared.
         let stale: std::collections::HashSet<String> = activities
             .iter()
-            .filter(|(mac, act)| {
-                let associated = assoc_at
-                    .get(*mac)
-                    .is_some_and(|a| *a > last_disconnect.get(*mac).copied().unwrap_or(0));
-                !associated && at_ms.saturating_sub(act.activity_ms()) > stale_ms
-            })
+            .filter(|(_, act)| at_ms.saturating_sub(act.activity_ms()) > stale_ms)
             .map(|(k, _)| k.clone())
             .collect();
 
@@ -3829,9 +3817,14 @@ mod state_tests {
     }
 
     #[test]
-    fn associated_idle_client_survives_expiry_until_disconnect() {
+    fn associated_client_expires_without_ap_or_poll_liveness() {
+        // 802.11-2020 11.3.1/11.3.5.1: association is per STA-AP pair.
+        // An association record whose serving AP binding is gone is
+        // incomplete; without poll liveness it must expire after the stale
+        // window, whether it reached State 3 or State 4.
         let s = StateStore::new("a");
         let now = now_ms();
+        let old = now - 20 * 60 * 1000;
         let mac = "02:00:00:00:00:11";
         let set = |store: &StateStore, field: &str, v: serde_json::Value, ts: u64| {
             store.apply_remote(StateUpdate {
@@ -3841,25 +3834,57 @@ mod state_tests {
                 expires_at_ms: None,
             });
         };
-        let old = now - 20 * 60 * 1000;
-        set(&s, "ap", json!("ap1"), old);
         set(&s, "assoc_at", json!(old), old);
         set(&s, "last_seen", json!(old), old);
         set(&s, "tk", json!({"tk": "aa", "kck_verified": true}), old);
-        assert_eq!(s.expire_stale_clients(now, crate::CLIENT_STALE_MS), 0,
-            "an idle but associated client must not expire without a disconnect event");
-        let rows = crate::users::build_users(&s, now);
-        assert!(rows.iter().any(|u| u.mac == mac),
-            "an idle associated client must remain visible without poll refresh");
+        assert!(crate::users::build_users(&s, now).iter().all(|u| u.mac != mac),
+            "association without an AP must not be presented as active");
+        assert!(s.expire_stale_clients(now, crate::CLIENT_STALE_MS) >= 3,
+            "orphaned association state must expire after the stale window");
+        assert!(s.get(&StateKey::UserField { client: mac.into(), field: "assoc_at".into() }, now).is_none());
 
-        // A real-time disconnect event ends the association; the row stays
-        // briefly as recently disconnected, then expires normally.
-        set(&s, "last_disconnect", json!({"at_ms": now - 1000, "reason": 3}), now - 1000);
-        assert!(crate::users::build_users(&s, now).iter().any(|u| u.mac == mac));
+        // A live association is kept alive by AP poll refreshes (`last_seen`
+        // updated every 30 s), and still expires once the AP stops reporting
+        // even if no disconnect event arrives.
+        let mac2 = "02:00:00:00:00:12";
+        let set2 = |store: &StateStore, field: &str, v: serde_json::Value, ts: u64| {
+            store.apply_remote(StateUpdate {
+                key: StateKey::UserField { client: mac2.into(), field: field.into() },
+                value: v,
+                version: Version { timestamp_ms: ts, controller_id: "a".into(), seq: 1 },
+                expires_at_ms: None,
+            });
+        };
+        set2(&s, "ap", json!("ap1"), now);
+        set2(&s, "assoc_at", json!(old), old);
+        set2(&s, "last_seen", json!(now), now);
+        set2(&s, "tk", json!({"tk": "bb", "kck_verified": true}), old);
+        assert_eq!(s.expire_stale_clients(now, crate::CLIENT_STALE_MS), 0);
+        assert!(crate::users::build_users(&s, now).iter().any(|u| u.mac == mac2));
         let later = now + crate::CLIENT_STALE_MS + 60_000;
-        assert!(s.expire_stale_clients(later, crate::CLIENT_STALE_MS) >= 5,
-            "disconnected client state must expire after the stale window");
-        assert!(crate::users::build_users(&s, later).iter().all(|u| u.mac != mac));
+        assert!(s.expire_stale_clients(later, crate::CLIENT_STALE_MS) >= 4,
+            "associated client must expire after the AP stops refreshing it");
+        assert!(crate::users::build_users(&s, later).iter().all(|u| u.mac != mac2));
+
+        // State 3 (pending RSNA, no TK) and State 4 (RSNA established, TK)
+        // both expire on the same stale window when liveness stops.
+        for (mac, tk) in [("02:00:00:00:00:13", None), ("02:00:00:00:00:14", Some(json!({"tk": "cc", "kck_verified": true})))] {
+            let s2 = StateStore::new("a");
+            let put = |field: &str, v: serde_json::Value| {
+                s2.apply_remote(StateUpdate {
+                    key: StateKey::UserField { client: mac.into(), field: field.into() },
+                    value: v,
+                    version: Version { timestamp_ms: old, controller_id: "a".into(), seq: 1 },
+                    expires_at_ms: None,
+                });
+            };
+            put("ap", json!("ap1"));
+            put("assoc_at", json!(old));
+            put("last_seen", json!(old));
+            if let Some(tk) = tk { put("tk", tk); }
+            assert!(s2.expire_stale_clients(now, crate::CLIENT_STALE_MS) >= 3,
+                "State 3/4 client must expire when AP liveness stops: {mac}");
+        }
     }
 
     #[test]
