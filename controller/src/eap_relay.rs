@@ -282,6 +282,10 @@ pub struct EapSession {
     pub retransmit_period_ms: u64,
     /// Number of retransmissions already sent for this Request.
     pub retransmit_count: u8,
+    /// Last time this session was created, refreshed by a client response or
+    /// an Access-Challenge; used to expire sessions whose retransmit timer is
+    /// disarmed while an upstream exchange fails or a client vanishes.
+    pub last_ms: u64,
 }
 
 /// client MAC -> session. In-memory by design: a controller restart drops
@@ -386,6 +390,12 @@ fn eap_retransmit_sweep(now: u64) -> Option<u64> {
         let client = *entry.key();
         let sess = Arc::make_mut(entry.value_mut());
         if sess.retransmit_at_ms == 0 {
+            let expire_at = sess.last_ms.saturating_add(EAP_SESSION_IDLE_MS);
+            if now >= expire_at {
+                expired.push(client);
+            } else {
+                consider(expire_at, &mut next_deadline);
+            }
             continue;
         }
         if now < sess.retransmit_at_ms {
@@ -428,6 +438,10 @@ const EAP_RETRANSMIT_INITIAL_MS: u64 = 1_000;
 const EAP_RETRANSMIT_MIN_MS: u64 = 200;
 const EAP_RETRANSMIT_MAX_MS: u64 = 20_000;
 const EAP_RETRANSMIT_MAX_RETRIES: u8 = 4;
+/// Upper bound for a session with no armed retransmit timer (for example
+/// while an upstream RADIUS exchange is in flight or after it failed). Keeps
+/// the in-memory session map bounded when a client disappears.
+const EAP_SESSION_IDLE_MS: u64 = 120_000;
 static EAP_SWEEPER_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 fn next_radius_id() -> u8 {
@@ -2143,7 +2157,9 @@ fn prepare_eap_response(
     // A valid EAP-Response satisfies the pending Request: stop its
     // retransmission timer while the next RADIUS exchange runs.
     if let Some(mut entry) = sessions().get_mut(&client) {
-        Arc::make_mut(&mut *entry).retransmit_at_ms = 0;
+        let sess = Arc::make_mut(&mut *entry);
+        sess.retransmit_at_ms = 0;
+        sess.last_ms = now;
     }
     let reactor_slot = if is_replay {
         None
@@ -2362,6 +2378,7 @@ fn complete_eap_response(
                     sess.retransmit_at_ms = timer_now.saturating_add(period);
                     sess.retransmit_period_ms = period;
                     sess.retransmit_count = 0;
+                    sess.last_ms = timer_now;
                 } else {
                     sessions().insert(
                         client,
@@ -2378,6 +2395,7 @@ fn complete_eap_response(
                             retransmit_at_ms: timer_now.saturating_add(period),
                             retransmit_period_ms: period,
                             retransmit_count: 0,
+                            last_ms: timer_now,
                         }),
                     );
                 }
@@ -2716,6 +2734,7 @@ async fn handle_eap_response_inner(
             retransmit_at_ms: now.saturating_add(EAP_RETRANSMIT_INITIAL_MS),
             retransmit_period_ms: EAP_RETRANSMIT_INITIAL_MS,
             retransmit_count: 0,
+            last_ms: now,
         }),
     );
     notify_retransmit_schedule();
@@ -3929,6 +3948,7 @@ pub(crate) mod eap_relay_tests {
                 retransmit_at_ms: 0,
                 retransmit_period_ms: EAP_RETRANSMIT_INITIAL_MS,
                 retransmit_count: 0,
+                last_ms: crate::now_ms(),
             }),
         );
         let got = map.get(&CLIENT).unwrap().state.clone();
@@ -5379,6 +5399,30 @@ pub(crate) mod eap_relay_tests {
         eap_retransmit_tick(at);
         let frames = crate::dataplane::take_test_raw_frames();
         assert_eq!(frames, vec![raw]);
+    }
+
+    #[tokio::test]
+    async fn idle_eap_session_expires_without_armed_retransmit_timer() {
+        let _g = TEST_LOCK.lock().await;
+        test_reset();
+        let dead = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        install_cfg(dead);
+        let raw = respond_start(&CLIENT, &BSSID).expect("identity request");
+        assert!(!raw.is_empty());
+        let now = crate::now_ms();
+        if let Some(mut entry) = test_sessions().get_mut(&CLIENT) {
+            let sess = Arc::make_mut(&mut *entry);
+            sess.retransmit_at_ms = 0;
+            sess.last_ms = now;
+        }
+        let _ = crate::dataplane::take_test_raw_frames();
+        eap_retransmit_tick(now + EAP_SESSION_IDLE_MS - 1);
+        assert!(test_sessions().get(&CLIENT).is_some(), "not expired yet");
+        assert!(crate::dataplane::take_test_raw_frames().is_empty());
+        eap_retransmit_tick(now + EAP_SESSION_IDLE_MS);
+        assert!(test_sessions().get(&CLIENT).is_none(), "idle session expired");
+        assert!(crate::dataplane::take_test_raw_frames().is_empty(), "no Failure for idle session");
+        test_reset();
     }
 
     #[tokio::test]
