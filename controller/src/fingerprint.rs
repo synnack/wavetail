@@ -200,10 +200,10 @@ fn merge_seen(obj: &mut Map<String, Value>, key: &str, value: Value, cap: usize)
 }
 
 fn load_obj(store: &StateStore, mac: &str, field: &str, now: u64) -> Map<String, Value> {
-    store
-        .get_hot_user_field(field, mac, now)
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default()
+    match store.get_hot_user_field(field, mac, now) {
+        Some(Value::Object(map)) => map,
+        _ => Map::new(),
+    }
 }
 
 fn store_obj(store: &StateStore, mac: &str, field: &str, obj: Map<String, Value>) {
@@ -220,17 +220,20 @@ fn set_if_changed_staged(batch: &mut crate::StateBatch<'_>, mac: &str, field: &s
 }
 
 fn load_obj_staged(batch: &crate::StateBatch<'_>, mac: &str, field: &str, now: u64) -> Map<String, Value> {
-    batch
-        .get_user_field(mac, field, now)
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default()
+    match batch.get_user_field(mac, field, now) {
+        Some(Value::Object(map)) => map,
+        _ => Map::new(),
+    }
 }
 
 fn store_obj_staged(batch: &mut crate::StateBatch<'_>, mac: &str, field: &str, obj: Map<String, Value>) {
     let now = now_ms();
-    let value = Value::Object(obj);
-    if batch.get_user_field(mac, field, now).as_ref() == Some(&value) { return; }
-    batch.set_user_field_json_if_changed(mac, field, value, Some(now.saturating_add(FP_TTL_MS)));
+    batch.set_user_field_json_if_changed(
+        mac,
+        field,
+        Value::Object(obj),
+        Some(now.saturating_add(FP_TTL_MS)),
+    );
 }
 
 pub(crate) fn record_mac_staged(batch: &mut crate::StateBatch<'_>, mac: [u8; 6]) {

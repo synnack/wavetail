@@ -904,14 +904,18 @@ impl StateBatch<'_> {
         field: &str,
         at_ms: u64,
     ) -> Option<serde_json::Value> {
+        let hot = self.store.hot_user_key(field, client);
         for (key, value, expires_at_ms) in self.updates.iter().rev() {
-            if let StateKey::UserField { client: c, field: f } = key.as_ref() {
-                if c == client && f == field {
-                    if expires_at_ms.is_some_and(|exp| exp <= at_ms) {
-                        return None;
-                    }
-                    return Some(value.to_json());
+            let matches = if let Some(hot) = &hot {
+                Arc::ptr_eq(key, hot) || key == hot
+            } else {
+                matches!(key.as_ref(), StateKey::UserField { client: c, field: f } if c == client && f == field)
+            };
+            if matches {
+                if expires_at_ms.is_some_and(|exp| exp <= at_ms) {
+                    return None;
                 }
+                return Some(value.to_json());
             }
         }
         self.store.get_hot_user_field(field, client, at_ms)
@@ -944,7 +948,7 @@ impl StateBatch<'_> {
     ) -> bool {
         if let Some(key) = self.store.hot_user_key(field, client) {
             if let Some(pos) = self.updates.iter().position(|(k, _, _)| {
-                matches!(k.as_ref(), StateKey::UserField { client: c, field: f } if c == client && f == field)
+                Arc::ptr_eq(k, &key) || k == &key
             }) {
                 if self.updates[pos].1 == value && self.updates[pos].2 == expires_at_ms {
                     return false;

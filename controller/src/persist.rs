@@ -354,6 +354,17 @@ mod roundtrip_tests {
         (addr, rx)
     }
 
+    #[test]
+    fn persistence_tracking_requires_explicit_enable() {
+        let store = StateStore::new("persist-disabled");
+        let key = StateKey::UserField { client: "pd:off".into(), field: "ap".into() };
+        store.set_local(key.clone(), serde_json::json!("v1"), None);
+        assert!(!store.has_persist_dirty());
+        store.enable_persistence();
+        store.set_local(key, serde_json::json!("v2"), None);
+        assert!(store.has_persist_dirty());
+    }
+
     #[tokio::test]
     async fn flush_state_only_sends_dirty_keys() {
         let store = std::sync::Arc::new(StateStore::new("persist-dirty"));
