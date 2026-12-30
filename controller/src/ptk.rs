@@ -77,6 +77,66 @@ struct FourWayRetx {
 
 type FourWayKey = (String, [u8; 6]);
 static FOUR_WAY_RETX: OnceLock<Mutex<HashMap<FourWayKey, FourWayRetx>>> = OnceLock::new();
+
+#[derive(Clone, Copy)]
+enum GroupRekeyPhase {
+    Queued([u8; 6]),
+    AwaitingM4([u8; 6]),
+}
+type GroupRekeyKey = (String, [u8; 6]);
+static GROUP_REKEY_PHASE: OnceLock<Mutex<HashMap<GroupRekeyKey, GroupRekeyPhase>>> = OnceLock::new();
+
+fn group_rekey_phase_map() -> &'static Mutex<HashMap<GroupRekeyKey, GroupRekeyPhase>> {
+    GROUP_REKEY_PHASE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn group_rekey_key(store: &StateStore, bssid: [u8; 6]) -> GroupRekeyKey {
+    (store.controller_id().to_string(), bssid)
+}
+
+fn group_rekey_phase(store: &StateStore, bssid: [u8; 6]) -> Option<GroupRekeyPhase> {
+    group_rekey_phase_map()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&group_rekey_key(store, bssid))
+        .copied()
+}
+
+fn set_group_rekey_phase(store: &StateStore, bssid: [u8; 6], phase: GroupRekeyPhase) {
+    group_rekey_phase_map()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(group_rekey_key(store, bssid), phase);
+}
+
+fn clear_group_rekey_phase(store: &StateStore, bssid: [u8; 6]) -> Option<GroupRekeyPhase> {
+    group_rekey_phase_map()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&group_rekey_key(store, bssid))
+}
+
+fn clear_group_rekey_for_client(store: &StateStore, client: [u8; 6]) -> Vec<[u8; 6]> {
+    let mut notify = Vec::new();
+    let store_id = store.controller_id().to_string();
+    let mut map = group_rekey_phase_map()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    map.retain(|(sid, bssid), phase| {
+        let requester = match phase {
+            GroupRekeyPhase::Queued(r) | GroupRekeyPhase::AwaitingM4(r) => *r,
+        };
+        if *sid == store_id && requester == client {
+            if matches!(phase, GroupRekeyPhase::AwaitingM4(_)) {
+                notify.push(*bssid);
+            }
+            false
+        } else {
+            true
+        }
+    });
+    notify
+}
 static FOUR_WAY_NOTIFY: OnceLock<tokio::sync::Notify> = OnceLock::new();
 static FOUR_WAY_SWEEPER_STARTED: AtomicBool = AtomicBool::new(false);
 
@@ -230,6 +290,10 @@ fn four_way_retransmit_sweep(
     for ((_, client), reason) in expired {
         let mac = mac_str(&client);
         let _ = crate::users::kick_client(store, &mac, reason, now);
+        for bssid in clear_group_rekey_for_client(store, client) {
+            let bssid_s = mac_str(&bssid);
+            let _ = notify_group_m1_to_all(store, bssid, &bssid_s, now);
+        }
     }
     for frame in to_send {
         crate::dataplane::send_raw_client_frame(frame);
@@ -6573,18 +6637,42 @@ fn send_group_m1_to_sta(
     true
 }
 
-/// Rotate the BSS GTK/IGTK and start a Group Key Handshake with every
-/// authorized controller-handshake STA on that BSSID (802.11-2020 §12.7.7).
-/// Returns None when a rotation is already in progress for this BSSID.
-fn rotate_group_keys_and_notify(
-    store: &StateStore,
-    bssid: [u8; 6],
-    bssid_s: &str,
-    now: u64,
-) -> Option<usize> {
-    if group_key_rekey_in_process(store, bssid) {
-        return None;
-    }
+type GroupKeyTuple = ([u8; 16], [u8; 16], [u8; 6], u8, u64);
+type GroupKeyParts = ([u8; 16], [u8; 16], [u8; 6], u8);
+
+fn parse_group_key_value(v: &serde_json::Value) -> Option<GroupKeyTuple> {
+    let gtk = v
+        .get("gtk")
+        .and_then(serde_json::Value::as_str)
+        .and_then(parse_hex16)?;
+    let igtk = v
+        .get("igtk")
+        .and_then(serde_json::Value::as_str)
+        .and_then(parse_hex16)?;
+    let ipn_bytes = crate::dp_protocol::hex_decode(
+        v.get("ipn").and_then(serde_json::Value::as_str).unwrap_or(""),
+    )?;
+    let ipn: [u8; 6] = ipn_bytes.try_into().ok()?;
+    let key_index = v
+        .get("key_index")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0) as u8;
+    let rotated_at = v
+        .get("rotated_at_ms")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    Some((gtk, igtk, ipn, key_index, rotated_at))
+}
+
+fn current_group_key(store: &StateStore, bssid_s: &str, now: u64) -> Option<GroupKeyTuple> {
+    let gtk_key = StateKey::UserField {
+        client: format!("gtk:{bssid_s}"),
+        field: "gtk".into(),
+    };
+    store.get(&gtk_key, now).and_then(|v| parse_group_key_value(&v))
+}
+
+fn rotate_bss_group_keys(store: &StateStore, bssid_s: &str, now: u64) -> GroupKeyParts {
     let gtk_key = StateKey::UserField {
         client: format!("gtk:{bssid_s}"),
         field: "gtk".into(),
@@ -6596,21 +6684,29 @@ fn rotate_group_keys_and_notify(
     let key_index = u8::from(old_kid == 0);
     let gtk = generate_gtk();
     let (igtk, ipn) = generate_igtk();
-    let gtk_hex = crate::dp_protocol::hex_encode(&gtk);
-    let igtk_hex = crate::dp_protocol::hex_encode(&igtk);
-    let ipn_hex = crate::dp_protocol::hex_encode(&ipn);
     store.set_local(
         gtk_key,
         serde_json::json!({
-            "gtk": gtk_hex,
-            "igtk": igtk_hex,
-            "ipn": ipn_hex,
+            "gtk": crate::dp_protocol::hex_encode(&gtk),
+            "igtk": crate::dp_protocol::hex_encode(&igtk),
+            "ipn": crate::dp_protocol::hex_encode(&ipn),
             "key_index": key_index,
             "rotated_at_ms": now,
         }),
         None,
     );
+    (gtk, igtk, ipn, key_index)
+}
 
+fn notify_group_m1_to_all(
+    store: &StateStore,
+    bssid: [u8; 6],
+    bssid_s: &str,
+    now: u64,
+) -> usize {
+    let Some((gtk, igtk, ipn, key_index, _)) = current_group_key(store, bssid_s, now) else {
+        return 0;
+    };
     let mut count = 0usize;
     for update in store.client_field_snapshot("tk", now) {
         let StateKey::UserField { client, field } = &update.key else {
@@ -6634,15 +6730,93 @@ fn rotate_group_keys_and_notify(
             count += 1;
         }
     }
-    Some(count)
+    count
+}
+
+/// 802.11-2020 §12.7.2 Request bit: change GTK, initiate a 4-way handshake
+/// with the requesting Supplicant, then run the group key handshake to all
+/// Supplicants after M4 completes.
+fn start_group_rekey_cycle(
+    store: &StateStore,
+    bssid: [u8; 6],
+    bssid_s: &str,
+    requester: [u8; 6],
+    now: u64,
+) -> Result<(), &'static str> {
+    if group_key_rekey_in_process(store, bssid) {
+        return Err("in progress");
+    }
+    if matches!(
+        group_rekey_phase(store, bssid),
+        Some(GroupRekeyPhase::AwaitingM4(_))
+    ) {
+        return Err("in progress");
+    }
+    let _ = rotate_bss_group_keys(store, bssid_s, now);
+    let Some((ap_cn, iface)) = crate::eap_relay::find_keyed_ap_by_bssid(store, &bssid) else {
+        notify_group_m1_to_all(store, bssid, bssid_s, now);
+        return Err("no keyed bss");
+    };
+    let requester_s = mac_str(&requester);
+    invalidate_client_tk(store, &requester_s);
+    if let Some(frame) = handle_assoc_keyed(store, &ap_cn, &requester, &iface, now) {
+        crate::dataplane::send_raw_client_frame(frame);
+        set_group_rekey_phase(store, bssid, GroupRekeyPhase::AwaitingM4(requester));
+        Ok(())
+    } else {
+        notify_group_m1_to_all(store, bssid, bssid_s, now);
+        Err("no pmk")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GroupRequestOutcome {
+    Started,
+    Queued,
+    InProgress,
+    Error(&'static str),
+}
+
+fn queue_group_rekey(
+    store: &StateStore,
+    bssid: [u8; 6],
+    bssid_s: &str,
+    requester: [u8; 6],
+    now: u64,
+) -> GroupRequestOutcome {
+    if matches!(
+        group_rekey_phase(store, bssid),
+        Some(GroupRekeyPhase::Queued(_) | GroupRekeyPhase::AwaitingM4(_))
+    ) || group_key_rekey_in_process(store, bssid)
+    {
+        return GroupRequestOutcome::InProgress;
+    }
+    let due = current_group_key(store, bssid_s, now).is_none_or(|(_, _, _, _, rotated_at)| {
+        rotated_at == 0 || now >= rotated_at.saturating_add(GROUP_KEY_REKEY_INTERVAL_MS)
+    });
+    if due {
+        match start_group_rekey_cycle(store, bssid, bssid_s, requester, now) {
+            Ok(()) => GroupRequestOutcome::Started,
+            Err("in progress") => GroupRequestOutcome::InProgress,
+            Err(e) => GroupRequestOutcome::Error(e),
+        }
+    } else {
+        set_group_rekey_phase(store, bssid, GroupRekeyPhase::Queued(requester));
+        GroupRequestOutcome::Queued
+    }
 }
 
 /// Periodic GTK/IGTK rotation (802.11-2020 §12.7.7,
 /// dot11RSNAConfigGroupRekeyTime). Rotates BSS GTK records whose 600 s
 /// interval elapsed and returns the next scheduled deadline.
 fn group_key_rotation_sweep(store: &StateStore, now: u64) -> Option<u64> {
-    let mut due: Vec<([u8; 6], String)> = Vec::new();
+    let mut due: Vec<([u8; 6], String, Option<GroupRekeyPhase>)> = Vec::new();
     let mut next_deadline: Option<u64> = None;
+    let consider = |at: u64, next: &mut Option<u64>| {
+        if next.is_none_or(|cur| at < cur) {
+            *next = Some(at);
+        }
+    };
     for update in store.client_field_snapshot("gtk", now) {
         let StateKey::UserField { client, .. } = &update.key else {
             continue;
@@ -6653,27 +6827,44 @@ fn group_key_rotation_sweep(store: &StateStore, now: u64) -> Option<u64> {
         let Some(bssid) = crate::splitmac::parse_mac(bssid_s) else {
             continue;
         };
-        let rotated_at = update
-            .value
-            .get("rotated_at_ms")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0);
+        let Some((_, _, _, _, rotated_at)) = parse_group_key_value(&update.value) else {
+            continue;
+        };
         let due_at = if rotated_at == 0 {
             now
         } else {
             rotated_at.saturating_add(GROUP_KEY_REKEY_INTERVAL_MS)
         };
         if now >= due_at {
-            due.push((bssid, bssid_s.to_string()));
-        } else if next_deadline.is_none_or(|cur| due_at < cur) {
-            next_deadline = Some(due_at);
+            due.push((bssid, bssid_s.to_string(), group_rekey_phase(store, bssid)));
+        } else {
+            consider(due_at, &mut next_deadline);
         }
     }
-    for (bssid, bssid_s) in due {
-        if rotate_group_keys_and_notify(store, bssid, &bssid_s, now).is_some() {
-            let next = now.saturating_add(GROUP_KEY_REKEY_INTERVAL_MS);
-            if next_deadline.is_none_or(|cur| next < cur) {
-                next_deadline = Some(next);
+    for (bssid, bssid_s, phase) in due {
+        match phase {
+            Some(GroupRekeyPhase::AwaitingM4(_)) => {
+                consider(now.saturating_add(GROUP_KEY_REKEY_INTERVAL_MS), &mut next_deadline);
+            }
+            Some(GroupRekeyPhase::Queued(requester)) => {
+                match start_group_rekey_cycle(store, bssid, &bssid_s, requester, now) {
+                    Ok(()) => {
+                        consider(now.saturating_add(GROUP_KEY_REKEY_INTERVAL_MS), &mut next_deadline);
+                    }
+                    Err("in progress") => {
+                        consider(now.saturating_add(FOUR_WAY_TIMEOUT_MS), &mut next_deadline);
+                    }
+                    Err(_) => {
+                        clear_group_rekey_phase(store, bssid);
+                        let _ = notify_group_m1_to_all(store, bssid, &bssid_s, now);
+                        consider(now.saturating_add(GROUP_KEY_REKEY_INTERVAL_MS), &mut next_deadline);
+                    }
+                }
+            }
+            None => {
+                let _ = rotate_bss_group_keys(store, &bssid_s, now);
+                let _ = notify_group_m1_to_all(store, bssid, &bssid_s, now);
+                consider(now.saturating_add(GROUP_KEY_REKEY_INTERVAL_MS), &mut next_deadline);
             }
         }
     }
@@ -6794,10 +6985,23 @@ pub fn handle_eapol(
         && ek.nonce.iter().all(|&b| b == 0);
 
     if is_group_request {
-        // Client Group Key Requests are advisory; the controller rotates on
-        // its fixed periodic schedule rather than letting one STA trigger a
-        // BSS-wide rekey (and an 80k-STA M1 fanout).
-        return Ok(report(true, "group key rekey deferred to periodic timer"));
+        let client = mac_str(src);
+        let bssid = mac_str(dst);
+        if let Err(e) = validate_eapol_request(store, &client, &bssid, &ek, now) {
+            return Ok(report(false, &format!("group request {e}")));
+        }
+        if error_bit {
+            return Ok(report(true, "group request error noted"));
+        }
+        return Ok(match queue_group_rekey(store, *dst, &bssid, *src, now) {
+            GroupRequestOutcome::Started => report(true, "group key rekey initiated"),
+            GroupRequestOutcome::Queued => report(true, "group key rekey queued for next interval"),
+            GroupRequestOutcome::InProgress => report(true, "group key rekey in progress"),
+            GroupRequestOutcome::Error(e) => {
+                let detail = format!("group request {e}");
+                report(false, &detail)
+            }
+        });
     }
     if is_pairwise_request {
         let client = mac_str(src);
@@ -7513,6 +7717,14 @@ pub fn handle_eapol(
             Some(descriptor_ver),
             pmf,
         );
+        let bssid_mac = bssid_mac(&bssid);
+        if matches!(
+            group_rekey_phase(store, bssid_mac),
+            Some(GroupRekeyPhase::AwaitingM4(req)) if req == *src
+        ) {
+            clear_group_rekey_phase(store, bssid_mac);
+            let _ = notify_group_m1_to_all(store, bssid_mac, &bssid, now);
+        }
         crate::users::record_auth(store, &client, ap_cn, auth_method, now);
         eprintln!(
             "authorize {} on {}/{}: method={}",
@@ -8600,26 +8812,19 @@ mod enterprise_eap_tests {
         store
     }
 
-    fn complete_keyed_handshake(
+    type HandshakeResult = ([u8; 16], [u8; 16], u64, Vec<Vec<u8>>, Vec<Vec<u8>>);
+
+    fn finish_keyed_handshake_from_m1(
         store: &StateStore,
         client: [u8; 6],
+        m1_raw: &[u8],
         pmf: bool,
-    ) -> ([u8; 16], [u8; 16], u64) {
+    ) -> HandshakeResult {
         let now = crate::now_ms();
-        let _ = handle_assoc_keyed(store, "ap2", &client, "phy0-ap0", now).unwrap();
         let client_s = mac_str(client);
-        let m1 = store
-            .get(
-                &StateKey::UserField { client: format!("eapol:{client_s}"), field: "m1".into() },
-                now,
-            )
-            .unwrap();
-        let m1_rc = m1["rc"].as_u64().unwrap();
-        let mut anonce = [0u8; 32];
-        let anonce_hex = m1["anonce"].as_str().unwrap();
-        for (i, ch) in anonce_hex.as_bytes().chunks(2).enumerate() {
-            anonce[i] = u8::from_str_radix(std::str::from_utf8(ch).unwrap(), 16).unwrap();
-        }
+        let ek = EapolKey::parse(&m1_raw[32..]).expect("M1 EAPOL-Key");
+        let m1_rc = u64::from_be_bytes(ek.replay);
+        let anonce = ek.nonce;
         let pmk = pmk_from_psk("hunter2", "wavetail-keyed");
         let snonce = [0x22u8; 32];
         let ptk = derive_ptk(&pmk, &BSSID, &client, &anonce, &snonce);
@@ -8642,13 +8847,27 @@ mod enterprise_eap_tests {
         );
         let mic = sign_mic_kind(&kck, &m2[14..], "hmac-sha1");
         m2[14 + 81..14 + 97].copy_from_slice(&mic);
+        let _ = crate::dataplane::take_test_raw_frames();
         let r2 = handle_eapol(store, "ap2", &client, &BSSID, &m2[14..], Some("phy0-ap0")).unwrap();
         assert_eq!(r2["ok"], true, "{r2}");
+        let m3_frames = crate::dataplane::take_test_raw_frames();
         let m3_rc = store.eapol_tx_replay(&client_s, now).unwrap();
         let m4 = test_build_m4(2, m3_rc, &kck, BSSID, client, false);
         let r4 = handle_eapol(store, "ap2", &client, &BSSID, &m4, Some("phy0-ap0")).unwrap();
         assert_eq!(r4["ok"], true, "{r4}");
-        let _ = crate::dataplane::take_test_raw_frames();
+        let after_m4 = crate::dataplane::take_test_raw_frames();
+        (kck, kek, m3_rc, m3_frames, after_m4)
+    }
+
+    fn complete_keyed_handshake(
+        store: &StateStore,
+        client: [u8; 6],
+        pmf: bool,
+    ) -> ([u8; 16], [u8; 16], u64) {
+        let now = crate::now_ms();
+        let m1_raw = handle_assoc_keyed(store, "ap2", &client, "phy0-ap0", now).unwrap();
+        let (kck, kek, m3_rc, _, _) =
+            finish_keyed_handshake_from_m1(store, client, &m1_raw, pmf);
         (kck, kek, m3_rc)
     }
 
@@ -8695,10 +8914,10 @@ mod enterprise_eap_tests {
     }
 
     #[test]
-    fn group_key_request_is_refused_and_periodic_timer_rotates_gtk() {
+    fn group_key_request_queues_cycle_and_rotates_after_m4() {
         let store = keyed_group_store("group-key-test-a");
         let client2 = [0x02u8, 0, 0, 0, 0, 0x12];
-        let (kck1, kek1, _) = complete_keyed_handshake(&store, CLIENT, true);
+        let (kck1, _kek1, _) = complete_keyed_handshake(&store, CLIENT, true);
         let (kck2, kek2, _) = complete_keyed_handshake(&store, client2, true);
         let now = crate::now_ms();
         let gtk_key = StateKey::UserField {
@@ -8712,11 +8931,12 @@ mod enterprise_eap_tests {
         let due = rotated_at.saturating_add(GROUP_KEY_REKEY_INTERVAL_MS);
         let _ = crate::dataplane::take_test_raw_frames();
 
-        // A client Group Key Request is refused; only the periodic timer rotates.
+        // A valid client request within the interval is queued, not dropped
+        // and not allowed to fan out immediately.
         let req = group_request_frame(&kck1, CLIENT, BSSID, 1);
         let r = handle_eapol(&store, "ap2", &CLIENT, &BSSID, &req, Some("phy0-ap0")).unwrap();
         assert_eq!(r["ok"], true, "{r}");
-        assert_eq!(r["detail"], "group key rekey deferred to periodic timer", "{r}");
+        assert_eq!(r["detail"], "group key rekey queued for next interval", "{r}");
         assert!(crate::dataplane::take_test_raw_frames().is_empty());
         let unchanged = store.get(&gtk_key, now).unwrap();
         assert_eq!(unchanged["gtk"], old_gtk);
@@ -8727,12 +8947,15 @@ mod enterprise_eap_tests {
         assert!(crate::dataplane::take_test_raw_frames().is_empty());
         assert_eq!(store.get(&gtk_key, now).unwrap()["key_index"], 0);
 
-        // At the interval the BSS GTK rotates and Group M1 goes to all STAs.
-        let next = group_key_rotation_tick(&store, due);
-        assert!(next.is_some());
-        let frames = crate::dataplane::take_test_raw_frames();
-        assert_eq!(frames.len(), 2, "group M1 delivered to both authorized STAs");
-
+        // At the interval: rotate GTK and initiate a 4-way handshake with the
+        // requesting STA; the group handshake waits for its M4.
+        group_key_rotation_tick(&store, due);
+        let cycle_frames = crate::dataplane::take_test_raw_frames();
+        assert_eq!(cycle_frames.len(), 1, "only requester M1 before M4");
+        let m1 = EapolKey::parse(&cycle_frames[0][32..]).unwrap();
+        assert_ne!(m1.key_info & EAPOL_KEY_INFO_PAIRWISE, 0);
+        assert_ne!(m1.key_info & EAPOL_KEY_INFO_ACK, 0);
+        assert_eq!(m1.key_info & EAPOL_KEY_INFO_MIC, 0);
         let new = store.get(&gtk_key, due).unwrap();
         assert_eq!(new["key_index"], 1);
         assert_ne!(new["gtk"], old_gtk, "GTK rotated");
@@ -8748,8 +8971,21 @@ mod enterprise_eap_tests {
             .unwrap()
             .try_into()
             .unwrap();
+
+        // A second timer tick while the cycle is awaiting M4 does not rotate
+        // again or emit another fanout.
+        group_key_rotation_tick(&store, due.saturating_add(GROUP_KEY_REKEY_INTERVAL_MS));
+        assert!(crate::dataplane::take_test_raw_frames().is_empty());
+        assert_eq!(store.get(&gtk_key, due).unwrap()["key_index"], 1);
+
+        // Completing M4 with the requester triggers Group M1 to all STAs.
+        let t0 = crate::now_ms();
+        let (kck1_new, kek1_new, _, m3_frames, group_frames) =
+            finish_keyed_handshake_from_m1(&store, CLIENT, &cycle_frames[0], true);
+        assert_eq!(m3_frames.len(), 1, "M3 for requester");
+        assert_eq!(group_frames.len(), 2, "group M1 delivered to both authorized STAs");
         let mut seen = [false; 2];
-        for frame in &frames {
+        for frame in &group_frames {
             let client = if frame[4..10] == CLIENT {
                 seen[0] = true;
                 CLIENT
@@ -8759,7 +8995,11 @@ mod enterprise_eap_tests {
             } else {
                 panic!("unexpected group M1 destination");
             };
-            let (kck, kek) = if client == CLIENT { (&kck1, &kek1) } else { (&kck2, &kek2) };
+            let (kck, kek) = if client == CLIENT {
+                (&kck1_new, &kek1_new)
+            } else {
+                (&kck2, &kek2)
+            };
             let ek = EapolKey::parse(&frame[32..]).unwrap();
             assert_eq!(ek.key_info & EAPOL_KEY_INFO_PAIRWISE, 0, "group key type");
             assert_ne!(ek.key_info & EAPOL_KEY_INFO_ACK, 0);
@@ -8783,28 +9023,23 @@ mod enterprise_eap_tests {
 
         let (rc1, deadline, attempts) = group_key_retx_snapshot(&store, CLIENT).unwrap();
         assert_eq!(attempts, 1);
-        assert_eq!(deadline, due.saturating_add(GROUP_KEY_TIMEOUT_FIRST_MS));
-
-        // A second timer tick while retransmission is in progress does not
-        // rotate again or emit another fanout.
-        group_key_rotation_tick(&store, due.saturating_add(GROUP_KEY_REKEY_INTERVAL_MS));
-        assert!(crate::dataplane::take_test_raw_frames().is_empty());
-        assert_eq!(store.get(&gtk_key, due).unwrap()["key_index"], 1);
+        assert!(deadline >= t0.saturating_add(GROUP_KEY_TIMEOUT_FIRST_MS));
+        assert!(deadline <= crate::now_ms().saturating_add(GROUP_KEY_TIMEOUT_FIRST_MS));
 
         // Wrong replay counter and wrong MIC leave the pending rekey intact.
-        let bad_rc = group_m2_frame(&kck1, CLIENT, BSSID, rc1 + 1);
+        let bad_rc = group_m2_frame(&kck1_new, CLIENT, BSSID, rc1 + 1);
         let r = handle_eapol(&store, "ap2", &CLIENT, &BSSID, &bad_rc, Some("phy0-ap0")).unwrap();
         assert_eq!(r["ok"], false, "{r}");
         assert_eq!(r["detail"], "group m2 replay counter mismatch", "{r}");
         assert!(group_key_retx_snapshot(&store, CLIENT).is_some());
-        let mut bad_mic = group_m2_frame(&kck1, CLIENT, BSSID, rc1);
+        let mut bad_mic = group_m2_frame(&kck1_new, CLIENT, BSSID, rc1);
         bad_mic[81] ^= 1;
         let r = handle_eapol(&store, "ap2", &CLIENT, &BSSID, &bad_mic, Some("phy0-ap0")).unwrap();
         assert_eq!(r["ok"], false, "{r}");
         assert_eq!(r["detail"], "group m2 mic mismatch", "{r}");
         assert!(group_key_retx_snapshot(&store, CLIENT).is_some());
 
-        let m2 = group_m2_frame(&kck1, CLIENT, BSSID, rc1);
+        let m2 = group_m2_frame(&kck1_new, CLIENT, BSSID, rc1);
         let r = handle_eapol(&store, "ap2", &CLIENT, &BSSID, &m2, Some("phy0-ap0")).unwrap();
         assert_eq!(r["ok"], true, "{r}");
         assert_eq!(r["detail"], "group key handshake completed", "{r}");
@@ -8827,14 +9062,8 @@ mod enterprise_eap_tests {
         let due = initial["rotated_at_ms"].as_u64().unwrap()
             .saturating_add(GROUP_KEY_REKEY_INTERVAL_MS);
 
-        // Client request does not rotate; the periodic timer does.
-        let req = group_request_frame(&kck, client, BSSID, 1);
-        let r = handle_eapol(&store, "ap2", &client, &BSSID, &req, Some("phy0-ap0")).unwrap();
-        assert_eq!(r["ok"], true, "{r}");
-        assert_eq!(r["detail"], "group key rekey deferred to periodic timer", "{r}");
-        assert!(crate::dataplane::take_test_raw_frames().is_empty());
-        assert_eq!(store.get(&gtk_key, now).unwrap()["key_index"], 0);
-
+        // Periodic rotation with no pending requester rotates and fans out
+        // Group M1 directly to all authorized STAs.
         group_key_rotation_tick(&store, due);
         let frames = crate::dataplane::take_test_raw_frames();
         assert_eq!(frames.len(), 1);
