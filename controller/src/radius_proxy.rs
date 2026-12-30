@@ -616,10 +616,21 @@ pub async fn run_udp_proxy(
 /// Handle one `RadSec` TCP/TLS connection (RFC 6614 §2.1/§2.3/§2.5): RADIUS
 /// packets are framed on the TLS stream by the 4-byte code/id/length header,
 /// with the full packet read before dispatch.
+const RADSEC_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+
 async fn handle_radsec_conn(
     stream: TcpStream,
     acceptor: TlsAcceptor,
     proxy: RadiusProxy,
+) {
+    handle_radsec_conn_with_idle(stream, acceptor, proxy, RADSEC_IDLE_TIMEOUT).await;
+}
+
+async fn handle_radsec_conn_with_idle(
+    stream: TcpStream,
+    acceptor: TlsAcceptor,
+    proxy: RadiusProxy,
+    idle: Duration,
 ) {
     static NEXT_RADSEC_CONN: AtomicU64 = AtomicU64::new(1);
     let conn_id = NEXT_RADSEC_CONN.fetch_add(1, Ordering::Relaxed);
@@ -628,7 +639,7 @@ async fn handle_radsec_conn(
     };
     loop {
         let mut hdr = [0u8; RADIUS_FIXED_HEADER_LEN];
-        if tls.read_exact(&mut hdr).await.is_err() {
+        if !matches!(tokio::time::timeout(idle, tls.read_exact(&mut hdr)).await, Ok(Ok(_))) {
             return;
         }
         let len = u16::from_be_bytes([hdr[2], hdr[3]]) as usize;
@@ -637,7 +648,10 @@ async fn handle_radsec_conn(
         }
         let mut pkt = vec![0u8; len];
         pkt[..RADIUS_FIXED_HEADER_LEN].copy_from_slice(&hdr);
-        if tls.read_exact(&mut pkt[RADIUS_FIXED_HEADER_LEN..]).await.is_err() {
+        if !matches!(
+            tokio::time::timeout(idle, tls.read_exact(&mut pkt[RADIUS_FIXED_HEADER_LEN..])).await,
+            Ok(Ok(_))
+        ) {
             return;
         }
         let Some(resp) =
@@ -1532,6 +1546,27 @@ mod radsec_tests {
         let mut tls = connector.connect(name, tcp).await.unwrap();
         tls.write_all(&[1, 1, 0, 10]).await.unwrap();
         tls.shutdown().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), srv).await.unwrap().unwrap();
+
+        // Idle connection is closed after the configured timeout.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let acceptor = TlsAcceptor::from(crate::transport::server_config(&cert, &key, &ca).unwrap());
+        let store = Arc::new(StateStore::new("radsec-idle"));
+        let proxy = RadiusProxy {
+            upstream: "127.0.0.1:9".parse().unwrap(), acct_upstream: "127.0.0.1:9".parse().unwrap(),
+            ap_secret: Arc::new(b"ap".to_vec()), upstream_secret: Arc::new(b"up".to_vec()),
+            store, timeout: Duration::from_millis(200),
+            pool: Arc::default(),
+        };
+        let srv = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            handle_radsec_conn_with_idle(stream, acceptor, proxy, Duration::from_millis(50)).await;
+        });
+        let connector = TlsConnector::from(crate::transport::client_config(&cert, &key, &ca).unwrap());
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let name = tokio_rustls::rustls::pki_types::ServerName::try_from("localhost".to_string()).unwrap();
+        let _tls = connector.connect(name, tcp).await.unwrap();
         tokio::time::timeout(Duration::from_secs(2), srv).await.unwrap().unwrap();
         let _ = std::fs::remove_dir_all(&tmp);
     }
