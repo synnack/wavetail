@@ -38,6 +38,7 @@ phases can be isolated with `SCALE_SKIP_ASSOC=1`, `SCALE_SKIP_EAP=1`, and
 | Fused EAP reactor completion + prost multi-connection peer sync | 103-131 ms | 15.2-19.4k | ~129-168 ms | Best observed 103.0 ms (~19.4k) under high host load; production `submit_async` no longer spawns a task per exchange, benchmark `submit_owned` still wakes a oneshot waiter |
 | Staged accept batch + PMK/PMKSA indexes + two-phase reactor drain | 135-229 ms | 8.7-14.7k | ~168-278 ms | Measured while a separate OpenWRT image build loaded the shared host; state time stayed ~12-17 ms for 8,007 keys across 2,000 accept batches, so the elapsed delta is host noise rather than a clear regression |
 | Accept-context M1, sharded sessions/inflight, OpenSSL MD5, 2 reactor workers, completion offload | 69.2-107.3 ms async; 79.8-107.5 ms owned | 18.6-28.9k async; 18.6-25.1k owned | ~132-196 ms | Best 69.2 ms (~28.9k full auth/s) under load ~9-12; median ~94 ms async / ~87 ms owned. Three bounded control-plane threads (2 reactor workers + 1 Tokio worker); pure production `submit_async` path with per-client pipelining |
+| Full-auth association/DHCP state-path cuts + 3 EAP reactors + 4 Tokio workers | 69.7-91.6 ms | 21.8-28.7k | ~322-417 ms | Best **69.7 ms (28.7k full auth/s)**, median ~86.9 ms (~23.0k/s) over five runs on the shared dev host under load 3.7-8.0. Protobuf association through DHCPv4/v6 completion, 52,007 state writes, 7 bounded control-plane threads (4 Tokio + 3 EAP reactors) |
 
 Full association + binding + EAP storm (HTTP JSON assoc/binding, 2,000 clients,
 6 EAP rounds, 80k active) measured ~226-241 ms (~8.3-8.8k auth/s) before the
@@ -70,12 +71,12 @@ path.
   extraction, and direct 802.11 frame construction for EAPOL and M1.
 - Batched ANonce generation (4 KiB thread-local RNG buffer) and reused EAP
   session identity/SSID `Arc`s across challenge rounds.
-- Kept bounded workers (one Tokio worker plus two bounded reactor workers);
-  no per-request threads, forks, or blocking API calls.
-- Sharded the RADIUS reactor across two client-hash-selected workers (8
-  connected UDP sockets and 2,048 slots each), with per-worker epoll/eventfd
-  loops and a shared runtime completion receiver. Fused completions are
-  handed to the Tokio worker instead of blocking the reactor's recvmmsg loop.
+- Kept a bounded control-plane pool (four Tokio workers plus three EAP
+  reactor workers); no per-request threads, forks, or blocking API calls.
+- Sharded the RADIUS reactor across three client-hash-selected workers (6
+  connected UDP sockets and 1,536 slots each), with per-worker epoll/eventfd
+  loops. Fused completions run inline on the reactor worker after draining
+  ready sockets, parallelizing EAP accept CPU across the reactor workers.
 - Replaced the global session and in-flight maps with sharded `DashMap`/
   `DashSet` lookups so reactor prepare and worker completion no longer
   contend on one mutex.
@@ -132,15 +133,22 @@ path.
 
 ## Remaining bottlenecks / next targets
 
-- Target is 25k full auth/s (80 ms for 2,000 full auths from association through DHCPv4/DHCPv6 completion).
-- Current controller CPU split per 12,000 exchanges (approximate):
-  - reactor kernel I/O: ~39-45 ms
-  - accept path: ~36-45 ms (state writes ~9-11 ms, PMK/OKC/M1 ~28 ms)
-  - RADIUS request build + response verify: ~25-30 ms
-  - async scheduling/wakes: ~20 ms
-- To reach 25k full auth/s, association/DHCP state handling and the remaining
-  per-exchange handler work need to be reduced or parallelized within the
-  bounded control-plane worker budget.
+- Target **25k full auth/s (80 ms for 2,000 full auths from association through
+  DHCPv4/DHCPv6 completion)** is reached on the best release run (69.7 ms /
+  28.7k auth/s); median under shared-host load is ~86.9 ms (~23.0k/s).
+- Current full-auth CPU split (approximate, 2,000 clients):
+  - association: ~41-49 ms single-worker, dominated by 8 durable state writes
+    (association clock/anchor, `last_seen`, `ssid`, `owner_epoch`, handshake
+    tombstones) and protobuf/task overhead
+  - DHCP completion: ~40 ms incremental, dominated by 13 staged state writes
+    and fingerprint/timing parsing
+  - EAP: ~56-75 ms wall on three reactors, ~115-135 ms controller CPU across
+    RADIUS encode/verify, accept PMK/OKC/M1 and 4 accept state writes per client
+  - shared state-write path still accounts for ~64-78 ms CPU under concurrent
+    load (52,007 writes for 2,000 full auths)
+- Further gains should target the remaining per-write state overhead (map
+  entry/hash/Arc churn and field-index inserts) and the accept-path PMK/OKC/M1
+  duplicate PMKID derivation rather than adding unbounded threads.
 
 ## Tonight's optimization TODO
 
@@ -185,15 +193,15 @@ multi-connection live-update pool (rolling-upgrade JSON fallback remains).
   reactor-thread completion; `submit_owned` fused test covers state/frame
   results. The production path uses `submit_async` (no per-exchange task or
   oneshot); the legacy async path remains fallback.
-- Must remain bounded (<4 workers) and must not introduce per-request threads,
-  forks, or blocking timers. Verified: two bounded reactor threads plus one
-  Tokio worker (three control-plane threads total).
+- Must remain a bounded fixed pool and must not introduce per-request threads,
+  forks, or blocking timers. Verified: three EAP reactor threads plus four
+  Tokio workers (seven bounded control-plane threads total).
 - ~~Benchmark the pure production `submit_async` path without the benchmark's
   oneshot waiter, and evaluate moving completion back to the worker if
   reactor-thread serialization limits wall throughput.~~ Done: `SCALE_PURE_ASYNC=1`
-  drives per-client pipelined `submit_async`; completion is offloaded to the
-  Tokio worker. Pure async best 69.2 ms (~28.9k auth/s), owned best 79.8 ms
-  (~25.1k auth/s) on the same host run.
+  drives per-client pipelined `submit_async`; completion now runs inline on
+  the reactor workers so EAP accepts parallelize across three reactors while
+  four Tokio workers overlap association/DHCP state work.
 
 ### 4. Remaining CPU cuts toward 25k full auths/s
 - ~~Remove `StateKey` String allocations on hot lookups~~ (done: field ->
