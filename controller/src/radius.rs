@@ -107,6 +107,8 @@ pub const ATTR_ACCT_INPUT_OCTETS: u8 = 42;
 pub const ATTR_ACCT_OUTPUT_OCTETS: u8 = 43;
 pub const ATTR_NAS_IDENTIFIER: u8 = 60;
 pub const ATTR_ACCT_DELAY_TIME: u8 = 41;
+/// RFC 5176 §3.5 Error-Cause attribute.
+pub const ATTR_ERROR_CAUSE: u8 = 101;
 pub const ATTR_STATE: u8 = 24;
 pub const EAP_HEADER_LEN: usize = 4;
 pub const EAP_FAILURE_CODE: u8 = 4;

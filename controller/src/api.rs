@@ -1954,6 +1954,7 @@ fn handle_agent_disconnect(store: &StateStore, req: impl std::borrow::Borrow<Dis
             ttl,
         );
         if !recent {
+            crate::users::client_disconnected(store, &req.mac, now);
             crate::users::bump_counter(store, &req.mac, "disconnect_count");
         }
         eprintln!(
@@ -6639,11 +6640,59 @@ ap "ap1" {
     async fn agent_disconnect_route_records_reason_and_fast_reconnects() {
         let store = StateStore::new("disconnect-api");
         let mac = "02:00:00:00:00:71";
+        store.set_local(
+            StateKey::UserField { client: mac.into(), field: "tk".into() },
+            serde_json::json!({"kck_verified": true}),
+            None,
+        );
+        store.set_local(
+            StateKey::UserField { client: mac.into(), field: "client_role".into() },
+            serde_json::json!("managed"),
+            None,
+        );
+        store.set_local(
+            StateKey::UserField { client: mac.into(), field: "radius_vlan".into() },
+            serde_json::json!(105),
+            None,
+        );
+        store.set_local(
+            StateKey::UserField { client: mac.into(), field: "vlan".into() },
+            serde_json::json!(105),
+            None,
+        );
+        store.set_local(
+            StateKey::UserField { client: mac.into(), field: "open_bss".into() },
+            serde_json::json!(true),
+            None,
+        );
+        store.set_local(
+            StateKey::Pmk { client: mac.into(), pmkid: "w2v5".into() },
+            serde_json::json!({"pmk": "11".repeat(32)}),
+            None,
+        );
         let body = serde_json::json!({
             "mac": mac, "iface": "w2v5", "reason": 15,
         }).to_string();
         let r = route(&store, "POST", "/v1/agent/disconnect", body.as_bytes(), false, Some("ap1"), None).await;
         assert!(r.starts_with(b"HTTP/1.1 200"), "{}", String::from_utf8_lossy(&r));
+        assert_eq!(
+            store.get(&StateKey::UserField { client: mac.into(), field: "tk".into() }, now_ms())
+                .unwrap()["kck_verified"],
+            false,
+            "disconnect must invalidate PTKSA"
+        );
+        for field in ["client_role", "radius_vlan", "vlan", "open_bss"] {
+            assert!(store.get(
+                &StateKey::UserField { client: mac.into(), field: field.into() },
+                now_ms(),
+            ).unwrap().is_null(), "disconnect must clear {field}");
+        }
+        assert!(store.get(&StateKey::UserField { client: mac.into(), field: "session_reset".into() }, now_ms()).is_some(),
+            "disconnect must withdraw client from active table");
+        assert!(store.get(
+            &StateKey::Pmk { client: mac.into(), pmkid: "w2v5".into() },
+            now_ms(),
+        ).is_some(), "disconnect must preserve PMK/PMKSA for fast reconnect");
         let d = store.get(
             &StateKey::UserField { client: mac.into(), field: "last_disconnect".into() },
             now_ms(),

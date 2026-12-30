@@ -1334,6 +1334,37 @@ pub(crate) fn clear_radius_vlan(store: &StateStore, mac: &str) {
     );
 }
 
+/// Hostapd/agent-reported disconnect (including CoA/DAS-driven disconnect):
+/// drop the PTKSA, dynamic role/VLAN and open-BSS marker while preserving the
+/// PMK/PMKSA cache for a fast reconnect (802.11-2020 11.3.5.2/11.3.5.3).
+pub(crate) fn client_disconnected(store: &StateStore, mac: &str, at_ms: u64) {
+    crate::ptk::invalidate_client_tk(store, mac);
+    store.set_local(
+        StateKey::UserField { client: mac.to_string(), field: "radius_vlan".into() },
+        serde_json::Value::Null,
+        None,
+    );
+    store.set_local(
+        StateKey::UserField { client: mac.to_string(), field: "vlan".into() },
+        serde_json::Value::Null,
+        None,
+    );
+    store.set_local(
+        StateKey::UserField { client: mac.to_string(), field: "client_role".into() },
+        serde_json::Value::Null,
+        None,
+    );
+    store.set_local(
+        StateKey::UserField { client: mac.to_string(), field: "open_bss".into() },
+        serde_json::Value::Null,
+        None,
+    );
+    if let Ok(m) = crate::ha::parse_mac(mac) {
+        crate::eap_relay::reset_session(&m);
+    }
+    mark_client_withdrawn(store, mac, at_ms);
+}
+
 pub(crate) fn invalidate_client_sessions(store: &StateStore, mac: &str, at_ms: u64) {
     crate::ptk::invalidate_client_handshake(store, mac);
     store.set_local(
