@@ -128,10 +128,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     // tasks, so only rare control-plane helpers use spawn_blocking. A fixed
     // small cap (well under 4) keeps thread count flat under client storms.
     const MAX_BLOCKING_THREADS: usize = 3;
-    // The controller has 2 CPU cores and reserves 1 for the dataplane worker,
-    // so the control-plane runtime gets the remaining core instead of
-    // num_cpus/available_parallelism (which is 12 on a dev box).
-    const CONTROL_PLANE_WORKERS: usize = 1;
+    // Bounded Tokio pool for association/DHCP/EAP request work. Reauthentication
+    // storms overlap association, DHCP completion and EAP exchanges, so a
+    // single worker serializes the whole control path.
+    const CONTROL_PLANE_WORKERS: usize = 4;
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(CONTROL_PLANE_WORKERS)
         .max_blocking_threads(MAX_BLOCKING_THREADS)

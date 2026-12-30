@@ -480,8 +480,8 @@ static SESSION_SOCK_POOL: OnceLock<Mutex<Vec<(SocketAddr, SessionSock)>>> = Once
 // with sendmmsg and replies drained with recvmmsg, eliminating per-exchange
 // Tokio socket registration, timers, and syscall-per-packet overhead.
 
-const REACTOR_WORKERS: usize = 2;
-const REACTOR_SOCKETS: usize = 16;
+const REACTOR_WORKERS: usize = 3;
+const REACTOR_SOCKETS: usize = 18;
 const REACTOR_SOCKETS_PER_WORKER: usize = REACTOR_SOCKETS / REACTOR_WORKERS;
 const REACTOR_IDS: usize = 256;
 

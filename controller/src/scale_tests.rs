@@ -22,6 +22,7 @@ const RELAY_SECRET: &[u8] = b"relay-test-secret";
 const VLAN_ID: u16 = 100;
 const ASSOC_MONO_BASE_MS: u64 = 1_000;
 const DHCP_FIRST_OBSERVATION_OFFSET_MS: u64 = 1;
+const BENCH_CONTROL_PLANE_WORKERS: usize = 4;
 
 fn client_mac(index: usize) -> [u8; 6] {
     [0x02, 0xaa, 0xbb, 0x00, (index >> 8) as u8, index as u8]
@@ -363,8 +364,18 @@ async fn full_auth_client(
     (t_assoc, t_eap, t2.elapsed())
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn controller_full_auth_storm_with_80k_active_clients() {
+#[test]
+fn controller_full_auth_storm_with_80k_active_clients() {
+    let workers = env_usize("SCALE_WORKERS", BENCH_CONTROL_PLANE_WORKERS);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    rt.block_on(controller_full_auth_storm_body());
+}
+
+async fn controller_full_auth_storm_body() {
     let _g = crate::eap_relay::test_lock().await;
     crate::eap_relay::test_reset();
     let store = Arc::new(StateStore::new("controller0"));
