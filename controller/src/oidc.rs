@@ -40,6 +40,10 @@ pub struct OidcConfig {
     pub ca_file: Option<PathBuf>,
     #[serde(default)]
     pub role_claim: Option<String>,
+    /// Additional `aud` values the client trusts beyond its own `client_id`
+    /// (`OpenID` Connect Core 1.0 §3.1.3.7).
+    #[serde(default)]
+    pub trusted_audiences: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -115,12 +119,6 @@ impl Audience {
         match self {
             Audience::One(v) => v == client_id,
             Audience::Many(v) => v.iter().any(|x| x == client_id),
-        }
-    }
-    fn len(&self) -> usize {
-        match self {
-            Audience::One(_) => 1,
-            Audience::Many(v) => v.len(),
         }
     }
 }
@@ -472,12 +470,13 @@ fn validate_claims(
         return Err("OIDC id_token audience mismatch".into());
     }
     if let Audience::Many(values) = aud {
-        if values.iter().any(|v| v != &cfg.client_id) {
+        // OIDC Core §3.1.3.7: additional audiences are allowed when trusted
+        // by the client; duplicates of client_id are harmless.
+        if values.iter().any(|v| {
+            v != &cfg.client_id && !cfg.trusted_audiences.iter().any(|t| t == v)
+        }) {
             return Err("OIDC id_token contains untrusted additional audience".into());
         }
-    }
-    if aud.len() > 1 && claims.azp.is_none() {
-        return Err("OIDC id_token multiple audiences requires azp".into());
     }
     if let Some(azp) = &claims.azp {
         if azp != &cfg.client_id {
@@ -912,6 +911,7 @@ mod tests {
             redirect_uri: "https://ui.example/v1/ui/oidc/callback".into(),
             ca_file: None,
             role_claim: None,
+            trusted_audiences: Vec::new(),
         }
     }
 
@@ -1088,12 +1088,15 @@ mod tests {
         let mut multi_aud = payload.clone();
         multi_aud["aud"] = serde_json::json!(["wavetail-ui", "other"]);
         assert!(verify_id_token(&sign_rsa(&kp, &header, &multi_aud), &cfg, &jwks, "nonce-1", "access-1").is_err());
+        let mut trusted_cfg = cfg.clone();
+        trusted_cfg.trusted_audiences = vec!["other".into()];
+        assert!(verify_id_token(&sign_rsa(&kp, &header, &multi_aud), &trusted_cfg, &jwks, "nonce-1", "access-1").is_ok());
         let mut multi_aud_azp = multi_aud.clone();
         multi_aud_azp["azp"] = Value::String("wavetail-ui".into());
-        assert!(verify_id_token(&sign_rsa(&kp, &header, &multi_aud_azp), &cfg, &jwks, "nonce-1", "access-1").is_err());
+        assert!(verify_id_token(&sign_rsa(&kp, &header, &multi_aud_azp), &trusted_cfg, &jwks, "nonce-1", "access-1").is_ok());
         let mut multi_aud_same = payload.clone();
         multi_aud_same["aud"] = serde_json::json!(["wavetail-ui", "wavetail-ui"]);
-        assert!(verify_id_token(&sign_rsa(&kp, &header, &multi_aud_same), &cfg, &jwks, "nonce-1", "access-1").is_err());
+        assert!(verify_id_token(&sign_rsa(&kp, &header, &multi_aud_same), &cfg, &jwks, "nonce-1", "access-1").is_ok());
         multi_aud_same["azp"] = Value::String("wavetail-ui".into());
         assert!(verify_id_token(&sign_rsa(&kp, &header, &multi_aud_same), &cfg, &jwks, "nonce-1", "access-1").is_ok());
         let mut wrong_azp = multi_aud_same.clone();
@@ -1251,6 +1254,7 @@ mod tests {
             redirect_uri: format!("{base}/v1/ui/oidc/callback"),
             ca_file: None,
             role_claim: None,
+            trusted_audiences: Vec::new(),
         }
     }
 

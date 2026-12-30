@@ -39,6 +39,8 @@ struct UiConfig {
     oidc_ca_file: Option<PathBuf>,
     #[serde(default)]
     oidc_role_claim: Option<String>,
+    #[serde(default)]
+    oidc_trusted_audiences: Vec<String>,
 }
 
 fn load_config(path: &str) -> Result<UiConfig, Box<dyn Error>> {
@@ -98,6 +100,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             issuer, client_id, client_secret, redirect_uri,
             ca_file: cfg.oidc_ca_file.clone(),
             role_claim: cfg.oidc_role_claim.clone(),
+            trusted_audiences: cfg.oidc_trusted_audiences.clone(),
         })?))
     } else if oidc_fields.iter().any(|set| *set) {
         return Err("OIDC config requires oidc_issuer, oidc_client_id, oidc_client_secret and oidc_redirect_uri".into());

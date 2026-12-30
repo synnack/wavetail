@@ -919,6 +919,7 @@ mod tests {
             redirect_uri: format!("{base}/v1/ui/oidc/callback"),
             ca_file: None,
             role_claim: None,
+            trusted_audiences: Vec::new(),
         }).unwrap());
         let server = UiServer {
             remote,
