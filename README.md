@@ -49,10 +49,15 @@ automatically on GitHub.
 
 # Supported hardware
 - Any OpenWrt AP is supported (though defaults are HE20, H80, older need extra config)
-- MediaTek-based (mt76) is required for the highest security mode: full crypto on the controllers, APs don't get any keys.
-- ath9k (11n), ath10k (11ac) and ath12k (11be) tests pending
+- MediaTek-based (mt76) or Qualcomm (ath12k) is required for the highest security mode: full crypto on the controllers, APs don't get any keys.
+- ath9k, ath10k under investigation
+## Specific hardware
+Validated hardware in our lab:
+- Unifi U6+ (mt76)
+- Cudy AX3000 outdoor (mt76)
+- Zyxel NWA13BE (ath12k - using TIP OpenWiFi base image - considerably more work for the conversion, but doable)
 
-## Supported features (more technical)
+# Supported features (more technical)
 
 ### Controller and control plane
 
