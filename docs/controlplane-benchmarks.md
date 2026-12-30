@@ -72,7 +72,7 @@ path.
 - Batched ANonce generation (4 KiB thread-local RNG buffer) and reused EAP
   session identity/SSID `Arc`s across challenge rounds.
 - Kept a bounded control-plane pool sized from the controller's CPU budget
-  (default 20% of cores, minimum one control core; the rest are dataplane
+  (default 25% of cores, minimum one control core; the rest are dataplane
   shards). Tokio request workers and EAP reactor workers split the control
   cores; no per-request threads, forks, or blocking API calls.
 - Sharded the RADIUS reactor across the budgeted reactor workers (6 connected
@@ -206,7 +206,7 @@ multi-connection live-update pool (rolling-upgrade JSON fallback remains).
   oneshot); the legacy async path remains fallback.
 - Must remain a bounded fixed pool and must not introduce per-request threads,
   forks, or blocking timers. Verified: Tokio and reactor pools derive from the
-  control-core budget, with one control core minimum and 80/20 default split.
+  control-core budget, with one control core minimum and 75/25 default split.
 - ~~Benchmark the pure production `submit_async` path without the benchmark's
   oneshot waiter, and evaluate moving completion back to the worker if
   reactor-thread serialization limits wall throughput.~~ Done: `SCALE_PURE_ASYNC=1`

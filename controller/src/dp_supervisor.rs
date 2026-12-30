@@ -156,8 +156,9 @@ pub struct CpuLayout {
     pub control_cpus: Vec<usize>,
 }
 
-/// Default control share: 20% of cores, minimum one. The dataplane gets the
-/// remaining cores, each pinned to its own worker process.
+/// Default control share: 25% of cores, minimum one. The larger share leaves
+/// headroom for auth/reauth storms and scan/policy control-plane load; the
+/// dataplane gets the remaining cores, each pinned to its own worker process.
 /// # Errors
 ///
 /// Returns an error when the explicit split is invalid for the available CPUs.
@@ -215,7 +216,7 @@ pub(crate) fn plan_cpu_layout_for(
             }
             cores - d
         }
-        (None, None) => (cores / 5).max(1),
+        (None, None) => (cores / 4).max(1),
     };
     let dataplane = cores - control;
     Ok(CpuLayout {
@@ -826,14 +827,20 @@ mod tests {
     use crate::StateKey;
 
     #[test]
-    fn cpu_layout_defaults_to_eighty_twenty_with_minimum_control() {
+    fn cpu_layout_defaults_to_seventy_five_twenty_five_with_minimum_control() {
         let cpus: Vec<usize> = (0..32).collect();
         let layout = plan_cpu_layout_for(&cpus, None, None).unwrap();
-        assert_eq!(layout.control_cpus.len(), 6);
-        assert_eq!(layout.dataplane_cpus.len(), 26);
+        assert_eq!(layout.control_cpus.len(), 8);
+        assert_eq!(layout.dataplane_cpus.len(), 24);
         assert_eq!(layout.dataplane_cpus[0], 0);
-        assert_eq!(layout.control_cpus[0], 26);
-        for (cores, control, dataplane) in [(8, 1, 7), (16, 3, 13), (4, 1, 3), (2, 1, 1)] {
+        assert_eq!(layout.control_cpus[0], 24);
+        for (cores, control, dataplane) in [
+            (24, 6, 18),
+            (16, 4, 12),
+            (8, 2, 6),
+            (4, 1, 3),
+            (2, 1, 1),
+        ] {
             let cpus: Vec<usize> = (0..cores).collect();
             let layout = plan_cpu_layout_for(&cpus, None, None).unwrap();
             assert_eq!(layout.control_cpus.len(), control, "cores={cores}");
