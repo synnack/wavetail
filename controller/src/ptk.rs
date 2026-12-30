@@ -12,6 +12,9 @@ use aes::Block;
 use hmac::{Hmac, Mac};
 use sha1::Sha1;
 use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 type HmacSha1 = Hmac<Sha1>;
 
@@ -28,6 +31,162 @@ const RSN_OUI: [u8; 3] = [0x00, 0x0f, 0xac];
 const CIPHER_SUITE_CCMP: u8 = 4;
 const CIPHER_SUITE_GCMP: u8 = 8;
 const RSN_IE_MIN_LEN: usize = 8;
+const FOUR_WAY_TIMEOUT_MS: u64 = 1_000;
+const FOUR_WAY_MAX_ATTEMPTS: u8 = 4;
+
+struct FourWayRetx {
+    frame: Vec<u8>,
+    deadline_ms: u64,
+    attempts: u8,
+}
+
+type FourWayKey = (String, [u8; 6]);
+static FOUR_WAY_RETX: OnceLock<Mutex<HashMap<FourWayKey, FourWayRetx>>> = OnceLock::new();
+static FOUR_WAY_NOTIFY: OnceLock<tokio::sync::Notify> = OnceLock::new();
+static FOUR_WAY_SWEEPER_STARTED: AtomicBool = AtomicBool::new(false);
+
+fn four_way_retx_map() -> &'static Mutex<HashMap<FourWayKey, FourWayRetx>> {
+    FOUR_WAY_RETX.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn four_way_key(store: &StateStore, client: [u8; 6]) -> FourWayKey {
+    (store.controller_id().to_string(), client)
+}
+
+fn four_way_notify() -> &'static tokio::sync::Notify {
+    FOUR_WAY_NOTIFY.get_or_init(tokio::sync::Notify::new)
+}
+
+fn schedule_four_way_retx(
+    store: &StateStore,
+    client: [u8; 6],
+    frame: Vec<u8>,
+    now: u64,
+    preserve_attempts: bool,
+) {
+    let key = four_way_key(store, client);
+    let mut map = four_way_retx_map()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let attempts = if preserve_attempts {
+        map.get(&key).map_or(1, |p| p.attempts.max(1))
+    } else {
+        1
+    };
+    map.insert(
+        key,
+        FourWayRetx {
+            frame,
+            deadline_ms: now.saturating_add(FOUR_WAY_TIMEOUT_MS),
+            attempts,
+        },
+    );
+    drop(map);
+    four_way_notify().notify_one();
+}
+
+fn clear_four_way_retx(store: &StateStore, client: [u8; 6]) {
+    if let Some(map) = FOUR_WAY_RETX.get() {
+        map.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&four_way_key(store, client));
+    }
+}
+
+fn four_way_retx_pending(store: &StateStore, client: [u8; 6]) -> bool {
+    FOUR_WAY_RETX.get().is_some_and(|m| {
+        m.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&four_way_key(store, client))
+    })
+}
+
+/// Retransmit the same M1/M3 frame until M4 arrives or the attempt limit is
+/// reached (802.11-2020 §12.7.6.6 / hostapd `wpa_pairwise_update_count`).
+fn four_way_retransmit_sweep(
+    store: &StateStore,
+    now: u64,
+    only: Option<[u8; 6]>,
+) -> Option<u64> {
+    let mut to_send: Vec<Vec<u8>> = Vec::new();
+    let mut expired: Vec<FourWayKey> = Vec::new();
+    let mut next_deadline: Option<u64> = None;
+    {
+        let mut map = four_way_retx_map()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for ((store_id, client), pending) in map.iter_mut() {
+            if *store_id != store.controller_id() || only.is_some_and(|want| want != *client) {
+                continue;
+            }
+            if now < pending.deadline_ms {
+                if next_deadline.is_none_or(|cur| pending.deadline_ms < cur) {
+                    next_deadline = Some(pending.deadline_ms);
+                }
+                continue;
+            }
+            if pending.attempts >= FOUR_WAY_MAX_ATTEMPTS {
+                expired.push((store_id.clone(), *client));
+                continue;
+            }
+            to_send.push(pending.frame.clone());
+            pending.attempts = pending.attempts.saturating_add(1);
+            pending.deadline_ms = now.saturating_add(FOUR_WAY_TIMEOUT_MS);
+            if next_deadline.is_none_or(|cur| pending.deadline_ms < cur) {
+                next_deadline = Some(pending.deadline_ms);
+            }
+        }
+        for key in &expired {
+            map.remove(key);
+        }
+    }
+    for (_, client) in expired {
+        let mac = mac_str(&client);
+        let _ = crate::users::kick_client(store, &mac, "4wh-timeout", now);
+    }
+    for frame in to_send {
+        crate::dataplane::send_raw_client_frame(frame);
+    }
+    next_deadline
+}
+
+#[cfg(test)]
+fn four_way_retransmit_tick_client(store: &StateStore, now: u64, client: [u8; 6]) {
+    let _ = four_way_retransmit_sweep(store, now, Some(client));
+}
+
+#[cfg(test)]
+fn four_way_retx_snapshot(store: &StateStore, client: [u8; 6]) -> Option<(Vec<u8>, u64, u8)> {
+    FOUR_WAY_RETX.get().and_then(|m| {
+        m.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&four_way_key(store, client))
+            .map(|p| (p.frame.clone(), p.deadline_ms, p.attempts))
+    })
+}
+
+/// Start the controller-wide 4-way handshake retransmission sweeper.
+pub fn spawn_four_way_sweeper(store: Arc<StateStore>) {
+    if FOUR_WAY_SWEEPER_STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        FOUR_WAY_SWEEPER_STARTED.store(false, Ordering::Release);
+        return;
+    };
+    let notify = four_way_notify();
+    handle.spawn(async move {
+        loop {
+            let now = crate::now_ms();
+            let next = four_way_retransmit_sweep(&store, now, None);
+            let sleep_ms = next.map_or(60_000, |at| at.saturating_sub(now).max(1));
+            tokio::select! {
+                () = tokio::time::sleep(std::time::Duration::from_millis(sleep_ms)) => {}
+                () = notify.notified() => {}
+            }
+        }
+    });
+}
 
 /// 802.11i PRF-512: iterated HMAC-SHA1 over A || 0x00 || B || counter.
 /// # Panics
@@ -3968,6 +4127,9 @@ pub fn bss_is_keyed(store: &StateStore, ap_cn: &str, bssid: &[u8; 6], at: u64) -
 /// so the next `handle_assoc_keyed` generates a fresh `ANonce`.
 fn invalidate_client_tk_and_m1(store: &StateStore, client: &str) {
     let now = crate::now_ms();
+    if let Ok(m) = crate::ha::parse_mac(client) {
+        clear_four_way_retx(store, m);
+    }
     store.set_local(
         StateKey::UserField { client: client.to_string(), field: "tk".into() },
         serde_json::json!({"kck_verified": false, "at_ms": now}),
@@ -4225,9 +4387,13 @@ fn handle_assoc_keyed_inner(
     let existing_m1 = store.m1_lookup(client_s, now);
     if let Some((anonce, rc, at_ms)) = existing_m1 {
         if at_ms > 0 && now.saturating_sub(at_ms) < 5_000 {
-            return Some(build_eapol_m1_pmkid_80211(
+            let frame = build_eapol_m1_pmkid_80211(
                 client, bssid, &anonce, rc, descriptor_ver, okc_pmkid.as_ref(),
-            ));
+            );
+            if !four_way_retx_pending(store, *client) {
+                schedule_four_way_retx(store, *client, frame.clone(), now, false);
+            }
+            return Some(frame);
         }
     }
     use ring::rand::SecureRandom as _;
@@ -4269,9 +4435,11 @@ fn handle_assoc_keyed_inner(
     } else {
         store.set_m1_record(client_s, m1_record, Some(now + 300_000));
     }
-    Some(build_eapol_m1_pmkid_80211(
+    let frame = build_eapol_m1_pmkid_80211(
         client, bssid, &anonce, rc, descriptor_ver, okc_pmkid.as_ref(),
-    ))
+    );
+    schedule_four_way_retx(store, *client, frame.clone(), now, false);
+    Some(frame)
 }
 
 pub fn store_tk(
@@ -6675,7 +6843,9 @@ pub fn handle_eapol(
                 ) {
                     return Ok(report(false, "client blacklisted"));
                 }
-                crate::dataplane::send_raw_client_frame(eapol_eth_to_80211(&m3));
+                let raw = eapol_eth_to_80211(&m3);
+                crate::dataplane::send_raw_client_frame(raw.clone());
+                schedule_four_way_retx(store, *src, raw, now, true);
             } else {
                 return Ok(report(false, "m3 build failed"));
             }
@@ -6706,6 +6876,7 @@ pub fn handle_eapol(
         };
         if tk_v.get("pending_m4").and_then(serde_json::Value::as_bool) != Some(true) {
             if tk_v.get("kck_verified").and_then(serde_json::Value::as_bool) == Some(true) {
+                clear_four_way_retx(store, *src);
                 return Ok(report(true, "m4 noted"));
             }
             return Ok(report(false, "m4 without pending ptk"));
@@ -6759,6 +6930,7 @@ pub fn handle_eapol(
             .get("auth_method")
             .and_then(serde_json::Value::as_str)
             .unwrap_or("4wh");
+        clear_four_way_retx(store, *src);
         store_tk(store, &client, &bssid, ssid, true, &tk, &kek, suite);
         crate::users::record_auth(store, &client, ap_cn, auth_method, now);
         eprintln!(
@@ -7554,6 +7726,96 @@ mod enterprise_eap_tests {
             .get(&StateKey::UserField { client: "02:00:00:00:00:01".into(), field: "tk".into() }, now)
             .unwrap();
         assert_eq!(tkv["kck_verified"], true);
+        assert!(four_way_retx_snapshot(&store, client).is_none(), "M4 clears retransmit timer");
+    }
+
+    #[test]
+    fn keyed_four_way_retransmits_same_m1_m3_and_times_out() {
+        let store = StateStore::new("4wh-retx-test");
+        let cn = "ap2";
+        store.set_local(
+            StateKey::UserField { client: format!("ap:{cn}"), field: "keyed_bss".into() },
+            serde_json::json!({"phy0-ap0": "02:00:00:00:00:02"}),
+            None,
+        );
+        store.set_local(
+            StateKey::UserField {
+                client: format!("ap:{cn}"),
+                field: "profile:default_radio0".into(),
+            },
+            serde_json::json!({"ifaces": "default_radio0", "ifname": "phy0-ap0",
+                               "ssid": "wavetail-keyed", "encryption": "psk2",
+                               "key": "hunter2"}),
+            None,
+        );
+        let client = [0x02u8, 0, 0, 0, 0, 0x41];
+        let bssid = [0x02u8, 0, 0, 0, 0, 2];
+        let now = crate::now_ms();
+        let m1_raw = handle_assoc_keyed(&store, cn, &client, "phy0-ap0", now).unwrap();
+        let (frame, deadline, attempts) = four_way_retx_snapshot(&store, client).expect("M1 scheduled");
+        assert_eq!(frame, m1_raw);
+        assert_eq!(attempts, 1);
+        assert!(deadline >= now.saturating_add(FOUR_WAY_TIMEOUT_MS));
+        assert!(deadline <= crate::now_ms().saturating_add(FOUR_WAY_TIMEOUT_MS));
+        let _ = crate::dataplane::take_test_raw_frames();
+        four_way_retransmit_tick_client(&store, deadline.saturating_sub(1), client);
+        assert!(crate::dataplane::take_test_raw_frames().is_empty());
+        four_way_retransmit_tick_client(&store, deadline, client);
+        let frames = crate::dataplane::take_test_raw_frames();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0], m1_raw, "retransmit byte-identical M1");
+        let (_, _, attempts) = four_way_retx_snapshot(&store, client).unwrap();
+        assert_eq!(attempts, 2);
+        // Complete M2; M3 replaces pending frame but keeps the attempt count.
+        let m1 = store
+            .get(
+                &StateKey::UserField { client: "eapol:02:00:00:00:00:41".into(), field: "m1".into() },
+                now,
+            )
+            .unwrap();
+        let m1_rc = m1["rc"].as_u64().unwrap();
+        let mut anonce = [0u8; 32];
+        let anonce_hex = m1["anonce"].as_str().unwrap();
+        for (i, ch) in anonce_hex.as_bytes().chunks(2).enumerate() {
+            anonce[i] = u8::from_str_radix(std::str::from_utf8(ch).unwrap(), 16).unwrap();
+        }
+        let pmk = pmk_from_psk("hunter2", "wavetail-keyed");
+        let snonce = [9u8; 32];
+        let ptk = derive_ptk(&pmk, &bssid, &client, &anonce, &snonce);
+        let kck: [u8; 16] = ptk[0..16].try_into().unwrap();
+        let m2 = build_eapol_key(
+            0x0008 | 0x0100 | 2, 16, m1_rc, &snonce, &rsn_ie(4, 1), Some(&kck), bssid, client,
+        );
+        let _ = crate::dataplane::take_test_raw_frames();
+        let r = handle_eapol(&store, cn, &client, &bssid, &m2[14..], Some("phy0-ap0")).unwrap();
+        assert_eq!(r["ok"], true, "{r}");
+        let m3_frames = crate::dataplane::take_test_raw_frames();
+        assert_eq!(m3_frames.len(), 1);
+        let (m3_pending, m3_deadline, attempts) = four_way_retx_snapshot(&store, client).unwrap();
+        assert_eq!(m3_pending, m3_frames[0], "pending frame is the exact M3");
+        assert_eq!(attempts, 2, "M2/M3 preserves attempt counter");
+        // Exhaust remaining retries on the same M3, then timeout kicks the client.
+        let mut deadline = m3_deadline;
+        while let Some((_, d, a)) = four_way_retx_snapshot(&store, client) {
+            if a >= FOUR_WAY_MAX_ATTEMPTS {
+                deadline = d;
+                break;
+            }
+            four_way_retransmit_tick_client(&store, d, client);
+            let retransmitted = crate::dataplane::take_test_raw_frames();
+            assert_eq!(retransmitted, vec![m3_frames[0].clone()]);
+            let (_, next_d, _) = four_way_retx_snapshot(&store, client).unwrap();
+            assert!(next_d > d);
+        }
+        four_way_retransmit_tick_client(&store, deadline, client);
+        assert!(four_way_retx_snapshot(&store, client).is_none(), "timeout clears pending");
+        let tk = store
+            .get(
+                &StateKey::UserField { client: "02:00:00:00:00:41".into(), field: "tk".into() },
+                now,
+            )
+            .unwrap();
+        assert_eq!(tk["kck_verified"], false, "timeout invalidates handshake");
     }
 
     #[test]

@@ -168,6 +168,7 @@ async fn async_main(
     let listen: SocketAddr = cfg.listen.parse()?;
     let api_listen: SocketAddr = cfg.api_listen.parse()?;
     let store = Arc::new(StateStore::new(cfg.controller_id.clone()));
+    wavetail_core::ptk::spawn_four_way_sweeper(store.clone());
     let controllers = cfg
         .controllers
         .clone()
