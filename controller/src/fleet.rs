@@ -96,9 +96,6 @@ pub struct VlanConfig {
     pub routed_interface: Option<RoutedInterfaceConfig>,
     /// Legacy global tunnel mode (AP-side tunnel mode is on the SSID profile).
     pub tunnel_mode: Option<String>,
-    /// Legacy single controller port fields (migrated into `controller_ports`).
-    pub legacy_tagged: Option<bool>,
-    pub legacy_subnet: Option<String>,
 }
 
 #[derive(Debug)]
@@ -484,8 +481,7 @@ pub struct AreaConfig {
 pub struct MdnsDeviceConfig {
     pub mac: String,
     /// The single VLAN this entry lives on. The same MAC on another VLAN is
-    /// a separate mDNS identity with its own entry. None = legacy entry,
-    /// unrestricted.
+    /// a separate mDNS identity with its own entry.
     pub vlan: Option<u16>,
     /// Empty = global (published to every AP).
     pub lookup_areas: Vec<String>,
@@ -1335,8 +1331,6 @@ fn parse_vlan_node(node: &KdlNode) -> Result<(String, VlanConfig), String> {
     let legacy_tunnel_mode = node_field_string(node, &["tunnel-mode"])
         .map(|m| canonical_tunnel_mode(&m))
         .filter(|m| !m.is_empty());
-    let legacy_tagged = node_field_bool(node, &["tagged"])?;
-    let legacy_subnet = node_field_string(node, &["subnet"]);
     let mut controller_ports: Vec<ControllerPortBinding> = Vec::new();
     let mut routed_interface: Option<RoutedInterfaceConfig> = None;
     if let Some(children) = node.children() {
@@ -1346,14 +1340,10 @@ fn parse_vlan_node(node: &KdlNode) -> Result<(String, VlanConfig), String> {
                 "controller-port" => {
                     let port = node_arg_string(child, 0)
                         .ok_or("vlan: controller-port requires an interface name")?;
-                    let tagged = if let Some(word) = node_arg_string(child, 1) {
-                        match word.as_str() {
-                            "tagged" => true,
-                            "untagged" => false,
-                            other => return Err(format!("vlan '{name}': controller-port tagging must be tagged or untagged, got '{other}'")),
-                        }
-                    } else {
-                        legacy_tagged.unwrap_or(false)
+                    let tagged = match node_arg_string(child, 1).as_deref() {
+                        Some("tagged") => true,
+                        Some("untagged") | None => false,
+                        Some(other) => return Err(format!("vlan '{name}': controller-port tagging must be tagged or untagged, got '{other}'")),
                     };
                     controller_ports.push(ControllerPortBinding { port, tagged });
                 }
@@ -1375,8 +1365,6 @@ fn parse_vlan_node(node: &KdlNode) -> Result<(String, VlanConfig), String> {
             controller_ports,
             routed_interface,
             tunnel_mode: legacy_tunnel_mode,
-            legacy_tagged,
-            legacy_subnet,
         },
     ))
 }
@@ -1623,9 +1611,9 @@ fn parse_ap_node(node: &KdlNode) -> Result<ApConfig, String> {
                     let v = node_arg_string(child, 1).unwrap_or_default();
                     uci.insert(k, v);
                 }
-                // mgmt-ip is legacy: AP endpoints now come from the
-                // authenticated agent connection, but old active configs
-                // (and rolling upgrades) still carry the node.
+                // mgmt-ip is silently ignored: AP endpoints come from the
+                // authenticated agent connection. Older hand-written
+                // configs may still carry the node.
                 "radio" | "mgmt-ip" | "ap-ipsec" | "ap-wireguard" | "mtu" | "floor" | "position"
                 | "height" | "facing" | "azimuth" | "elevation" | "txpower" | "antenna-gain"
                 | "antenna-profile" | "country" | "site" | "mdns-wireless-to-wired"
@@ -2410,9 +2398,6 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
                 rn.set_children(rc);
                 vc_children.nodes_mut().push(rn);
             }
-            if let Some(subnet) = &vc.legacy_subnet {
-                push_stmt_str(&mut vc_children, "subnet", subnet);
-            }
             n.set_children(vc_children);
             children.nodes_mut().push(n);
         }
@@ -2995,14 +2980,6 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, Str
         vlan_state.insert("vni".into(), serde_json::json!(vc.vni));
         vlan_state.insert("controller_ports".into(), serde_json::json!(controller_ports));
         vlan_state.insert("routed_interface".into(), serde_json::json!(routed));
-        // Rollout compatibility: old fleets may still carry the per-device
-        // br100.<vid> subnet and global tunnel mode/tag flag until migrated.
-        if let Some(subnet) = &vc.legacy_subnet {
-            vlan_state.insert("subnet".into(), serde_json::json!(subnet));
-        }
-        if let Some(tagged) = vc.legacy_tagged {
-            vlan_state.insert("tagged".into(), serde_json::json!(tagged));
-        }
         let vlan_mode = vlan_profile_modes
             .get(&vid)
             .and_then(std::clone::Clone::clone)
@@ -3285,10 +3262,10 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, Str
             if profile_cfg.client_isolation {
                 p.insert("client_isolation".into(), serde_json::json!(true));
             }
-            // Raw split-MAC (gre) is always controller-keyed: the controller
+            // Raw split-MAC (gre) is always controller-handshake: the controller
             // owns EAP/4WH and the data crypto, so this is not a profile knob.
             if effective_mode == "gre-raw-crypted" {
-                p.insert("controller_keyed".into(), serde_json::json!(true));
+                p.insert("controller_handshake".into(), serde_json::json!(true));
             }
             if profile_cfg.ft && crate::encryption::supports_ft(effective_encryption) {
                 p.insert("ft".into(), serde_json::json!(true));
@@ -3544,7 +3521,7 @@ ap "a" {
     }
 
     #[test]
-    fn legacy_mgmt_ip_node_is_accepted() {
+    fn mgmt_ip_node_is_ignored_but_accepted() {
         let legacy = SAMPLE.replace(
             "ap \"test-ap\" {\n    ap-group \"default\"",
             "ap \"test-ap\" {\n    mgmt-ip \"10.0.0.1\"\n    ap-group \"default\"",
@@ -4202,11 +4179,10 @@ ap "test-ap" {
     }
 
     #[test]
-    fn cross_org_mobility_domain_exchanges_r0kh_ids() {
+    fn cross_org_mobility_domain_uses_configured_mdid() {
         // Two organizations, different SSIDs and profile names, sharing one
-        // configured MDID (the science-park case): R0KH-IDs are exchanged for
-        // pull, no push (each side's clients only roam to their own SSID's
-        // candidates), and the self MD is the configured one.
+        // configured MDID (the science-park case): the self MD is the
+        // configured one and no AP-side RRB peer lists/keys are emitted.
         let kdl = r#"site "lab" {
 }
 vlans {
@@ -4266,11 +4242,11 @@ ap "test-ap" {
         );
         let cfg = crate::ft::ft_peer_config(&store, "test-ap", "w5v5", crate::now_ms()).expect("FT config");
         assert_eq!(cfg["mobility_domain"], "ab01", "self MD is the configured one");
-        let r0kh = cfg["r0kh"].as_array().unwrap();
-        assert_eq!(r0kh.len(), 1, "neighbor org R0KH pulled in: {cfg}");
-        assert!(r0kh[0].as_str().unwrap().starts_with("02:00:00:00:30:02 "));
-        // No push targets: different SSID.
-        assert!(cfg["r1kh"].as_array().unwrap().is_empty());
+        assert_eq!(cfg["r0kh_id"], "test-ap-w5v5");
+        assert_eq!(cfg["ft_iface"], "br-lan");
+        assert!(cfg.get("rrb_key").is_none(), "no RRB key material on AP");
+        assert!(cfg.get("r0kh").is_none(), "no RRB peer list on AP");
+        assert!(cfg.get("r1kh").is_none(), "no RRB peer list on AP");
         // Roundtrip: rendered KDL carries the explicit MD and re-parses.
         let rendered = render_kdl(&fleet).unwrap();
         assert!(rendered.contains("mobility-domain ab01") || rendered.contains("mobility-domain \"ab01\""), "{rendered}");
@@ -4889,11 +4865,11 @@ ap "ap1" {
         assert_eq!(prof["ft"], true);
         assert_eq!(prof["okc"], true);
         assert!(prof.get("client_isolation").is_none());
-        assert!(prof.get("controller_keyed").is_none());
+        assert!(prof.get("controller_handshake").is_none());
     }
 
     #[test]
-    fn gre_implies_controller_keyed_and_client_isolation_is_explicit() {
+    fn gre_implies_controller_handshake_and_client_isolation_is_explicit() {
         let kdl = r#"site "lab" {
     country "NL"
 }
@@ -4941,7 +4917,7 @@ ap "ap1" {
         assert!(fleet.ssid_profiles["isolated"].client_isolation);
         let rendered = render_kdl(&fleet).unwrap();
         assert!(rendered.contains("client-isolation enable"), "{rendered}");
-        assert!(!rendered.contains("controller-keyed"), "{rendered}");
+        assert!(!rendered.contains("controller-handshake"), "{rendered}");
         let store = Arc::new(StateStore::new("raw-fleet"));
         store.set_local(
             StateKey::UserField { client: "ap:ap1".into(), field: "ap_info".into() },
@@ -4958,7 +4934,7 @@ ap "ap1" {
                 crate::now_ms(),
             )
             .unwrap();
-        assert_eq!(raw["controller_keyed"], true);
+        assert_eq!(raw["controller_handshake"], true);
         let iso = store
             .get(
                 &StateKey::UserField {
@@ -4969,7 +4945,7 @@ ap "ap1" {
             )
             .unwrap();
         assert_eq!(iso["client_isolation"], true);
-        assert!(iso.get("controller_keyed").is_none());
+        assert!(iso.get("controller_handshake").is_none());
     }
 
     #[test]
@@ -5448,7 +5424,7 @@ ap "test-ap" {
                 )
                 .unwrap_or_else(|| panic!("missing profile for {profile}"));
             assert_eq!(p["encryption"], want_enc);
-            assert_eq!(p["controller_keyed"], true);
+            assert_eq!(p["controller_handshake"], true);
             assert_eq!(p["tunnel_mode"], "gre-raw-crypted");
             assert!(p.get("ft").is_none(), "{profile}: open/OWE have no FT AKM");
         }
@@ -5533,7 +5509,7 @@ ap "test-ap" {
         assert_eq!(open["owe_transition_ifname"], "w5v102_owe");
         assert_eq!(open["transition_role"], "open");
         assert!(open.get("hidden_ssid").is_none());
-        assert_eq!(open["controller_keyed"], true);
+        assert_eq!(open["controller_handshake"], true);
         assert_eq!(open["splitmac"], true);
         assert!(open.get("ft").is_none());
 
@@ -5544,7 +5520,7 @@ ap "test-ap" {
         assert_eq!(owe["owe_transition_ifname"], "w5v102");
         assert_eq!(owe["hidden_ssid"], true);
         assert_eq!(owe["transition_role"], "owe");
-        assert_eq!(owe["controller_keyed"], true);
+        assert_eq!(owe["controller_handshake"], true);
         assert_eq!(owe["splitmac"], true);
         assert!(owe.get("ft").is_none());
     }
