@@ -265,6 +265,9 @@ pub struct EapSession {
     /// copying/parsing the previous Access-Request on every round.
     pub last_eap_hash: u64,
     pub last_eap_len: usize,
+    /// EAP Identifier from the last server Request, which the next client
+    /// Response must echo (RFC 3579 §2.2).
+    pub expected_eap_id: Option<u8>,
 }
 
 /// client MAC -> session. In-memory by design: a controller restart drops
@@ -1925,7 +1928,6 @@ struct EapPrepared {
     client: [u8; 6],
     bssid: [u8; 6],
     eap_len: usize,
-    eap_id: u8,
     eap_hash: u64,
     gen_before: u64,
     session: Option<Arc<EapSession>>,
@@ -1948,6 +1950,9 @@ fn prepare_eap_response(
 ) -> Option<PreparedEapExchange> {
 
     let cfg = configured()?;
+    if !crate::radius::eap_packet_valid(eap, Some(2)) {
+        return None;
+    }
     #[cfg(test)]
     let handle_t0 = thread_cpu_ns();
     let now = crate::now_ms();
@@ -1968,7 +1973,6 @@ fn prepare_eap_response(
     let session = sessions().get(&client).map(|s| s.clone());
     let state = session.as_ref().and_then(|s| s.state.as_deref());
     let eap_len = eap.len();
-    let eap_id = eap.get(1).copied().unwrap_or(1);
 
     let ssid_arc: Arc<str> = match session.as_ref().map(|s| s.ssid.as_ref()) {
         Some(s) if !s.is_empty() => session.as_ref().expect("session").ssid.clone(),
@@ -2008,6 +2012,14 @@ fn prepare_eap_response(
                 && s.last_eap_hash == eap_hash
                 && s.last_request.len() >= crate::radius::RADIUS_HEADER_LEN
         });
+    if !is_replay
+        && session
+            .as_ref()
+            .and_then(|s| s.expected_eap_id)
+            .is_some_and(|id| id != eap[1])
+    {
+        return None;
+    }
     let reactor_slot = if is_replay {
         None
     } else {
@@ -2057,7 +2069,6 @@ fn prepare_eap_response(
             client,
             bssid,
             eap_len,
-            eap_id,
             eap_hash,
             gen_before,
             session,
@@ -2087,7 +2098,6 @@ fn complete_eap_response(
         client,
         bssid,
         eap_len,
-        eap_id,
         eap_hash,
         gen_before,
         session,
@@ -2159,6 +2169,21 @@ fn complete_eap_response(
             eprintln!("eap-relay: bad upstream Message-Authenticator");
             return Vec::new();
         }
+    } else if !eap_out.is_empty() {
+        eprintln!("eap-relay: upstream EAP response missing Message-Authenticator");
+        return Vec::new();
+    }
+    if !eap_out.is_empty() {
+        let expected_code = match resp_code {
+            ACCESS_CHALLENGE => 1,
+            ACCESS_ACCEPT => 3,
+            ACCESS_REJECT => 4,
+            _ => 0,
+        };
+        if expected_code == 0 || !radius::eap_packet_valid(&eap_out, Some(expected_code)) {
+            eprintln!("eap-relay: malformed upstream EAP response");
+            return Vec::new();
+        }
     }
     #[cfg(test)]
     {
@@ -2196,6 +2221,7 @@ fn complete_eap_response(
                     sess.ssid = ssid_arc;
                     sess.last_eap_hash = eap_hash;
                     sess.last_eap_len = eap_len;
+                    sess.expected_eap_id = Some(eap_out[1]);
                 } else {
                     sessions().insert(
                         client,
@@ -2206,6 +2232,7 @@ fn complete_eap_response(
                             ssid: ssid_arc,
                             last_eap_hash: eap_hash,
                             last_eap_len: eap_len,
+                            expected_eap_id: Some(eap_out[1]),
                         }),
                     );
                 }
@@ -2277,14 +2304,11 @@ fn complete_eap_response(
                 sessions().remove(&client);
                 crate::users::invalidate_client_sessions(store, client_s, crate::now_ms());
                 crate::users::bump_counter(store, client_s, "auth_failures");
-                let id = if eap_out.len() >= 2 {
-                    eap_out[1]
-                } else if eap_len >= 2 {
-                    eap_id
-                } else {
-                    1
-                };
-                return vec![eapol_frame(client, bssid, &[4, id, 0, 4])];
+                // RFC 3579 §2.6.3: do not manufacture an EAP-Failure to
+                // override the server's Access-Accept. The local reject is
+                // enforced in controller state; no contradictory EAP packet
+                // is injected toward the supplicant.
+                return Vec::new();
             }
             let mut batch = store.batch();
             crate::users::stage_client_role(&mut batch, client_s, role_name.as_deref());
@@ -2438,8 +2462,8 @@ fn complete_eap_response(
             }
             out
         }
-        // Access-Reject ends EAP with EAP-Failure when no EAP-Message is
-        // present (RFC 2865 §4.3, RFC 3579 §2.6.3, RFC 3748 §4.2).
+        // Access-Reject relays the server's EAP-Message (if any); RFC 3579
+        // §2.6.3 forbids manufacturing an EAP-Failure for a bare Reject.
         ACCESS_REJECT => {
             let Ok(resp) = Packet::parse(&resp) else {
                 return Vec::new();
@@ -2473,15 +2497,11 @@ fn complete_eap_response(
             );
             crate::users::bump_counter(store, client_s, "auth_failures");
             eprintln!("eap-relay: {client_s} rejected by upstream");
-            let mut eap_out = Vec::new();
-            for a in resp.get_all(ATTR_EAP_MESSAGE) {
-                eap_out.extend_from_slice(a);
-            }
             if eap_out.is_empty() {
-                let id = if eap_len >= 2 { eap_id } else { 1 };
-                eap_out = vec![4, id, 0, 4]; // EAP-Failure
+                Vec::new()
+            } else {
+                vec![eapol_frame(client, bssid, &eap_out)]
             }
-            vec![eapol_frame(client, bssid, &eap_out)]
         }
         _ => Vec::new(),
     };
@@ -3674,6 +3694,7 @@ pub(crate) mod eap_relay_tests {
                 ssid: "s".into(),
                 last_eap_hash: 0,
                 last_eap_len: 0,
+                expected_eap_id: None,
             }),
         );
         let got = map.get(&CLIENT).unwrap().state.clone();
@@ -3914,7 +3935,7 @@ pub(crate) mod eap_relay_tests {
                 authenticator: [0; 16],
                 attrs: Vec::new(),
             };
-            ch.add(ATTR_EAP_MESSAGE, vec![1, 1, 0, 5, 1]); // EAP-Request/Identity
+            ch.add(ATTR_EAP_MESSAGE, vec![1, 2, 0, 5, 1]); // EAP-Request/Identity
             ch.add(ATTR_STATE, vec![0xde, 0xad, 0xbe, 0xef]);
             set_message_authenticator(&mut ch, Some(&req.authenticator), SECRET);
             sign_response_authenticator(&mut ch, &req.authenticator, SECRET);
@@ -4132,7 +4153,7 @@ pub(crate) mod eap_relay_tests {
                 authenticator: [0; 16],
                 attrs: Vec::new(),
             };
-            ch.add(ATTR_EAP_MESSAGE, vec![1, 1, 0, 5, 1]);
+            ch.add(ATTR_EAP_MESSAGE, vec![1, 2, 0, 5, 1]);
             ch.add(ATTR_STATE, vec![0xde, 0xad, 0xbe, 0xef]);
             set_message_authenticator(&mut ch, Some(&req.authenticator), SECRET);
             sign_response_authenticator(&mut ch, &req.authenticator, SECRET);
@@ -4210,7 +4231,8 @@ pub(crate) mod eap_relay_tests {
             Some(serde_json::json!(100))
         );
 
-        // Undeclared VLAN fails closed: EAP-Failure, no M1, no PMK/VLAN state.
+        // Undeclared VLAN fails closed: no manufactured EAP packet, no M1,
+        // no PMK/VLAN state.
         let (srv, addr) = spawn_mock_radius_vlan(Some(b"101"));
         install_cfg(addr);
         let store2 = store();
@@ -4218,9 +4240,7 @@ pub(crate) mod eap_relay_tests {
         let _ = submit(&store2, "ap2", "w2v5", CLIENT, BSSID, eap_identity_resp(1, "walter")).await;
         let out2 = submit(&store2, "ap2", "w2v5", CLIENT, BSSID, md5_resp).await;
         srv.join().unwrap();
-        assert_eq!(out2.len(), 1, "only EAP-Failure, no M1");
-        assert_eq!(out2[0][33], 0, "EAPoL type EAP");
-        assert_eq!(out2[0][36], 4, "EAP-Failure code");
+        assert!(out2.is_empty(), "no manufactured EAP-Failure or M1");
         assert!(test_sessions().get(&CLIENT).is_none());
         assert!(store2
             .get(
@@ -4348,7 +4368,7 @@ pub(crate) mod eap_relay_tests {
                 authenticator: [0; 16],
                 attrs: Vec::new(),
             };
-            ch.add(ATTR_EAP_MESSAGE, vec![1, 1, 0, 5, 1]);
+            ch.add(ATTR_EAP_MESSAGE, vec![1, (round + 1) as u8, 0, 5, 1]);
             ch.add(ATTR_STATE, tag.to_vec());
             set_message_authenticator(&mut ch, Some(&req.authenticator), SECRET);
             sign_response_authenticator(&mut ch, &req.authenticator, SECRET);
@@ -5011,6 +5031,80 @@ pub(crate) mod eap_relay_tests {
             now + 1_001,
         ).unwrap();
         assert_eq!(opened["open"], true);
+    }
+
+    #[tokio::test]
+    async fn malformed_eap_and_missing_upstream_ma_are_rejected() {
+        let _g = TEST_LOCK.lock().await;
+        let store = store();
+        // Malformed client EAP-Response (Length field mismatch): no upstream request.
+        let dead = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        install_cfg(dead);
+        let mut bad = eap_identity_resp(1, "walter");
+        bad[3] = 99;
+        assert!(submit(&store, "ap2", "w2v5", CLIENT, BSSID, bad).await.is_empty());
+
+        // Upstream Access-Challenge with EAP-Message but no MA is rejected.
+        let srv = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = srv.local_addr().unwrap();
+        let h = std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            let (n, peer) = srv.recv_from(&mut buf).unwrap();
+            let req = Packet::parse(&buf[..n]).unwrap();
+            let mut ch = Packet {
+                code: ACCESS_CHALLENGE,
+                id: req.id,
+                authenticator: [0; 16],
+                attrs: Vec::new(),
+            };
+            ch.add(ATTR_EAP_MESSAGE, vec![1, 2, 0, 5, 1]);
+            ch.add(ATTR_STATE, vec![1, 2, 3, 4]);
+            sign_response_authenticator(&mut ch, &req.authenticator, SECRET);
+            srv.send_to(&ch.encode(), peer).unwrap();
+        });
+        install_cfg(addr);
+        let out = submit(&store, "ap2", "w2v5", CLIENT, BSSID, eap_identity_resp(1, "walter")).await;
+        h.join().unwrap();
+        assert!(out.is_empty(), "missing upstream MA must be rejected");
+
+        // Upstream Access-Challenge with malformed EAP Length is rejected.
+        let srv = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = srv.local_addr().unwrap();
+        let h = std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            let (n, peer) = srv.recv_from(&mut buf).unwrap();
+            let req = Packet::parse(&buf[..n]).unwrap();
+            let mut ch = Packet {
+                code: ACCESS_CHALLENGE,
+                id: req.id,
+                authenticator: [0; 16],
+                attrs: Vec::new(),
+            };
+            ch.add(ATTR_EAP_MESSAGE, vec![1, 2, 0, 99, 1]);
+            set_message_authenticator(&mut ch, Some(&req.authenticator), SECRET);
+            sign_response_authenticator(&mut ch, &req.authenticator, SECRET);
+            srv.send_to(&ch.encode(), peer).unwrap();
+        });
+        install_cfg(addr);
+        let out = submit(&store, "ap2", "w2v5", CLIENT, BSSID, eap_identity_resp(1, "walter")).await;
+        h.join().unwrap();
+        assert!(out.is_empty(), "malformed upstream EAP must be rejected");
+    }
+
+    #[tokio::test]
+    async fn mismatched_eap_response_identifier_is_dropped() {
+        let _g = TEST_LOCK.lock().await;
+        let store = store();
+        let (srv, addr) = spawn_mock_radius_rounds(1);
+        install_cfg(addr);
+        let out = submit(&store, "ap2", "w2v5", CLIENT, BSSID, eap_identity_resp(1, "walter")).await;
+        assert_eq!(out.len(), 1);
+        srv.join().unwrap();
+        // Challenge used id 2; a new response with id 3 must be dropped
+        // before touching the (now closed) upstream.
+        let mut resp = eap_md5_resp();
+        resp[1] = 3;
+        assert!(submit(&store, "ap2", "w2v5", CLIENT, BSSID, resp).await.is_empty());
     }
 
     #[tokio::test]

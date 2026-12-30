@@ -84,7 +84,7 @@ fn make_accept_reject(resp: &Packet, request: &Packet) -> Packet {
     if let Some(eap) = eap_failure_from_request(request) {
         p.add(crate::radius::ATTR_EAP_MESSAGE, eap);
     }
-    if resp.message_authenticator_attr().is_some() {
+    if p.has_eap_message() || resp.message_authenticator_attr().is_some() {
         p.add(crate::radius::ATTR_MESSAGE_AUTHENTICATOR, vec![0u8; RADIUS_AUTHENTICATOR_LEN]);
     }
     p
@@ -148,10 +148,17 @@ pub async fn handle_packet(proxy: &RadiusProxy, data: &[u8]) -> Option<Vec<u8>> 
                 eprintln!("radius: bad Message-Authenticator from AP");
                 return None;
             }
-            if packet.has_eap_message() && packet.message_authenticator_attr().is_none() {
-                crate::metrics::radius_bad_auth();
-                eprintln!("radius: EAP Access-Request missing Message-Authenticator");
-                return None;
+            if packet.has_eap_message() {
+                if packet.message_authenticator_attr().is_none() {
+                    crate::metrics::radius_bad_auth();
+                    eprintln!("radius: EAP Access-Request missing Message-Authenticator");
+                    return None;
+                }
+                if !crate::radius::eap_attrs_valid(&packet, Some(2)) {
+                    crate::metrics::radius_bad_auth();
+                    eprintln!("radius: malformed EAP Access-Request");
+                    return None;
+                }
             }
             let calling = packet.get_string(ATTR_CALLING_STATION_ID);
             let calling_mac = calling
@@ -191,11 +198,27 @@ pub async fn handle_packet(proxy: &RadiusProxy, data: &[u8]) -> Option<Vec<u8>> 
                 eprintln!("radius: bad upstream response authenticator");
                 return None;
             }
+            if resp.has_eap_message() && resp.message_authenticator_attr().is_none() {
+                eprintln!("radius: EAP upstream response missing Message-Authenticator");
+                return None;
+            }
             if resp.message_authenticator_attr().is_some()
                 && !verify_message_authenticator(&resp, Some(&req_auth), &proxy.upstream_secret)
             {
                 eprintln!("radius: bad upstream Message-Authenticator");
                 return None;
+            }
+            if resp.has_eap_message() {
+                let expected = match resp.code {
+                    ACCESS_ACCEPT => 3,
+                    ACCESS_REJECT => 4,
+                    ACCESS_CHALLENGE => 1,
+                    _ => 0,
+                };
+                if expected == 0 || !crate::radius::eap_attrs_valid(&resp, Some(expected)) {
+                    eprintln!("radius: malformed upstream EAP response");
+                    return None;
+                }
             }
             let now_after = crate::now_ms();
             if invalidate_stale_sessions(
@@ -816,6 +839,7 @@ mod tests {
             let (resp, req_auth) = accept_with_tunnel_case(store.clone(), Some(group)).await;
             assert_eq!(resp.code, ACCESS_REJECT, "group {:?}", String::from_utf8_lossy(group));
             assert!(verify_response_authenticator(&resp, &req_auth, b"ap-secret"));
+            assert!(verify_message_authenticator(&resp, Some(&req_auth), b"ap-secret"));
             assert!(resp.get(ATTR_EAP_MESSAGE).is_some(), "reject carries EAP-Failure");
             assert_eq!(crate::users::radius_vlan_for(&store, mac, crate::now_ms()), None);
             assert!(store
@@ -1020,6 +1044,19 @@ mod tests {
         let resp = Packet::parse(&resp_bytes).unwrap();
         assert_eq!(resp.code, ACCOUNTING_RESPONSE);
         assert!(verify_response_authenticator(&resp, &req.authenticator, b"ap-secret"));
+    }
+
+    #[tokio::test]
+    async fn malformed_eap_access_request_is_dropped() {
+        let _eap_lock = crate::eap_relay::test_lock().await;
+        let dead: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let store = Arc::new(StateStore::new("test-bad-eap"));
+        let p = proxy(dead, dead, store);
+        let mut req = make_request(15, b"ap-secret");
+        req.attrs.retain(|a| a.typ != crate::radius::ATTR_EAP_MESSAGE);
+        req.add(crate::radius::ATTR_EAP_MESSAGE, vec![2, 1, 0, 99, 1]);
+        set_message_authenticator(&mut req, None, b"ap-secret");
+        assert!(handle_packet(&p, &req.encode()).await.is_none());
     }
 
     #[tokio::test]

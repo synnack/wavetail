@@ -4868,14 +4868,13 @@ mod eap_relay_tests {
             );
         }
 
-        // 7. Reject: upstream refuses → no frames, no TK, no M1 state.
+        // 7. Reject: upstream refuses with a bare Access-Reject → no
+        //    manufactured EAP-Failure, no TK, no M1 state (RFC 3579 §2.6.3).
         let xs = "02:00:00:00:00:05";
         let raw = eapol_80211([0x02u8, 0, 0, 0, 0, 5], bssid, &eap_identity_resp(1, "rejectme"));
         let (ta, ra, eap) = crate::eap_relay::parse_eapol_from_80211(&raw).unwrap();
         let out = crate::eap_relay::submit(&store, cn, "phy0-ap0", ta, ra, eap).await;
-        assert_eq!(out.len(), 1, "reject produces EAP-Failure");
-        assert_eq!(out[0][33], 0); // EAPoL type EAP
-        assert_eq!(out[0][36], 4); // EAP-Failure
+        assert!(out.is_empty(), "bare Reject must not manufacture EAP-Failure");
         assert!(store
             .get(&StateKey::UserField { client: xs.into(), field: "tk".into() }, crate::now_ms())
             .is_none(), "no TK without accept");

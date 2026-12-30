@@ -636,6 +636,62 @@ fn push_wire_attr(out: &mut Vec<u8>, typ: u8, value: &[u8]) {
     out
 }
 
+/// Validate an EAP packet carried in one or more EAP-Message attributes
+/// (RFC 3748 §4, RFC 3579 §2.2/§3.1) without allocating a concatenated copy:
+/// Code/Length fields, exact total length, and optional expected Code.
+#[must_use]
+pub(crate) fn eap_attrs_valid(packet: &Packet, expected_code: Option<u8>) -> bool {
+    let mut first = [0u8; 4];
+    let mut have = 0usize;
+    let mut total = 0usize;
+    for a in &packet.attrs {
+        if a.typ != ATTR_EAP_MESSAGE {
+            continue;
+        }
+        if have < first.len() {
+            let take = (first.len() - have).min(a.value.len());
+            first[have..have + take].copy_from_slice(&a.value[..take]);
+            have += take;
+        }
+        total += a.value.len();
+    }
+    if total < EAP_HEADER_LEN || have < EAP_HEADER_LEN {
+        return false;
+    }
+    let len = u16::from_be_bytes([first[2], first[3]]) as usize;
+    if len != total {
+        return false;
+    }
+    if expected_code.is_some_and(|c| first[0] != c) {
+        return false;
+    }
+    match first[0] {
+        1 | 2 => len >= 5,
+        3 | 4 => len == EAP_HEADER_LEN,
+        _ => false,
+    }
+}
+
+/// Validate a standalone EAP packet (RFC 3748 §4): Code/Length and exact size.
+#[must_use]
+pub(crate) fn eap_packet_valid(eap: &[u8], expected_code: Option<u8>) -> bool {
+    if eap.len() < EAP_HEADER_LEN {
+        return false;
+    }
+    let len = u16::from_be_bytes([eap[2], eap[3]]) as usize;
+    if len != eap.len() {
+        return false;
+    }
+    if expected_code.is_some_and(|c| eap[0] != c) {
+        return false;
+    }
+    match eap[0] {
+        1 | 2 => len >= 5,
+        3 | 4 => len == EAP_HEADER_LEN,
+        _ => false,
+    }
+}
+
 /// Verify Message-Authenticator (RFC 3579 §3.2): HMAC-MD5 over the packet
 /// with the attribute zeroed and the request/response authenticator in place.
 #[must_use] pub fn verify_message_authenticator(
