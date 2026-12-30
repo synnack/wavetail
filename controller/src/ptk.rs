@@ -3591,10 +3591,7 @@ pub fn invalidate_client_handshake(store: &StateStore, client: &str) {
         None,
     );
     let prev_rc = store
-        .get(
-            &StateKey::UserField { client: format!("eapol:{client}"), field: "m1".into() },
-            now,
-        )
+        .get_hot_user_field("eapol:m1", client, now)
         .and_then(|v| v.get("rc").and_then(serde_json::Value::as_u64))
         .unwrap_or(0);
     store.set_local(
@@ -3630,10 +3627,7 @@ pub fn invalidate_client_handshake_keep_pmk(
         None,
     );
     let prev_rc = store
-        .get(
-            &StateKey::UserField { client: format!("eapol:{client}"), field: "m1".into() },
-            now,
-        )
+        .get_hot_user_field("eapol:m1", client, now)
         .and_then(|v| v.get("rc").and_then(serde_json::Value::as_u64))
         .unwrap_or(0);
     store.set_local(
@@ -5370,10 +5364,8 @@ fn lookup_radius_pmk(
     ssid: &str,
     at_ms: u64,
 ) -> Option<[u8; 32]> {
-    let exact = StateKey::Pmk { client: client.to_string(), pmkid: ssid.to_string() };
-    let empty = StateKey::Pmk { client: client.to_string(), pmkid: String::new() };
-    for key in [exact, empty] {
-        if let Some(v) = store.get(&key, at_ms) {
+    for pmkid in [ssid, ""] {
+        if let Some(v) = store.pmk_get_hot(client, pmkid, at_ms) {
             if let Some(pmk) = v.get("pmk").and_then(|p| p.as_str()).and_then(parse_pmk_hex) {
                 return Some(pmk);
             }

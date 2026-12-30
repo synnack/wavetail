@@ -50,8 +50,8 @@ fn key(mac: &str, field: &str) -> StateKey {
 pub(crate) fn ap_event_time(
     store: &StateStore, mac: &str, ap: &str, observed_ms: u64, now: u64,
 ) -> Option<u64> {
-    let clock = store.get(&key(mac, "assoc_clock"), now)?;
-    let assoc = store.get(&key(mac, "assoc_at"), now)?.as_u64()?;
+    let clock = store.get_hot_user_field("assoc_clock", mac, now)?;
+    let assoc = store.get_hot_user_field("assoc_at", mac, now)?.as_u64()?;
     if clock["ap"].as_str()? != ap || clock["at_ms"] != assoc {
         return None;
     }
@@ -129,7 +129,7 @@ pub(crate) fn record_auth(store: &StateStore, mac: &str, ap: &str, method: &str,
     // The current method is also used by the AP's authorize action. Only
     // the diagnostic timestamp freezes when the port has opened.
     store.set_local(key(mac, "auth_method"), serde_json::json!(method), Some(at.saturating_add(TIMING_TTL_MS)));
-    if let Some(timing) = ConnectTiming::new(store, mac, at) {
+    if let Some(mut timing) = ConnectTiming::new(store, mac, at) {
         if timing.assoc != 0 && timing.current("authorized_at_ms").is_none_or(|t| at <= t)
             && store.get(&key(mac, "assoc_clock"), at).is_none_or(|v| v["ap"] == ap)
         {
@@ -145,32 +145,76 @@ pub(crate) fn record_auth(store: &StateStore, mac: &str, ap: &str, method: &str,
 /// Packets and key events can race the delayed association notification.
 /// Provisional observations are retained only if they belong to the join
 /// when its timestamp arrives. No association is inferred from traffic.
-struct ConnectTiming<'a> {
+struct ConnectTiming<'a, 'b, 'm> {
     store: &'a StateStore,
-    mac: &'a str,
+    batch: Option<&'b mut crate::StateBatch<'a>>,
+    mac: &'m str,
     assoc: u64,
     at: u64,
+    now: u64,
 }
 
-impl<'a> ConnectTiming<'a> {
-    fn new(store: &'a StateStore, mac: &'a str, at: u64) -> Option<Self> {
-        let assoc = store.get(&key(mac, "assoc_at"), crate::now_ms()).and_then(|v| v.as_u64());
+impl<'a, 'b, 'm> ConnectTiming<'a, 'b, 'm> {
+    fn new(store: &'a StateStore, mac: &'m str, at: u64) -> Option<Self> {
+        Self::from_parts(store, None, mac, at)
+    }
+
+    fn new_batch(
+        store: &'a StateStore,
+        batch: &'b mut crate::StateBatch<'a>,
+        mac: &'m str,
+        at: u64,
+    ) -> Option<Self> {
+        Self::from_parts(store, Some(batch), mac, at)
+    }
+
+    fn from_parts(
+        store: &'a StateStore,
+        batch: Option<&'b mut crate::StateBatch<'a>>,
+        mac: &'m str,
+        at: u64,
+    ) -> Option<Self> {
+        let now = crate::now_ms();
+        let assoc = if let Some(batch) = batch.as_ref() {
+            batch.get_user_field(mac, "assoc_at", now).and_then(|v| v.as_u64())
+        } else {
+            store.get_hot_user_field("assoc_at", mac, now).and_then(|v| v.as_u64())
+        };
         if let Some(start) = assoc {
             if at.checked_sub(start)? > CONNECT_WINDOW_MS {
                 return None;
             }
         }
-        Some(Self { store, mac, assoc: assoc.unwrap_or(0), at })
+        Some(Self { store, batch, mac, assoc: assoc.unwrap_or(0), at, now })
     }
 
     fn value(&self, field: &str) -> Option<u64> {
-        self.store.get(&key(self.mac, field), crate::now_ms())?.as_u64()
+        if let Some(batch) = self.batch.as_ref() {
+            if let Some(v) = batch.get_user_field(self.mac, field, self.now) {
+                return v.as_u64();
+            }
+        }
+        self.store.get_hot_user_field(field, self.mac, self.now)?.as_u64()
     }
 
-    fn packet(store: &'a StateStore, mac: &'a str, vlan: u16, at: u64) -> Option<Self> {
+    fn packet(store: &'a StateStore, mac: &'m str, vlan: u16, at: u64) -> Option<Self> {
         let timing = Self::new(store, mac, at)?;
         // A tunnel packet can precede the association report. Where an
         // assigned VLAN is known, ignore copies from other networks.
+        if timing.value("vlan").is_some_and(|v| v != 0 && v != u64::from(vlan)) {
+            return None;
+        }
+        Some(timing)
+    }
+
+    fn packet_batch(
+        store: &'a StateStore,
+        batch: &'b mut crate::StateBatch<'a>,
+        mac: &'m str,
+        vlan: u16,
+        at: u64,
+    ) -> Option<Self> {
+        let timing = Self::new_batch(store, batch, mac, at)?;
         if timing.value("vlan").is_some_and(|v| v != 0 && v != u64::from(vlan)) {
             return None;
         }
@@ -181,25 +225,40 @@ impl<'a> ConnectTiming<'a> {
         self.value(field).filter(|&t| t >= self.assoc)
     }
 
-    fn set(&self, field: &str, value: u64) {
+    fn set(&mut self, field: &str, value: u64) {
         // expire_stale_clients withdraws these with the association.
         let expires = (self.assoc == 0).then(|| self.at.saturating_add(CONNECT_WINDOW_MS));
-        self.store.set_local(key(self.mac, field), serde_json::json!(value), expires);
+        if let Some(batch) = self.batch.as_deref_mut() {
+            batch.set_user_field_state_if_changed(
+                self.mac,
+                field,
+                crate::StateValue::U64(value),
+                expires,
+            );
+        } else {
+            self.store.set_user_field_state_if_changed_refresh(
+                self.mac,
+                field,
+                crate::StateValue::U64(value),
+                expires,
+            );
+        }
     }
 
-    fn first(&self, field: &str) {
+    fn first(&mut self, field: &str) {
         if self.current(field).is_none() {
             self.set(field, self.at);
         }
     }
 
-    fn request(&self, start: &str, count: &str) {
+    fn request(&mut self, start: &str, count: &str) {
         self.first(start);
-        self.set(count, self.value(count).unwrap_or(0).saturating_add(1));
+        let next = self.value(count).unwrap_or(0).saturating_add(1);
+        self.set(count, next);
     }
 
     /// Return true only on the first successful, matching ACK or Reply.
-    fn dhcp(&self, v6: bool, xid: u32, kind: u8, no_addrs: bool) -> bool {
+    fn dhcp(&mut self, v6: bool, xid: u32, kind: u8, no_addrs: bool) -> bool {
         let (start, count, transaction, offer, done, failed) = if v6 {
             ("dhcpv6_start", "dhcpv6_requests", "dhcpv6_xid", "dhcpv6_adv", "dhcpv6_reply", "dhcpv6_nolease")
         } else {
@@ -243,24 +302,60 @@ pub(crate) fn record_dhcpv4_timing(
     {
         return;
     }
-    if let Some(timing) = ConnectTiming::packet(store, mac, vlan, at) {
+    if let Some(mut timing) = ConnectTiming::packet(store, mac, vlan, at) {
         if timing.dhcp(false, msg.xid, kind, false) && msg.yiaddr != [0; 4] {
             record_first_addr(store, mac, "first_ipv4", at);
         }
     }
 }
 
+pub(crate) fn record_dhcpv4_timing_staged<'a>(
+    store: &'a StateStore,
+    batch: &mut crate::StateBatch<'a>,
+    mac: &str,
+    vlan: u16,
+    msg: &crate::ha::DhcpV4Message,
+    at: u64,
+) {
+    let Some(kind) = msg.msg_type else { return };
+    if !matches!((msg.op, kind), (1, 1 | 3) | (2, 2 | 5 | 6))
+        || (msg.op == 1 && msg.ciaddr != [0; 4])
+    {
+        return;
+    }
+    let done = match ConnectTiming::packet_batch(store, batch, mac, vlan, at) {
+        Some(mut timing) => timing.dhcp(false, msg.xid, kind, false),
+        None => false,
+    };
+    if done && msg.yiaddr != [0; 4] {
+        record_first_addr_staged(store, batch, mac, "first_ipv4", at);
+    }
+}
+
 pub(crate) fn record_dhcpv6_timing(
     store: &StateStore, mac: &str, vlan: u16, msg: &crate::ha::DhcpV6Message, at: u64,
 ) {
-    if let Some(timing) = ConnectTiming::packet(store, mac, vlan, at) {
+    if let Some(mut timing) = ConnectTiming::packet(store, mac, vlan, at) {
         let [a, b, c] = msg.xid;
         timing.dhcp(true, u32::from_be_bytes([0, a, b, c]), msg.msg_type, msg.no_addrs_avail);
     }
 }
 
+pub(crate) fn record_dhcpv6_timing_staged<'a>(
+    store: &'a StateStore,
+    batch: &mut crate::StateBatch<'a>,
+    mac: &str,
+    vlan: u16,
+    msg: &crate::ha::DhcpV6Message,
+    at: u64,
+) {
+    if let Some(mut timing) = ConnectTiming::packet_batch(store, batch, mac, vlan, at) {
+        let [a, b, c] = msg.xid;
+        timing.dhcp(true, u32::from_be_bytes([0, a, b, c]), msg.msg_type, msg.no_addrs_avail);
+    }
+}
 pub(crate) fn record_rs(store: &StateStore, mac: &str, vlan: u16, at: u64, answered: bool) {
-    if let Some(timing) = ConnectTiming::packet(store, mac, vlan, at) {
+    if let Some(mut timing) = ConnectTiming::packet(store, mac, vlan, at) {
         if timing.current("ra").is_none() {
             timing.request("rs", "rs_count");
             if answered {
@@ -274,7 +369,7 @@ pub(crate) fn record_rs(store: &StateStore, mac: &str, vlan: u16, at: u64, answe
 /// The upstream router may answer by multicast, which cannot be attributed
 /// to an individual station and must not imply a timeout.
 pub(crate) fn record_local_nd(store: &StateStore, mac: &str, vlan: u16, at: u64, reply: bool) {
-    let Some(timing) = ConnectTiming::packet(store, mac, vlan, at) else { return };
+    let Some(mut timing) = ConnectTiming::packet(store, mac, vlan, at) else { return };
     if timing.current("ra").is_some() {
         return;
     }
@@ -288,7 +383,21 @@ pub(crate) fn record_local_nd(store: &StateStore, mac: &str, vlan: u16, at: u64,
 
 /// A retained address belongs to the network session, even across a roam.
 pub(crate) fn record_first_addr(store: &StateStore, mac: &str, field: &str, at: u64) {
-    if let Some(timing) = ConnectTiming::new(store, mac, at) {
+    if let Some(mut timing) = ConnectTiming::new(store, mac, at) {
+        if timing.value(field).is_none() {
+            timing.set(field, at);
+        }
+    }
+}
+
+pub(crate) fn record_first_addr_staged<'a>(
+    store: &'a StateStore,
+    batch: &mut crate::StateBatch<'a>,
+    mac: &str,
+    field: &str,
+    at: u64,
+) {
+    if let Some(mut timing) = ConnectTiming::new_batch(store, batch, mac, at) {
         if timing.value(field).is_none() {
             timing.set(field, at);
         }
@@ -296,7 +405,7 @@ pub(crate) fn record_first_addr(store: &StateStore, mac: &str, field: &str, at: 
 }
 
 pub(crate) fn record_first_ts(store: &StateStore, mac: &str, field: &str, at: u64) {
-    if let Some(timing) = ConnectTiming::new(store, mac, at) {
+    if let Some(mut timing) = ConnectTiming::new(store, mac, at) {
         timing.first(field);
     }
 }
@@ -317,22 +426,28 @@ pub(crate) fn bump_counter(store: &StateStore, mac: &str, field: &str) {
 /// Events observed during the AP reporting delay belong to the new join.
 pub(crate) fn reset_session_telemetry(store: &StateStore, mac: &str, assoc: u64) {
     let now = crate::now_ms();
-    let mut values: HashMap<&str, Option<serde_json::Value>> =
-        HashMap::with_capacity(SESSION_TIMING_FIELDS.len());
-    for &field in SESSION_TIMING_FIELDS {
-        if field != "assoc_at" {
-            values.insert(field, store.get(&key(mac, field), now));
-        }
-    }
+    let values: [Option<serde_json::Value>; SESSION_TIMING_FIELDS.len()] =
+        std::array::from_fn(|i| {
+            let field = SESSION_TIMING_FIELDS[i];
+            if field == "assoc_at" {
+                None
+            } else {
+                store.get_hot_user_field(field, mac, now)
+            }
+        });
+    let value_at = |field: &str| {
+        SESSION_TIMING_FIELDS
+            .iter()
+            .position(|&f| f == field)
+            .and_then(|i| values[i].as_ref())
+    };
     let current = |field: &str| {
-        values
-            .get(field)
-            .and_then(|v| v.as_ref())
+        value_at(field)
             .and_then(serde_json::Value::as_u64)
             .is_some_and(|t| t >= assoc)
     };
-    let provisional = store.get(&key(mac, "assoc_at"), now).is_none();
-    for &field in SESSION_TIMING_FIELDS {
+    let provisional = store.get_hot_user_field("assoc_at", mac, now).is_none();
+    for (i, &field) in SESSION_TIMING_FIELDS.iter().enumerate() {
         let keep = match field {
             "assoc_at" => continue,
             "assoc_clock" | "session_reset" => false,
@@ -350,12 +465,12 @@ pub(crate) fn reset_session_telemetry(store: &StateStore, mac: &str, assoc: u64)
             // the past would be filtered out of snapshot() and never reach
             // ClickHouse, letting an older non-null row resurrect on restart.
             // Skip absent fields: there is no stale row to suppress.
-            if values.get(field).and_then(|v| v.as_ref()).is_some_and(|v| !v.is_null()) {
-                store.set_local(key(mac, field), serde_json::Value::Null, None);
+            if values[i].as_ref().is_some_and(|v| !v.is_null()) {
+                store.set_user_field_state_if_changed(mac, field, crate::StateValue::Null, None);
             }
         } else if provisional && !matches!(field, "auth_method" | "eap_auth_at") {
-            if let Some(Some(value)) = values.get(field) {
-                store.set_local(key(mac, field), value.clone(), None);
+            if let Some(value) = values[i].clone() {
+                store.set_user_field_json_if_changed(mac, field, value, None);
             }
         }
     }

@@ -309,6 +309,7 @@ mod roundtrip_tests {
             return;
         };
         let store = std::sync::Arc::new(StateStore::new("test-ctl"));
+        store.enable_persistence();
         let key = StateKey::UserField { client: "rt:aa".into(), field: "ap".into() };
         store.set_local(key.clone(), serde_json::json!("ap-rt"), None);
         flush_state(&url, &store).await.expect("flush");
@@ -356,6 +357,7 @@ mod roundtrip_tests {
     #[tokio::test]
     async fn flush_state_only_sends_dirty_keys() {
         let store = std::sync::Arc::new(StateStore::new("persist-dirty"));
+        store.enable_persistence();
         let old_key = StateKey::UserField { client: "pd:old".into(), field: "ap".into() };
         let new_key = StateKey::UserField { client: "pd:new".into(), field: "ap".into() };
         store.set_local(old_key.clone(), serde_json::json!("ap-old"), None);
@@ -381,6 +383,7 @@ mod roundtrip_tests {
         // Connection refused: must return Err, not panic.
         let dead = "http://127.0.0.1:1";
         let store = std::sync::Arc::new(StateStore::new("persist-err"));
+        store.enable_persistence();
         store.set_local(
             StateKey::UserField { client: "pe:01".into(), field: "ap".into() },
             serde_json::json!("ap1"), None,

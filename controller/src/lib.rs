@@ -757,9 +757,7 @@ fn client_relevant_key(key: &StateKey) -> bool {
                     || field.starts_with("ft_peer:")
                     || field.starts_with("pmksa:");
             }
-            let is_mac = client.split(':').count() == 6
-                && client.split(':').all(|p| p.len() == 2 && u8::from_str_radix(p, 16).is_ok());
-            is_mac
+            is_client_mac(client)
                 && matches!(
                     field.as_str(),
                     "ipv4" | "ipv6" | "ap" | "iface" | "owner" | "owner_epoch" | "vlan" | "band" | "ssid" | "first_ipv4" | "first_ipv6" | "last_seen" | "tk" | "ft_xxkey" | "assoc_ft" | "assoc_akm"
@@ -790,6 +788,7 @@ pub struct StateStore {
     /// so persistence flushes only dirty keys instead of snapshotting the
     /// entire state map on every interval.
     persist_dirty: FastMap<Arc<StateKey>, StoredValue>,
+    persist_tracking: AtomicBool,
     dirty: AtomicBool,
     mutation_seq: AtomicU64,
     config_mutation_seq: AtomicU64,
@@ -861,13 +860,12 @@ pub struct StateStore {
     pub(crate) keyed_target_cache: Mutex<CachedTargets>,
 }
 
-const INDEXED_CLIENT_FIELDS: &[&str] = &[
-    "tk", "open_bss", "vlan", "raw_chunk_size", "client_role", "ap", "ipv4", "ipv6",
-    "owner", "band",
-];
-
-fn indexed_client_field(field: &str) -> bool {
-    INDEXED_CLIENT_FIELDS.contains(&field)
+fn snapshot_client_field(field: &str) -> bool {
+    matches!(
+        field,
+        "tk" | "open_bss" | "vlan" | "raw_chunk_size" | "client_role" | "ap"
+            | "ipv4" | "ipv6" | "owner" | "band"
+    )
 }
 
 fn proxy_client_field(field: &str) -> bool {
@@ -892,6 +890,51 @@ impl StateBatch<'_> {
         })
     }
 
+    fn push_update(&mut self, key: Arc<StateKey>, value: StateValue, expires_at_ms: Option<u64>) {
+        if let Some(pos) = self.updates.iter().position(|(k, _, _)| k == &key) {
+            self.updates[pos] = (key, value, expires_at_ms);
+        } else {
+            self.updates.push((key, value, expires_at_ms));
+        }
+    }
+
+    pub(crate) fn get_user_field(
+        &self,
+        client: &str,
+        field: &str,
+        at_ms: u64,
+    ) -> Option<serde_json::Value> {
+        for (key, value, expires_at_ms) in self.updates.iter().rev() {
+            if let StateKey::UserField { client: c, field: f } = key.as_ref() {
+                if c == client && f == field {
+                    if expires_at_ms.is_some_and(|exp| exp <= at_ms) {
+                        return None;
+                    }
+                    return Some(value.to_json());
+                }
+            }
+        }
+        self.store.get_hot_user_field(field, client, at_ms)
+    }
+
+    pub(crate) fn set_user_field_json_if_changed(
+        &mut self,
+        client: &str,
+        field: &str,
+        value: serde_json::Value,
+        expires_at_ms: Option<u64>,
+    ) -> bool {
+        let state = match value {
+            serde_json::Value::Null => StateValue::Null,
+            serde_json::Value::Bool(b) => StateValue::Bool(b),
+            serde_json::Value::Number(ref n) if n.as_u64().is_some() => {
+                StateValue::U64(n.as_u64().unwrap_or(0))
+            }
+            other => StateValue::Json(other),
+        };
+        self.set_user_field_state_if_changed(client, field, state, expires_at_ms)
+    }
+
     pub fn set_user_field_state_if_changed(
         &mut self,
         client: &str,
@@ -900,6 +943,15 @@ impl StateBatch<'_> {
         expires_at_ms: Option<u64>,
     ) -> bool {
         if let Some(key) = self.store.hot_user_key(field, client) {
+            if let Some(pos) = self.updates.iter().position(|(k, _, _)| {
+                matches!(k.as_ref(), StateKey::UserField { client: c, field: f } if c == client && f == field)
+            }) {
+                if self.updates[pos].1 == value && self.updates[pos].2 == expires_at_ms {
+                    return false;
+                }
+                self.updates[pos] = (key, value, expires_at_ms);
+                return true;
+            }
             if let Some(existing) = self.store.map.get(&key) {
                 if existing.value.as_ref() == &value && existing.expires_at_ms == expires_at_ms {
                     return false;
@@ -911,14 +963,11 @@ impl StateBatch<'_> {
         if matches!(value, StateValue::Null) && expires_at_ms.is_none() {
             return false;
         }
-        self.updates.push((
-            Arc::new(StateKey::UserField {
-                client: client.to_string(),
-                field: field.to_string(),
-            }),
-            value,
-            expires_at_ms,
-        ));
+        let key = Arc::new(StateKey::UserField {
+            client: client.to_string(),
+            field: field.to_string(),
+        });
+        self.push_update(key, value, expires_at_ms);
         true
     }
 
@@ -935,12 +984,12 @@ impl StateBatch<'_> {
                 return;
             }
         }
-        self.updates.push((key, value, expires_at_ms));
+        self.push_update(key, value, expires_at_ms);
     }
 
     pub fn set_eap_auth_at(&mut self, client: &str, at_ms: u64, expires_at_ms: Option<u64>) {
         let key = self.user_key(client, "eap_auth_at");
-        self.updates.push((key, StateValue::EapAuthAt(at_ms), expires_at_ms));
+        self.push_update(key, StateValue::EapAuthAt(at_ms), expires_at_ms);
     }
 
     pub fn set_pmk_record(
@@ -956,7 +1005,7 @@ impl StateBatch<'_> {
                 pmkid: ssid.to_string(),
             })
         });
-        self.updates.push((key, StateValue::Pmk(record), expires_at_ms));
+        self.push_update(key, StateValue::Pmk(record), expires_at_ms);
     }
 
     pub fn set_pmksa_record(
@@ -976,7 +1025,7 @@ impl StateBatch<'_> {
                     field: format!("pmksa:{client_s}:{iface}"),
                 })
             });
-        self.updates.push((key, StateValue::Pmksa(record), expires_at_ms));
+        self.push_update(key, StateValue::Pmksa(record), expires_at_ms);
     }
 
     pub fn set_m1_record(&mut self, client: &str, record: M1Record, expires_at_ms: Option<u64>) {
@@ -986,7 +1035,7 @@ impl StateBatch<'_> {
                 field: "m1".into(),
             })
         });
-        self.updates.push((key, StateValue::M1(record), expires_at_ms));
+        self.push_update(key, StateValue::M1(record), expires_at_ms);
     }
 
     pub fn set_state_key(
@@ -995,7 +1044,7 @@ impl StateBatch<'_> {
         value: StateValue,
         expires_at_ms: Option<u64>,
     ) {
-        self.updates.push((Arc::new(key), value, expires_at_ms));
+        self.push_update(Arc::new(key), value, expires_at_ms);
     }
 
     #[must_use] pub fn commit(self) -> usize {
@@ -1023,6 +1072,7 @@ impl StateStore {
             pending: Mutex::new(VecDeque::new()),
             pending_notify: tokio::sync::Notify::new(),
             persist_dirty: FastMap::with_hasher(FastBuild::default()),
+            persist_tracking: AtomicBool::new(false),
             dirty: AtomicBool::new(false),
             mutation_seq: AtomicU64::new(0),
             config_mutation_seq: AtomicU64::new(0),
@@ -1122,6 +1172,38 @@ impl StateStore {
             .map(|e| e.value().clone())
     }
 
+    pub(crate) fn get_hot_user_field(
+        &self,
+        field: &str,
+        client: &str,
+        at_ms: u64,
+    ) -> Option<serde_json::Value> {
+        let key = self.hot_user_key(field, client)?;
+        let entry = self.map.get(&key)?;
+        if entry.expires_at_ms.is_some_and(|exp| exp <= at_ms) {
+            return None;
+        }
+        Some(entry.value.to_json())
+    }
+
+    pub(crate) fn set_user_field_json_if_changed(
+        &self,
+        client: &str,
+        field: &str,
+        value: serde_json::Value,
+        expires_at_ms: Option<u64>,
+    ) -> bool {
+        let state = match value {
+            serde_json::Value::Null => StateValue::Null,
+            serde_json::Value::Bool(b) => StateValue::Bool(b),
+            serde_json::Value::Number(ref n) if n.as_u64().is_some() => {
+                StateValue::U64(n.as_u64().unwrap_or(0))
+            }
+            other => StateValue::Json(other),
+        };
+        self.set_user_field_state_if_changed(client, field, state, expires_at_ms)
+    }
+
     fn index_user_key(&self, key_arc: &Arc<StateKey>) {
         let StateKey::UserField { client, field } = key_arc.as_ref() else {
             return;
@@ -1159,6 +1241,24 @@ impl StateStore {
             .get(client)?
             .get(ssid)
             .cloned()
+    }
+
+    pub(crate) fn pmk_count_for_client(&self, client: &str) -> usize {
+        self.pmk_ids_by_client.get(client).map_or(0, |v| v.len())
+    }
+
+    pub(crate) fn pmk_get_hot(
+        &self,
+        client: &str,
+        ssid: &str,
+        at_ms: u64,
+    ) -> Option<serde_json::Value> {
+        let key = self.hot_pmk_key(client, ssid)?;
+        let entry = self.map.get(&key)?;
+        if entry.expires_at_ms.is_some_and(|exp| exp <= at_ms) {
+            return None;
+        }
+        Some(entry.value.to_json())
     }
 
     fn index_pmk_key(&self, key_arc: &Arc<StateKey>) {
@@ -1599,6 +1699,36 @@ impl StateStore {
         true
     }
 
+    /// Like `set_user_field_state_if_changed`, but skips a rewrite when only
+    /// the expiry would be extended by less than the refresh slack.
+    pub(crate) fn set_user_field_state_if_changed_refresh(
+        &self,
+        client: &str,
+        field: &str,
+        value: StateValue,
+        expires_at_ms: Option<u64>,
+    ) -> bool {
+        const TTL_REFRESH_SLACK_MS: u64 = 60_000;
+        if let Some(key) = self.hot_user_key(field, client) {
+            if let Some(existing) = self.map.get(&key) {
+                if existing.value.as_ref() == &value {
+                    match (existing.expires_at_ms, expires_at_ms) {
+                        (Some(old), Some(new))
+                            if old >= new.saturating_sub(TTL_REFRESH_SLACK_MS) =>
+                        {
+                            return false;
+                        }
+                        (None, None) => return false,
+                        _ => {}
+                    }
+                }
+            }
+            self.apply_new_local_arc(key, value, expires_at_ms, true, true);
+            return true;
+        }
+        self.set_user_field_state_if_changed(client, field, value, expires_at_ms)
+    }
+
     /// Local replacement that does not queue the update for peer sync. Used
     /// by dataplane worker processes to mirror their shard's crypto snapshot
     /// into a process-local `StateStore` without growing a pending queue.
@@ -1702,7 +1832,7 @@ impl StateStore {
             }
         };
         if should_apply {
-            if track {
+            if track && self.persist_tracking.load(Ordering::Relaxed) {
                 self.persist_dirty.insert(key_arc.clone(), stored.clone());
             }
             if queue {
@@ -1778,11 +1908,17 @@ impl StateStore {
                         .or_default()
                         .insert(field.clone(), stored.clone());
                 }
-                if indexed_client_field(field) {
-                    self.field_keys
-                        .entry(field.clone())
-                        .or_default()
-                        .insert(client.clone(), ());
+                if snapshot_client_field(field) {
+                    if let Some(set) = self.field_keys.get_mut(field) {
+                        if !set.contains_key(client) {
+                            set.insert(client.to_string(), ());
+                        }
+                    } else {
+                        self.field_keys
+                            .entry(field.clone())
+                            .or_default()
+                            .insert(client.to_string(), ());
+                    }
                 }
                 if track {
                     self.note_key_change(key_arc.as_ref());
@@ -1875,12 +2011,16 @@ impl StateStore {
         let StateKey::UserField { client, field } = key else { return };
         if matches!(field.as_str(), "tk" | "open_bss" | "vlan" | "raw_chunk_size") {
             if let Ok(mut set) = self.crypto_dirty.lock() {
-                set.insert(client.clone());
+                if !set.contains(client) {
+                    set.insert(client.clone());
+                }
             }
         }
         if field == "client_role" {
             if let Ok(mut set) = self.acl_dirty.lock() {
-                set.insert(client.clone());
+                if !set.contains(client) {
+                    set.insert(client.clone());
+                }
             }
         }
         if client.starts_with("client-role:") && field == "config" {
@@ -1888,12 +2028,16 @@ impl StateStore {
         }
         if proxy_client_field(field) {
             if let Ok(mut set) = self.proxy_dirty.lock() {
-                set.insert(client.clone());
+                if !set.contains(client) {
+                    set.insert(client.clone());
+                }
             }
         }
         if client == "ra" {
             if let Ok(mut set) = self.proxy_ra_dirty.lock() {
-                set.insert(key.clone());
+                if !set.contains(key) {
+                    set.insert(key.clone());
+                }
             }
         }
         if (client.starts_with("ap:")
@@ -1962,8 +2106,10 @@ impl StateStore {
                     map.remove(field);
                 }
             }
-            if let Some(set) = self.field_keys.get(field) {
-                set.remove(client);
+            if snapshot_client_field(field) {
+                if let Some(set) = self.field_keys.get(field) {
+                    set.remove(client);
+                }
             }
         }
         self.dhcp_entries.remove(key);
@@ -2798,6 +2944,13 @@ impl StateStore {
 
     pub(crate) fn clear_persist_dirty(&self) {
         self.persist_dirty.clear();
+    }
+
+    /// Enable coalesced dirty-key tracking for ClickHouse persistence.
+    /// Without a configured persistence backend the tracker is disabled so
+    /// state writes do not pay for a second map insert on every mutation.
+    pub fn enable_persistence(&self) {
+        self.persist_tracking.store(true, Ordering::SeqCst);
     }
 
     pub fn has_persist_dirty(&self) -> bool {

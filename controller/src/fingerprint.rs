@@ -7,7 +7,9 @@
 //! earlier non-empty fields, and all raw source data is exposed alongside the
 //! derived classification so conflicting signals stay visible.
 
-use crate::{now_ms, StateKey, StateStore};
+use crate::{now_ms, StateStore};
+#[cfg(test)]
+use crate::StateKey;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -172,13 +174,6 @@ fn load_oui_db() -> &'static OuiDb {
     load_oui_db().lookup(mac)
 }
 
-fn set_if_changed(store: &StateStore, mac: &str, field: &str, value: Value) {
-    let now = now_ms();
-    let key = StateKey::UserField { client: mac.to_string(), field: field.to_string() };
-    if store.get(&key, now).as_ref() == Some(&value) { return; }
-    store.set_local(key, value, Some(now.saturating_add(FP_TTL_MS)));
-}
-
 fn merge_scalar(obj: &mut Map<String, Value>, key: &str, value: Value) {
     let empty = match &value {
         Value::Null => true,
@@ -206,32 +201,57 @@ fn merge_seen(obj: &mut Map<String, Value>, key: &str, value: Value, cap: usize)
 
 fn load_obj(store: &StateStore, mac: &str, field: &str, now: u64) -> Map<String, Value> {
     store
-        .get(&StateKey::UserField { client: mac.to_string(), field: field.to_string() }, now)
+        .get_hot_user_field(field, mac, now)
         .and_then(|v| v.as_object().cloned())
         .unwrap_or_default()
 }
 
 fn store_obj(store: &StateStore, mac: &str, field: &str, obj: Map<String, Value>) {
     let now = now_ms();
-    let key = StateKey::UserField { client: mac.to_string(), field: field.to_string() };
     let value = Value::Object(obj);
-    if store.get(&key, now).as_ref() == Some(&value) { return; }
-    store.set_local(key, value, Some(now.saturating_add(FP_TTL_MS)));
+    if store.get_hot_user_field(field, mac, now).as_ref() == Some(&value) { return; }
+    store.set_user_field_json_if_changed(mac, field, value, Some(now.saturating_add(FP_TTL_MS)));
 }
 
-pub fn record_mac(store: &StateStore, mac: [u8; 6]) {
+fn set_if_changed_staged(batch: &mut crate::StateBatch<'_>, mac: &str, field: &str, value: Value) {
+    let now = now_ms();
+    if batch.get_user_field(mac, field, now).as_ref() == Some(&value) { return; }
+    batch.set_user_field_json_if_changed(mac, field, value, Some(now.saturating_add(FP_TTL_MS)));
+}
+
+fn load_obj_staged(batch: &crate::StateBatch<'_>, mac: &str, field: &str, now: u64) -> Map<String, Value> {
+    batch
+        .get_user_field(mac, field, now)
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default()
+}
+
+fn store_obj_staged(batch: &mut crate::StateBatch<'_>, mac: &str, field: &str, obj: Map<String, Value>) {
+    let now = now_ms();
+    let value = Value::Object(obj);
+    if batch.get_user_field(mac, field, now).as_ref() == Some(&value) { return; }
+    batch.set_user_field_json_if_changed(mac, field, value, Some(now.saturating_add(FP_TTL_MS)));
+}
+
+pub(crate) fn record_mac_staged(batch: &mut crate::StateBatch<'_>, mac: [u8; 6]) {
     let mac_s = format!("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
         mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
     let randomized = mac[0] & 0x02 != 0;
-    set_if_changed(store, &mac_s, "mac_randomized", json!(randomized));
+    set_if_changed_staged(batch, &mac_s, "mac_randomized", json!(randomized));
     if let Some(vendor) = oui_vendor(mac) {
-        set_if_changed(store, &mac_s, "oui_vendor", json!(vendor));
+        set_if_changed_staged(batch, &mac_s, "oui_vendor", json!(vendor));
     }
 }
 
-pub fn record_dhcpv4(store: &StateStore, mac: &str, msg: &crate::ha::DhcpV4Message) {
+pub fn record_mac(store: &StateStore, mac: [u8; 6]) {
+    let mut batch = store.batch();
+    record_mac_staged(&mut batch, mac);
+    let _ = batch.commit();
+}
+
+pub(crate) fn record_dhcpv4_staged(batch: &mut crate::StateBatch<'_>, mac: &str, msg: &crate::ha::DhcpV4Message) {
     let now = now_ms();
-    let mut obj = load_obj(store, mac, "dhcp_fingerprint", now);
+    let mut obj = load_obj_staged(batch, mac, "dhcp_fingerprint", now);
     if !msg.option55.is_empty() {
         let opt55: Vec<u8> = msg.option55.iter().take(64).copied().collect();
         let v = json!(opt55);
@@ -265,12 +285,18 @@ pub fn record_dhcpv4(store: &StateStore, mac: &str, msg: &crate::ha::DhcpV4Messa
         let order: Vec<u8> = msg.option_order.iter().take(128).copied().collect();
         merge_scalar(&mut obj, "option_order", json!(order));
     }
-    store_obj(store, mac, "dhcp_fingerprint", obj);
+    store_obj_staged(batch, mac, "dhcp_fingerprint", obj);
 }
 
-pub fn record_dhcpv6(store: &StateStore, mac: &str, msg: &crate::ha::DhcpV6Message) {
+pub fn record_dhcpv4(store: &StateStore, mac: &str, msg: &crate::ha::DhcpV4Message) {
+    let mut batch = store.batch();
+    record_dhcpv4_staged(&mut batch, mac, msg);
+    let _ = batch.commit();
+}
+
+pub(crate) fn record_dhcpv6_staged(batch: &mut crate::StateBatch<'_>, mac: &str, msg: &crate::ha::DhcpV6Message) {
     let now = now_ms();
-    let mut obj = load_obj(store, mac, "dhcpv6_fingerprint", now);
+    let mut obj = load_obj_staged(batch, mac, "dhcpv6_fingerprint", now);
     if let Some(t) = msg.duid_type {
         merge_scalar(&mut obj, "duid_type", json!(t));
     }
@@ -305,9 +331,14 @@ pub fn record_dhcpv6(store: &StateStore, mac: &str, msg: &crate::ha::DhcpV6Messa
         let order: Vec<u16> = msg.option_order.iter().take(64).copied().collect();
         merge_scalar(&mut obj, "option_order", json!(order));
     }
-    store_obj(store, mac, "dhcpv6_fingerprint", obj);
+    store_obj_staged(batch, mac, "dhcpv6_fingerprint", obj);
 }
 
+pub fn record_dhcpv6(store: &StateStore, mac: &str, msg: &crate::ha::DhcpV6Message) {
+    let mut batch = store.batch();
+    record_dhcpv6_staged(&mut batch, mac, msg);
+    let _ = batch.commit();
+}
 fn read_dns_name(buf: &[u8], start: usize) -> Option<(String, usize)> {
     let mut name = String::new();
     let mut off = start;

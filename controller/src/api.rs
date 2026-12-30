@@ -443,18 +443,25 @@ async fn read_request(
 }
 
 fn record_owner(store: &StateStore, mac: &str, owner: &str, expires: Option<u64>) -> u64 {
-    let owner_key = StateKey::UserField { client: mac.to_string(), field: "owner".into() };
-    let epoch_key = StateKey::UserField { client: mac.to_string(), field: "owner_epoch".into() };
-    let prev_owner = store.get(&owner_key, now_ms()).and_then(|v| v.as_str().map(String::from));
-    let mut epoch = store.get(&epoch_key, now_ms()).and_then(|v| v.as_u64()).unwrap_or(0);
+    let now = now_ms();
+    let prev_owner = store
+        .get_hot_user_field("owner", mac, now)
+        .and_then(|v| v.as_str().map(String::from));
+    let stored_epoch = store.get_hot_user_field("owner_epoch", mac, now);
+    let mut epoch = stored_epoch.as_ref().and_then(serde_json::Value::as_u64).unwrap_or(0);
     if prev_owner.as_deref() != Some(owner) {
         epoch = epoch.saturating_add(1);
-        store.set_local(epoch_key, serde_json::json!(epoch), expires);
-    } else if store.get(&epoch_key, now_ms()).is_none() {
+        store.set_user_field_state_if_changed_refresh(mac, "owner_epoch", crate::StateValue::U64(epoch), expires);
+    } else if stored_epoch.is_none() {
         epoch = 1;
-        store.set_local(epoch_key, serde_json::json!(epoch), expires);
+        store.set_user_field_state_if_changed_refresh(mac, "owner_epoch", crate::StateValue::U64(epoch), expires);
     }
-    store.set_local_if_changed(owner_key, serde_json::json!(owner), expires);
+    store.set_user_field_state_if_changed_refresh(
+        mac,
+        "owner",
+        crate::StateValue::Json(serde_json::Value::String(owner.to_string())),
+        expires,
+    );
     epoch
 }
 
@@ -561,9 +568,10 @@ fn handle_agent_binding(
                 None => ap_ip_s_resp.clone(),
             }
         };
-        store.set_local_if_changed(
-            StateKey::UserField { client: req.mac.clone(), field: "ap".into() },
-            serde_json::json!(ap_id),
+        store.set_user_field_state_if_changed_refresh(
+            &req.mac,
+            "ap",
+            crate::StateValue::Json(serde_json::Value::String(ap_id.clone())),
             expires,
         );
         store.set_local_if_changed(
@@ -714,9 +722,11 @@ fn handle_agent_client(
             serde_json::json!(ap_id),
             expires,
         );
-        let profile_policy = req.iface.as_deref().and_then(|iface| {
-            crate::fleet::dynamic_vlan_policy_for_profile(store, cn, iface, assoc_now)
-        });
+        let profile = req
+            .iface
+            .as_deref()
+            .and_then(|iface| crate::ft::profile_for(store, cn, iface, assoc_now));
+        let profile_policy = profile.as_ref().and_then(|p| p.dynamic_vlan.clone());
         let validated_reported = match (req.vlan, &profile_policy) {
             (Some(v), Some(p)) => {
                 if Some(v) == p.static_vlan || (p.dynamic_vlan && p.allowed.contains(&v)) {
@@ -730,16 +740,18 @@ fn handle_agent_client(
         let effective_vlan = crate::users::radius_vlan_for(store, &req.mac, assoc_now)
             .or(validated_reported);
         if let Some(vlan) = effective_vlan {
-            store.set_local_if_changed(
-                StateKey::UserField { client: req.mac.clone(), field: "vlan".into() },
-                serde_json::json!(vlan),
+            store.set_user_field_state_if_changed_refresh(
+                &req.mac,
+                "vlan",
+                crate::StateValue::U64(u64::from(vlan)),
                 expires,
             );
         }
         if let Some(band) = req.band {
-            store.set_local_if_changed(
-                StateKey::UserField { client: req.mac.clone(), field: "band".into() },
-                serde_json::json!(band),
+            store.set_user_field_state_if_changed_refresh(
+                &req.mac,
+                "band",
+                crate::StateValue::Json(serde_json::Value::String(band)),
                 expires,
             );
         }
@@ -753,48 +765,58 @@ fn handle_agent_client(
                 .into_iter()
                 .find(|b| b.iface == iface)
             {
-                store.set_local_if_changed(
-                    StateKey::UserField { client: req.mac.clone(), field: "channel".into() },
-                    serde_json::json!(b.channel),
+                store.set_user_field_state_if_changed_refresh(
+                    &req.mac,
+                    "channel",
+                    crate::StateValue::U64(u64::from(b.channel)),
                     expires,
                 );
             }
-            let ht = store
-                .ap_profile_by_iface(cn, iface, now_ms())
-                .and_then(|v| v.get("htmode").and_then(|h| h.as_str()).map(String::from));
+            let ht = store.ap_profile_str(cn, iface, "htmode", now_ms());
             if let Some(w) = ht.as_deref().and_then(crate::neighbor::htmode_width_mhz) {
-                store.set_local_if_changed(
-                    StateKey::UserField { client: req.mac.clone(), field: "channel_width_mhz".into() },
-                    serde_json::json!(w),
+                store.set_user_field_state_if_changed_refresh(
+                    &req.mac,
+                    "channel_width_mhz",
+                    crate::StateValue::U64(u64::from(w)),
                     expires,
                 );
             }
         }
         if let Some(ssid) = req.ssid {
-            store.set_local_if_changed(
-                StateKey::UserField { client: req.mac.clone(), field: "ssid".into() },
-                serde_json::json!(ssid),
+            store.set_user_field_state_if_changed_refresh(
+                &req.mac,
+                "ssid",
+                crate::StateValue::Json(serde_json::Value::String(ssid)),
                 expires,
             );
         }
-        store.set_local_if_changed(
-            StateKey::UserField { client: req.mac.clone(), field: "last_seen".into() },
-            serde_json::json!(now_ms()),
+        store.set_user_field_state_if_changed_refresh(
+            &req.mac,
+            "last_seen",
+            crate::StateValue::U64(assoc_now),
             expires,
         );
         if req.new_assoc || req.ft.is_some() {
-            store.set_local_if_changed(
-                StateKey::UserField { client: req.mac.clone(), field: "assoc_ft".into() },
-                serde_json::json!(req.ft.unwrap_or(false)),
-                expires,
-            );
+            let ft = req.ft.unwrap_or(false);
+            if ft || store.get_hot_user_field("assoc_ft", &req.mac, assoc_now).is_some() {
+                store.set_user_field_state_if_changed_refresh(
+                    &req.mac,
+                    "assoc_ft",
+                    crate::StateValue::Bool(ft),
+                    expires,
+                );
+            }
         }
         if req.new_assoc || req.akm.is_some() {
-            store.set_local_if_changed(
-                StateKey::UserField { client: req.mac.clone(), field: "assoc_akm".into() },
-                serde_json::json!(req.akm.unwrap_or(0)),
-                expires,
-            );
+            let akm = u64::from(req.akm.unwrap_or(0));
+            if akm != 0 || store.get_hot_user_field("assoc_akm", &req.mac, assoc_now).is_some() {
+                store.set_user_field_state_if_changed_refresh(
+                    &req.mac,
+                    "assoc_akm",
+                    crate::StateValue::U64(akm),
+                    expires,
+                );
+            }
         }
         let pair: Option<Vec<String>> = store
             .get(
@@ -847,35 +869,33 @@ fn handle_agent_client(
         // 802.11 frames. Hostapd auto-authorizes open BSSes; there is no
         // 4-way handshake or M1.
         let mut is_open_bss = false;
-        if let Some(iface) = req.iface.as_deref() {
-            if let Some((_, _, enc)) =
-                crate::ptk::find_ap_profile(store, cn, Some(iface), assoc_now)
-            {
-                is_open_bss = crate::encryption::is_open(&enc);
-                let open_key = StateKey::UserField {
-                    client: req.mac.clone(),
-                    field: "open_bss".into(),
-                };
-                if is_open_bss {
-                    if !blacklisted {
-                        if let Some(bssid) =
-                            crate::ptk::keyed_bssid_for(store, cn, iface, assoc_now)
-                        {
-                            store.set_local(
-                                open_key,
-                                serde_json::json!({
-                                    "bssid": crate::splitmac::mac_str(&bssid),
-                                    "iface": iface,
-                                    "ap": cn,
-                                    "at_ms": assoc_now,
-                                }),
-                                expires,
-                            );
-                        }
+        if let (Some(iface), Some(profile)) = (req.iface.as_deref(), profile.as_ref()) {
+            is_open_bss = crate::encryption::is_open(&profile.encryption);
+            if is_open_bss {
+                if !blacklisted {
+                    if let Some(bssid) =
+                        crate::ptk::keyed_bssid_for(store, cn, iface, assoc_now)
+                    {
+                        store.set_user_field_state_if_changed_refresh(
+                            &req.mac,
+                            "open_bss",
+                            crate::StateValue::Json(serde_json::json!({
+                                "bssid": crate::splitmac::mac_str(&bssid),
+                                "iface": iface,
+                                "ap": cn,
+                                "at_ms": assoc_now,
+                            })),
+                            expires,
+                        );
                     }
-                } else if req.new_assoc || req.authorized {
-                    store.set_local(open_key, serde_json::Value::Null, None);
                 }
+            } else if req.new_assoc || req.authorized {
+                store.set_user_field_state_if_changed_refresh(
+                    &req.mac,
+                    "open_bss",
+                    crate::StateValue::Null,
+                    None,
+                );
             }
         }
         // Controller-keyed BSS: the controller is the authenticator.
@@ -902,18 +922,16 @@ fn handle_agent_client(
             let now = now_ms();
             let bssid = crate::ptk::keyed_bssid_for(store, cn, iface, now);
             let is_keyed = bssid.is_some();
-            let is_psk = crate::ptk::find_ap_profile(store, cn, Some(iface), now)
-                .is_some_and(|(_, _, enc)| crate::encryption::is_psk(&enc));
+            let is_psk = profile
+                .as_ref()
+                .is_some_and(|p| crate::encryption::is_psk(&p.encryption));
             // If the current handshake already produced a verified TK
             // for this BSS, don't rotate M1 on every 30s poll while the
             // AP-side authorize is still pending.
             let mut fresh_tk = false;
             let mut tk_age_ms = u64::MAX;
             if let (Some(tk), Some(bssid)) = (
-                store.get(
-                    &StateKey::UserField { client: req.mac.clone(), field: "tk".into() },
-                    now,
-                ),
+                store.get_hot_user_field("tk", &req.mac, now),
                 bssid,
             ) {
                 let kck = tk
@@ -925,7 +943,10 @@ fn handle_agent_client(
                     .and_then(|v| v.as_str())
                     .is_some_and(|a| a.eq_ignore_ascii_case(&crate::splitmac::mac_str(&bssid)));
                 let tk_at = tk.get("at_ms").and_then(serde_json::Value::as_u64).unwrap_or(0);
-                let m1_at = crate::ptk::m1_at_ms(store, &req.mac, now);
+                let m1_at = store
+                    .get_hot_user_field("eapol:m1", &req.mac, now)
+                    .and_then(|v| v.get("at_ms").and_then(serde_json::Value::as_u64))
+                    .unwrap_or(0);
                 if kck && aa_ok && (m1_at == 0 || tk_at >= m1_at) {
                     fresh_tk = true;
                     tk_age_ms = now.saturating_sub(tk_at);
@@ -959,10 +980,7 @@ fn handle_agent_client(
                         crate::users::clear_client_role(store, &req.mac);
                         crate::users::apply_radius_vlan(store, &req.mac, profile_policy.as_ref(), None, assoc_now);
                     } else {
-                        let ssid = crate::ptk::find_ap_profile(
-                            store, cn, Some(iface), now,
-                        )
-                        .map(|(s, _, _)| s);
+                        let ssid = profile.as_ref().map(|p| p.ssid.clone());
                         crate::ptk::invalidate_client_handshake_keep_pmk(
                             store, &req.mac, ssid.as_deref(),
                         );
@@ -990,25 +1008,28 @@ fn handle_agent_client(
         // AP-authenticated BSSes; controller-side SAE stores the matched
         // name at auth completion; keyed WPA2-PSK is resolved during M2
         // MIC verification. All paths apply role/VLAN like RADIUS.
-        let profile_psks = req
-            .iface
-            .as_deref()
-            .map(|iface| crate::fleet::private_psks_for_iface(store, cn, iface, assoc_now))
-            .unwrap_or_default();
+        let profile_psks = if profile.as_ref().is_some_and(|p| {
+            crate::encryption::is_psk(&p.encryption) || crate::encryption::is_sae(&p.encryption)
+        }) {
+            req.iface
+                .as_deref()
+                .map(|iface| crate::fleet::private_psks_for_iface(store, cn, iface, assoc_now))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let keyed_sae = req
             .iface
             .as_deref()
             .is_some_and(|iface| {
-                crate::ptk::find_ap_profile(store, cn, Some(iface), assoc_now)
-                    .is_some_and(|(_, _, enc)| crate::encryption::is_sae(&enc))
+                profile
+                    .as_ref()
+                    .is_some_and(|p| crate::encryption::is_sae(&p.encryption))
                     && crate::ptk::keyed_bssid_for(store, cn, iface, assoc_now).is_some()
             });
         let preserved_psk_name = if req.new_assoc && keyed_sae {
             store
-                .get(
-                    &StateKey::UserField { client: req.mac.clone(), field: "psk_name".into() },
-                    assoc_now,
-                )
+                .get_hot_user_field("psk_name", &req.mac, assoc_now)
                 .and_then(|v| v.as_str().map(String::from))
         } else {
             None
@@ -1046,28 +1067,37 @@ fn handle_agent_client(
         // floorplan neighbors and replaces the preprovisioned PMK-R1
         // set on those APs. Controller-keyed BSSes need no neighbor keys.
         if let Some(iface) = req.iface.as_deref() {
-            store.set_local_if_changed(
-                StateKey::UserField { client: req.mac.clone(), field: "iface".into() },
-                serde_json::json!(iface),
+            store.set_user_field_state_if_changed_refresh(
+                &req.mac,
+                "iface",
+                crate::StateValue::Json(serde_json::Value::String(iface.to_string())),
                 expires,
             );
             if !blacklisted {
-                crate::ft::on_client_assoc(
-                    store,
-                    cn,
-                    iface,
-                    &req.mac,
-                    req.new_assoc,
-                    now_ms(),
-                );
-                crate::okc::on_client_assoc(
-                    store,
-                    cn,
-                    iface,
-                    &req.mac,
-                    req.new_assoc,
-                    now_ms(),
-                );
+                if !profile.as_ref().is_some_and(|p| p.controller_handshake) {
+                    crate::ft::on_client_assoc(
+                        store,
+                        cn,
+                        iface,
+                        &req.mac,
+                        req.new_assoc,
+                        now_ms(),
+                    );
+                }
+                let has_pmk_state = store.pmksa_count_for_client(&req.mac) != 0
+                    || store.pmk_count_for_client(&req.mac) != 0
+                    || store.get_hot_user_field("ft_xxkey", &req.mac, assoc_now).is_some()
+                    || profile.as_ref().is_some_and(|p| !p.key.is_empty());
+                if !profile.as_ref().is_some_and(|p| p.controller_handshake) || has_pmk_state {
+                    crate::okc::on_client_assoc(
+                        store,
+                        cn,
+                        iface,
+                        &req.mac,
+                        req.new_assoc,
+                        now_ms(),
+                    );
+                }
             }
         }
         if proto {
@@ -1658,17 +1688,13 @@ pub(crate) async fn route_proto(
                 Ok(r) => r,
                 Err(e) => return error_response("400 Bad Request", e.to_string()),
             };
-            let events = req.events.into_iter().map(|ev| {
-                let mut obj = serde_json::Map::new();
-                obj.insert("type".into(), serde_json::json!(ev.r#type));
-                obj.insert("vlan".into(), serde_json::json!(ev.vlan));
-                if let Some(t) = ev.observed_mono_ms {
-                    obj.insert("observed_mono_ms".into(), serde_json::json!(t));
-                }
-                obj.insert("frame".into(), serde_json::json!(crate::dp_protocol::hex_encode(&ev.frame)));
-                serde_json::Value::Object(obj)
-            }).collect();
-            handle_agent_fingerprint(store, events, client_cn, true)
+            let events = req.events.into_iter().map(|ev| FingerprintInput {
+                kind: FingerprintKind::parse(&ev.r#type),
+                vlan: ev.vlan as u16,
+                observed_mono_ms: ev.observed_mono_ms,
+                frame: ev.frame,
+            });
+            process_fingerprint_events(store, events, client_cn, true)
         }
         ("POST", "/v1/agent/ops") => {
             let Some(cn) = client_cn else {
@@ -2179,125 +2205,218 @@ fn handle_agent_pmksa_get(store: &StateStore, mac: String, iface: String, client
         )
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FingerprintKind {
+    Dhcpv4,
+    Dhcpv6,
+    Rs,
+    Ra,
+    Arp,
+    Nd,
+    Mdns,
+    Other,
+}
+
+impl FingerprintKind {
+    fn parse(kind: &str) -> Self {
+        match kind {
+            "dhcpv4" => Self::Dhcpv4,
+            "dhcpv6" => Self::Dhcpv6,
+            "rs" => Self::Rs,
+            "ra" => Self::Ra,
+            "arp" => Self::Arp,
+            "nd" => Self::Nd,
+            "mdns" => Self::Mdns,
+            _ => Self::Other,
+        }
+    }
+}
+
+struct FingerprintInput {
+    kind: FingerprintKind,
+    vlan: u16,
+    observed_mono_ms: Option<u64>,
+    frame: Vec<u8>,
+}
+
+struct ObservedClock {
+    mac: String,
+    ap_ok: bool,
+    mono_ms: Option<u64>,
+    assoc_at: Option<u64>,
+}
+
+fn observed_event_time(
+    store: &StateStore,
+    cn: &str,
+    mac: &str,
+    observed_mono_ms: Option<u64>,
+    at: u64,
+    cache: &mut Option<ObservedClock>,
+) -> Option<u64> {
+    if !cache.as_ref().is_some_and(|c| c.mac == mac) {
+        let ap_ok = store
+            .get_hot_user_field("ap", mac, at)
+            .and_then(|v| v.as_str().map(|a| a == cn))
+            .unwrap_or(false);
+        let clock = store.get_hot_user_field("assoc_clock", mac, at);
+        let assoc_at = store.get_hot_user_field("assoc_at", mac, at).and_then(|v| v.as_u64());
+        let (mono_ms, clock_matches) = match (ap_ok, clock, assoc_at) {
+            (true, Some(c), Some(a)) => {
+                let matches = c.get("ap").and_then(serde_json::Value::as_str) == Some(cn)
+                    && c.get("at_ms").and_then(serde_json::Value::as_u64) == Some(a);
+                (c.get("mono_ms").and_then(serde_json::Value::as_u64), matches)
+            }
+            _ => (None, false),
+        };
+        *cache = Some(ObservedClock {
+            mac: mac.to_string(),
+            ap_ok: ap_ok && clock_matches,
+            mono_ms,
+            assoc_at,
+        });
+    }
+    let c = cache.as_ref()?;
+    if !c.ap_ok {
+        return None;
+    }
+    let observed = observed_mono_ms?;
+    let elapsed = observed.checked_sub(c.mono_ms?)?;
+    let time = c.assoc_at?.checked_add(elapsed)?;
+    (elapsed <= crate::users::CONNECT_WINDOW_MS && time <= at.saturating_add(1000))
+        .then_some(time)
+}
+
 fn handle_agent_fingerprint(store: &StateStore, events: Vec<serde_json::Value>, client_cn: Option<&str>, proto: bool) -> Vec<u8> {
+    let parsed: Vec<FingerprintInput> = events
+        .into_iter()
+        .filter_map(|ev| {
+            let kind = FingerprintKind::parse(ev.get("type").and_then(serde_json::Value::as_str).unwrap_or(""));
+            let vlan = ev.get("vlan").and_then(serde_json::Value::as_u64).unwrap_or(0) as u16;
+            let observed_mono_ms = ev.get("observed_mono_ms").and_then(serde_json::Value::as_u64);
+            let frame = ev.get("frame").and_then(serde_json::Value::as_str).and_then(|h| hex_decode(h, 4096))?;
+            Some(FingerprintInput { kind, vlan, observed_mono_ms, frame })
+        })
+        .collect();
+    process_fingerprint_events(store, parsed, client_cn, proto)
+}
+
+fn process_fingerprint_events<I: IntoIterator<Item = FingerprintInput>>(
+    store: &StateStore,
+    events: I,
+    client_cn: Option<&str>,
+    proto: bool,
+) -> Vec<u8> {
     let Some(cn) = client_cn else {
         return error_response("403 Forbidden", "client certificate CN required");
     };
-        let at = now_ms();
-        let ap_key = StateKey::UserField { client: format!("ap:{cn}"), field: "fleet".into() };
-        let area = store.get(&ap_key, at)
-            .and_then(|v| v.get("area").and_then(|x| x.as_str()).map(String::from));
-        let mut accepted = 0usize;
-        for ev in events.into_iter().take(64) {
-            let ty = ev.get("type").and_then(|v| v.as_str()).unwrap_or("");
-            let vlan = ev.get("vlan").and_then(serde_json::Value::as_u64).unwrap_or(0) as u16;
-            let Some(frame) = ev.get("frame").and_then(|v| v.as_str()).and_then(|h| hex_decode(h, 4096)) else {
-                continue;
-            };
-            let observed = |mac: &str| {
-                if ev.get("vlan").is_some_and(|v| v.as_u64() != Some(u64::from(vlan))) {
-                    return None;
+    let at = now_ms();
+    let ap_key = StateKey::UserField { client: format!("ap:{cn}"), field: "fleet".into() };
+    let area = store.get(&ap_key, at)
+        .and_then(|v| v.get("area").and_then(|x| x.as_str()).map(String::from));
+    let mut accepted = 0usize;
+    let mut observed_cache: Option<ObservedClock> = None;
+    let mut recorded_mac: Option<[u8; 6]> = None;
+    let mut batch = store.batch();
+    for ev in events.into_iter().take(64) {
+        let frame = &ev.frame;
+        let vlan = ev.vlan;
+        match ev.kind {
+            FingerprintKind::Dhcpv4 => {
+                let Some(msg) = crate::ha::parse_dhcpv4(frame) else { continue };
+                let mac = crate::splitmac::mac_str(&msg.client_mac);
+                if recorded_mac != Some(msg.client_mac) {
+                    crate::fingerprint::record_mac_staged(&mut batch, msg.client_mac);
+                    recorded_mac = Some(msg.client_mac);
                 }
-                let field = |name: &str| store.get(
-                    &StateKey::UserField { client: mac.into(), field: name.into() }, at,
-                );
-                if field("ap")?.as_str()? != cn {
-                    return None;
+                let valid = crate::proxy_io::valid_dhcpv4_timing_frame(frame, &msg);
+                if let Some(t) = observed_event_time(store, cn, &mac, ev.observed_mono_ms, at, &mut observed_cache).filter(|_| valid) {
+                    crate::users::record_dhcpv4_timing_staged(store, &mut batch, &mac, vlan, &msg, t);
                 }
-                match ev.get("observed_mono_ms") {
-                    Some(t) => crate::users::ap_event_time(store, mac, cn, t.as_u64()?, at),
-                    // A join without an AP clock has no anchored timeline;
-                    // never mix batch receipt times into a timestamped join.
-                    None => None,
+                if msg.op == 1 {
+                    crate::fingerprint::record_dhcpv4_staged(&mut batch, &mac, &msg);
+                } else if msg.op == 2 && msg.msg_type == Some(5) && msg.yiaddr != [0; 4] {
+                    let ip = std::net::Ipv4Addr::from(msg.yiaddr);
+                    crate::bindings::record_client_addr_staged(
+                        &mut batch, &mac, "ipv4", &ip.to_string(), Some(at.saturating_add(3_600_000)),
+                    );
                 }
-            };
-            match ty {
-                "dhcpv4" => {
-                    let Some(msg) = crate::ha::parse_dhcpv4(&frame) else { continue };
-                    let mac = crate::splitmac::mac_str(&msg.client_mac);
-                    crate::fingerprint::record_mac(store, msg.client_mac);
-                    let valid = crate::proxy_io::valid_dhcpv4_timing_frame(&frame, &msg);
-                    if let Some(t) = observed(&mac).filter(|_| valid) {
-                        crate::users::record_dhcpv4_timing(store, &mac, vlan, &msg, t);
-                    }
-                    if msg.op == 1 {
-                        crate::fingerprint::record_dhcpv4(store, &mac, &msg);
-                    } else if msg.op == 2 && msg.msg_type == Some(5) && msg.yiaddr != [0; 4] {
-                        let ip = std::net::Ipv4Addr::from(msg.yiaddr);
-                        crate::bindings::record_client_addr(
-                            store, &mac, "ipv4", &ip.to_string(), Some(at.saturating_add(3_600_000)),
-                        );
-                    }
-                    accepted += 1;
-                }
-                "dhcpv6" => {
-                    let Some(msg) = crate::ha::parse_dhcpv6(&frame) else { continue };
-                    let Some(cid) = msg.client_id.as_ref() else { continue };
-                    let Some(macb) = crate::ha::dhcpv6_client_mac(cid) else { continue };
-                    let mac = crate::splitmac::mac_str(&macb);
-                    crate::fingerprint::record_mac(store, macb);
-                    let valid = crate::proxy_io::valid_dhcpv6_timing_frame(&frame, &msg, macb);
-                    if let Some(t) = observed(&mac).filter(|_| valid) {
-                        crate::users::record_dhcpv6_timing(store, &mac, vlan, &msg, t);
-                    }
-                    if matches!(msg.msg_type, 1 | 3 | 4 | 5 | 6 | 11) {
-                        crate::fingerprint::record_dhcpv6(store, &mac, &msg);
-                    }
-                    accepted += 1;
-                }
-                "rs" | "ra" => {
-                    let reply = ty == "ra";
-                    if frame.len() < 14 + 40 + 8 {
-                        continue;
-                    }
-                    let addr = if reply { &frame[..6] } else { &frame[6..12] };
-                    let Ok(addr) = addr.try_into() else { continue };
-                    if !crate::proxy_io::valid_nd_timing_frame(&frame, reply, addr) {
-                        continue;
-                    }
-                    let mac = crate::splitmac::mac_str(&addr);
-                    if let Some(t) = observed(&mac) {
-                        crate::users::record_local_nd(store, &mac, vlan, t, reply);
-                        accepted += 1;
-                    }
-                }
-                "arp" | "nd" => {
-                    let macb = if ty == "arp" {
-                        crate::proxy_io::valid_arp_sender_frame(&frame)
-                    } else {
-                        crate::proxy_io::valid_client_nd_timing_frame(&frame)
-                    };
-                    let Some(macb) = macb else { continue };
-                    let mac = crate::splitmac::mac_str(&macb);
-                    if let Some(t) = observed(&mac) {
-                        crate::users::record_first_ts(
-                            store, &mac,
-                            if ty == "arp" { "first_arp_at" } else { "first_nd_at" },
-                            t,
-                        );
-                        accepted += 1;
-                    }
-                }
-                "mdns" => {
-                    if frame.len() < 14 { continue; }
-                    let mut macb = [0u8; 6];
-                    macb.copy_from_slice(&frame[6..12]);
-                    let mac = crate::splitmac::mac_str(&macb);
-                    crate::fingerprint::record_mac(store, macb);
-                    crate::fingerprint::record_mdns(store, &mac, &frame);
-                    crate::mdns::record_frame(store, vlan, &frame, Some(cn), area.as_deref(), at);
-                    accepted += 1;
-                }
-                _ => {}
+                accepted += 1;
             }
+            FingerprintKind::Dhcpv6 => {
+                let Some(msg) = crate::ha::parse_dhcpv6(frame) else { continue };
+                let Some(cid) = msg.client_id.as_ref() else { continue };
+                let Some(macb) = crate::ha::dhcpv6_client_mac(cid) else { continue };
+                let mac = crate::splitmac::mac_str(&macb);
+                if recorded_mac != Some(macb) {
+                    crate::fingerprint::record_mac_staged(&mut batch, macb);
+                    recorded_mac = Some(macb);
+                }
+                let valid = crate::proxy_io::valid_dhcpv6_timing_frame(frame, &msg, macb);
+                if let Some(t) = observed_event_time(store, cn, &mac, ev.observed_mono_ms, at, &mut observed_cache).filter(|_| valid) {
+                    crate::users::record_dhcpv6_timing_staged(store, &mut batch, &mac, vlan, &msg, t);
+                }
+                if matches!(msg.msg_type, 1 | 3 | 4 | 5 | 6 | 11) {
+                    crate::fingerprint::record_dhcpv6_staged(&mut batch, &mac, &msg);
+                }
+                accepted += 1;
+            }
+            FingerprintKind::Rs | FingerprintKind::Ra => {
+                let reply = ev.kind == FingerprintKind::Ra;
+                if frame.len() < 14 + 40 + 8 {
+                    continue;
+                }
+                let addr = if reply { &frame[..6] } else { &frame[6..12] };
+                let Ok(addr) = addr.try_into() else { continue };
+                if !crate::proxy_io::valid_nd_timing_frame(frame, reply, addr) {
+                    continue;
+                }
+                let mac = crate::splitmac::mac_str(&addr);
+                if let Some(t) = observed_event_time(store, cn, &mac, ev.observed_mono_ms, at, &mut observed_cache) {
+                    crate::users::record_local_nd(store, &mac, vlan, t, reply);
+                    accepted += 1;
+                }
+            }
+            FingerprintKind::Arp | FingerprintKind::Nd => {
+                let macb = if ev.kind == FingerprintKind::Arp {
+                    crate::proxy_io::valid_arp_sender_frame(frame)
+                } else {
+                    crate::proxy_io::valid_client_nd_timing_frame(frame)
+                };
+                let Some(macb) = macb else { continue };
+                let mac = crate::splitmac::mac_str(&macb);
+                if let Some(t) = observed_event_time(store, cn, &mac, ev.observed_mono_ms, at, &mut observed_cache) {
+                    crate::users::record_first_ts(
+                        store, &mac,
+                        if ev.kind == FingerprintKind::Arp { "first_arp_at" } else { "first_nd_at" },
+                        t,
+                    );
+                    accepted += 1;
+                }
+            }
+            FingerprintKind::Mdns => {
+                if frame.len() < 14 { continue; }
+                let mut macb = [0u8; 6];
+                macb.copy_from_slice(&frame[6..12]);
+                let mac = crate::splitmac::mac_str(&macb);
+                if recorded_mac != Some(macb) {
+                    crate::fingerprint::record_mac(store, macb);
+                    recorded_mac = Some(macb);
+                }
+                crate::fingerprint::record_mdns(store, &mac, frame);
+                crate::mdns::record_frame(store, vlan, frame, Some(cn), area.as_deref(), at);
+                accepted += 1;
+            }
+            FingerprintKind::Other => {}
         }
-        if proto {
-            let msg = crate::agent_bus_pb::GenericResponse { ok: true, ignored: String::new(), count: accepted as u32, m1_sent: false };
-            return response_bytes("200 OK", &prost::Message::encode_to_vec(&msg));
-        }
-        response("200 OK", &serde_json::json!({"ok": true, "accepted": accepted}))
+    }
+    let _ = batch.commit();
+    if proto {
+        let msg = crate::agent_bus_pb::GenericResponse { ok: true, ignored: String::new(), count: accepted as u32, m1_sent: false };
+        return response_bytes("200 OK", &prost::Message::encode_to_vec(&msg));
+    }
+    response("200 OK", &serde_json::json!({"ok": true, "accepted": accepted}))
 }
-
 fn handle_agent_ap_info(store: &StateStore, value: serde_json::Value, client_cn: Option<&str>, proto: bool) -> Vec<u8> {
     let Some(cn) = client_cn else {
         return error_response("403 Forbidden", "client certificate CN required");

@@ -18,16 +18,16 @@ const NEIGH_BINDING_TTL_MS: u64 = 3_600_000;
 /// Accepts the legacy single-string form on read. Used by the agent binding
 /// endpoint, the kernel-neigh sync and the CLI binding-add so every writer
 /// shares one shape.
-pub fn record_client_addr(
-    store: &crate::StateStore,
+pub(crate) fn record_client_addr_staged(
+    batch: &mut crate::StateBatch<'_>,
     mac: &str,
     field: &str,
     addr: &str,
     expires: Option<u64>,
 ) {
     let cap = if field == "ipv6" { MAX_V6_PER_CLIENT } else { MAX_V4_PER_CLIENT };
-    let key = crate::StateKey::UserField { client: mac.to_string(), field: field.to_string() };
-    let mut list: Vec<String> = match store.get(&key, crate::now_ms()) {
+    let now = crate::now_ms();
+    let mut list: Vec<String> = match batch.get_user_field(mac, field, now) {
         Some(serde_json::Value::Array(a)) => {
             a.into_iter().filter_map(|v| v.as_str().map(String::from)).collect()
         }
@@ -43,8 +43,20 @@ pub fn record_client_addr(
         changed = true;
     }
     if changed {
-        store.set_local(key, serde_json::json!(list), expires);
+        batch.set_user_field_json_if_changed(mac, field, serde_json::json!(list), expires);
     }
+}
+
+pub fn record_client_addr(
+    store: &crate::StateStore,
+    mac: &str,
+    field: &str,
+    addr: &str,
+    expires: Option<u64>,
+) {
+    let mut batch = store.batch();
+    record_client_addr_staged(&mut batch, mac, field, addr, expires);
+    let _ = batch.commit();
 }
 
 /// First address of a (possibly legacy single-string) client field — what

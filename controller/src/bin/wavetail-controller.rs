@@ -412,6 +412,7 @@ async fn async_main() -> Result<(), Box<dyn Error>> {
     }
 
     if let Some(url) = cfg.clickhouse_url.clone() {
+        store.enable_persistence();
         match wavetail_core::persist::load_state(&url, &store).await {
             Ok(n) => {
                 let requeued = store.requeue_all();
