@@ -422,27 +422,20 @@ fn agent_upstream_socket_timeouts_are_set() {
     assert!(ctx.contains("SSL_connect") || ctx.contains("tls"), "timeouts must cover the established TLS socket");
 }
 
-/// l2tun is an out-of-tree module: it must never be autoloaded (rule 9),
-/// but tunnel-setup must also never silently fall back to the stock path
-/// just because an AP rebooted. Loading it on reconcile (when the pushed
-/// .ko exists) is what makes it part of the default deployment instead of
-/// a one-off insmod during testing.
+/// l2tun is an out-of-tree patched module: it must never be autoloaded on
+/// boot (rule 9), including by tunnel-setup. It lives under
+/// /etc/wavetail/kmods and is loaded only by an explicit live kmod swap.
 #[test]
-fn tunnel_setup_loads_pushed_l2tun_kmod_and_falls_back_cleanly() {
+fn tunnel_setup_does_not_autoload_l2tun_kmod_on_boot() {
     let src = include_str!("../../ap/tunnel-setup.sh");
-    // The module file is the deployment artifact; check it is loaded from there.
-    assert!(src.contains("/etc/wavetail/kmods/l2tun/l2tun.ko"), "kmod path missing");
-    // Explicit insmod (not modprobe): no /lib/modules dependency, rule-9 safe.
-    assert!(src.contains("insmod /etc/wavetail/kmods/l2tun/l2tun.ko"), "kmod is not loaded on reconcile");
-    // Loading happens inside the reconcile path (multi mode), guarded by
-    // non-fatal failure: absent module ⇒ stock fallback still works.
-    let ensure = src.find("l2tun_ensure()").expect("l2tun_ensure present");
-    let body = &src[ensure..ensure + 400];
-    assert!(body.contains("|| true"), "kmod load failure must be non-fatal");
-    // The multi branch must call the ensure wrapper, not just probe availability.
+    assert!(src.contains("l2tun_available"), "l2tun availability probe missing");
+    assert!(!src.contains("insmod /etc/wavetail/kmods/l2tun/l2tun.ko"),
+            "tunnel-setup must not insmod patched l2tun on boot (rule 9)");
+    assert!(!src.contains("l2tun_ensure"), "no boot-time module loader wrapper allowed");
     let multi = src.find("L2TUN=0").expect("multi mode branch");
-    let after = &src[multi..multi + 300];
-    assert!(after.contains("l2tun_ensure"), "multi mode must load the kmod before probing");
+    let after = &src[multi..multi + 400];
+    assert!(after.contains("if l2tun_available; then"),
+            "multi mode must only use an explicitly loaded l2tun module");
 }
 
 #[test]

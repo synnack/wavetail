@@ -481,14 +481,6 @@ l2tun_available() {
     [ -d /sys/module/l2tun ] || grep -q '^l2tun ' /proc/modules 2>/dev/null
 }
 
-l2tun_ensure() {
-    l2tun_available && return 0
-    if [ -f /etc/wavetail/kmods/l2tun/l2tun.ko ]; then
-        insmod /etc/wavetail/kmods/l2tun/l2tun.ko 2>/dev/null || true
-    fi
-    l2tun_available
-}
-
 neigh_mac() {
     ip neigh show "$1" 2>/dev/null | \
         awk '{for (i = 1; i <= NF; i++) if ($i == "lladdr") { print $(i+1); exit }}'
@@ -839,11 +831,12 @@ case "$1" in
         fi
 
         # l2tun decapsulates GRE/VXLAN itself and injects raw 802.11 frames
-        # straight into the driver's capture netdev.  Load the module if pushed but not yet
-        # loaded (fresh boot), then drop the stock tunnel netdevs (and ip_gre,
-        # which owns GRE protocol 0) before configuring l2tun peers.
+        # straight into the driver's capture netdev.  Never insmod it here:
+        # patched/out-of-tree modules live under /etc/wavetail/kmods and are
+        # loaded only by an explicit live kmod swap (rule 9).  If already
+        # loaded, use it; otherwise fall back to the stock tunnel path.
         L2TUN=0
-        if l2tun_ensure; then
+        if l2tun_available; then
             L2TUN=1
             for d in /sys/class/net/l2tun*; do
                 [ -e "$d" ] || continue
