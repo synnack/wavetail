@@ -55,7 +55,6 @@ fn runtime_handle() -> Option<tokio::runtime::Handle> {
 /// is installed.
 pub fn capture_runtime_handle() {
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        spawn_eap_retransmit_sweeper(&handle);
         *RUNTIME_HANDLE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handle);
     }
 }
@@ -206,6 +205,7 @@ pub fn test_reset() {
         pool.clear();
     }
     EAP_SWEEPER_EPOCH.fetch_add(1, Ordering::AcqRel);
+    retransmit_notify().notify_one();
     *RUNTIME_HANDLE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     *ASYNC_COMPLETION_HOOK
         .lock()
@@ -241,6 +241,7 @@ pub fn init_with_workers(cfg: EapRelayConfig, reactor_workers: usize) {
         pool.clear();
     }
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        spawn_eap_retransmit_sweeper(&handle);
         *RUNTIME_HANDLE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handle);
     }
 }
@@ -331,31 +332,57 @@ pub fn reset_session(client: &[u8; 6]) {
     sessions()
 }
 
+static EAP_RETRANSMIT_NOTIFY: OnceLock<tokio::sync::Notify> = OnceLock::new();
+
+fn retransmit_notify() -> &'static tokio::sync::Notify {
+    EAP_RETRANSMIT_NOTIFY.get_or_init(tokio::sync::Notify::new)
+}
+
+fn notify_retransmit_schedule() {
+    retransmit_notify().notify_one();
+}
+
 fn spawn_eap_retransmit_sweeper(handle: &tokio::runtime::Handle) {
     let epoch = EAP_SWEEPER_EPOCH.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    let notify = retransmit_notify();
+    notify.notify_one();
     handle.spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_millis(50));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            interval.tick().await;
             if EAP_SWEEPER_EPOCH.load(Ordering::Acquire) != epoch {
                 break;
             }
-            eap_retransmit_tick(crate::now_ms());
+            let now = crate::now_ms();
+            let next = eap_retransmit_sweep(now);
+            let sleep_ms = next.map_or(60_000, |at| at.saturating_sub(now).max(1));
+            tokio::select! {
+                () = tokio::time::sleep(Duration::from_millis(sleep_ms)) => {}
+                () = notify.notified() => {}
+            }
         }
     });
 }
 
 /// Retransmit EAP-Requests whose timer expired (RFC 3748 §4.3[b], RFC 3579
 /// §2.3), backing off up to `RTOmax` and sending EAP-Failure after the retry
-/// counter is exhausted (RFC 3748 §4.1).
-pub(crate) fn eap_retransmit_tick(now: u64) {
+/// counter is exhausted (RFC 3748 §4.1). Returns the next scheduled deadline
+/// so the sweeper can sleep until it instead of polling.
+fn eap_retransmit_sweep(now: u64) -> Option<u64> {
     let mut to_send: Vec<Vec<u8>> = Vec::new();
     let mut expired: Vec<[u8; 6]> = Vec::new();
+    let mut next_deadline: Option<u64> = None;
+    let consider = |at: u64, next: &mut Option<u64>| {
+        if at != 0 && next.is_none_or(|cur| at < cur) {
+            *next = Some(at);
+        }
+    };
     for mut entry in sessions().iter_mut() {
         let client = *entry.key();
         let sess = Arc::make_mut(entry.value_mut());
-        if sess.retransmit_at_ms == 0 || now < sess.retransmit_at_ms {
+        if sess.retransmit_at_ms == 0 {
+            continue;
+        }
+        if now < sess.retransmit_at_ms {
+            consider(sess.retransmit_at_ms, &mut next_deadline);
             continue;
         }
         if sess.retransmit_count >= EAP_RETRANSMIT_MAX_RETRIES {
@@ -372,6 +399,7 @@ pub(crate) fn eap_retransmit_tick(now: u64) {
         let next = sess.retransmit_period_ms.saturating_mul(2).min(cap);
         sess.retransmit_period_ms = next;
         sess.retransmit_at_ms = now.saturating_add(next);
+        consider(sess.retransmit_at_ms, &mut next_deadline);
     }
     for client in expired {
         sessions().remove(&client);
@@ -380,6 +408,12 @@ pub(crate) fn eap_retransmit_tick(now: u64) {
     for frame in to_send {
         crate::dataplane::send_raw_client_frame(frame);
     }
+    next_deadline
+}
+
+#[cfg(test)]
+pub(crate) fn eap_retransmit_tick(now: u64) {
+    let _ = eap_retransmit_sweep(now);
 }
 
 static RADIUS_ID: AtomicU8 = AtomicU8::new(0);
@@ -2337,6 +2371,7 @@ fn complete_eap_response(
                     );
                 }
             }
+            notify_retransmit_schedule();
             vec![eapol_frame(client, bssid, &eap_out)]
         }
         // Access-Accept completes EAP (RFC 2865 §4.2, RFC 3579 §2.6.3),
@@ -2672,6 +2707,7 @@ async fn handle_eap_response_inner(
             retransmit_count: 0,
         }),
     );
+    notify_retransmit_schedule();
     Some(eapol_frame(client, bssid, &eap))
 }
 
