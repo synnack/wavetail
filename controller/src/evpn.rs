@@ -227,23 +227,15 @@ pub fn plan_from_store(
         let vlan = fields.get("vlan").and_then(serde_json::Value::as_u64).and_then(|v| u16::try_from(v).ok());
         let mut ips = Vec::new();
         for f in ["ipv4", "ipv6"] {
-            // The field is an address list (legacy: a single string).
-            match fields.get(f) {
-                Some(serde_json::Value::String(s)) => {
-                    if let Ok(ip) = s.parse::<IpAddr>() {
-                        ips.push(ip);
-                    }
-                }
-                Some(serde_json::Value::Array(a)) => {
-                    for v in a {
-                        if let Some(s) = v.as_str() {
-                            if let Ok(ip) = s.parse::<IpAddr>() {
-                                ips.push(ip);
-                            }
+            // The field is an address list.
+            if let Some(serde_json::Value::Array(a)) = fields.get(f) {
+                for v in a {
+                    if let Some(s) = v.as_str() {
+                        if let Ok(ip) = s.parse::<IpAddr>() {
+                            ips.push(ip);
                         }
                     }
                 }
-                _ => {}
             }
         }
         let Some(attachment) = choose_attachment(&aps, &owner, &ap) else {
@@ -683,6 +675,9 @@ fn desired_neigh_keys(routes: &[LocalRoute]) -> HashSet<(IpAddr, String, String)
 }
 
 fn stale_neigh_delete_commands(
+    // Also removes old-build permanent entries; this build installs live
+    // bindings with normal aging (`neigh replace`) so the arm is inert
+    // once none remain.
     existing: &[(IpAddr, String, String, bool)],
     desired: &HashSet<(IpAddr, String, String)>,
     known_client_macs: &HashSet<String>,
@@ -828,8 +823,9 @@ pub fn sync(store: &StateStore, local_controller: &str) -> usize {
     bridge_cmds.extend(stale_fdb_delete_commands(&existing_static_fdb, &desired_fdb));
     bridge_cmds.extend(fdb_replace_commands(&desired_fdb));
 
-    // Remove stale neighbor entries (including legacy permanent entries) and
-    // refresh live bindings with normal aging instead of `nud permanent`.
+    // Remove stale neighbor entries (including one-time old-build permanent
+    // entries) and refresh live bindings with normal aging instead of
+    // `nud permanent`.
     let existing_neigh = list_client_neigh();
     ip_cmds.extend(stale_neigh_delete_commands(
         &existing_neigh,
@@ -900,7 +896,7 @@ mod tests {
         field(&store, "02:00:00:00:00:01", "ap", serde_json::json!("ap1"));
         field(&store, "02:00:00:00:00:01", "owner", serde_json::json!("controller0"));
         field(&store, "02:00:00:00:00:01", "owner_epoch", serde_json::json!(2));
-        field(&store, "02:00:00:00:00:01", "ipv4", serde_json::json!("10.0.0.10"));
+        field(&store, "02:00:00:00:00:01", "ipv4", serde_json::json!(["10.0.0.10"]));
         field(&store, "02:00:00:00:00:01", "vlan", serde_json::json!(100));
         store
     }
@@ -922,8 +918,7 @@ mod tests {
     #[test]
     fn address_lists_carry_every_client_ip_into_the_route() {
         // A client with several addresses (sizing rule: >= 8 v4 + >= 32 v6)
-        // must produce one Type-2 route covering all of them, from both the
-        // array form and the legacy single-string form.
+        // must produce one Type-2 route covering all of them.
         let store = base_store();
         field(&store, "02:00:00:00:00:01", "ipv4",
               serde_json::json!(["10.0.0.10", "10.0.0.11"]));
@@ -933,12 +928,6 @@ mod tests {
         assert_eq!(plan.routes.len(), 1);
         let ips: Vec<String> = plan.routes[0].ips.iter().map(std::string::ToString::to_string).collect();
         assert_eq!(ips, vec!["10.0.0.10", "10.0.0.11", "2001:db8::10", "2001:db8::11"]);
-
-        // Legacy single-string values keep working.
-        let store2 = base_store();
-        field(&store2, "02:00:00:00:00:01", "ipv4", serde_json::json!("10.0.0.10"));
-        let plan2 = plan_from_store(&store2, "controller0", 0, &[]);
-        assert_eq!(plan2.routes[0].ips.len(), 1);
     }
 
     #[test]
@@ -1014,7 +1003,7 @@ mod tests {
         // route for it. Clients on known APs are unaffected.
         let store = base_store();
         field(&store, "02:00:00:00:00:42", "ap", serde_json::json!("ghost-ap"));
-        field(&store, "02:00:00:00:00:42", "ipv4", serde_json::json!("10.0.0.42"));
+        field(&store, "02:00:00:00:00:42", "ipv4", serde_json::json!(["10.0.0.42"]));
         let plan = plan_from_store(&store, "controller0", 0, &[]);
         assert!(plan.routes.iter().all(|r| r.mac != "02:00:00:00:00:42"),
             "no route for an unknown AP: {:?}", plan.routes);
@@ -1023,7 +1012,7 @@ mod tests {
         // IPv6-only client on a known AP: route with only the v6 address.
         field(&store, "02:00:00:00:00:02", "ap", serde_json::json!("ap1"));
         field(&store, "02:00:00:00:00:02", "owner", serde_json::json!("controller0"));
-        field(&store, "02:00:00:00:00:02", "ipv6", serde_json::json!("2001:db8::2"));
+        field(&store, "02:00:00:00:00:02", "ipv6", serde_json::json!(["2001:db8::2"]));
         let plan = plan_from_store(&store, "controller0", 0, &[]);
         let v6 = plan.routes.iter().find(|r| r.mac == "02:00:00:00:00:02")
             .expect("v6-only client gets a route");
