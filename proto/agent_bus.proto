@@ -345,13 +345,12 @@ message DesiredProfile {
   string dae_client = 15;
   string dae_port = 16;
   string dae_secret = 17;
-  string radius_server = 18;
-  string radius_secret = 19;
+  reserved 18, 19;
   string tunnel_mode = 20;
   optional int32 vlan = 21;
   optional bool dynamic_vlan = 22;
   repeated uint32 dynamic_vlans = 23;
-  optional bool controller_keyed = 24;
+  optional bool controller_handshake = 24;
   optional bool client_isolation = 25;
   optional bool ft = 26;
   optional bool okc = 27;
@@ -375,9 +374,8 @@ message DesiredProfile {
 
 message DesiredVlan {
   string tunnel_mode = 1;
-  reserved 2;
+  reserved 2, 4;
   optional int32 vni = 3;
-  optional bool tagged = 4;
 }
 
 message DesiredVlanEntry {
@@ -443,7 +441,7 @@ message DesiredState {
   repeated uint32 probe_vlans = 7;
   repeated DesiredUciEntry uci = 8;
   repeated DesiredProfile profiles = 9;
-  optional DesiredProfile profile = 10;
+  reserved 10;
   repeated DesiredVlanEntry vlans = 11;
   repeated DesiredBoolEntry controller_uplinks = 12;
   optional bool mdns_whitelist_active = 13;

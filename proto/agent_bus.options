@@ -128,8 +128,6 @@ wavetail.DesiredProfile.acct_secret max_size:64
 wavetail.DesiredProfile.dae_client max_size:64
 wavetail.DesiredProfile.dae_port max_size:8
 wavetail.DesiredProfile.dae_secret max_size:64
-wavetail.DesiredProfile.radius_server max_size:64
-wavetail.DesiredProfile.radius_secret max_size:64
 wavetail.DesiredProfile.tunnel_mode max_size:24
 wavetail.DesiredProfile.dynamic_vlans max_count:32
 wavetail.DesiredProfile.owe_transition_ifname max_size:32
