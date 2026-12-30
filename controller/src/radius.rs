@@ -99,6 +99,10 @@ pub const MS_MPPE_SEND_KEY: u8 = 16;
 pub const ATTR_ACCT_STATUS_TYPE: u8 = 40;
 pub const ATTR_ACCT_SESSION_ID: u8 = 44;
 pub const ATTR_FRAMED_IP_ADDRESS: u8 = 8;
+/// RFC 2865 §5.3 Framed-MTU.
+pub const ATTR_FRAMED_MTU: u8 = 12;
+/// RFC 2865 §5.27 Session-Timeout (seconds).
+pub const ATTR_SESSION_TIMEOUT: u8 = 27;
 pub const ATTR_ACCT_INPUT_OCTETS: u8 = 42;
 pub const ATTR_ACCT_OUTPUT_OCTETS: u8 = 43;
 pub const ATTR_NAS_IDENTIFIER: u8 = 60;
@@ -537,6 +541,11 @@ fn push_wire_attr(out: &mut Vec<u8>, typ: u8, value: &[u8]) {
     out.extend_from_slice(value);
 }
 
+/// EAP MTU advertised in Framed-MTU (RFC 3579 §2.4). 1400 keeps the EAP
+/// packet (Framed-MTU minus the 4-octet `EAPoL` header) within the common
+/// 802.11/EAP transport budget without relying on method fragmentation.
+pub const EAP_FRAMED_MTU: u32 = 1400;
+
 /// Build an Access-Request wire packet with its Message-Authenticator set,
 /// without allocating a Packet or attribute vectors. RFC 2865 §4.1/§5.1/
 /// §5.30/§5.31/§5.32/§5.24, RFC 3579 §3.1/§3.2 (EAP-Message fragmentation
@@ -560,6 +569,9 @@ fn push_wire_attr(out: &mut Vec<u8>, typ: u8, value: &[u8]) {
         push_wire_attr(&mut out, ATTR_USER_NAME, user_name.as_bytes());
     }
     push_wire_attr(&mut out, ATTR_NAS_IDENTIFIER, nas_identifier.as_bytes());
+    // RFC 3579 §2.4: advertise the 802.11 EAP MTU so the server bounds
+    // EAP-Message size; subtract 4 for the EAPoL header on the link.
+    push_wire_attr(&mut out, ATTR_FRAMED_MTU, &EAP_FRAMED_MTU.to_be_bytes());
     push_wire_attr(&mut out, ATTR_CALLING_STATION_ID, client_s.as_bytes());
     out.push(ATTR_CALLED_STATION_ID);
     out.push((20 + ssid.len()) as u8);

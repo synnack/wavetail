@@ -16,13 +16,14 @@ use crate::radius::{
     ACCESS_CHALLENGE, ACCESS_REJECT, ACCOUNTING_REQUEST, ACCOUNTING_RESPONSE,
     ATTR_ACCT_DELAY_TIME, ATTR_ACCT_INPUT_OCTETS, ATTR_ACCT_OUTPUT_OCTETS, ATTR_ACCT_SESSION_ID,
     ATTR_ACCT_SESSION_TIME, ATTR_ACCT_STATUS_TYPE, ATTR_ACCT_TERMINATE_CAUSE,
+    ATTR_FRAMED_MTU, ATTR_SESSION_TIMEOUT,
 };
 use crate::{StateKey, StateStore};
 use dashmap::{DashMap, DashSet};
 use serde_json::json;
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -54,6 +55,7 @@ fn runtime_handle() -> Option<tokio::runtime::Handle> {
 /// is installed.
 pub fn capture_runtime_handle() {
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        spawn_eap_retransmit_sweeper(&handle);
         *RUNTIME_HANDLE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handle);
     }
 }
@@ -203,6 +205,7 @@ pub fn test_reset() {
     if let Ok(mut pool) = session_sock_pool().lock() {
         pool.clear();
     }
+    EAP_SWEEPER_EPOCH.fetch_add(1, Ordering::AcqRel);
     *RUNTIME_HANDLE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     *ASYNC_COMPLETION_HOOK
         .lock()
@@ -268,6 +271,16 @@ pub struct EapSession {
     /// EAP Identifier from the last server Request, which the next client
     /// Response must echo (RFC 3579 §2.2).
     pub expected_eap_id: Option<u8>,
+    /// BSSID this session belongs to, for authenticator-side retransmits.
+    pub bssid: [u8; 6],
+    /// Last EAP-Request sent to the peer (RFC 3748 §4.3[b], RFC 3579 §2.3).
+    pub last_eap_request: Vec<u8>,
+    /// Next retransmission deadline in `now_ms` terms; 0 = timer disarmed.
+    pub retransmit_at_ms: u64,
+    /// Current retransmission period in milliseconds.
+    pub retransmit_period_ms: u64,
+    /// Number of retransmissions already sent for this Request.
+    pub retransmit_count: u8,
 }
 
 /// client MAC -> session. In-memory by design: a controller restart drops
@@ -318,7 +331,63 @@ pub fn reset_session(client: &[u8; 6]) {
     sessions()
 }
 
+fn spawn_eap_retransmit_sweeper(handle: &tokio::runtime::Handle) {
+    let epoch = EAP_SWEEPER_EPOCH.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    handle.spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_millis(50));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            if EAP_SWEEPER_EPOCH.load(Ordering::Acquire) != epoch {
+                break;
+            }
+            eap_retransmit_tick(crate::now_ms());
+        }
+    });
+}
+
+/// Retransmit EAP-Requests whose timer expired (RFC 3748 §4.3[b], RFC 3579
+/// §2.3), backing off up to `RTOmax` and sending EAP-Failure after the retry
+/// counter is exhausted (RFC 3748 §4.1).
+pub(crate) fn eap_retransmit_tick(now: u64) {
+    let mut to_send: Vec<Vec<u8>> = Vec::new();
+    let mut expired: Vec<[u8; 6]> = Vec::new();
+    for mut entry in sessions().iter_mut() {
+        let client = *entry.key();
+        let sess = Arc::make_mut(entry.value_mut());
+        if sess.retransmit_at_ms == 0 || now < sess.retransmit_at_ms {
+            continue;
+        }
+        if sess.retransmit_count >= EAP_RETRANSMIT_MAX_RETRIES {
+            let id = sess.last_eap_request.get(1).copied().unwrap_or(1);
+            let fail = [4u8, id, 0, 4];
+            to_send.push(eapol_frame(client, sess.bssid, &fail));
+            sess.retransmit_at_ms = 0;
+            expired.push(client);
+            continue;
+        }
+        to_send.push(eapol_frame(client, sess.bssid, &sess.last_eap_request));
+        sess.retransmit_count = sess.retransmit_count.saturating_add(1);
+        let cap = EAP_RETRANSMIT_MAX_MS.max(sess.retransmit_period_ms);
+        let next = sess.retransmit_period_ms.saturating_mul(2).min(cap);
+        sess.retransmit_period_ms = next;
+        sess.retransmit_at_ms = now.saturating_add(next);
+    }
+    for client in expired {
+        sessions().remove(&client);
+        drop_session_socket(client);
+    }
+    for frame in to_send {
+        crate::dataplane::send_raw_client_frame(frame);
+    }
+}
+
 static RADIUS_ID: AtomicU8 = AtomicU8::new(0);
+const EAP_RETRANSMIT_INITIAL_MS: u64 = 1_000;
+const EAP_RETRANSMIT_MIN_MS: u64 = 200;
+const EAP_RETRANSMIT_MAX_MS: u64 = 20_000;
+const EAP_RETRANSMIT_MAX_RETRIES: u8 = 4;
+static EAP_SWEEPER_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 fn next_radius_id() -> u8 {
     RADIUS_ID.fetch_add(1, Ordering::Relaxed)
@@ -404,11 +473,12 @@ type PreparedEapExchange = (Arc<EapRelayConfig>, EapPrepared, Option<(usize, u8)
         return None; // protected frames are data, never EAPoL
     }
     let mut off = 24;
-    if fc & 0x0080 != 0 {
-        off += 2; // QoS
-    }
-    if fc & 0x8000 != 0 {
-        off += 2; // HT Control (Order), 11n
+    let qos = fc & 0x0080 != 0;
+    if qos {
+        off += 2; // QoS Control (802.11-2020 §9.2.4.5)
+        if fc & 0x8000 != 0 {
+            off += 4; // HT Control, +HTC (802.11-2020 §9.2.4.1.10/§9.2.4.6)
+        }
     }
     if raw.len() < off + 8 {
         return None;
@@ -1879,6 +1949,10 @@ fn build_access_request(
         value: nas_identifier.as_bytes().to_vec(),
     });
     p.attrs.push(crate::radius::Attribute {
+        typ: ATTR_FRAMED_MTU,
+        value: crate::radius::EAP_FRAMED_MTU.to_be_bytes().to_vec(),
+    });
+    p.attrs.push(crate::radius::Attribute {
         typ: ATTR_CALLING_STATION_ID,
         value: mac_colon_bytes(client),
     });
@@ -2020,6 +2094,11 @@ fn prepare_eap_response(
     {
         return None;
     }
+    // A valid EAP-Response satisfies the pending Request: stop its
+    // retransmission timer while the next RADIUS exchange runs.
+    if let Some(mut entry) = sessions().get_mut(&client) {
+        Arc::make_mut(&mut *entry).retransmit_at_ms = 0;
+    }
     let reactor_slot = if is_replay {
         None
     } else {
@@ -2140,6 +2219,7 @@ fn complete_eap_response(
     let mut ma_off: Option<usize> = None;
     let mut has_tunnel = false;
     let mut has_filter = false;
+    let mut session_timeout: Option<u32> = None;
     let mut eap_out = Vec::new();
     let mut new_state: Option<Vec<u8>> = None;
     let mut pos = 20usize;
@@ -2153,6 +2233,9 @@ fn complete_eap_response(
         match typ {
             ATTR_EAP_MESSAGE => eap_out.extend_from_slice(value),
             ATTR_STATE => new_state = Some(value.to_vec()),
+            ATTR_SESSION_TIMEOUT if value.len() == 4 => {
+                session_timeout = Some(u32::from_be_bytes([value[0], value[1], value[2], value[3]]));
+            }
             crate::radius::ATTR_MESSAGE_AUTHENTICATOR if alen == 18 => {
                 ma_off = Some(pos + 2);
             }
@@ -2207,6 +2290,12 @@ fn complete_eap_response(
             if eap_out.is_empty() {
                 return Vec::new();
             }
+            let period = session_timeout.map_or(EAP_RETRANSMIT_INITIAL_MS, |s| {
+                u64::from(s)
+                    .saturating_mul(1000)
+                    .max(EAP_RETRANSMIT_MIN_MS)
+            });
+            let timer_now = crate::now_ms();
             {
                 let user_name_arc = session
                     .as_ref().map_or_else(|| user_name.clone(), |s| s.user_name.clone());
@@ -2222,6 +2311,11 @@ fn complete_eap_response(
                     sess.last_eap_hash = eap_hash;
                     sess.last_eap_len = eap_len;
                     sess.expected_eap_id = Some(eap_out[1]);
+                    sess.bssid = bssid;
+                    sess.last_eap_request.clone_from(&eap_out);
+                    sess.retransmit_at_ms = timer_now.saturating_add(period);
+                    sess.retransmit_period_ms = period;
+                    sess.retransmit_count = 0;
                 } else {
                     sessions().insert(
                         client,
@@ -2233,6 +2327,11 @@ fn complete_eap_response(
                             last_eap_hash: eap_hash,
                             last_eap_len: eap_len,
                             expected_eap_id: Some(eap_out[1]),
+                            bssid,
+                            last_eap_request: eap_out.clone(),
+                            retransmit_at_ms: timer_now.saturating_add(period),
+                            retransmit_period_ms: period,
+                            retransmit_count: 0,
                         }),
                     );
                 }
@@ -2553,6 +2652,25 @@ async fn handle_eap_response_inner(
 #[must_use] pub fn respond_start(client: &[u8; 6], bssid: &[u8; 6]) -> Option<Vec<u8>> {
     configured()?;
     let eap: [u8; 5] = [1, 1, 0, 5, 1];
+    let now = crate::now_ms();
+    drop_session_socket(*client);
+    sessions().insert(
+        *client,
+        Arc::new(EapSession {
+            state: None,
+            last_request: Vec::new(),
+            user_name: Arc::from(""),
+            ssid: Arc::from(""),
+            last_eap_hash: 0,
+            last_eap_len: 0,
+            expected_eap_id: Some(eap[1]),
+            bssid: *bssid,
+            last_eap_request: eap.to_vec(),
+            retransmit_at_ms: now.saturating_add(EAP_RETRANSMIT_INITIAL_MS),
+            retransmit_period_ms: EAP_RETRANSMIT_INITIAL_MS,
+            retransmit_count: 0,
+        }),
+    );
     Some(eapol_frame(client, bssid, &eap))
 }
 
@@ -3576,9 +3694,36 @@ pub(crate) mod eap_relay_tests {
         assert!(called.ends_with(":wavetail-eap"));
         assert_eq!(parsed.get_all(ATTR_EAP_MESSAGE), vec![eap.as_slice()]);
         assert_eq!(parsed.get(ATTR_STATE).unwrap(), &[9, 9]);
+        // RFC 3579 §2.4: advertise the link EAP MTU via Framed-MTU.
+        assert_eq!(
+            parsed.get(ATTR_FRAMED_MTU),
+            Some(crate::radius::EAP_FRAMED_MTU.to_be_bytes().as_slice())
+        );
         // RFC 3579: Message-Authenticator mandatory in Access-Requests w/ EAP
         assert!(parsed.message_authenticator_attr().is_some());
         assert!(verify_message_authenticator(&parsed, None, SECRET));
+    }
+
+    #[test]
+    fn encoded_access_request_includes_framed_mtu() {
+        let eap = eap_identity_resp(1, "walter");
+        let bytes = crate::radius::encode_access_request(
+            7,
+            [0x11; 16],
+            "02:aa:bb:00:00:01",
+            &BSSID,
+            "wavetail-eap",
+            "walter",
+            &eap,
+            None,
+            "wavetail-test",
+            SECRET,
+        );
+        let parsed = Packet::parse(&bytes).unwrap();
+        assert_eq!(
+            parsed.get(ATTR_FRAMED_MTU),
+            Some(crate::radius::EAP_FRAMED_MTU.to_be_bytes().as_slice())
+        );
     }
 
     #[test]
@@ -3664,9 +3809,11 @@ pub(crate) mod eap_relay_tests {
     #[test]
     fn parse_eapol_ht_order_variant() {
         let eap = eap_identity_resp(1, "htorder");
-        let mut raw = eapol_data_frame(CLIENT, BSSID, &eap, false);
-        raw[1] |= 0x80; // Order bit -> +2 bytes HT Control before LLC/SNAP
-        raw.splice(16..16, [0u8; 2]); // HT Control field sits after seq ctrl
+        // 802.11-2020 §9.2.4.1.10/§9.2.4.6: +HTC QoS Data adds a 4-octet HT
+        // Control field after the 2-octet QoS Control field.
+        let mut raw = eapol_data_frame(CLIENT, BSSID, &eap, true);
+        raw[1] |= 0x80; // +HTC (Order) bit
+        raw.splice(26..26, [0xde, 0xad, 0xbe, 0xef]);
         let (ta, _, body) = parse_eapol_from_80211(&raw).expect("parses with HT Control");
         assert_eq!(ta, CLIENT);
         assert_eq!(body, eap);
@@ -3686,6 +3833,11 @@ pub(crate) mod eap_relay_tests {
                 last_eap_hash: 0,
                 last_eap_len: 0,
                 expected_eap_id: None,
+                bssid: BSSID,
+                last_eap_request: Vec::new(),
+                retransmit_at_ms: 0,
+                retransmit_period_ms: EAP_RETRANSMIT_INITIAL_MS,
+                retransmit_count: 0,
             }),
         );
         let got = map.get(&CLIENT).unwrap().state.clone();
@@ -5023,6 +5175,119 @@ pub(crate) mod eap_relay_tests {
             now + 1_001,
         ).unwrap();
         assert_eq!(opened["open"], true);
+    }
+
+    #[tokio::test]
+    async fn eap_request_retransmits_with_backoff_and_fails_after_retries() {
+        let _g = TEST_LOCK.lock().await;
+        let store = store();
+        let srv = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = srv.local_addr().unwrap();
+        let h = std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            let (n, peer) = srv.recv_from(&mut buf).unwrap();
+            let req = Packet::parse(&buf[..n]).unwrap();
+            assert_eq!(req.get(ATTR_FRAMED_MTU), Some(crate::radius::EAP_FRAMED_MTU.to_be_bytes().as_slice()));
+            let mut ch = Packet {
+                code: ACCESS_CHALLENGE,
+                id: req.id,
+                authenticator: [0; 16],
+                attrs: Vec::new(),
+            };
+            ch.add(ATTR_EAP_MESSAGE, vec![1, 2, 0, 6, 4, 16]);
+            ch.add(ATTR_STATE, vec![1, 2, 3, 4]);
+            set_message_authenticator(&mut ch, Some(&req.authenticator), SECRET);
+            sign_response_authenticator(&mut ch, &req.authenticator, SECRET);
+            srv.send_to(&ch.encode(), peer).unwrap();
+        });
+        install_cfg(addr);
+        let out = submit(&store, "ap2", "w2v5", CLIENT, BSSID, eap_identity_resp(1, "walter")).await;
+        h.join().unwrap();
+        assert_eq!(out.len(), 1);
+        let original = out[0].clone();
+        let sess = test_sessions().get(&CLIENT).unwrap().clone();
+        assert_eq!(sess.retransmit_period_ms, EAP_RETRANSMIT_INITIAL_MS);
+        let _ = crate::dataplane::take_test_raw_frames();
+        for expected in 1..=EAP_RETRANSMIT_MAX_RETRIES {
+            let at = test_sessions().get(&CLIENT).unwrap().retransmit_at_ms;
+            eap_retransmit_tick(at.saturating_sub(1));
+            assert!(crate::dataplane::take_test_raw_frames().is_empty(), "not due yet");
+            eap_retransmit_tick(at);
+            let frames = crate::dataplane::take_test_raw_frames();
+            assert_eq!(frames.len(), 1, "one retransmit");
+            assert_eq!(frames[0], original, "retransmit identical EAP-Request");
+            assert_eq!(
+                test_sessions().get(&CLIENT).unwrap().retransmit_count,
+                expected
+            );
+        }
+        let at = test_sessions().get(&CLIENT).unwrap().retransmit_at_ms;
+        eap_retransmit_tick(at);
+        let frames = crate::dataplane::take_test_raw_frames();
+        assert_eq!(frames.len(), 1, "EAP-Failure after retry limit");
+        assert_eq!(frames[0][36], 4, "EAP code Failure");
+        assert_eq!(frames[0][37], 2, "Failure identifier matches last Request");
+        assert!(test_sessions().get(&CLIENT).is_none(), "session expired");
+    }
+
+    #[tokio::test]
+    async fn eap_retransmit_timer_honors_session_timeout_hint() {
+        let _g = TEST_LOCK.lock().await;
+        let store = store();
+        let srv = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = srv.local_addr().unwrap();
+        let h = std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            let (n, peer) = srv.recv_from(&mut buf).unwrap();
+            let req = Packet::parse(&buf[..n]).unwrap();
+            let mut ch = Packet {
+                code: ACCESS_CHALLENGE,
+                id: req.id,
+                authenticator: [0; 16],
+                attrs: Vec::new(),
+            };
+            ch.add(ATTR_EAP_MESSAGE, vec![1, 2, 0, 6, 4, 16]);
+            ch.add(ATTR_STATE, vec![1, 2, 3, 4]);
+            ch.add(ATTR_SESSION_TIMEOUT, 3u32.to_be_bytes().to_vec());
+            set_message_authenticator(&mut ch, Some(&req.authenticator), SECRET);
+            sign_response_authenticator(&mut ch, &req.authenticator, SECRET);
+            srv.send_to(&ch.encode(), peer).unwrap();
+        });
+        install_cfg(addr);
+        let out = submit(&store, "ap2", "w2v5", CLIENT, BSSID, eap_identity_resp(1, "walter")).await;
+        h.join().unwrap();
+        assert_eq!(out.len(), 1);
+        let sess = test_sessions().get(&CLIENT).unwrap().clone();
+        assert_eq!(sess.retransmit_period_ms, 3_000, "Session-Timeout hint sets timer");
+        let at = sess.retransmit_at_ms;
+        let _ = crate::dataplane::take_test_raw_frames();
+        eap_retransmit_tick(at.saturating_sub(1));
+        assert!(crate::dataplane::take_test_raw_frames().is_empty());
+        eap_retransmit_tick(at);
+        let frames = crate::dataplane::take_test_raw_frames();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0], out[0]);
+        assert_eq!(
+            test_sessions().get(&CLIENT).unwrap().retransmit_period_ms,
+            6_000,
+            "backoff doubles after Session-Timeout period"
+        );
+    }
+
+    #[tokio::test]
+    async fn respond_start_schedules_identity_request_retransmission() {
+        let _g = TEST_LOCK.lock().await;
+        let srv = UdpSocket::bind("127.0.0.1:0").unwrap();
+        install_cfg(srv.local_addr().unwrap());
+        let _ = crate::dataplane::take_test_raw_frames();
+        let raw = respond_start(&CLIENT, &BSSID).expect("identity request");
+        let sess = test_sessions().get(&CLIENT).unwrap().clone();
+        assert_eq!(sess.expected_eap_id, Some(1));
+        assert_eq!(sess.retransmit_period_ms, EAP_RETRANSMIT_INITIAL_MS);
+        let at = sess.retransmit_at_ms;
+        eap_retransmit_tick(at);
+        let frames = crate::dataplane::take_test_raw_frames();
+        assert_eq!(frames, vec![raw]);
     }
 
     #[tokio::test]
