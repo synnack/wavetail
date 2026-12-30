@@ -148,25 +148,25 @@ detach_wifi_bridge() {
 }
 
 # Split-MAC mode: the raw 802.11 frames move between the patched driver's
-# capture netdev and the controller over gre100. The renamed module names
-# the netdev wavetail0; APs still running the pre-rename module expose it
-# as wifictl0, so resolve whichever the loaded driver actually created.
+# capture netdev (wavetail0) and the controller over gre100.
 data_dev() {
-    if ip link show wavetail0 >/dev/null 2>&1; then
-        echo wavetail0
-    else
-        echo wifictl0
-    fi
+    echo wavetail0
 }
 
-# Resolve a patched-driver module parameter path, falling back to the
-# pre-rename wifictl_* name for APs still on the old module.
+# Resolve a patched-driver module parameter path. mt76 (mt7915e/mt76) and
+# ath12k expose the same wavetail_* contract on different modules, so
+# search all of them by parameter name.
 mt76_param() {
-    if [ -e "$1" ]; then
-        echo "$1"
-    else
-        echo "$1" | sed 's/wavetail_/wifictl_/'
-    fi
+    local name="${1##*/}" mod path
+    for mod in mt7915e mt76 ath12k ath12k_wifi7; do
+        path="/sys/module/$mod/parameters/$name"
+        if [ -e "$path" ]; then
+            echo "$path"
+            return 0
+        fi
+    done
+    echo "$1"
+    return 1
 }
 
 # Split-MAC mode: the capture netdev is the bridge port that injects
@@ -191,7 +191,7 @@ ensure_wavetail_bridge() {
             esac
         done
     else
-        echo "tunnel-setup: WARNING: no capture netdev (custom mt7915e wavetail_nokey module not loaded)" >&2
+        echo "tunnel-setup: WARNING: no capture netdev (wavetail raw netdev not present)" >&2
     fi
 }
 
@@ -419,7 +419,7 @@ disable_unknown_unicast_flood() {
     # Tunnel ports keep flood enabled so a client's broadcast/multicast is
     # delivered to its controller owner once; local-breakout ports on br-lan
     # are intentionally left untouched.
-    for w in /sys/class/net/w[0-9]v* /sys/class/net/w[0-9]d* /sys/class/net/phy[0-9]*-ap /sys/class/net/wavetail0 /sys/class/net/wifictl0; do
+    for w in /sys/class/net/w[0-9]v* /sys/class/net/w[0-9]d* /sys/class/net/phy[0-9]*-ap /sys/class/net/wavetail0; do
         [ -e "$w" ] || continue
         name=$(basename "$w")
         [ -e "/sys/class/net/br100/brif/$name" ] || continue
@@ -469,12 +469,12 @@ set_mt76_frag_size() {
     local chunk p
     p=$(mt76_param /sys/module/mt76/parameters/wavetail_frag_size)
     if [ ! -w "$p" ]; then
-        echo "tunnel-setup: WARNING: mt76 frag_size param unavailable; raw chunks stay at the module default" >&2
+        echo "tunnel-setup: WARNING: wavetail frag_size param unavailable; raw chunks stay at the module default" >&2
         return 0
     fi
     chunk=$(raw_chunk_size "$1") || return 0
     echo "$chunk" > "$p" 2>/dev/null || \
-        echo "tunnel-setup: WARNING: failed to set mt76 frag_size=$chunk" >&2
+        echo "tunnel-setup: WARNING: failed to set wavetail frag_size=$chunk" >&2
 }
 
 l2tun_available() {
