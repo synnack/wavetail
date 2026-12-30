@@ -83,14 +83,45 @@ fn rfc5424_header_field(s: &str) -> String {
         .collect()
 }
 
-/// Format one RFC 5424 message (RFC 5424 §6: <PRI>1 TIMESTAMP HOSTNAME
-/// APP-NAME PROCID MSGID STRUCTURED-DATA MSG); NILVALUE "-" for absent
-/// PROCID/MSGID/STRUCTURED-DATA, CR/LF flattened in MSG.
-#[must_use] pub fn format_rfc5424(ts_us: i64, hostname: &str, app: &str, facility: &str, severity: u8, msg: &str) -> String {
-    let ts_us = ts_us.max(0);
+/// Convert Unix days since 1970-01-01 to a proleptic Gregorian date
+/// (Howard Hinnant's civil-from-days algorithm).
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// RFC 5424 §6.2.3 TIMESTAMP: RFC 3339 UTC `YYYY-MM-DDTHH:MM:SS.ffffffZ`,
+/// or NILVALUE `-` when no clock value is available.
+fn rfc5424_timestamp(ts_us: i64) -> String {
+    if ts_us <= 0 {
+        return "-".into();
+    }
     let secs = ts_us / 1_000_000;
     let micros = ts_us % 1_000_000;
-    let ts = format!("{secs}.{micros:06}Z");
+    let days = secs / 86_400;
+    let sod = secs % 86_400;
+    let (year, month, day) = civil_from_days(days);
+    let hour = sod / 3_600;
+    let minute = (sod % 3_600) / 60;
+    let second = sod % 60;
+    format!(
+        "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{micros:06}Z"
+    )
+}
+
+/// Format one RFC 5424 message (RFC 5424 §6: <PRI>1 TIMESTAMP HOSTNAME
+/// APP-NAME PROCID MSGID STRUCTURED-DATA MSG); NILVALUE "-" for absent
+/// TIMESTAMP/PROCID/MSGID/STRUCTURED-DATA, CR/LF flattened in MSG.
+#[must_use] pub fn format_rfc5424(ts_us: i64, hostname: &str, app: &str, facility: &str, severity: u8, msg: &str) -> String {
+    let ts = rfc5424_timestamp(ts_us);
     let pri = facility_code(facility) * 8 + severity.min(7);
     format!(
         "<{pri}>1 {ts} {} {} - - - {}",
@@ -137,7 +168,7 @@ mod tests {
     #[test]
     fn formats_rfc5424_with_priority_and_sanitized_message() {
         let s = format_rfc5424(1_700_000_000_123_456, "controller0", "wavetail", "local0", 4, "line1\nline2");
-        assert!(s.starts_with("<132>1 1700000000.123456Z controller0 wavetail - - - "));
+        assert!(s.starts_with("<132>1 2023-11-14T22:13:20.123456Z controller0 wavetail - - - "));
         assert!(s.ends_with("line1 line2"));
     }
 
@@ -152,18 +183,22 @@ mod tests {
     #[test]
     fn format_rfc5424_nilvalues_and_control_characters() {
         let s = format_rfc5424(0, "", "", "local0", 6, "hello café");
-        assert!(s.starts_with("<134>1 0.000000Z - - - - - hello café"), "{s}");
+        assert!(s.starts_with("<134>1 - - - - - - hello café"), "{s}");
         let s = format_rfc5424(1_700_000_000_000_000, "bad host\x01", "app\x7f", "local0", 6, "ok");
         assert!(s.contains(" bad_host_ app_ - - - ok"), "{s}");
         let s = format_rfc5424(-5, "h", "a", "local0", 6, "m");
-        assert!(s.starts_with("<134>1 0.000000Z h a"), "{s}");
+        assert!(s.starts_with("<134>1 - h a"), "{s}");
+        // 2000-02-29T00:00:00Z (leap day) and 1970-01-01T00:00:01Z.
+        assert_eq!(rfc5424_timestamp(951_782_400_000_000), "2000-02-29T00:00:00.000000Z");
+        assert_eq!(rfc5424_timestamp(1_000_000), "1970-01-01T00:00:01.000000Z");
+        assert_eq!(rfc5424_timestamp(0), "-");
     }
 
     #[test]
     fn parses_journal_json() {
         let line = r#"{"__REALTIME_TIMESTAMP":"1700000000123456","_HOSTNAME":"ctl0","SYSLOG_IDENTIFIER":"wavetail-controller","PRIORITY":"3","MESSAGE":"BFD down"}"#;
         let s = journal_to_syslog(line, "fallback", "local0");
-        assert!(s.starts_with("<131>1 1700000000.123456Z ctl0 wavetail-controller - - - BFD down"));
+        assert!(s.starts_with("<131>1 2023-11-14T22:13:20.123456Z ctl0 wavetail-controller - - - BFD down"));
         assert!(journal_to_syslog("plain text", "ctl0", "local0").contains("plain text"));
     }
 
