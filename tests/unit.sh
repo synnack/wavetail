@@ -346,8 +346,8 @@ cargo test --release --manifest-path controller/Cargo.toml \
 echo "== Agent bus end-to-end storm targets (release) =="
 cargo test --release --manifest-path controller/Cargo.toml --lib \
   reauth_storm_1024_clients_6_rounds -- --nocapture
-cargo test --release --manifest-path controller/Cargo.toml --lib \
-  reauth_storm_40k_radius_exchanges_per_second -- --nocapture
+SCALE_PURE_ASYNC=1 cargo test --release --manifest-path controller/Cargo.toml --lib \
+  controller_full_auth_storm_with_80k_active_clients -- --nocapture
 cargo test --release --manifest-path controller/Cargo.toml --lib \
   c_agent_bus_e2e_eap_storm_768_full_reauths -- --nocapture
 cargo test --release --manifest-path controller/Cargo.toml --lib \

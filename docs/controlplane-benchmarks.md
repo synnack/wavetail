@@ -1,30 +1,28 @@
 # Control-plane performance log
 
 All measurements below are release builds of the controller test suite on the
-shared dev host. Host load varied significantly (load average ~6-12), so
-elapsed times have noticeable run-to-run noise; CPU time splits are more
-stable for identifying regressions.
+shared dev host. Host load varied significantly, so elapsed times have
+noticeable run-to-run noise; CPU time splits are more stable for identifying
+regressions.
 
-Primary benchmark:
+A **full authentication** runs from association through DHCP completion:
+association (protobuf `/v1/agent/client`), 6 EAP rounds, and DHCPv4 ACK plus
+DHCPv6 Reply completion reported over the protobuf `/v1/agent/fingerprint`
+path. The reported rate is completed full authentications per second
+(`2000 / elapsed`). The target is **25k full auth/s** (80 ms for 2,000
+clients).
 
-```sh
-SCALE_SKIP_ASSOC=1 SCALE_SKIP_EAP=0 SCALE_SKIP_BINDING=1 SCALE_EAP_ROUNDS=6 \
-  wavetail_core --exact scale_tests::controller_full_auth_storm_with_80k_active_clients --nocapture
-```
-
-This drives 2,000 concurrent full authentications, each with 6 EAP rounds
-(12,000 RADIUS exchanges), against 80,000 seeded active clients. The reported
-rate is full authentications per second (`2000 / elapsed`).
-
-Production-path variant (no per-exchange benchmark oneshot waiter; each
-`submit_async` completion feeds that client's next round, matching AP
-pipelining):
+Primary production-path benchmark:
 
 ```sh
-SCALE_PURE_ASYNC=1 SCALE_SKIP_ASSOC=1 SCALE_SKIP_EAP=0 SCALE_SKIP_BINDING=1 \
-  SCALE_EAP_ROUNDS=6 wavetail_core --exact \
+SCALE_PURE_ASYNC=1 wavetail_core --exact \
   scale_tests::controller_full_auth_storm_with_80k_active_clients --nocapture
 ```
+
+This drives 2,000 concurrent full authentications (association + 6 EAP rounds
++ DHCPv4/DHCPv6 completion) against 80,000 seeded active clients. Individual
+phases can be isolated with `SCALE_SKIP_ASSOC=1`, `SCALE_SKIP_EAP=1`, and
+`SCALE_SKIP_DHCP=1`.
 
 ## Results
 
@@ -134,15 +132,15 @@ path.
 
 ## Remaining bottlenecks / next targets
 
-- Target is 40k full auth/s (50 ms for 2,000 full auths / 12,000 exchanges).
+- Target is 25k full auth/s (80 ms for 2,000 full auths from association through DHCPv4/DHCPv6 completion).
 - Current controller CPU split per 12,000 exchanges (approximate):
   - reactor kernel I/O: ~39-45 ms
   - accept path: ~36-45 ms (state writes ~9-11 ms, PMK/OKC/M1 ~28 ms)
   - RADIUS request build + response verify: ~25-30 ms
   - async scheduling/wakes: ~20 ms
-- To reach 40k full auth/s, the remaining per-exchange handler work and
-  kernel UDP overhead need roughly another 2x reduction (or parallel reactor
-  workers if the control-plane CPU budget allows).
+- To reach 25k full auth/s, association/DHCP state handling and the remaining
+  per-exchange handler work need to be reduced or parallelized within the
+  bounded control-plane worker budget.
 
 ## Tonight's optimization TODO
 
@@ -197,7 +195,7 @@ multi-connection live-update pool (rolling-upgrade JSON fallback remains).
   Tokio worker. Pure async best 69.2 ms (~28.9k auth/s), owned best 79.8 ms
   (~25.1k auth/s) on the same host run.
 
-### 4. Remaining CPU cuts toward 40k full auths/s
+### 4. Remaining CPU cuts toward 25k full auths/s
 - ~~Remove `StateKey` String allocations on hot lookups~~ (done: field ->
   client -> `Arc<StateKey>` index for hot user fields and EAPOL m1/tx_replay;
   still evaluate a secondary index for PMK/PMKSA writes).
@@ -219,11 +217,12 @@ multi-connection live-update pool (rolling-upgrade JSON fallback remains).
   RADIUS build/verify time in the storm.
 - ~~Evaluate parallel reactor workers / kernel UDP overhead to approach 40k
   full auth/s while staying <4 bounded workers.~~ Done with two sharded
-  reactor workers; best pure-async run is 69.2 ms (~28.9k auth/s). Remaining
-  gap to 50 ms is worker-side accept/state CPU plus loopback UDP kernel cost.
-- Re-measure with an external RADIUS server or clarify whether 40k target
-  means full 6-round auths/s or RADIUS exchanges/s; loopback kernel I/O is
-  ~35-55 ms across the reactor workers for 12k exchanges on this host.
+  reactor workers. The 40k RADIUS exchanges/s test remains a regression
+  contract only; the full-auth target is now 25k/s from association through
+  DHCPv4/DHCPv6 completion.
+- Re-measure with an external RADIUS server or clarify the remaining gap;
+  loopback kernel I/O is ~35-55 ms across the reactor workers for 12k
+  exchanges on this host.
 
 ## Live 2-AP scale note
 

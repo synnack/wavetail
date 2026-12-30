@@ -121,6 +121,18 @@ pub(crate) fn mac_bytes(mac: &str) -> [u8; 6] {
     out
 }
 
+pub(crate) const DHCPV6_ALL_SERVERS_MAC: [u8; 6] = [0x33, 0x33, 0, 1, 0, 2];
+pub(crate) const DHCPV6_ALL_SERVERS_IP: [u8; 16] = [
+    0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 2,
+];
+pub(crate) const DHCPV6_SERVER_LL: [u8; 16] = [
+    0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+];
+pub(crate) const DHCPV6_CONTROLLER_LL: [u8; 16] = [
+    0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xc0,
+];
+pub(crate) const TEST_ROUTER_MAC: [u8; 6] = [0x02, 0, 0, 0, 0, 0xfe];
+
 pub(crate) fn dhcpv4_frame(op: u8, msg_type: u8, client_mac: [u8; 6], xid: u32) -> Vec<u8> {
     let mut f = vec![0u8; 14 + 20 + 8 + 240 + 4];
     if op == 1 {
@@ -163,6 +175,13 @@ pub(crate) fn dhcpv4_frame(op: u8, msg_type: u8, client_mac: [u8; 6], xid: u32) 
     bootp[28..34].copy_from_slice(&client_mac);
     bootp[236..240].copy_from_slice(&[99, 130, 83, 99]);
     bootp[240..244].copy_from_slice(&[53, 1, msg_type, 255]);
+    finish_ipv4(&mut f);
+    f
+}
+
+pub(crate) fn dhcpv4_ack_frame(client_mac: [u8; 6], xid: u32, yiaddr: [u8; 4]) -> Vec<u8> {
+    let mut f = dhcpv4_frame(2, 5, client_mac, xid);
+    f[14 + 20 + 8 + 16..14 + 20 + 8 + 20].copy_from_slice(&yiaddr);
     finish_ipv4(&mut f);
     f
 }

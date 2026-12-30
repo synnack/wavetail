@@ -3,6 +3,12 @@
 //! AP process) so they measure controller state/relay cost only.
 
 use crate::StateStore;
+use crate::agent_bus_pb::{ClientAssocReport, FingerprintEvent, FingerprintReport};
+use crate::proxy_integration_tests::{
+    client_ll, dhcpv4_ack_frame, dhcpv4_frame, dhcpv6_frame, DHCPV6_ALL_SERVERS_IP,
+    DHCPV6_ALL_SERVERS_MAC, DHCPV6_CONTROLLER_LL, DHCPV6_SERVER_LL, TEST_ROUTER_MAC,
+};
+use prost::Message as _;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -13,6 +19,9 @@ const AP_CN: &str = "ap1";
 const IFACE: &str = "w2v5";
 const BSSID: [u8; 6] = [0x02, 0xaa, 0xbb, 0x00, 0x00, 0x10];
 const RELAY_SECRET: &[u8] = b"relay-test-secret";
+const VLAN_ID: u16 = 100;
+const ASSOC_MONO_BASE_MS: u64 = 1_000;
+const DHCP_FIRST_OBSERVATION_OFFSET_MS: u64 = 1;
 
 fn client_mac(index: usize) -> [u8; 6] {
     [0x02, 0xaa, 0xbb, 0x00, (index >> 8) as u8, index as u8]
@@ -173,19 +182,15 @@ fn round_eap(index: usize, round: usize) -> Vec<u8> {
     }
 }
 
-async fn route_raw(
-    store: &StateStore,
-    method: &str,
-    path: &str,
-    body: String,
-) -> Vec<u8> {
-    let resp = crate::api::route(
+async fn route_proto_raw(store: &StateStore, path: &str, body: &[u8]) -> Vec<u8> {
+    let resp = crate::api::route_proto(
         store,
-        method,
+        "POST",
         path,
-        body.as_bytes(),
+        body,
         false,
         Some(AP_CN),
+        None,
         None,
     )
     .await;
@@ -195,6 +200,105 @@ async fn route_raw(
         String::from_utf8_lossy(&resp)
     );
     resp
+}
+
+fn client_ipv4(index: usize) -> [u8; 4] {
+    [10, 100, ((index >> 8) & 0xff) as u8, ((index & 0xff) % 254 + 1) as u8]
+}
+
+async fn send_assoc(store: &StateStore, index: usize) {
+    let report = ClientAssocReport {
+        mac: mac_str(client_mac(index)),
+        vlan: i32::from(VLAN_ID),
+        band: "2g".into(),
+        ssid: "wavetail-eap".into(),
+        iface: IFACE.into(),
+        authorized: false,
+        new_assoc: true,
+        assoc_mono_ms: ASSOC_MONO_BASE_MS,
+        sent_mono_ms: ASSOC_MONO_BASE_MS,
+        authorized_mono_ms: 0,
+        boot_id: String::new(),
+        ft: false,
+        akm: 0,
+        psk_name: String::new(),
+    };
+    let _ = route_proto_raw(store, "/v1/agent/client", &report.encode_to_vec()).await;
+}
+
+async fn send_dhcp_complete(store: &StateStore, index: usize) {
+    let mac = client_mac(index);
+    let xid = 0x1000_0000u32 + index as u32;
+    let discover = dhcpv4_frame(1, 1, mac, xid);
+    let offer = dhcpv4_frame(2, 2, mac, xid);
+    let request = dhcpv4_frame(1, 3, mac, xid);
+    let ack = dhcpv4_ack_frame(mac, xid, client_ipv4(index));
+    let mut ll = client_ll(0);
+    ll[14] = ((index >> 8) & 0xff) as u8;
+    ll[15] = (index & 0xff) as u8;
+    let solicit = dhcpv6_frame(
+        1,
+        mac,
+        mac,
+        ll,
+        DHCPV6_ALL_SERVERS_MAC,
+        DHCPV6_ALL_SERVERS_IP,
+        546,
+        547,
+    );
+    let advertise = dhcpv6_frame(
+        2,
+        mac,
+        TEST_ROUTER_MAC,
+        DHCPV6_SERVER_LL,
+        [0x02, 0, 0, 0, 0, 0xc0],
+        DHCPV6_CONTROLLER_LL,
+        547,
+        546,
+    );
+    let request6 = dhcpv6_frame(
+        3,
+        mac,
+        mac,
+        ll,
+        DHCPV6_ALL_SERVERS_MAC,
+        DHCPV6_ALL_SERVERS_IP,
+        546,
+        547,
+    );
+    let reply6 = dhcpv6_frame(
+        7,
+        mac,
+        TEST_ROUTER_MAC,
+        DHCPV6_SERVER_LL,
+        [0x02, 0, 0, 0, 0, 0xc0],
+        DHCPV6_CONTROLLER_LL,
+        547,
+        546,
+    );
+    let events = [
+        ("dhcpv4", discover),
+        ("dhcpv4", offer),
+        ("dhcpv4", request),
+        ("dhcpv4", ack),
+        ("dhcpv6", solicit),
+        ("dhcpv6", advertise),
+        ("dhcpv6", request6),
+        ("dhcpv6", reply6),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(offset, (kind, frame))| FingerprintEvent {
+        r#type: kind.into(),
+        vlan: u32::from(VLAN_ID),
+        observed_mono_ms: Some(
+            ASSOC_MONO_BASE_MS + DHCP_FIRST_OBSERVATION_OFFSET_MS + offset as u64,
+        ),
+        frame,
+    })
+    .collect();
+    let report = FingerprintReport { events };
+    let _ = route_proto_raw(store, "/v1/agent/fingerprint", &report.encode_to_vec()).await;
 }
 
 fn env_flag(name: &str) -> bool {
@@ -207,52 +311,41 @@ fn env_usize(name: &str, default: usize) -> usize {
 
 async fn full_auth_client(store: &Arc<StateStore>, index: usize) -> (Duration, Duration, Duration) {
     let client = client_mac(index);
-    let mac = mac_str(client);
-    let assoc = format!(
-        r#"{{"mac":"{mac}","vlan":100,"band":"2g","ssid":"wavetail-eap","iface":"{IFACE}","authorized":false,"new_assoc":true}}"#
-    );
     let t0 = Instant::now();
     if !env_flag("SCALE_SKIP_ASSOC") {
-        let _ = route_raw(store.as_ref(), "POST", "/v1/agent/client", assoc).await;
+        send_assoc(store, index).await;
     }
     let t_assoc = t0.elapsed();
 
     let t1 = Instant::now();
     let rounds = env_usize("SCALE_EAP_ROUNDS", EAP_ROUNDS);
-    for round in 0..rounds {
-        // Mix the outer EAP method types across TTLS/GTC/PAP-style flows.
-        let eap = if round == 0 {
-            eap_identity(round as u8 + 1)
-        } else {
-            let method = match (index + round) % 3 {
-                0 => 21, // EAP-TTLS
-                1 => 6,  // EAP-GTC
-                _ => 26, // EAP-MSCHAPv2/PAP-style inner relay
+    if !env_flag("SCALE_SKIP_EAP") {
+        for round in 0..rounds {
+            // Mix the outer EAP method types across TTLS/GTC/PAP-style flows.
+            let eap = if round == 0 {
+                eap_identity(round as u8 + 1)
+            } else {
+                let method = match (index + round) % 3 {
+                    0 => 21, // EAP-TTLS
+                    1 => 6,  // EAP-GTC
+                    _ => 26, // EAP-MSCHAPv2/PAP-style inner relay
+                };
+                eap_response(round as u8 + 1, method, round)
             };
-            eap_response(round as u8 + 1, method, round)
-        };
-        if env_flag("SCALE_SKIP_EAP") {
-            continue;
-        }
-        let out = crate::eap_relay::submit_owned(
-            store.clone(), AP_CN, IFACE, client, BSSID, eap,
-        )
-        .await;
-        if round + 1 == rounds {
-            assert!(!out.is_empty(), "final EAP round must emit EAP-Success/M1");
+            let out = crate::eap_relay::submit_owned(
+                store.clone(), AP_CN, IFACE, client, BSSID, eap,
+            )
+            .await;
+            if round + 1 == rounds {
+                assert!(!out.is_empty(), "final EAP round must emit EAP-Success/M1");
+            }
         }
     }
 
     let t_eap = t1.elapsed();
-    let binding = format!(
-        r#"{{"mac":"{mac}","ap_ip":"10.0.0.1","ipv4":"10.100.{}.{}","ipv6":"2001:db8:100::{:x}"}}"#,
-        (index >> 8) & 0xff,
-        (index & 0xff) % 254 + 1,
-        index + 1,
-    );
     let t2 = Instant::now();
-    if !env_flag("SCALE_SKIP_BINDING") {
-        let _ = route_raw(store.as_ref(), "POST", "/v1/agent/binding", binding).await;
+    if !env_flag("SCALE_SKIP_DHCP") {
+        send_dhcp_complete(store, index).await;
     }
     (t_assoc, t_eap, t2.elapsed())
 }
@@ -297,57 +390,104 @@ async fn controller_full_auth_storm_with_80k_active_clients() {
     let start = Instant::now();
     let mut sum_assoc = Duration::ZERO;
     let mut sum_eap = Duration::ZERO;
-    let mut sum_binding = Duration::ZERO;
+    let mut sum_dhcp = Duration::ZERO;
     if env_flag("SCALE_PURE_ASYNC") {
         use std::sync::atomic::{AtomicUsize, Ordering};
         assert!(auth_clients <= 0x1_0000, "client MAC index exceeds 16 bits");
+        let skip_assoc = env_flag("SCALE_SKIP_ASSOC");
+        let skip_eap = env_flag("SCALE_SKIP_EAP");
+        let skip_dhcp = env_flag("SCALE_SKIP_DHCP");
         let notify = crate::eap_relay::async_completion_notify();
-        let before = crate::eap_relay::ASYNC_COMPLETIONS.load(Ordering::Relaxed);
-        let rounds_done: Arc<Vec<AtomicUsize>> =
-            Arc::new((0..auth_clients).map(|_| AtomicUsize::new(0)).collect());
-        let hook_rounds = rounds_done.clone();
-        let hook_store = store.clone();
-        let hook: Arc<dyn Fn([u8; 6]) + Send + Sync> = Arc::new(move |client: [u8; 6]| {
-            let index = ((client[4] as usize) << 8) | client[5] as usize;
-            let Some(rounds) = hook_rounds.get(index) else {
-                return;
-            };
-            let done = rounds.fetch_add(1, Ordering::Relaxed) + 1;
-            if done < eap_rounds {
+        let done_count = Arc::new(AtomicUsize::new(0));
+        if !skip_eap {
+            let rounds_done: Arc<Vec<AtomicUsize>> =
+                Arc::new((0..auth_clients).map(|_| AtomicUsize::new(0)).collect());
+            let hook_rounds = rounds_done.clone();
+            let hook_store = store.clone();
+            let hook_done = done_count.clone();
+            let hook: Arc<dyn Fn([u8; 6]) + Send + Sync> = Arc::new(move |client: [u8; 6]| {
+                let index = ((client[4] as usize) << 8) | client[5] as usize;
+                let Some(rounds) = hook_rounds.get(index) else {
+                    return;
+                };
+                let done = rounds.fetch_add(1, Ordering::Relaxed) + 1;
+                if done < eap_rounds {
+                    let ok = crate::eap_relay::submit_async(
+                        hook_store.clone(),
+                        AP_CN.to_string(),
+                        IFACE.to_string(),
+                        client,
+                        BSSID,
+                        round_eap(index, done),
+                    );
+                    if !ok {
+                        eprintln!("submit_async rejected client {index} round {done}");
+                    }
+                } else if skip_dhcp {
+                    hook_done.fetch_add(1, Ordering::Relaxed);
+                    notify.notify_one();
+                } else {
+                    let store = hook_store.clone();
+                    let done_count = hook_done.clone();
+                    tokio::spawn(async move {
+                        send_dhcp_complete(&store, index).await;
+                        done_count.fetch_add(1, Ordering::Relaxed);
+                        notify.notify_one();
+                    });
+                }
+            });
+            crate::eap_relay::set_async_completion_hook(Some(hook));
+        }
+        if skip_assoc && !skip_eap {
+            for i in 0..auth_clients {
                 let ok = crate::eap_relay::submit_async(
-                    hook_store.clone(),
+                    store.clone(),
                     AP_CN.to_string(),
                     IFACE.to_string(),
-                    client,
+                    client_mac(i),
                     BSSID,
-                    round_eap(index, done),
+                    round_eap(i, 0),
                 );
-                if !ok {
-                    eprintln!("submit_async rejected client {index} round {done}");
-                }
+                assert!(ok, "submit_async rejected client {i} round 0");
             }
-        });
-        crate::eap_relay::set_async_completion_hook(Some(hook));
-        for i in 0..auth_clients {
-            let ok = crate::eap_relay::submit_async(
-                store.clone(),
-                AP_CN.to_string(),
-                IFACE.to_string(),
-                client_mac(i),
-                BSSID,
-                round_eap(i, 0),
-            );
-            assert!(ok, "submit_async rejected client {i} round 0");
+        } else {
+            for i in 0..auth_clients {
+                let store = store.clone();
+                let done_count = done_count.clone();
+                tokio::spawn(async move {
+                    if !skip_assoc {
+                        send_assoc(&store, i).await;
+                    }
+                    if skip_eap {
+                        if !skip_dhcp {
+                            send_dhcp_complete(&store, i).await;
+                        }
+                        done_count.fetch_add(1, Ordering::Relaxed);
+                        notify.notify_one();
+                    } else {
+                        let ok = crate::eap_relay::submit_async(
+                            store.clone(),
+                            AP_CN.to_string(),
+                            IFACE.to_string(),
+                            client_mac(i),
+                            BSSID,
+                            round_eap(i, 0),
+                        );
+                        assert!(ok, "submit_async rejected client {i} round 0");
+                    }
+                });
+            }
         }
-        let target = before + (auth_clients * eap_rounds) as u64;
-        while crate::eap_relay::ASYNC_COMPLETIONS.load(Ordering::Relaxed) < target {
+        while done_count.load(Ordering::Relaxed) < auth_clients {
             let notified = notify.notified();
-            if crate::eap_relay::ASYNC_COMPLETIONS.load(Ordering::Relaxed) >= target {
+            if done_count.load(Ordering::Relaxed) >= auth_clients {
                 break;
             }
             notified.await;
         }
-        crate::eap_relay::set_async_completion_hook(None);
+        if !skip_eap {
+            crate::eap_relay::set_async_completion_hook(None);
+        }
     } else {
         let mut tasks = Vec::with_capacity(auth_clients);
         for i in 0..auth_clients {
@@ -355,10 +495,10 @@ async fn controller_full_auth_storm_with_80k_active_clients() {
             tasks.push(tokio::spawn(async move { full_auth_client(&store, i).await }));
         }
         for task in tasks {
-            let (a, e, b) = task.await.unwrap();
+            let (a, e, d) = task.await.unwrap();
             sum_assoc += a;
             sum_eap += e;
-            sum_binding += b;
+            sum_dhcp += d;
         }
     }
     let elapsed = start.elapsed();
@@ -376,7 +516,7 @@ async fn controller_full_auth_storm_with_80k_active_clients() {
         elapsed.as_millis()
     );
     eprintln!(
-        "phase totals: assoc={sum_assoc:?} eap={sum_eap:?} binding={sum_binding:?}"
+        "phase totals: assoc={sum_assoc:?} eap={sum_eap:?} dhcp={sum_dhcp:?}"
     );
     let mp = crate::eap_relay::MOCK_PACKETS.load(std::sync::atomic::Ordering::Relaxed).max(1);
     eprintln!(
@@ -432,6 +572,29 @@ async fn controller_full_auth_storm_with_80k_active_clients() {
         crate::eap_relay::MOCK_DRAIN_NS.load(std::sync::atomic::Ordering::Relaxed) / 1000,
         crate::eap_relay::MOCK_SEND_NS.load(std::sync::atomic::Ordering::Relaxed) / 1000,
     );
+    if !env_flag("SCALE_SKIP_ASSOC")
+        && !env_flag("SCALE_SKIP_EAP")
+        && !env_flag("SCALE_SKIP_DHCP")
+    {
+        let at = crate::now_ms();
+        for i in 0..auth_clients {
+            let mac = mac_str(client_mac(i));
+            for field in ["dhcpv4_ack", "dhcpv6_reply"] {
+                assert!(
+                    store
+                        .get(
+                            &crate::StateKey::UserField {
+                                client: mac.clone(),
+                                field: field.into(),
+                            },
+                            at,
+                        )
+                        .is_some(),
+                    "client {i} missing {field}",
+                );
+            }
+        }
+    }
     crate::eap_relay::test_reset();
 
     let rate = auth_clients as f64 / elapsed.as_secs_f64();
