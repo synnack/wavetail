@@ -421,9 +421,12 @@ pub async fn handle_packet(proxy: &RadiusProxy, data: &[u8]) -> Option<Vec<u8>> 
             let _ = crate::radius::accounting_presence(&packet, &proxy.store);
             let mut upstream_pkt = packet.clone();
             reencrypt_user_password(&packet, &mut upstream_pkt, &proxy.ap_secret, &proxy.upstream_secret, &req_auth);
-            if upstream_pkt.message_authenticator_attr().is_some() {
-                crate::radius::set_message_authenticator(&mut upstream_pkt, None, &proxy.upstream_secret);
-            }
+            // RFC 3579 §3.3: EAP-Message and Message-Authenticator MUST NOT
+            // appear in an Accounting-Request. Removing them avoids the
+            // circular Request-Authenticator/MA dependency and keeps the
+            // forwarded Request Authenticator valid for upstream.
+            upstream_pkt.remove(crate::radius::ATTR_EAP_MESSAGE);
+            upstream_pkt.remove(crate::radius::ATTR_MESSAGE_AUTHENTICATOR);
             sign_request_authenticator(&mut upstream_pkt, &proxy.upstream_secret);
             let upstream_auth = upstream_pkt.authenticator;
             let upstream_resp = upstream_exchange(proxy, proxy.acct_upstream, &upstream_pkt.encode()).await.ok()?;
@@ -969,6 +972,51 @@ mod tests {
         let resp_bytes = handle_packet(&p, &req.encode()).await.expect("acct response");
         assert!(metric_value(&store, "wavetail_radius_accounting_requests_total") > acct_before);
         task.await.unwrap();
+        let resp = Packet::parse(&resp_bytes).unwrap();
+        assert_eq!(resp.code, ACCOUNTING_RESPONSE);
+        assert!(verify_response_authenticator(&resp, &req.authenticator, b"ap-secret"));
+    }
+
+    #[tokio::test]
+    async fn accounting_forward_strips_eap_and_ma_and_signs_request() {
+        let _eap_lock = crate::eap_relay::test_lock().await;
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
+        let seen_srv = seen.clone();
+        let task = tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            let (n, src) = sock.recv_from(&mut buf).await.unwrap();
+            let req = Packet::parse(&buf[..n]).unwrap();
+            assert_eq!(req.code, ACCOUNTING_REQUEST);
+            assert!(verify_request_authenticator(&req, b"upstream-secret"));
+            assert!(req.get(crate::radius::ATTR_EAP_MESSAGE).is_none());
+            assert!(req.get(crate::radius::ATTR_MESSAGE_AUTHENTICATOR).is_none());
+            seen_srv.lock().unwrap().push(buf[..n].to_vec());
+            let mut resp = Packet {
+                code: ACCOUNTING_RESPONSE,
+                id: req.id,
+                authenticator: [0; 16],
+                attrs: Vec::new(),
+            };
+            sign_response_authenticator(&mut resp, &req.authenticator, b"upstream-secret");
+            sock.send_to(&resp.encode(), src).await.unwrap();
+        });
+        let store = Arc::new(StateStore::new("acct-strip-ma"));
+        let p = proxy(addr, addr, store);
+        let mut req = Packet {
+            code: ACCOUNTING_REQUEST,
+            id: 14,
+            authenticator: [0; 16],
+            attrs: Vec::new(),
+        };
+        req.add(ATTR_USER_NAME, b"alice".to_vec());
+        req.add(crate::radius::ATTR_EAP_MESSAGE, vec![2, 1, 0, 4]);
+        req.add(crate::radius::ATTR_MESSAGE_AUTHENTICATOR, vec![0u8; 16]);
+        sign_request_authenticator(&mut req, b"ap-secret");
+        let resp_bytes = handle_packet(&p, &req.encode()).await.expect("acct response");
+        task.await.unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 1);
         let resp = Packet::parse(&resp_bytes).unwrap();
         assert_eq!(resp.code, ACCOUNTING_RESPONSE);
         assert!(verify_response_authenticator(&resp, &req.authenticator, b"ap-secret"));

@@ -4831,6 +4831,12 @@ mod eap_relay_tests {
                 stop.get(crate::radius::ATTR_ACCT_STATUS_TYPE).map(|v| u32::from_be_bytes([v[0], v[1], v[2], v[3]])),
                 Some(2)
             );
+            assert_eq!(
+                stop.get(crate::radius::ATTR_ACCT_TERMINATE_CAUSE)
+                    .map(|v| u32::from_be_bytes([v[0], v[1], v[2], v[3]])),
+                Some(4),
+                "RFC 2866 Idle Timeout is cause 4"
+            );
             assert!(stop.get(crate::radius::ATTR_ACCT_SESSION_TIME).is_some());
             assert!(stop.get(crate::radius::ATTR_ACCT_INPUT_OCTETS).is_some());
         }

@@ -102,7 +102,7 @@ pub const ATTR_FRAMED_IP_ADDRESS: u8 = 8;
 pub const ATTR_ACCT_INPUT_OCTETS: u8 = 42;
 pub const ATTR_ACCT_OUTPUT_OCTETS: u8 = 43;
 pub const ATTR_NAS_IDENTIFIER: u8 = 60;
-pub const ATTR_ACCT_DELAY_TIME: u8 = 104;
+pub const ATTR_ACCT_DELAY_TIME: u8 = 41;
 pub const ATTR_STATE: u8 = 24;
 pub const EAP_HEADER_LEN: usize = 4;
 pub const EAP_FAILURE_CODE: u8 = 4;
@@ -606,6 +606,7 @@ fn push_wire_attr(out: &mut Vec<u8>, typ: u8, value: &[u8]) {
     in_octets: u32,
     out_octets: u32,
     terminate: Option<u32>,
+    delay_s: u32,
     secret: &[u8],
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(256);
@@ -624,7 +625,7 @@ fn push_wire_attr(out: &mut Vec<u8>, typ: u8, value: &[u8]) {
     if let Some(t) = terminate {
         push_wire_attr(&mut out, ATTR_ACCT_TERMINATE_CAUSE, &be32(t));
     }
-    push_wire_attr(&mut out, ATTR_ACCT_DELAY_TIME, &be32(0));
+    push_wire_attr(&mut out, ATTR_ACCT_DELAY_TIME, &be32(delay_s));
     let len = out.len() as u16;
     out[2..4].copy_from_slice(&len.to_be_bytes());
     let mut h = Md5::new();
@@ -1405,6 +1406,34 @@ fn capture_pmk_from_msk_owned(
 }
 
 
+/// Map an RFC 2866 §5.10 Acct-Terminate-Cause integer to its canonical
+/// name. Unknown values are preserved as decimal text instead of being
+/// decoded as UTF-8 bytes.
+#[must_use]
+pub(crate) fn terminate_cause_name(code: u32) -> String {
+    match code {
+        1 => "User Request".into(),
+        2 => "Lost Carrier".into(),
+        3 => "Lost Service".into(),
+        4 => "Idle Timeout".into(),
+        5 => "Session Timeout".into(),
+        6 => "Admin Reset".into(),
+        7 => "Admin Reboot".into(),
+        8 => "Port Error".into(),
+        9 => "NAS Error".into(),
+        10 => "NAS Request".into(),
+        11 => "NAS Reboot".into(),
+        12 => "Port Unneeded".into(),
+        13 => "Port Preempted".into(),
+        14 => "Port Suspended".into(),
+        15 => "Service Unavailable".into(),
+        16 => "Callback".into(),
+        17 => "User Error".into(),
+        18 => "Host Request".into(),
+        other => other.to_string(),
+    }
+}
+
 /// Best-effort presence record from RADIUS accounting: Start/Stop/Interim
 /// for a client (RFC 2866 §4.1/§5.1), stored in live state (synced to the
 /// peer controller) and usable for session timelines. Returns the status type
@@ -1463,9 +1492,12 @@ pub fn accounting_presence(
     fields.insert("output_octets".into(), serde_json::json!(output));
     let session_time = u32_be(packet.get(ATTR_ACCT_SESSION_TIME));
     fields.insert("session_time_s".into(), serde_json::json!(session_time));
-    let terminate = packet.get_string(ATTR_ACCT_TERMINATE_CAUSE).unwrap_or_default();
-    if !terminate.is_empty() {
-        fields.insert("terminate_cause".into(), serde_json::json!(terminate));
+    if let Some(v) = packet.get(ATTR_ACCT_TERMINATE_CAUSE).filter(|v| v.len() == 4) {
+        let code = u32::from_be_bytes([v[0], v[1], v[2], v[3]]);
+        fields.insert(
+            "terminate_cause".into(),
+            serde_json::json!(terminate_cause_name(code)),
+        );
     }
     store.set_local(
         StateKey::UserField { client: client.clone(), field: "radius_session".into() },
@@ -1588,6 +1620,46 @@ mod tests {
         req.add(ATTR_CALLING_STATION_ID, b"aa:bb:cc:dd:ee:ff".to_vec());
         req.add(ATTR_ACCT_STATUS_TYPE, vec![1]);
         assert_eq!(accounting_presence(&req, &store).unwrap(), None);
+    }
+
+    #[test]
+    fn accounting_request_wire_uses_rfc2866_delay_and_terminate_cause() {
+        assert_eq!(ATTR_ACCT_DELAY_TIME, 41);
+        let wire = encode_accounting_request(
+            7, ACCT_STATUS_STOP, "sess-1", "alice", "calling", "called", "nas",
+            42, 10, 20, Some(4), 7, b"secret",
+        );
+        let p = Packet::parse(&wire).unwrap();
+        assert_eq!(p.get(ATTR_ACCT_DELAY_TIME), Some(&7u32.to_be_bytes()[..]));
+        assert_eq!(p.get(ATTR_ACCT_TERMINATE_CAUSE), Some(&4u32.to_be_bytes()[..]));
+        assert!(verify_request_authenticator(&p, b"secret"));
+        assert!(p.get(104).is_none());
+    }
+
+    #[tokio::test]
+    async fn accounting_presence_decodes_terminate_cause_integer() {
+        use crate::StateStore;
+        let store = std::sync::Arc::new(StateStore::new("test"));
+        let mut req = Packet {
+            code: ACCOUNTING_REQUEST,
+            id: 5,
+            authenticator: [0; 16],
+            attrs: Vec::new(),
+        };
+        req.add(ATTR_USER_NAME, b"alice".to_vec());
+        req.add(ATTR_CALLING_STATION_ID, b"aa:bb:cc:dd:ee:ff".to_vec());
+        req.add(ATTR_ACCT_STATUS_TYPE, [0, 0, 0, 2].to_vec());
+        req.add(ATTR_ACCT_SESSION_ID, b"s-2".to_vec());
+        req.add(ATTR_ACCT_TERMINATE_CAUSE, [0, 0, 0, 4].to_vec());
+        assert_eq!(accounting_presence(&req, &store).unwrap(), Some("Stop"));
+        let key = StateKey::UserField {
+            client: "aa:bb:cc:dd:ee:ff".into(),
+            field: "radius_session".into(),
+        };
+        let stored = store.get(&key, crate::now_ms()).unwrap();
+        assert_eq!(stored["terminate_cause"], "Idle Timeout");
+        // Unknown cause codes stay numeric rather than becoming UTF-8 garbage.
+        assert_eq!(terminate_cause_name(999), "999");
     }
 
     #[tokio::test]

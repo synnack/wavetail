@@ -326,7 +326,7 @@ const RADIUS_AUTH_LEN: usize = 16;
 const ACCT_STATUS_START: u32 = 1;
 const ACCT_STATUS_STOP: u32 = 2;
 const ACCT_STATUS_INTERIM_UPDATE: u32 = 3;
-const ACCT_TERMINATE_IDLE_TIMEOUT: u32 = 16;
+const ACCT_TERMINATE_IDLE_TIMEOUT: u32 = 4;
 const ACCT_INTERIM_INTERVAL_MS: u64 = 300_000;
 const ACCT_SWEEP_INTERVAL_SECS: u64 = 60;
 
@@ -2748,6 +2748,67 @@ fn acct_key(client: &str) -> StateKey {
     StateKey::UserField { client: client.to_string(), field: "acct".into() }
 }
 
+/// Reuse an unacknowledged Start session record so retries keep the same
+/// Acct-Session-Id (RFC 2866 §3/§5.1) and only update Acct-Delay-Time and the
+/// Request Authenticator. A closed record (with terminate_cause) starts a new
+/// session instead.
+fn pending_acct_session(
+    value: Option<&serde_json::Value>,
+    bssid: [u8; 6],
+    default_ssid: &str,
+) -> Option<AcctSession> {
+    let v = value?;
+    if v.get("open").and_then(serde_json::Value::as_bool) != Some(false) {
+        return None;
+    }
+    if v.get("terminate_cause").is_some_and(|t| !t.is_null()) {
+        return None;
+    }
+    let session_id = v.get("session_id")?.as_str()?.to_string();
+    if session_id.is_empty() {
+        return None;
+    }
+    let started_ms = v.get("started_ms")?.as_u64()?;
+    let base_in = v.get("base_in")?.as_u64()?;
+    let base_out = v.get("base_out")?.as_u64()?;
+    let ssid = v
+        .get("ssid")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(default_ssid)
+        .to_string();
+    Some(AcctSession { session_id, bssid, ssid, started_ms, base_in, base_out })
+}
+
+fn store_pending_acct(
+    store: &StateStore,
+    client: &str,
+    ap_cn: &str,
+    bssid: impl std::borrow::Borrow<[u8; 6]>,
+    s: &AcctSession,
+    now: u64,
+) {
+    let bssid = std::borrow::Borrow::<[u8; 6]>::borrow(&bssid);
+    store.set_acct_record(
+        client,
+        crate::AcctRecord {
+            session_id: s.session_id.clone(),
+            ap: ap_cn.to_string(),
+            bssid: crate::splitmac::mac_str(bssid),
+            ssid: s.ssid.clone(),
+            started_ms: s.started_ms,
+            base_in: s.base_in,
+            base_out: s.base_out,
+            last_ms: now,
+            in_octets: 0,
+            out_octets: 0,
+            open: false,
+            terminate_cause: None,
+            session_time_s: None,
+        },
+        Some(now + crate::TWO_DAY_MS),
+    );
+}
+
 /// Build an Accounting-Request (RFC 2866 §4.1/§5.1-§5.10): status type,
 /// session id, user/calling/called station, NAS identifier, session time,
 /// input/output octets, terminate cause, and delay time.
@@ -2762,10 +2823,12 @@ fn build_accounting_packet(
     in_octets: u64,
     out_octets: u64,
     id: u8,
+    now: u64,
+    delay_s: u32,
 ) -> Result<Packet, String> {
         let client = std::borrow::Borrow::<[u8; 6]>::borrow(&client);
         let bssid = std::borrow::Borrow::<[u8; 6]>::borrow(&bssid);
-    let elapsed_s = ((crate::now_ms().saturating_sub(session.started_ms)) / 1000) as u32;
+    let elapsed_s = ((now.saturating_sub(session.started_ms)) / 1000) as u32;
     let mut p = Packet {
         code: ACCOUNTING_REQUEST,
         id,
@@ -2815,7 +2878,7 @@ fn build_accounting_packet(
     }
     p.attrs.push(crate::radius::Attribute {
         typ: ATTR_ACCT_DELAY_TIME,
-        value: be32(0),
+        value: be32(delay_s),
     });
     sign_request_authenticator(&mut p, &cfg.secret);
     Ok(p)
@@ -2942,8 +3005,8 @@ pub async fn open_acct_session(
     client: &[u8; 6],
     bssid: &[u8; 6],
     now: u64,
-) {
-    let Some(cfg) = configured() else { return };
+) -> bool {
+    let Some(cfg) = configured() else { return false };
     let client_s = crate::splitmac::mac_str(client);
     let now_v = store.get(&acct_key(&client_s), now);
     if now_v
@@ -2951,32 +3014,48 @@ pub async fn open_acct_session(
         .and_then(|v| v.get("open").and_then(serde_json::Value::as_bool))
         .unwrap_or(false)
     {
-        return; // already open
+        return false; // already open
     }
     let iface = crate::ptk::keyed_bss_registry(store, ap_cn, now)
         .into_iter()
         .find(|(_, m)| m.eq_ignore_ascii_case(&crate::splitmac::mac_str(bssid)))
         .map(|(i, _)| i)
         .unwrap_or_default();
-    let ssid = crate::ptk::find_ap_profile(store, ap_cn, Some(&iface), now)
+    let default_ssid = crate::ptk::find_ap_profile(store, ap_cn, Some(&iface), now)
         .map(|(s, _, _)| s)
         .unwrap_or_default();
-    let (cur_in, cur_out) = crate::dataplane::octets_for(client);
-    let session = AcctSession {
-        session_id: format!("{now:016x}"),
-        bssid: *bssid,
-        ssid,
-        started_ms: now,
-        base_in: cur_in,
-        base_out: cur_out,
+    let (session, delay_s) = match pending_acct_session(now_v.as_ref(), *bssid, &default_ssid) {
+        Some(s) => {
+            let delay = ((now.saturating_sub(s.started_ms)) / 1000) as u32;
+            (s, delay)
+        }
+        None => {
+            let (cur_in, cur_out) = crate::dataplane::octets_for(client);
+            (
+                AcctSession {
+                    session_id: format!("{now:016x}"),
+                    bssid: *bssid,
+                    ssid: default_ssid,
+                    started_ms: now,
+                    base_in: cur_in,
+                    base_out: cur_out,
+                },
+                0,
+            )
+        }
     };
     let Ok(pkt) = build_accounting_packet(
-        &cfg, client, bssid, &session.ssid, &session, ACCT_STATUS_START, None, 0, 0, next_radius_id(),
+        &cfg, client, bssid, &session.ssid, &session, ACCT_STATUS_START, None, 0, 0,
+        next_radius_id(), now, delay_s,
     ) else {
-        return;
+        return false;
     };
     if send_acct(&cfg, &pkt).await {
         store_session(store, &client_s, ap_cn, bssid, &session.ssid, &session, 0, 0, true, None, now);
+        true
+    } else {
+        store_pending_acct(store, &client_s, ap_cn, bssid, &session, now);
+        false
     }
 }
 
@@ -3023,25 +3102,36 @@ fn open_acct_session_with_profile(
     {
         return;
     }
-    let (cur_in, cur_out) = crate::dataplane::octets_for(client);
-    let session = AcctSession {
-        session_id: format!("{now:016x}"),
-        bssid: *bssid,
-        ssid: ssid.to_string(),
-        started_ms: now,
-        base_in: cur_in,
-        base_out: cur_out,
+    let (session, delay_s) = match pending_acct_session(now_v.as_ref(), *bssid, ssid) {
+        Some(s) => {
+            let delay = ((now.saturating_sub(s.started_ms)) / 1000) as u32;
+            (s, delay)
+        }
+        None => {
+            let (cur_in, cur_out) = crate::dataplane::octets_for(client);
+            (
+                AcctSession {
+                    session_id: format!("{now:016x}"),
+                    bssid: *bssid,
+                    ssid: ssid.to_string(),
+                    started_ms: now,
+                    base_in: cur_in,
+                    base_out: cur_out,
+                },
+                0,
+            )
+        }
     };
     #[cfg(test)]
     let wire_t0 = thread_cpu_ns();
     let called = {
-        let mut c = Vec::with_capacity(18 + ssid.len());
+        let mut c = Vec::with_capacity(18 + session.ssid.len());
         push_mac_colon(&mut c, bssid);
         c.push(b':');
-        c.extend_from_slice(ssid.as_bytes());
+        c.extend_from_slice(session.ssid.as_bytes());
         String::from_utf8(c).unwrap_or_default()
     };
-    let elapsed_s = 0u32;
+    let elapsed_s = ((now.saturating_sub(session.started_ms)) / 1000) as u32;
     let wire = radius::encode_accounting_request(
         next_radius_id(),
         1,
@@ -3054,22 +3144,23 @@ fn open_acct_session_with_profile(
         0,
         0,
         None,
+        delay_s,
         &cfg.secret,
     );
     let sent = send_acct_encoded_nowait(&cfg, &wire);
+    if !sent {
+        store_pending_acct(store, &client_s, ap_cn, bssid, &session, now);
+        return;
+    }
     #[cfg(test)]
     {
         ACCT_WIRE_NS.fetch_add(thread_cpu_ns().saturating_sub(wire_t0), std::sync::atomic::Ordering::Relaxed);
-        if sent {
-            let st0 = thread_cpu_ns();
-            store_session(store, &client_s, ap_cn, bssid, ssid, &session, 0, 0, true, None, now);
-            ACCT_STORE_NS.fetch_add(thread_cpu_ns().saturating_sub(st0), std::sync::atomic::Ordering::Relaxed);
-        }
+        let st0 = thread_cpu_ns();
+        store_session(store, &client_s, ap_cn, bssid, &session.ssid, &session, 0, 0, true, None, now);
+        ACCT_STORE_NS.fetch_add(thread_cpu_ns().saturating_sub(st0), std::sync::atomic::Ordering::Relaxed);
     }
     #[cfg(not(test))]
-    if sent {
-        store_session(store, &client_s, ap_cn, bssid, ssid, &session, 0, 0, true, None, now);
-    }
+    store_session(store, &client_s, ap_cn, bssid, &session.ssid, &session, 0, 0, true, None, now);
 }
 
 /// Fire-and-forget accounting Start for the EAP accept hot path: the client's
@@ -3096,22 +3187,36 @@ fn open_acct_session_nowait(
     {
         return;
     }
-    let (cur_in, cur_out) = crate::dataplane::octets_for(client);
-    let session = AcctSession {
-        session_id: format!("{now:016x}"),
-        bssid: *bssid,
-        ssid: ssid.to_string(),
-        started_ms: now,
-        base_in: cur_in,
-        base_out: cur_out,
+    let (session, delay_s) = match pending_acct_session(now_v.as_ref(), *bssid, ssid) {
+        Some(s) => {
+            let delay = ((now.saturating_sub(s.started_ms)) / 1000) as u32;
+            (s, delay)
+        }
+        None => {
+            let (cur_in, cur_out) = crate::dataplane::octets_for(client);
+            (
+                AcctSession {
+                    session_id: format!("{now:016x}"),
+                    bssid: *bssid,
+                    ssid: ssid.to_string(),
+                    started_ms: now,
+                    base_in: cur_in,
+                    base_out: cur_out,
+                },
+                0,
+            )
+        }
     };
     let Ok(pkt) = build_accounting_packet(
-        &cfg, client, bssid, ssid, &session, ACCT_STATUS_START, None, 0, 0, next_radius_id(),
+        &cfg, client, bssid, &session.ssid, &session, ACCT_STATUS_START, None, 0, 0,
+        next_radius_id(), now, delay_s,
     ) else {
         return;
     };
     if send_acct_nowait(&cfg, &pkt) {
-        store_session(store, &client_s, ap_cn, bssid, ssid, &session, 0, 0, true, None, now);
+        store_session(store, &client_s, ap_cn, bssid, &session.ssid, &session, 0, 0, true, None, now);
+    } else {
+        store_pending_acct(store, &client_s, ap_cn, bssid, &session, now);
     }
 }
 
@@ -3252,8 +3357,9 @@ pub async fn accounting_tick(store: &StateStore, now: u64) -> usize {
             .and_then(|v| v.get("open").and_then(serde_json::Value::as_bool))
             .unwrap_or(false);
         if !open {
-            open_acct_session(store, &l.ap_cn, &l.mac, &l.bssid, now_v).await;
-            sent += 1;
+            if open_acct_session(store, &l.ap_cn, &l.mac, &l.bssid, now_v).await {
+                sent += 1;
+            }
             continue;
         }
         // Interim at most every 5 min (hostapd's default interim interval).
@@ -3277,7 +3383,7 @@ pub async fn accounting_tick(store: &StateStore, now: u64) -> usize {
             (cur_in.saturating_sub(session.base_in), cur_out.saturating_sub(session.base_out));
         let Ok(pkt) = build_accounting_packet(
             &cfg, l.mac, l.bssid, &session.ssid, &session, ACCT_STATUS_INTERIM_UPDATE, None, in_o, out_o,
-            next_radius_id(),
+            next_radius_id(), now_v, 0,
         ) else {
             continue;
         };
@@ -3289,7 +3395,7 @@ pub async fn accounting_tick(store: &StateStore, now: u64) -> usize {
             sent += 1;
         }
     }
-    // Dead sessions: Stop with Idle Timeout (16), preserving final octets.
+    // Dead sessions: Stop with Idle Timeout (4), preserving final octets.
     for u in &snap {
         let StateKey::UserField { client, field } = &u.key else {
             continue;
@@ -3324,7 +3430,7 @@ pub async fn accounting_tick(store: &StateStore, now: u64) -> usize {
         let Ok(client_mac) = crate::ha::parse_mac(client) else { continue };
         let Ok(pkt) = build_accounting_packet(
             &cfg, client_mac, bssid, ssid, &session, ACCT_STATUS_STOP, Some(ACCT_TERMINATE_IDLE_TIMEOUT), in_o, out_o,
-            next_radius_id(),
+            next_radius_id(), now, 0,
         ) else {
             continue;
         };
@@ -4805,6 +4911,107 @@ pub(crate) mod eap_relay_tests {
         );
     }
 
+
+    #[tokio::test]
+    async fn accounting_start_retry_reuses_session_id_and_updates_delay() {
+        let _g = TEST_LOCK.lock().await;
+        let srv = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let acct_addr = srv.local_addr().unwrap();
+        let packets = Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
+        let packets_srv = packets.clone();
+        let h = std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            for i in 0..2 {
+                let (n, peer) = srv.recv_from(&mut buf).unwrap();
+                let req = Packet::parse(&buf[..n]).unwrap();
+                assert_eq!(req.code, ACCOUNTING_REQUEST);
+                assert!(crate::radius::verify_request_authenticator(&req, SECRET));
+                packets_srv.lock().unwrap().push(buf[..n].to_vec());
+                if i == 1 {
+                    let mut resp = Packet {
+                        code: ACCOUNTING_RESPONSE,
+                        id: req.id,
+                        authenticator: [0; 16],
+                        attrs: Vec::new(),
+                    };
+                    sign_response_authenticator(&mut resp, &req.authenticator, SECRET);
+                    let _ = srv.send_to(&resp.encode(), peer);
+                }
+            }
+        });
+        let dead = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let cfg = EapRelayConfig {
+            upstream: dead,
+            acct_upstream: acct_addr,
+            secret: Arc::new(SECRET.to_vec()),
+            nas_identifier: "test-nas".into(),
+            timeout: Duration::from_millis(100),
+        };
+        init(cfg);
+        let store = store();
+        store.set_local(
+            crate::StateKey::UserField { client: "ap:ap2".into(), field: "keyed_bss".into() },
+            serde_json::json!({"w2v5": crate::splitmac::mac_str(&BSSID)}),
+            None,
+        );
+        store.set_local(
+            crate::StateKey::UserField { client: "ap:ap2".into(), field: "profile:default_radio0".into() },
+            serde_json::json!({"ifaces": "default_radio0", "ifname": "w2v5",
+                               "ssid": "wavetail-eap", "encryption": "wpa2", "key": ""}),
+            None,
+        );
+        let now = crate::now_ms();
+        let mac = crate::splitmac::mac_str(&CLIENT);
+        store.set_local(
+            crate::StateKey::UserField { client: mac.clone(), field: "tk".into() },
+            serde_json::json!({"kck_verified": true, "aa": crate::splitmac::mac_str(&BSSID), "at_ms": now}),
+            None,
+        );
+        store.set_local(
+            crate::StateKey::UserField { client: mac.clone(), field: "last_seen".into() },
+            serde_json::json!(now),
+            Some(now + 3_600_000),
+        );
+        assert_eq!(accounting_tick(&store, now).await, 0, "first Start times out");
+        let pending = store.get(
+            &crate::StateKey::UserField { client: mac.clone(), field: "acct".into() },
+            now + 1,
+        ).expect("pending acct record");
+        assert_eq!(pending["open"], false);
+        assert!(pending.get("terminate_cause").is_none());
+        let sid = pending["session_id"].as_str().unwrap().to_string();
+        assert_eq!(accounting_tick(&store, now + 1_000).await, 1, "retry Start succeeds");
+        h.join().unwrap();
+        let pkts = packets.lock().unwrap();
+        assert_eq!(pkts.len(), 2);
+        let first = Packet::parse(&pkts[0]).unwrap();
+        let second = Packet::parse(&pkts[1]).unwrap();
+        assert_eq!(
+            first.get_string(ATTR_ACCT_SESSION_ID).as_deref(),
+            Some(sid.as_str()),
+            "retry must keep the Acct-Session-Id"
+        );
+        assert_eq!(
+            second.get_string(ATTR_ACCT_SESSION_ID).as_deref(),
+            Some(sid.as_str())
+        );
+        assert_eq!(
+            first.get(ATTR_ACCT_DELAY_TIME).map(|v| u32::from_be_bytes([v[0], v[1], v[2], v[3]])),
+            Some(0)
+        );
+        assert!(
+            second.get(ATTR_ACCT_DELAY_TIME)
+                .map(|v| u32::from_be_bytes([v[0], v[1], v[2], v[3]]))
+                .unwrap_or(0) >= 1,
+            "retry must update Acct-Delay-Time"
+        );
+        assert_ne!(first.id, second.id);
+        let opened = store.get(
+            &crate::StateKey::UserField { client: mac, field: "acct".into() },
+            now + 1_001,
+        ).unwrap();
+        assert_eq!(opened["open"], true);
+    }
 
     #[tokio::test]
     async fn accounting_storm_start_interim_stop_signed_and_complete() {
