@@ -1452,6 +1452,55 @@ fn render_ap_detail(v: &serde_json::Value, requested: &str) -> String {
     if let Some(err) = s("telemetry_error") {
         detail_line(&mut out, "telemetry error", err);
     }
+    let radios = v.get("radios").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+    if !radios.is_empty() {
+        out.push_str("  radios\n");
+        for r in radios {
+            let field = |k: &str| {
+                r.get(k)
+                    .and_then(|x| x.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("-")
+            };
+            out.push_str(&format!(
+                "    {}: band={} uci_section={} driver={} channel_mhz={} width_mhz={}\n",
+                field("phy"),
+                field("band"),
+                field("uci_section"),
+                field("driver"),
+                field("channel_mhz"),
+                field("width_mhz"),
+            ));
+        }
+    }
+    let bsses = v.get("bsses").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+    if !bsses.is_empty() {
+        out.push_str("  live BSSes\n");
+        for b in bsses {
+            let field = |k: &str| {
+                b.get(k)
+                    .and_then(|x| x.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("-")
+            };
+            let channel = b
+                .get("channel")
+                .and_then(serde_json::Value::as_u64)
+                .map_or_else(|| "-".into(), |c| c.to_string());
+            let op_class = b
+                .get("op_class")
+                .and_then(serde_json::Value::as_u64)
+                .map_or_else(|| "-".into(), |c| c.to_string());
+            out.push_str(&format!(
+                "    {} ssid={} iface={} channel={} op_class={}\n",
+                field("bssid"),
+                field("ssid"),
+                field("iface"),
+                channel,
+                op_class,
+            ));
+        }
+    }
     let interfaces = v.get("interfaces").and_then(|x| x.as_array()).cloned().unwrap_or_default();
     if !interfaces.is_empty() {
         out.push_str("  interfaces\n");
@@ -4896,6 +4945,21 @@ mod cli_cleanup_tests {
                 "band": "5g",
                 "signal_dbm": -55.0
             }],
+            "radios": [{
+                "phy": "phy0",
+                "band": "5g",
+                "uci_section": "radio0_band1",
+                "driver": "ath12k_wifi7_ahb",
+                "channel_mhz": "5180",
+                "width_mhz": "80"
+            }],
+            "bsses": [{
+                "iface": "w5v5",
+                "bssid": "02:00:00:00:00:02",
+                "ssid": "lab",
+                "op_class": 128,
+                "channel": 36
+            }],
             "bfd": {"controller0": true, "controller1": false}
         });
         let out = render_ap_detail(&v, "ap1");
@@ -4906,6 +4970,11 @@ mod cli_cleanup_tests {
         assert!(out.contains("controller1=down"), "{out}");
         assert!(out.contains("02:00:00:00:00:01"), "{out}");
         assert!(out.contains("signal=-55.0 dBm"), "{out}");
+        assert!(out.contains("  radios\n"), "{out}");
+        assert!(out.contains("phy0: band=5g uci_section=radio0_band1"), "{out}");
+        assert!(out.contains("channel_mhz=5180 width_mhz=80"), "{out}");
+        assert!(out.contains("  live BSSes\n"), "{out}");
+        assert!(out.contains("02:00:00:00:00:02 ssid=lab iface=w5v5 channel=36 op_class=128"), "{out}");
         assert_eq!(render_ap_detail(&serde_json::json!({"found": false}), "nope"), "no AP matching nope\n");
     }
 }
