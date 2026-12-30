@@ -17,7 +17,7 @@ use crate::{StateKey, StateStore};
 
 const IEEE80211_HDR_LEN: usize = 24;
 const IEEE80211_QOS_CTL_LEN: usize = 2;
-const IEEE80211_HT_CTL_LEN: usize = 2;
+const IEEE80211_HT_CTL_LEN: usize = 4; // 802.11-2020 §9.2.4.6 / Figure 9-2
 const IEEE80211_ADDR_LEN: usize = ETH_ALEN;
 const IEEE80211_ADDR1_OFFSET: usize = 4;
 const IEEE80211_ADDR2_OFFSET: usize = 10;
@@ -687,7 +687,10 @@ pub fn decrypt_uplink_frames_with_tk(
         return Err("4-address not supported".into());
     }
     let qos = is_qos(fc);
-    let hdr_len = IEEE80211_HDR_LEN + if qos { IEEE80211_QOS_CTL_LEN } else { 0 };
+    let mut hdr_len = IEEE80211_HDR_LEN + if qos { IEEE80211_QOS_CTL_LEN } else { 0 };
+    if qos && fc & IEEE80211_FC_ORDER != 0 {
+        hdr_len += IEEE80211_HT_CTL_LEN;
+    }
     if raw.len() < hdr_len {
         return Err("short header".into());
     }
@@ -805,7 +808,10 @@ fn parse_uplink_single(raw: &[u8], kind: CryptoKind) -> Result<Option<UplinkSing
         return Err("4-address not supported".into());
     }
     let qos = is_qos(fc);
-    let hdr_len = IEEE80211_HDR_LEN + if qos { IEEE80211_QOS_CTL_LEN } else { 0 };
+    let mut hdr_len = IEEE80211_HDR_LEN + if qos { IEEE80211_QOS_CTL_LEN } else { 0 };
+    if qos && fc & IEEE80211_FC_ORDER != 0 {
+        hdr_len += IEEE80211_HT_CTL_LEN;
+    }
     if raw.len() < hdr_len {
         return Err("short header".into());
     }
@@ -995,7 +1001,7 @@ pub fn parse_unprotected_uplink(raw: &[u8]) -> Result<ParsedUnprotected, String>
     }
     let qos = is_qos(fc);
     let mut hdr_len = IEEE80211_HDR_LEN + if qos { IEEE80211_QOS_CTL_LEN } else { 0 };
-    if fc & IEEE80211_FC_ORDER != 0 {
+    if qos && fc & IEEE80211_FC_ORDER != 0 {
         hdr_len += IEEE80211_HT_CTL_LEN;
     }
     if raw.len() < hdr_len {
@@ -2051,6 +2057,57 @@ mod tests {
         assert!(lookup_open(&store, &mac_str(&encrypted_client), now).is_none());
         let raw = open_uplink(encrypted_client, open_bssid, b"stale-open-marker");
         assert!(decode_open_uplink(&store, &raw, now).is_none());
+    }
+
+    #[test]
+    fn protected_and_open_qos_uplink_skip_four_octet_ht_control() {
+        let tk = [0x7au8; 16];
+        let bssid = [0x02, 0, 0, 0, 0, 0xb1];
+        let client = [0x02, 0, 0, 0, 0, 0x61];
+        let da = [0x02, 0, 0, 0, 0, 0x99];
+        let body = b"\xaa\xaa\x03\x00\x00\x00\x08\x00htc-ok";
+
+        // Protected CCMP QoS Data with +HTC: HT Control is 4 octets.
+        let fc: u16 = 0x4188 | 0x8000;
+        let enc = ptk::ccmp_encrypt_fc(&tk, fc, 3, &client, 1, &bssid, &da, 0, body);
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&fc.to_le_bytes());
+        raw.extend_from_slice(&[0, 0]);
+        raw.extend_from_slice(&bssid);
+        raw.extend_from_slice(&client);
+        raw.extend_from_slice(&da);
+        raw.extend_from_slice(&[0, 0]);
+        raw.extend_from_slice(&1u16.to_le_bytes());
+        raw.extend_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd]);
+        raw.extend_from_slice(&enc);
+        let (frames, got_client, tid, _pn) =
+            decrypt_uplink_frames_with_tk(&raw, &tk, CryptoKind::Ccmp).unwrap();
+        assert_eq!(got_client, client);
+        assert_eq!(tid, 1);
+        assert_eq!(&frames[0][14..], b"htc-ok");
+        let mut eth_out = Vec::new();
+        let meta = decrypt_uplink_single_into(&raw, &tk, CryptoKind::Ccmp, &mut eth_out)
+            .unwrap()
+            .expect("single frame");
+        assert_eq!(meta.0, client);
+        assert_eq!(&eth_out[14..], b"htc-ok");
+
+        // Unprotected open-BSS QoS Data with +HTC also has a 4-octet field.
+        let fc_open: u16 = 0x0188 | 0x8000;
+        let mut open = Vec::new();
+        open.extend_from_slice(&fc_open.to_le_bytes());
+        open.extend_from_slice(&[0, 0]);
+        open.extend_from_slice(&bssid);
+        open.extend_from_slice(&client);
+        open.extend_from_slice(&da);
+        open.extend_from_slice(&[0, 0]);
+        open.extend_from_slice(&0u16.to_le_bytes());
+        open.extend_from_slice(&[0x01, 0x02, 0x03, 0x04]);
+        open.extend_from_slice(body);
+        let (frames, got, tid) = parse_unprotected_uplink(&open).unwrap();
+        assert_eq!(got, client);
+        assert_eq!(tid, 0);
+        assert_eq!(&frames[0][14..], b"htc-ok");
     }
 
     #[test]

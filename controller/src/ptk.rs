@@ -2274,8 +2274,13 @@ fn parse_ccmp_frame(frame: &[u8]) -> Result<CcmpFrame<'_>, &'static str> {
     if to_ds && from_ds {
         return Err("4-address not supported");
     }
-    let qos = (fc & 0x00f0) == 0x0080;
-    let hdr_len = if qos { 26 } else { 24 };
+    let qos = (fc & 0x000c) == 0x0008 && (fc & 0x0080) != 0;
+    let mut hdr_len = if qos { 26 } else { 24 };
+    // 802.11-2020 §9.2.4.1.10/§9.2.4.6: +HTC (Order bit) adds a 4-octet HT
+    // Control field to QoS Data frames, before the CCMP header.
+    if qos && fc & 0x8000 != 0 {
+        hdr_len += 4;
+    }
     if frame.len() < hdr_len + 8 + 8 {
         return Err("short frame");
     }
@@ -3149,8 +3154,11 @@ fn parse_gcmp_frame(frame: &[u8]) -> Result<GcmpFrame<'_>, &'static str> {
     if to_ds && from_ds {
         return Err("4-address not supported");
     }
-    let qos = (fc & 0x00f0) == 0x0080;
-    let hdr_len = if qos { 26 } else { 24 };
+    let qos = (fc & 0x000c) == 0x0008 && (fc & 0x0080) != 0;
+    let mut hdr_len = if qos { 26 } else { 24 };
+    if qos && fc & 0x8000 != 0 {
+        hdr_len += 4;
+    }
     if frame.len() < hdr_len + 8 + 16 {
         return Err("short frame");
     }
@@ -5875,6 +5883,53 @@ mod tests {
         let n = bad.len();
         bad[n - 1] ^= 0x80;
         assert!(ccmp_decrypt(&tk, &bad).is_err());
+    }
+
+    #[test]
+    fn ccmp_and_gcmp_decrypt_handle_ht_control_field() {
+        // 802.11-2020 §9.2.4.1.10/§9.2.4.6: QoS Data with +HTC carries a
+        // 4-octet HT Control field after QoS Control and before CCMP/GCMP.
+        let tk = [0x79u8; 16];
+        let bssid = [0x6e, 0x63, 0xf8, 0x51, 0xd9, 0x52];
+        let sta = [0x02, 0, 0, 0, 0, 0x14];
+        let da = [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x05];
+        let body = b"\xaa\xaa\x03\x00\x00\x00\x08\x00htc-payload";
+        let fc: u16 = 0x4188 | 0x8000; // QoS ToDS Protected +HTC
+        let enc = ccmp_encrypt_fc(&tk, fc, 13, &sta, 2, &bssid, &da, 0, body);
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&fc.to_le_bytes());
+        frame.extend_from_slice(&[0, 0]);
+        frame.extend_from_slice(&bssid);
+        frame.extend_from_slice(&sta);
+        frame.extend_from_slice(&da);
+        frame.extend_from_slice(&[0, 0]);
+        frame.extend_from_slice(&2u16.to_le_bytes()); // QoS Control TID 2
+        frame.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]); // HT Control
+        frame.extend_from_slice(&enc);
+        assert_eq!(ccmp_decrypt(&tk, &frame).unwrap(), body.to_vec());
+
+        // Same for GCMP (FromDS, A1 is the client).
+        let fc_g: u16 = 0x4288 | 0x8000;
+        let nonce = gcmp_nonce(bssid, 17);
+        let aad = gcmp_aad_encrypt(fc_g, bssid, 1, sta, da, 0);
+        let mut gframe = Vec::new();
+        gframe.extend_from_slice(&fc_g.to_le_bytes());
+        gframe.extend_from_slice(&[0, 0]);
+        gframe.extend_from_slice(&sta); // A1 = client
+        gframe.extend_from_slice(&bssid); // A2 = AP
+        gframe.extend_from_slice(&da); // A3 = SA
+        gframe.extend_from_slice(&[0, 0]);
+        gframe.extend_from_slice(&1u16.to_le_bytes());
+        gframe.extend_from_slice(&[0x12, 0x34, 0x56, 0x78]);
+        let be = 17u64.to_be_bytes();
+        gframe.extend_from_slice(&[be[7], be[6], 0, 0x20, be[5], be[4], be[3], be[2]]);
+        let start = gframe.len();
+        gframe.extend_from_slice(body);
+        let tag = gcmp_encrypt_in_place(&tk, &nonce, &aad, &mut gframe[start..]);
+        gframe.extend_from_slice(&tag);
+        let mut out = vec![0u8; body.len()];
+        assert_eq!(gcmp_decrypt_pn_into(&tk, &gframe, &mut out).unwrap(), 17);
+        assert_eq!(out, body.to_vec());
     }
 
     #[test]
