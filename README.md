@@ -14,9 +14,10 @@ floorplan modelling and RF planning from a single web interface.
 The controller is designed to run on a small VM (4 GiB RAM / 40 GiB disk is the
 baseline) and scales from a single controller to 10 controllers. APs run a
 small C agent and C telemetry collector; no heavyweight agent stack or runtime
-is required on the AP. It is optimized for 30Gbps per core and reauthentication
-storms with >20k/s assoc + EAPoL/EAP-TTLS/EAP-GTC/PAP + DHCPv4 and DHCPv6 
-handshakes while already having 80k active associations.
+is required on the AP. It is optimized for 30Gbps per core (large packets),
+10Gbps per core IMIX and reauthentication storms with >20k/s full assoc +
+EAPoL/EAP-TTLS/EAP-GTC/PAP + DHCPv4 and DHCPv6 handshakes while already having
+80k active associations on 4 control cores.
 
 ## Screenshots
 
