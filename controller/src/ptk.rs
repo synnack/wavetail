@@ -98,6 +98,20 @@ fn clear_four_way_retx(store: &StateStore, client: [u8; 6]) {
     }
 }
 
+/// Resend the pending M1/M3 frame for a retransmitted M2 and refresh its
+/// retransmission window (802.11-2020 §12.7.6.5: a duplicate M2 is answered
+/// with the same M3 replay counter, not a fresh M3).
+fn resend_four_way_retx(store: &StateStore, client: [u8; 6], now: u64) -> Option<Vec<u8>> {
+    let key = four_way_key(store, client);
+    let mut map = four_way_retx_map()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let pending = map.get_mut(&key)?;
+    pending.attempts = 1;
+    pending.deadline_ms = now.saturating_add(FOUR_WAY_TIMEOUT_MS);
+    Some(pending.frame.clone())
+}
+
 fn four_way_retx_pending(store: &StateStore, client: [u8; 6]) -> bool {
     FOUR_WAY_RETX.get().is_some_and(|m| {
         m.lock()
@@ -4514,9 +4528,14 @@ fn handle_assoc_keyed_inner(
             let frame = build_eapol_m1_pmkid_80211(
                 client, bssid, &anonce, rc, descriptor_ver, okc_pmkid.as_ref(),
             );
-            if !four_way_retx_pending(store, *client) {
-                schedule_four_way_retx(store, *client, frame.clone(), now, false);
+            if four_way_retx_pending(store, *client) {
+                // M1 is already in flight and scheduled for retransmission.
+                // Returning None keeps duplicate association reports from
+                // injecting a second copy, which makes the client answer with
+                // two M2s and the controller build two M3 replay counters.
+                return None;
             }
+            schedule_four_way_retx(store, *client, frame.clone(), now, false);
             return Some(frame);
         }
     }
@@ -5766,9 +5785,14 @@ mod tests {
         let anonce_hex = m1["anonce"].as_str().unwrap();
         let want: String = crate::dp_protocol::hex_encode(&ek.nonce);
         assert_eq!(anonce_hex, want);
-        // A repeated M1 within the reuse window is idempotent (same ANonce
-        // and replay counter), so an assoc poll race cannot rotate the nonce
-        // while the client is answering it.
+        // While M1 is still pending retransmission, a repeated association
+        // report must not inject a second copy (the client would answer with
+        // two M2s and the controller would build two M3 replay counters).
+        assert!(handle_assoc_keyed(&store, cn, &client, "phy0-ap0", now).is_none(),
+                "pending M1 must not be injected twice");
+        // Once retransmission is no longer pending, a repeated M1 within the
+        // reuse window is idempotent (same ANonce and replay counter).
+        clear_four_way_retx(&store, client);
         let f2 = handle_assoc_keyed(&store, cn, &client, "phy0-ap0", now).unwrap();
         let ek2 = EapolKey::parse(&f2[32..]).unwrap();
         assert_eq!(ek.nonce, ek2.nonce, "recent M1 must be reused");
@@ -5842,6 +5866,24 @@ mod tests {
         let m3_frames = crate::dataplane::take_test_raw_frames();
         assert_eq!(m3_frames.len(), 1, "M3 injected");
         let ek = EapolKey::parse(&m3_frames[0][32..]).unwrap();
+        // Duplicate M2 (e.g. the client answered a duplicated M1) must be
+        // answered with the same M3 and replay counter, not a fresh M3 with
+        // an incremented counter (802.11-2020 §12.7.6.5).
+        let r_dup = handle_eapol(&store, cn, &client, &bssid, &m2[14..], Some("phy0-ap0")).unwrap();
+        assert_eq!(r_dup["detail"], "m2 retransmit noted", "{r_dup}");
+        let dup_frames = crate::dataplane::take_test_raw_frames();
+        assert_eq!(dup_frames.len(), 1, "duplicate M2 resends M3");
+        assert_eq!(dup_frames[0], m3_frames[0], "M3 retransmission must be identical");
+        assert_eq!(
+            store
+                .get(
+                    &StateKey::UserField { client: "eapol:02:00:00:00:00:01".into(), field: "tx_replay".into() },
+                    now,
+                )
+                .and_then(|v| v.as_u64()),
+            Some(u64::from_be_bytes(ek.replay)),
+            "duplicate M2 must not advance the M3 replay counter"
+        );
         let kek: [u8; 16] = ptk[16..32].try_into().unwrap();
         let plain = aes_key_unwrap(&kek, eapol_key_data(&m3_frames[0][32..]).unwrap()).unwrap();
         assert!(parse_gtk_kde(&plain).is_some(), "M3 carries a random per-STA GTK");
@@ -6747,19 +6789,45 @@ pub fn handle_eapol(
             ));
         };
         let keyed = bss_is_keyed(store, ap_cn, &bssid_mac(&bssid), now);
-        // A retransmitted M2 after PTKINITDONE (M4 already verified) must not
+        let mut duplicate_m3_rc: Option<u64> = None;
+        // A retransmitted M2 must be answered with the same M3 (same replay
+        // counter), not a freshly built M3 with an incremented counter. A
+        // retransmitted M2 after PTKINITDONE (M4 already verified) must not
         // overwrite the installed PTK with pending state or regress the port.
         if keyed {
             if let Some(existing) = store.get(
                 &StateKey::UserField { client: client.clone(), field: "tk".into() },
                 now,
             ) {
-                let completed = existing.get("kck_verified").and_then(serde_json::Value::as_bool) == Some(true)
-                    && existing.get("pending_m4").and_then(serde_json::Value::as_bool) != Some(true)
-                    && existing
-                        .get("aa")
+                let same_aa = existing
+                    .get("aa")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|a| a.eq_ignore_ascii_case(&bssid));
+                let pending_m4 = existing
+                    .get("pending_m4")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true);
+                if pending_m4 && same_aa {
+                    let derived_kck: [u8; 16] = ptk[0..16].try_into().unwrap();
+                    let same_kck = existing
+                        .get("kck")
                         .and_then(serde_json::Value::as_str)
-                        .is_some_and(|a| a.eq_ignore_ascii_case(&bssid));
+                        .is_some_and(|k| {
+                            k.eq_ignore_ascii_case(&crate::dp_protocol::hex_encode(&derived_kck))
+                        });
+                    if same_kck {
+                        if let Some(frame) = resend_four_way_retx(store, *src, now) {
+                            crate::dataplane::send_raw_client_frame(frame);
+                            return Ok(report(true, "m2 retransmit noted"));
+                        }
+                        duplicate_m3_rc = existing
+                            .get("m3_rc")
+                            .and_then(serde_json::Value::as_u64);
+                    }
+                }
+                let completed = existing.get("kck_verified").and_then(serde_json::Value::as_bool) == Some(true)
+                    && !pending_m4
+                    && same_aa;
                 if completed {
                     return Ok(report(true, "m2 after completion ignored"));
                 }
@@ -6988,22 +7056,27 @@ pub fn handle_eapol(
             // in the M1 record); M3 must advance past both that and any
             // earlier tx_replay so the supplicant never sees a counter go
             // backwards after an invalidation tombstone.
-            let tx_rc = store
-                .get(
-                    &StateKey::UserField { client: format!("eapol:{client}"), field: "tx_replay".into() },
-                    now,
-                )
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            let m1_rc = store
-                .get(
-                    &StateKey::UserField { client: format!("eapol:{client}"), field: "m1".into() },
-                    now,
-                )
-                .and_then(|v| v.get("rc").and_then(serde_json::Value::as_u64))
-                .unwrap_or(0);
-            let rc = tx_rc.max(m1_rc) + 1;
-            store.set_tx_replay(&client, rc, Some(now + 300_000));
+            let rc = if let Some(existing_rc) = duplicate_m3_rc {
+                existing_rc
+            } else {
+                let tx_rc = store
+                    .get(
+                        &StateKey::UserField { client: format!("eapol:{client}"), field: "tx_replay".into() },
+                        now,
+                    )
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let m1_rc = store
+                    .get(
+                        &StateKey::UserField { client: format!("eapol:{client}"), field: "m1".into() },
+                        now,
+                    )
+                    .and_then(|v| v.get("rc").and_then(serde_json::Value::as_u64))
+                    .unwrap_or(0);
+                let rc = tx_rc.max(m1_rc) + 1;
+                store.set_tx_replay(&client, rc, Some(now + 300_000));
+                rc
+            };
             let mut rsn_ie = keyed_m3_rsn_ie(
                 &enc,
                 ft_profile,
