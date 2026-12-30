@@ -292,12 +292,35 @@ pub(crate) fn clear_pending_pushes(controller_id: &str, ap: &str) {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn pending_push_messages(controller_id: &str, ap: &str) -> Vec<(String, Vec<u8>)> {
+    pending_pushes()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&(controller_id.to_string(), ap.to_string())).cloned())
+        .map(|q| {
+            q.into_iter()
+                .filter_map(|msg| match msg {
+                    AgentBusMessage::Push { path, body, .. }
+                    | AgentBusMessage::PushPb { path, body, .. } => Some((path, body)),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn ack_push(controller_id: &str, ap: &str, id: u64) {
     if let Ok(mut map) = pending_pushes().lock() {
         let key = (controller_id.to_string(), ap.to_string());
         let mut empty = false;
         if let Some(q) = map.get_mut(&key) {
-            q.retain(|m| !matches!(m, AgentBusMessage::Push { id: mid, .. } if *mid == id));
+            q.retain(|m| !matches!(
+                m,
+                AgentBusMessage::Push { id: mid, .. }
+                    | AgentBusMessage::PushPb { id: mid, .. }
+                    if *mid == id
+            ));
             empty = q.is_empty();
         }
         if empty {

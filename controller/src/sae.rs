@@ -15,6 +15,7 @@ use crate::StateStore;
 use num_bigint::BigUint;
 use num_traits::{One, Zero};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 const SAE_GROUP_P256: u16 = 19;
@@ -497,6 +498,7 @@ impl Candidate {
 }
 
 struct SaeSession {
+    controller_id: String,
     ap_cn: String,
     iface: String,
     failed: HashSet<String>,
@@ -512,6 +514,10 @@ struct SaeSession {
     last_commit_resp: Vec<u8>,
     accepted: bool,
     last_confirm_resp: Option<Vec<u8>>,
+    /// 802.11-2020 §12.4.8.5.2 protocol-instance Sync counter.
+    sync: u32,
+    /// t0 retransmission deadline in `now_ms` terms; 0 = disarmed.
+    retransmit_at_ms: u64,
     last_ms: u64,
 }
 
@@ -519,10 +525,51 @@ type SessionKey = ([u8; 6], [u8; 6]);
 
 const SAE_SESSION_PENDING_TTL_MS: u64 = 120_000;
 const SAE_MAX_SESSIONS: usize = 4096;
+/// dot11RSNASAERetransPeriod default (802.11-2020 Annex C / hostapd
+/// dot11RSNASAERetransPeriod): 2 s retransmission timer for t0.
+const SAE_RETRANS_PERIOD_MS: u64 = 2_000;
+/// dot11RSNASAESync capability value used by hostapd (`sae_sync` = 3):
+/// maximum synchronization errors before deleting the protocol instance.
+const SAE_SYNC_MAX: u32 = 3;
 
 fn sessions() -> &'static Mutex<HashMap<SessionKey, SaeSession>> {
     static SESSIONS: OnceLock<Mutex<HashMap<SessionKey, SaeSession>>> = OnceLock::new();
     SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+static SAE_RETRANS_NOTIFY: OnceLock<tokio::sync::Notify> = OnceLock::new();
+static SAE_SWEEPER_STARTED: AtomicBool = AtomicBool::new(false);
+
+fn sae_retrans_notify() -> &'static tokio::sync::Notify {
+    SAE_RETRANS_NOTIFY.get_or_init(tokio::sync::Notify::new)
+}
+
+fn notify_sae_retrans_schedule() {
+    sae_retrans_notify().notify_one();
+}
+
+/// Start the controller-wide SAE t0 retransmission sweeper (802.11-2020
+/// §12.4.8.4/§12.4.8.6.4: dot11RSNASAERetransPeriod and dot11RSNASAESync).
+pub fn spawn_sae_sweeper() {
+    if SAE_SWEEPER_STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        SAE_SWEEPER_STARTED.store(false, Ordering::Release);
+        return;
+    };
+    let notify = sae_retrans_notify();
+    handle.spawn(async move {
+        loop {
+            let now = crate::now_ms();
+            let (next, _) = sae_retransmit_sweep(now);
+            let sleep_ms = next.map_or(60_000, |at| at.saturating_sub(now).max(1));
+            tokio::select! {
+                () = tokio::time::sleep(std::time::Duration::from_millis(sleep_ms)) => {}
+                () = notify.notified() => {}
+            }
+        }
+    });
 }
 
 static ANTI_CLOGGING_SECRET: Mutex<[u8; 32]> = Mutex::new([0u8; 32]);
@@ -593,6 +640,95 @@ fn prune_sessions(map: &mut HashMap<SessionKey, SaeSession>, now: u64) {
             map.remove(&oldest);
         }
     }
+}
+
+/// Retransmit the last SAE Commit for pending protocol instances when t0
+/// fires, incrementing Sync and deleting the instance after
+/// dot11RSNASAESync (802.11-2020 §12.4.8.6.4). Accepted instances have t0
+/// canceled and only keep t1 for dot11RSNAConfigPMKLifetime (§12.4.8.6.5).
+/// Returns the next timer deadline and the number of retransmitted frames.
+struct SaeRetransmit {
+    controller_id: String,
+    ap_cn: String,
+    iface: String,
+    client: [u8; 6],
+    frame: Vec<u8>,
+}
+
+fn sae_retransmit_sweep(now: u64) -> (Option<u64>, usize) {
+    let mut to_send: Vec<SaeRetransmit> = Vec::new();
+    let mut expired: Vec<SessionKey> = Vec::new();
+    let mut next_deadline: Option<u64> = None;
+    let consider = |at: u64, next: &mut Option<u64>| {
+        if next.is_none_or(|cur| at < cur) {
+            *next = Some(at);
+        }
+    };
+    {
+        let Ok(mut map) = sessions().lock() else {
+            return (None, 0);
+        };
+        prune_sessions(&mut map, now);
+        for (key, sess) in map.iter_mut() {
+            if sess.accepted {
+                consider(
+                    sess.last_ms.saturating_add(crate::FT_KEY_LIFETIME_MS),
+                    &mut next_deadline,
+                );
+                continue;
+            }
+            if sess.retransmit_at_ms == 0 {
+                consider(
+                    sess.last_ms.saturating_add(SAE_SESSION_PENDING_TTL_MS),
+                    &mut next_deadline,
+                );
+                continue;
+            }
+            if now < sess.retransmit_at_ms {
+                consider(sess.retransmit_at_ms, &mut next_deadline);
+                continue;
+            }
+            if sess.sync > SAE_SYNC_MAX || sess.last_commit_resp.is_empty() {
+                expired.push(*key);
+                continue;
+            }
+            sess.sync = sess.sync.saturating_add(1);
+            sess.last_ms = now;
+            sess.retransmit_at_ms = now.saturating_add(SAE_RETRANS_PERIOD_MS);
+            to_send.push(SaeRetransmit {
+                controller_id: sess.controller_id.clone(),
+                ap_cn: sess.ap_cn.clone(),
+                iface: sess.iface.clone(),
+                client: key.0,
+                frame: sess.last_commit_resp.clone(),
+            });
+            consider(sess.retransmit_at_ms, &mut next_deadline);
+        }
+        for key in &expired {
+            map.remove(key);
+        }
+    }
+    let count = to_send.len();
+    for send in to_send {
+        use prost::Message as _;
+        let msg = crate::agent_bus_pb::AuthReport {
+            mac: crate::splitmac::mac_str(&send.client),
+            iface: send.iface,
+            frame: send.frame,
+        };
+        crate::agent_bus::queue_push_pb(
+            &send.controller_id,
+            &send.ap_cn,
+            "/v1/agent/auth_tx",
+            msg.encode_to_vec(),
+        );
+    }
+    (next_deadline, count)
+}
+
+#[cfg(test)]
+pub(crate) fn sae_retransmit_tick(now: u64) -> usize {
+    sae_retransmit_sweep(now).1
 }
 
 pub struct SaeAuthReply {
@@ -861,6 +997,13 @@ pub fn handle_auth_frame(
                 existing.last_ms = now;
                 if existing.ap_cn == ap_cn && existing.iface == iface &&
                     existing.last_peer_commit == variable && !existing.last_commit_resp.is_empty() {
+                    if !existing.accepted {
+                        // Peer retransmit resynchronizes the instance and
+                        // restarts t0 without consuming Sync.
+                        existing.sync = 0;
+                        existing.retransmit_at_ms = now.saturating_add(SAE_RETRANS_PERIOD_MS);
+                        notify_sae_retrans_schedule();
+                    }
                     return Ok(SaeAuthReply {
                         client,
                         bssid,
@@ -965,6 +1108,11 @@ pub fn handle_auth_frame(
             existing.last_ms = now;
             if existing.ap_cn == ap_cn && existing.iface == iface &&
                 existing.last_peer_commit == variable && !existing.last_commit_resp.is_empty() {
+                if !existing.accepted {
+                    existing.sync = 0;
+                    existing.retransmit_at_ms = now.saturating_add(SAE_RETRANS_PERIOD_MS);
+                    notify_sae_retrans_schedule();
+                }
                 return Ok(SaeAuthReply {
                     client,
                     bssid,
@@ -974,6 +1122,7 @@ pub fn handle_auth_frame(
             }
         }
         map.insert(sk, SaeSession {
+            controller_id: store.controller_id().to_string(),
             ap_cn: ap_cn.to_string(),
             iface: iface.to_string(),
             failed,
@@ -989,8 +1138,11 @@ pub fn handle_auth_frame(
             last_commit_resp: resp.clone(),
             accepted: false,
             last_confirm_resp: None,
+            sync: 0,
+            retransmit_at_ms: now.saturating_add(SAE_RETRANS_PERIOD_MS),
             last_ms: now,
         });
+        notify_sae_retrans_schedule();
         return Ok(SaeAuthReply { client, bssid, response_frame: resp, matched: None });
     }
     // tx == 2: confirm
@@ -1004,7 +1156,6 @@ pub fn handle_auth_frame(
     let Some(sess) = map.get_mut(&sk) else {
         return Ok(SaeAuthReply { client, bssid, response_frame: failure_frame(client, bssid, tx), matched: None });
     };
-    sess.last_ms = now;
     if sess.ap_cn != ap_cn || sess.iface != iface {
         return Ok(SaeAuthReply { client, bssid, response_frame: failure_frame(client, bssid, tx), matched: None });
     }
@@ -1018,6 +1169,7 @@ pub fn handle_auth_frame(
             return Ok(SaeAuthReply { client, bssid, response_frame: resp.clone(), matched });
         }
     }
+    sess.last_ms = now;
     let Some(cand) = sess.candidate.clone() else {
         return Ok(SaeAuthReply { client, bssid, response_frame: failure_frame(client, bssid, tx), matched: None });
     };
@@ -1027,6 +1179,9 @@ pub fn handle_auth_frame(
         sess.candidate = None;
         sess.last_peer_commit.clear();
         sess.last_commit_resp.clear();
+        sess.retransmit_at_ms = 0;
+        sess.sync = 0;
+        notify_sae_retrans_schedule();
         // 802.11-2020 §12.4.7.6: a Confirm that fails verification is
         // rejected with an SAE Confirm carrying CHALLENGE_FAILURE.
         return Ok(SaeAuthReply {
@@ -1045,6 +1200,9 @@ pub fn handle_auth_frame(
     let resp = build_auth_frame(client, bssid, 2, WLAN_STATUS_SUCCESS, &var);
     sess.accepted = true;
     sess.last_confirm_resp = Some(resp.clone());
+    sess.retransmit_at_ms = 0;
+    sess.sync = 0;
+    notify_sae_retrans_schedule();
     let pmk = sess.pmk;
     let matched = SaeMatched { psk: cand.psk.clone(), key: cand.key.clone(), pmk };
     Ok(SaeAuthReply { client, bssid, response_frame: resp, matched: Some(matched) })
@@ -1451,6 +1609,7 @@ mod tests {
                 c[4] = 0x22;
                 let sk = (c, ap);
                 map.insert(sk, SaeSession {
+                    controller_id: "sae-ppsk-test".into(),
                     ap_cn: "ap1".into(),
                     iface: "phy0-ap0".into(),
                     failed: HashSet::new(),
@@ -1466,6 +1625,8 @@ mod tests {
                     last_commit_resp: Vec::new(),
                     accepted: false,
                     last_confirm_resp: None,
+                    sync: 0,
+                    retransmit_at_ms: 0,
                     last_ms: now,
                 });
             }
@@ -1512,6 +1673,7 @@ mod tests {
                 c[4] = 0x33;
                 let sk = (c, ap);
                 map.insert(sk, SaeSession {
+                    controller_id: "sae-ppsk-test".into(),
                     ap_cn: "ap1".into(),
                     iface: "phy0-ap0".into(),
                     failed: HashSet::new(),
@@ -1527,6 +1689,8 @@ mod tests {
                     last_commit_resp: Vec::new(),
                     accepted: false,
                     last_confirm_resp: None,
+                    sync: 0,
+                    retransmit_at_ms: 0,
                     last_ms: now,
                 });
             }
@@ -1649,5 +1813,80 @@ mod tests {
         let r = handle_auth_frame(&store, "ap1", "phy0-ap0", &commit).unwrap();
         assert_eq!(r.response_frame[28..30], [1, 0]);
         assert!(r.matched.is_none());
+    }
+
+    #[test]
+    fn controller_sae_t0_retransmits_commit_and_expires_after_sync_limit() {
+        let _guard = SAE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        clear_sessions();
+        let store = ppsk_store();
+        crate::agent_bus::clear_pending_pushes(store.controller_id(), "ap1");
+        let ap = [0x02u8, 0, 0, 0, 0, 0x22];
+        let sta = [0x02u8, 0, 0, 0, 0, 0x77];
+        let mut c = TestSaeClient::new(ap, sta, "ppsk-ssid", b"named-pass", true);
+        let commit = c.commit_frame();
+        let r = handle_auth_frame(&store, "ap1", "phy0-ap0", &commit).unwrap();
+        assert_eq!(r.response_frame[26..28], [1, 0]);
+        c.absorb_server_commit(&r.response_frame).unwrap();
+        assert_eq!(sae_retransmit_tick(crate::now_ms()), 0,
+            "t0 is not due yet");
+
+        // 802.11-2020 §12.4.8.6.4: t0 retransmits the last Commit and
+        // increments Sync. The frame is pushed to the AP agent for
+        // transmission through hostapd's SAE auth tx path.
+        let base = crate::now_ms();
+        assert_eq!(sae_retransmit_tick(base + SAE_RETRANS_PERIOD_MS), 1);
+        let pushes = crate::agent_bus::pending_push_messages(store.controller_id(), "ap1");
+        assert_eq!(pushes.len(), 1);
+        assert_eq!(pushes[0].0, "/v1/agent/auth_tx");
+        use prost::Message as _;
+        let msg = crate::agent_bus_pb::AuthReport::decode(pushes[0].1.as_slice()).unwrap();
+        assert_eq!(msg.mac, "02:00:00:00:00:77");
+        assert_eq!(msg.iface, "phy0-ap0");
+        assert_eq!(msg.frame, r.response_frame);
+
+        // A peer retransmit returns the cached Commit, resets Sync and
+        // restarts t0 without consuming the retry budget.
+        let before = crate::now_ms();
+        let dup = handle_auth_frame(&store, "ap1", "phy0-ap0", &commit).unwrap();
+        let after = crate::now_ms();
+        assert_eq!(dup.response_frame, r.response_frame);
+        assert_eq!(sae_retransmit_tick(before + SAE_RETRANS_PERIOD_MS - 1), 0);
+        assert_eq!(sae_retransmit_tick(after + SAE_RETRANS_PERIOD_MS), 1);
+
+        // Sync now 1; three more retransmits reach Sync = 4
+        // (dot11RSNASAESync = 3 still permits the send, next expiry deletes).
+        let mut tick = after + SAE_RETRANS_PERIOD_MS;
+        for _ in 0..SAE_SYNC_MAX {
+            tick = tick.saturating_add(SAE_RETRANS_PERIOD_MS);
+            assert_eq!(sae_retransmit_tick(tick), 1);
+        }
+        assert_eq!(sae_retransmit_tick(tick.saturating_add(SAE_RETRANS_PERIOD_MS)), 0,
+            "Sync > dot11RSNASAESync deletes the protocol instance");
+        let expired = handle_auth_frame(&store, "ap1", "phy0-ap0", &c.confirm_frame(1)).unwrap();
+        assert_eq!(expired.response_frame[28..30], [1, 0], "no session: failure");
+        crate::agent_bus::clear_pending_pushes(store.controller_id(), "ap1");
+        clear_sessions();
+    }
+
+    #[test]
+    fn controller_sae_accepted_session_cancels_t0() {
+        let _guard = SAE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        clear_sessions();
+        let store = ppsk_store();
+        crate::agent_bus::clear_pending_pushes(store.controller_id(), "ap1");
+        let ap = [0x02u8, 0, 0, 0, 0, 0x22];
+        let sta = [0x02u8, 0, 0, 0, 0, 0x79];
+        let mut c = TestSaeClient::new(ap, sta, "ppsk-ssid", b"named-pass", true);
+        let r = handle_auth_frame(&store, "ap1", "phy0-ap0", &c.commit_frame()).unwrap();
+        c.absorb_server_commit(&r.response_frame).unwrap();
+        let r2 = handle_auth_frame(&store, "ap1", "phy0-ap0", &c.confirm_frame(1)).unwrap();
+        assert!(c.verify_server_confirm(&r2.response_frame, 1));
+        assert!(r2.matched.is_some());
+        let base = crate::now_ms();
+        assert_eq!(sae_retransmit_tick(base + SAE_RETRANS_PERIOD_MS), 0,
+            "Accepted state cancels t0 (802.11-2020 §12.4.8.6.5)");
+        assert!(crate::agent_bus::pending_push_messages(store.controller_id(), "ap1").is_empty());
+        clear_sessions();
     }
 }

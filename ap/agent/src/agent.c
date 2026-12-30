@@ -202,6 +202,8 @@ static void policy_on_iface_reconf(void);
 static void ensure_policy_ifaces(void);
 static void apply_client_action_push(const char *body);
 static void apply_blacklist_push(const char *body);
+static bool auth_hex_ok(const char *s, size_t min_bytes, size_t max_bytes);
+static bool hostapd_auth_tx_ubus(const char *ifname, const char *mac, const char *frame_hex);
 static void blacklist_apply_now(const char *mac, bool banned);
 static bool client_action_apply(const char *mac, const char *action, long long seq);
 static int hex_encode(const unsigned char *in, int n, char *out, int outsz);
@@ -626,6 +628,21 @@ static bool agent_push_cb(const char *path, uint32_t body_format,
 				return false;
 			blacklist_apply_now(msg.mac, msg.banned);
 			return true;
+		}
+		if (!strcmp(path, "/v1/agent/auth_tx")) {
+			/* Controller-initiated SAE t0 retransmission (802.11-2020
+			 * 12.4.8.4): same wire shape as AuthReport. */
+			wavetail_AuthReport msg = wavetail_AuthReport_init_zero;
+			if (!pb_decode(&stream, wavetail_AuthReport_fields, &msg))
+				return false;
+			char out[1024];
+			if (msg.frame.size == 0 ||
+			    msg.frame.size >= sizeof(out) / 2 ||
+			    hex_encode(msg.frame.bytes, (int)msg.frame.size,
+				       out, sizeof(out)) < 0 ||
+			    !auth_hex_ok(out, 30, 512))
+				return false;
+			return hostapd_auth_tx_ubus(msg.iface, msg.mac, out);
 		}
 		return false;
 	}

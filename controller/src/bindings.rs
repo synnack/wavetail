@@ -1917,9 +1917,14 @@ fn private_psk_agent_hostapd_and_controller_contract() {
     for marker in [
         "derive_pwe_hunt", "derive_pwe_h2e", "confirm_hmac",
         "handle_auth_frame", "SAE_MAX_SESSIONS", "prune_sessions",
+        "SAE_RETRANS_PERIOD_MS", "SAE_SYNC_MAX", "spawn_sae_sweeper",
+        "sae_retransmit_sweep", "/v1/agent/auth_tx",
     ] {
         assert!(sae.contains(marker), "controller SAE marker missing: {marker}");
     }
+    let controller_bin = include_str!("bin/wavetail-controller.rs");
+    assert!(controller_bin.contains("spawn_sae_sweeper"),
+            "controller main must start the SAE t0 retransmission sweeper");
     let ptk = include_str!("ptk.rs");
     assert!(ptk.contains("eligible_private_psks"), "controller M2 must test eligible PPSKs");
 }
@@ -1962,8 +1967,9 @@ fn agent_bus_is_nonblocking_and_used_for_auth_and_eap() {
     assert!(header.contains("agent_bus_request") && header.contains("agent_bus_cb_t") &&
             header.contains("agent_bus_set_push_handler"));
     assert!(agent.contains("agent_push_cb") &&
-            agent.contains("/v1/agent/authorize"),
-            "agent must handle controller bus authorize pushes immediately");
+            agent.contains("/v1/agent/authorize") &&
+            agent.contains("/v1/agent/auth_tx"),
+            "agent must handle controller bus authorize and SAE auth-tx pushes immediately");
     let dp = include_str!("../src/dataplane.rs");
     assert!(dp.contains("queue_push") && dp.contains("/v1/agent/authorize"),
             "keyed M2 must push authorize over the agent bus, not wait for desired poll");

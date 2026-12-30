@@ -2962,4 +2962,70 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
         ).unwrap();
         assert_eq!(tk["kck_verified"], true);
     }
+
+    #[tokio::test]
+    async fn push_pb_ack_clears_pending_queue_and_reconnect_redelivery() {
+        use crate::agent_bus_pb as pb;
+        use prost::Message as _;
+        const CN: &str = "ap-push-pb-reliability";
+        let store = Arc::new(StateStore::new("controller0"));
+        store.set_local(
+            crate::StateKey::UserField { client: format!("ap:{CN}"), field: "fleet".into() },
+            serde_json::json!({}),
+            None,
+        );
+        crate::agent_bus::clear_pending_pushes(store.controller_id(), CN);
+        let report = pb::AuthReport {
+            mac: "02:00:00:00:00:01".into(),
+            iface: "phy0-ap0".into(),
+            frame: vec![0xb0, 0, 0, 0],
+        };
+        let payload = report.encode_to_vec();
+        crate::agent_bus::queue_push_pb(
+            store.controller_id(),
+            CN,
+            "/v1/agent/auth_tx",
+            payload.clone(),
+        );
+        assert_eq!(
+            crate::agent_bus::pending_push_messages(store.controller_id(), CN).len(),
+            1,
+        );
+
+        let (client, server) = connect_pair();
+        let srv = tokio::spawn(serve_session(server, store.clone(), CN.into(), false));
+        let mut c = client;
+        write_to(&mut c, &AgentBusMessage::Hello { ap: CN.into(), proto: PROTO }).await;
+        let _ = read_from(&mut c).await;
+        let push = read_from(&mut c).await;
+        let id = match push {
+            AgentBusMessage::PushPb { id, path, body } => {
+                assert_eq!(path, "/v1/agent/auth_tx");
+                assert_eq!(body, payload);
+                id
+            }
+            other => panic!("expected queued PushPb, got {other:?}"),
+        };
+        write_to(
+            &mut c,
+            &AgentBusMessage::Response { id, status: "200 OK".into(), body: Vec::new() },
+        )
+        .await;
+        write_to(&mut c, &AgentBusMessage::BusPing).await;
+        assert_eq!(read_from(&mut c).await, AgentBusMessage::BusPong);
+        assert!(crate::agent_bus::pending_push_messages(store.controller_id(), CN).is_empty(),
+            "PushPb ack must clear the pending queue entry");
+        drop(c);
+        let _ = srv.await;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        let (client, server) = connect_pair();
+        let _srv2 = tokio::spawn(serve_session(server, store, CN.into(), false));
+        let mut c = client;
+        write_to(&mut c, &AgentBusMessage::Hello { ap: CN.into(), proto: PROTO }).await;
+        let _ = read_from(&mut c).await;
+        write_to(&mut c, &AgentBusMessage::BusPing).await;
+        assert_eq!(read_from(&mut c).await, AgentBusMessage::BusPong,
+            "acknowledged PushPb must not replay on reconnect");
+    }
 }
