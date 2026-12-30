@@ -398,6 +398,7 @@ const RADIUS_AUTH_LEN: usize = 16;
 const ACCT_STATUS_START: u32 = 1;
 const ACCT_STATUS_STOP: u32 = 2;
 const ACCT_STATUS_INTERIM_UPDATE: u32 = 3;
+const ACCT_TERMINATE_USER_REQUEST: u32 = 1;
 const ACCT_TERMINATE_IDLE_TIMEOUT: u32 = 4;
 const ACCT_INTERIM_INTERVAL_MS: u64 = 300_000;
 const ACCT_SWEEP_INTERVAL_SECS: u64 = 60;
@@ -3557,8 +3558,12 @@ pub async fn accounting_tick(store: &StateStore, now: u64) -> usize {
         let in_o = cur_in.saturating_sub(session.base_in);
         let out_o = cur_out.saturating_sub(session.base_out);
         let Ok(client_mac) = crate::ha::parse_mac(client) else { continue };
+        let (cause, cause_name, requested) = match store.user_field_u64(client, "acct_terminate_cause", "", now) {
+            Some(1) => (ACCT_TERMINATE_USER_REQUEST, "User Request", true),
+            _ => (ACCT_TERMINATE_IDLE_TIMEOUT, "Idle Timeout", false),
+        };
         let Ok(pkt) = build_accounting_packet(
-            &cfg, client_mac, bssid, ssid, &session, ACCT_STATUS_STOP, Some(ACCT_TERMINATE_IDLE_TIMEOUT), in_o, out_o,
+            &cfg, client_mac, bssid, ssid, &session, ACCT_STATUS_STOP, Some(cause), in_o, out_o,
             next_radius_id(), now, 0,
         ) else {
             continue;
@@ -3567,12 +3572,33 @@ pub async fn accounting_tick(store: &StateStore, now: u64) -> usize {
             let ap_cn = u.value.get("ap").and_then(|s| s.as_str()).unwrap_or("").to_string();
             store_session(
                 store, client, &ap_cn, bssid, ssid, &session, in_o, out_o, false,
-                Some("Idle Timeout"), now,
+                Some(cause_name), now,
             );
+            if requested {
+                store.set_local(
+                    crate::StateKey::UserField { client: client.clone(), field: "acct_terminate_cause".into() },
+                    serde_json::Value::Null,
+                    None,
+                );
+            }
             sent += 1;
         }
     }
     sent
+}
+
+/// Request an immediate accounting sweep (used on EAPOL-Logoff so the Stop
+/// with User Request cause is sent promptly instead of waiting for the
+/// periodic 60 s sweep).
+pub fn request_accounting_tick(store: &Arc<StateStore>) {
+    if configured().is_none() {
+        return;
+    }
+    let Some(handle) = runtime_handle() else { return; };
+    let store = store.clone();
+    handle.spawn(async move {
+        accounting_tick(&store, crate::now_ms()).await;
+    });
 }
 
 /// Background accounting sweep for keyed BSSes (5-minute interim cadence;
@@ -5453,7 +5479,14 @@ pub(crate) mod eap_relay_tests {
         }
         assert_eq!(accounting_tick(&store, now).await, N, "Start for every live keyed client");
         assert_eq!(accounting_tick(&store, now + 300_001).await, N, "Interim after interval");
-        // Remove live TKs: all open sessions must get Stop.
+        // Remove live TKs: all open sessions must get Stop. Mark client 0
+        // as a user-requested logoff (RFC 2866 §5.10 cause 1).
+        let logoff_mac = "02:aa:bb:00:00:00".to_string();
+        store.set_local(
+            crate::StateKey::UserField { client: logoff_mac.clone(), field: "acct_terminate_cause".into() },
+            serde_json::json!(1u32),
+            None,
+        );
         for i in 0..N {
             let mac = format!("02:aa:bb:00:{:02x}:{:02x}", (i >> 8) & 0xff, i & 0xff);
             store.set_local(
@@ -5469,11 +5502,17 @@ pub(crate) mod eap_relay_tests {
         for i in 0..N {
             let mac = format!("02:aa:bb:00:{:02x}:{:02x}", (i >> 8) & 0xff, i & 0xff);
             let acct = store.get(
-                &crate::StateKey::UserField { client: mac, field: "acct".into() },
+                &crate::StateKey::UserField { client: mac.clone(), field: "acct".into() },
                 now + 300_002,
             ).expect("acct record");
             assert_eq!(acct["open"], false, "session closed after Stop");
+            let want_cause = if mac == logoff_mac { "User Request" } else { "Idle Timeout" };
+            assert_eq!(acct["terminate_cause"], want_cause, "{mac}");
         }
+        assert!(store.get(
+            &crate::StateKey::UserField { client: logoff_mac, field: "acct_terminate_cause".into() },
+            now + 300_002,
+        ).is_some_and(|v| v.is_null()), "one-shot cause cleared after Stop");
     }
 
 

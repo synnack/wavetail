@@ -1363,6 +1363,15 @@ pub(crate) fn handle_raw_eapol_frame(
                 }
             }
         }
+        2 => {
+            // EAPOL-Logoff (802.1X-2004 §7.5.3): drop the session, keys,
+            // role/VLAN and cached PMKSA, then close accounting promptly.
+            if keyed.is_some() {
+                let client = splitmac::mac_str(&ta);
+                crate::users::logoff_client(store, &client, crate::now_ms());
+                crate::eap_relay::request_accounting_tick(store);
+            }
+        }
         0 => {
             if let Some((ap_cn, iface)) = keyed {
                 // Async dispatch: duplicate/retransmitted frames for a client
@@ -2988,6 +2997,67 @@ mod tests {
         }
         assert_eq!(batch_eths, single_eths);
         black_box(&batch_wires);
+    }
+
+    #[test]
+    fn raw_eapol_logoff_clears_session_material_and_marks_user_request() {
+        let store = Arc::new(StateStore::new("eap-loggoff"));
+        let client = [0x02, 0, 0, 0, 0, 1];
+        let client_s = "02:00:00:00:00:01";
+        let bssid = [0x02, 0, 0, 0, 0, 2];
+        let now = crate::now_ms();
+        store.set_local(
+            StateKey::UserField { client: "ap:ap1".into(), field: "keyed_bss".into() },
+            serde_json::json!({"phy0-ap0": crate::splitmac::mac_str(&bssid)}),
+            None,
+        );
+        store.set_local(
+            StateKey::UserField { client: client_s.into(), field: "tk".into() },
+            serde_json::json!({"tk": "11".repeat(16), "kck_verified": true, "aa": crate::splitmac::mac_str(&bssid)}),
+            None,
+        );
+        store.set_local(
+            StateKey::UserField { client: client_s.into(), field: "ft_xxkey".into() },
+            serde_json::json!({"ssid": "s", "xxkey": "22".repeat(32)}),
+            None,
+        );
+        store.set_local(
+            StateKey::UserField { client: client_s.into(), field: "client_role".into() },
+            serde_json::json!("iot"),
+            None,
+        );
+        let mut raw = vec![0u8; 24 + 8 + 4];
+        raw[0] = 0x08; raw[1] = 0x01;
+        raw[4..10].copy_from_slice(&bssid);
+        raw[10..16].copy_from_slice(&client);
+        raw[24..32].copy_from_slice(&[0xaa, 0xaa, 0x03, 0, 0, 0, 0x88, 0x8e]);
+        raw[32..36].copy_from_slice(&[2, 2, 0, 0]); // EAPOL-Logoff
+        assert!(handle_raw_eapol_frame(store.clone(), &raw).unwrap());
+        let tk = store.get(
+            &StateKey::UserField { client: client_s.into(), field: "tk".into() },
+            now,
+        ).unwrap();
+        assert_eq!(tk["kck_verified"], false, "logoff invalidates PTK");
+        assert!(store.get(
+            &StateKey::UserField { client: client_s.into(), field: "ft_xxkey".into() },
+            now,
+        ).is_some_and(|v| v.is_null()), "logoff drops XXKey");
+        assert!(store.get(
+            &StateKey::UserField { client: client_s.into(), field: "client_role".into() },
+            now,
+        ).is_some_and(|v| v.is_null()), "logoff clears role");
+        assert!(store.get(
+            &StateKey::UserField { client: client_s.into(), field: "session_reset".into() },
+            now,
+        ).is_some(), "logoff hides client until next association");
+        assert_eq!(
+            store.get(
+                &StateKey::UserField { client: client_s.into(), field: "acct_terminate_cause".into() },
+                now,
+            ),
+            Some(serde_json::json!(1u32)),
+            "Stop cause is User Request"
+        );
     }
 
     #[test]

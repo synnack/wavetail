@@ -1504,6 +1504,19 @@ pub(crate) fn kick_client(store: &StateStore, mac: &str, by: &str, at_ms: u64) -
     queue_client_action(store, &mac, "kick", by, at_ms)
 }
 
+/// Client-initiated EAPOL-Logoff (802.1X-2004 §7.5.3): tear down cached
+/// session/key material, hide the client until it re-associates, and mark the
+/// accounting Stop cause as User Request (RFC 2866 §5.10).
+pub(crate) fn logoff_client(store: &StateStore, mac: &str, at_ms: u64) {
+    invalidate_client_sessions(store, mac, at_ms);
+    mark_client_withdrawn(store, mac, at_ms);
+    store.set_local(
+        StateKey::UserField { client: mac.to_string(), field: "acct_terminate_cause".into() },
+        serde_json::json!(1u32),
+        Some(at_ms.saturating_add(crate::DAY_MS)),
+    );
+}
+
 pub(crate) fn force_reauth_client(store: &StateStore, mac: &str, by: &str, at_ms: u64) -> Result<(), String> {
     let mac = normalize_mac(mac)?;
     invalidate_client_sessions(store, &mac, at_ms);
