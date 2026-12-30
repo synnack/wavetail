@@ -26,6 +26,7 @@
 #include <sys/socket.h>
 #include <sys/select.h>
 #include <sys/wait.h>
+#include <sys/stat.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -191,7 +192,7 @@ static bool snoop_mac_is_associated(const char *mac)
 			return true;
 	return false;
 }
-/* wavetail controller-keyed BSSes: MAC -> BSS netdev, rebuilt on each
+/* wavetail controller-handshake BSSes: MAC -> BSS netdev, rebuilt on each
  * desired-state apply, used by the authorize path below. The AP holds no
  * group keys: under RSNA the client protects its group-addressed uplink
  * with its PTK (RA = BSSID), so group frames arrive via the station WCID
@@ -326,8 +327,8 @@ static void assoc_post_cb(struct uloop_timeout *timer)
 		bool authorized = false;
 		bool ft = false;
 		unsigned akm = 0;
+		(void)sta_key_info(ifname, mac, &ft, &akm, NULL, 0);
 		if (ifname_is_keyed(ifname)) {
-			(void)sta_key_info(ifname, mac, &ft, &akm, NULL, 0);
 			char tk[33], suite[8], aa[18];
 			if (query_sta_key(ifname, mac, tk, sizeof(tk), suite,
 					  sizeof(suite), aa, sizeof(aa))) {
@@ -335,7 +336,7 @@ static void assoc_post_cb(struct uloop_timeout *timer)
 				tk_reported = true;
 			}
 			/* A queued new_assoc report can be processed after the
-			 * controller-keyed handshake already authorized the
+			 * controller-handshake handshake already authorized the
 			 * station (slow controller / many pending events).
 			 * Report the real port-authorized state so the
 			 * controller keeps the live PTK instead of invalidating
@@ -387,7 +388,7 @@ static void assoc_schedule_post(const char *ifname, const char *mac)
 }
 
 /// Execute `{"authorize":[{"mac":"…"}]}` actions from a controller response:
-/// set the mac80211 authorized flag for controller-keyed STAs via the
+/// set the mac80211 authorized flag for controller-handshake STAs via the
 /// patched hostapd's ubus method (same call wpa_auth makes post-handshake).
 static void authorize_client(const char *mac, const char *method)
 {
@@ -429,7 +430,7 @@ static void authorize_client(const char *mac, const char *method)
 }
 
 /* Execute `{"authorize":[{"mac":"…"}]}` actions from a controller response:
- * set the mac80211 authorized flag for controller-keyed STAs via the
+ * set the mac80211 authorized flag for controller-handshake STAs via the
  * patched hostapd's ubus method (same call wpa_auth makes post-handshake). */
 static void run_authorize(const char *resp)
 {
@@ -654,6 +655,7 @@ static void run_pmksa(const char *resp)
 	json_object_put(root);
 }
 
+static void iface_for_bssid(const unsigned char *bssid, char *out, size_t outlen);
 static void post_bfd_state(const char *ip, bool up);
 static void report_ap_info(void);
 
@@ -958,17 +960,19 @@ static int notify_cb(struct ubus_context *ctx, struct ubus_object *obj,
 	copy_str(method_buf, sizeof(method_buf), method);
 	method = method_buf;
 	{
-		enum { EV_IFNAME, EV_ADDR, EV_MAC, EV_REASON, EV_FRAME, __EV_MAX };
+		enum { EV_IFNAME, EV_ADDR, EV_MAC, EV_REASON, EV_FRAME, EV_TARGET, __EV_MAX };
 		static const struct blobmsg_policy evp[__EV_MAX] = {
 			[EV_IFNAME] = { .name = "ifname", .type = BLOBMSG_TYPE_STRING },
 			[EV_ADDR] = { .name = "address", .type = BLOBMSG_TYPE_STRING },
 			[EV_MAC] = { .name = "mac", .type = BLOBMSG_TYPE_STRING },
 			[EV_REASON] = { .name = "reason", .type = BLOBMSG_TYPE_INT32 },
 			[EV_FRAME] = { .name = "frame", .type = BLOBMSG_TYPE_STRING },
+			[EV_TARGET] = { .name = "target", .type = BLOBMSG_TYPE_STRING },
 		};
 		struct blob_attr *tb[__EV_MAX] = {0};
 		blobmsg_parse(evp, __EV_MAX, tb, blobmsg_data(msg), blobmsg_len(msg));
 		const char *ifname = tb[EV_IFNAME] ? blobmsg_get_string(tb[EV_IFNAME]) : NULL;
+		const char *target = tb[EV_TARGET] ? blobmsg_get_string(tb[EV_TARGET]) : NULL;
 		const char *addr = tb[EV_ADDR] ? blobmsg_get_string(tb[EV_ADDR]) :
 			(tb[EV_MAC] ? blobmsg_get_string(tb[EV_MAC]) : NULL);
 		const char *frame_hex = tb[EV_FRAME] ? blobmsg_get_string(tb[EV_FRAME]) : NULL;
@@ -980,6 +984,22 @@ static int notify_cb(struct ubus_context *ctx, struct ubus_object *obj,
 				return 0;
 			copy_str(ifname_buf, sizeof(ifname_buf), ifname);
 			ifname = ifname_buf;
+		} else if (target) {
+			unsigned int b[6];
+			char extra[2];
+			if (sscanf(target, "%2x:%2x:%2x:%2x:%2x:%2x%1s",
+				   &b[0], &b[1], &b[2], &b[3], &b[4], &b[5], extra) == 6 &&
+			    b[0] <= 0xff && b[1] <= 0xff && b[2] <= 0xff &&
+			    b[3] <= 0xff && b[4] <= 0xff && b[5] <= 0xff) {
+				unsigned char bssid[6] = {
+					(unsigned char)b[0], (unsigned char)b[1],
+					(unsigned char)b[2], (unsigned char)b[3],
+					(unsigned char)b[4], (unsigned char)b[5]
+				};
+				iface_for_bssid(bssid, ifname_buf, sizeof(ifname_buf));
+				if (ifname_buf[0])
+					ifname = ifname_buf;
+			}
 		}
 		if (addr) {
 			if (strlen(addr) >= sizeof(addr_buf))
@@ -1001,7 +1021,7 @@ static int notify_cb(struct ubus_context *ctx, struct ubus_object *obj,
 			uint64_t authorized_ms = now_ms();
 			/* Port-authorized transition: report immediately (bypass the
 			 * poll dedup) so the controller stops re-sending M1. For a
-			 * controller-keyed FT reassociation hostapd derived the
+			 * controller-handshake FT reassociation hostapd derived the
 			 * target-BSS TK; hand it to the controller first. */
 			if (ifname_is_keyed(ifname)) {
 				char tk[33], suite[8], aa[18];
@@ -2011,7 +2031,8 @@ static bool bus_sync_request(int controller_idx, const char *method,
 	static uint64_t sync_id;
 	wavetail_AgentBusMessage req = wavetail_AgentBusMessage_init_zero;
 	req.which_kind = wavetail_AgentBusMessage_request_tag;
-	req.kind.request.id = ++sync_id;
+	uint64_t req_id = ++sync_id;
+	req.kind.request.id = req_id;
 	copy_str(req.kind.request.method, sizeof(req.kind.request.method), method);
 	copy_str(req.kind.request.path, sizeof(req.kind.request.path), path);
 	req.kind.request.body_format = req_body ? 1 : 0;
@@ -2043,26 +2064,75 @@ static bool bus_sync_request(int controller_idx, const char *method,
 	if (!encoded || !ssl_write_all(ssl, frame, rs.bytes_written))
 		goto out;
 	free(frame); frame = NULL;
-	if (!ssl_read_delimited(ssl, &rframe, &rlen))
-		goto out;
-	wavetail_AgentBusMessage resp = wavetail_AgentBusMessage_init_zero;
-	pb_istream_t rrs = pb_istream_from_buffer(rframe, rlen);
-	if (!pb_decode_delimited(&rrs, wavetail_AgentBusMessage_fields, &resp)) {
-		pb_release(wavetail_AgentBusMessage_fields, &resp);
-		goto out;
-	}
-	if (resp.which_kind == wavetail_AgentBusMessage_response_tag &&
-	    !strncmp(resp.kind.response.status, "200", 3)) {
-		if (!resp_fields || !resp_msg) {
-			ok = true;
-		} else if (resp.kind.response.body) {
-			pb_istream_t bstream = pb_istream_from_buffer(
-				resp.kind.response.body->bytes,
-				resp.kind.response.body->size);
-			ok = pb_decode(&bstream, resp_fields, resp_msg);
+	/* The controller may drain queued pushes onto every new connection,
+	 * including this short-lived sync one.  Handle and acknowledge any
+	 * Push frames until the Response matching our request arrives. */
+	for (;;) {
+		if (!ssl_read_delimited(ssl, &rframe, &rlen))
+			goto out;
+		wavetail_AgentBusMessage resp = wavetail_AgentBusMessage_init_zero;
+		pb_istream_t rrs = pb_istream_from_buffer(rframe, rlen);
+		if (!pb_decode_delimited(&rrs, wavetail_AgentBusMessage_fields, &resp)) {
+			pb_release(wavetail_AgentBusMessage_fields, &resp);
+			goto out;
 		}
+		if (resp.which_kind == wavetail_AgentBusMessage_push_tag) {
+			uint64_t pid = resp.kind.push.id;
+			const char *ppath = resp.kind.push.path[0] ?
+					    resp.kind.push.path : NULL;
+			uint32_t pfmt = resp.kind.push.body_format;
+			size_t plen = resp.kind.push.body ? resp.kind.push.body->size : 0;
+			char *pbody = malloc(plen + 1);
+			bool handled = false;
+			if (pbody) {
+				if (plen)
+					memcpy(pbody, resp.kind.push.body->bytes, plen);
+				pbody[plen] = 0;
+				if (ppath)
+					handled = agent_push_cb(ppath, pfmt, pbody, plen);
+				free(pbody);
+			}
+			pb_release(wavetail_AgentBusMessage_fields, &resp);
+			free(rframe); rframe = NULL;
+			wavetail_AgentBusMessage ack = wavetail_AgentBusMessage_init_zero;
+			ack.which_kind = wavetail_AgentBusMessage_response_tag;
+			ack.kind.response.id = pid;
+			copy_str(ack.kind.response.status,
+				 sizeof(ack.kind.response.status),
+				 handled ? "200 OK" : "404 Not Found");
+			size_t asize = 0;
+			if (!pb_get_encoded_size(&asize, wavetail_AgentBusMessage_fields, &ack))
+				goto out;
+			frame = malloc(asize + 10);
+			if (!frame)
+				goto out;
+			pb_ostream_t as = pb_ostream_from_buffer(frame, asize + 10);
+			bool aok = pb_encode_delimited(&as, wavetail_AgentBusMessage_fields, &ack) &&
+				   ssl_write_all(ssl, frame, as.bytes_written);
+			free(frame); frame = NULL;
+			if (!aok)
+				goto out;
+			continue;
+		}
+		if (resp.which_kind == wavetail_AgentBusMessage_response_tag &&
+		    resp.kind.response.id == req_id) {
+			if (!strncmp(resp.kind.response.status, "200", 3)) {
+				if (!resp_fields || !resp_msg) {
+					ok = true;
+				} else if (resp.kind.response.body) {
+					pb_istream_t bstream = pb_istream_from_buffer(
+						resp.kind.response.body->bytes,
+						resp.kind.response.body->size);
+					ok = pb_decode(&bstream, resp_fields, resp_msg);
+				}
+			}
+			pb_release(wavetail_AgentBusMessage_fields, &resp);
+			free(rframe); rframe = NULL;
+			break;
+		}
+		pb_release(wavetail_AgentBusMessage_fields, &resp);
+		free(rframe); rframe = NULL;
 	}
-	pb_release(wavetail_AgentBusMessage_fields, &resp);
 out:
 	free(frame);
 	free(rframe);
@@ -2141,7 +2211,7 @@ static bool safe_ppsk_key(const char *s)
 /// written; otherwise removes the file and returns false.
 static bool write_private_psk_file(const char *sec, const char *kind,
 				   json_object *arr, bool sae,
-				   bool controller_keyed, const char *fallback_key,
+				   bool controller_handshake, const char *fallback_key,
 				   char *out_path, size_t out_cap)
 {
 	char path[160], tmp[200];
@@ -2218,7 +2288,7 @@ static bool write_private_psk_file(const char *sec, const char *kind,
 				break;
 			if (mac && fprintf(f, "|mac=%s", mac) < 0)
 				break;
-			if (!controller_keyed && vlan > 0 &&
+			if (!controller_handshake && vlan > 0 &&
 			    fprintf(f, "|vlanid=%d", vlan) < 0)
 				break;
 			if (fprintf(f, "|wavetail_name=%s\n", name) < 0)
@@ -2226,7 +2296,7 @@ static bool write_private_psk_file(const char *sec, const char *kind,
 		} else {
 			if (fprintf(f, "keyid=%s", name) < 0)
 				break;
-			if (!controller_keyed && vlan > 0 &&
+			if (!controller_handshake && vlan > 0 &&
 			    fprintf(f, " vlanid=%d", vlan) < 0)
 				break;
 			if (fprintf(f, " %s %s\n",
@@ -2403,9 +2473,9 @@ static int apply_profile(const char *ifaces, const char *ssid, const char *encry
 	char old_iface[32][64], old_ssid[32][256], old_enc[32][64], old_key[32][256], old_disabled[32][16], old_pairwise[32][32], old_owe_groups[32][16];
 	char old_psk_file[32][160], old_sae_file[32][160], old_sae_track[32][16];
 	bool old_psk_bak[32], old_sae_bak[32];
-	bool controller_keyed = pf && json_get_bool_or(pf, "controller_keyed", false);
+	bool controller_handshake = pf && json_get_bool_or(pf, "controller_handshake", false);
 	const char *effective_key = key;
-	if (controller_keyed && (enc_is_psk(encryption) || enc_is_sae(encryption)))
+	if (controller_handshake && (enc_is_psk(encryption) || enc_is_sae(encryption)))
 		effective_key = "";
 	int count = 0;
 	int requested = 0;
@@ -2497,12 +2567,12 @@ static int apply_profile(const char *ifaces, const char *ssid, const char *encry
 		old_psk_bak[i] = rename(psk_path, psk_bak) == 0;
 		old_sae_bak[i] = rename(sae_path, sae_bak) == 0;
 		bool have_psk_file = false, have_sae_file = false;
-		if (have_pp && !controller_keyed && enc_is_psk(encryption)) {
+		if (have_pp && !controller_handshake && enc_is_psk(encryption)) {
 			have_psk_file = write_private_psk_file(old_iface[i], "psk", pp_arr, false,
 							       false, NULL, psk_path,
 							       sizeof(psk_path));
 		}
-		if (have_pp && !controller_keyed && enc_is_sae(encryption)) {
+		if (have_pp && !controller_handshake && enc_is_sae(encryption)) {
 			have_sae_file = write_private_psk_file(old_iface[i], "sae", pp_arr, true,
 							       false, key, sae_path,
 							       sizeof(sae_path));
@@ -3098,7 +3168,7 @@ static void post_assoc(const char *ifname, const char *mac, bool authorized,
 	if (authorized && !new_assoc)
 		assoc_ms = take_pending_assoc(ifname, mac);
 	/* Short dedup window: the poll runs every 30s, so unauthenticated
-	 * clients (controller-keyed BSS: retry EAP/M1) are reported on each
+	 * clients (controller-handshake BSS: retry EAP/M1) are reported on each
 	 * poll; already-authorized clients are flagged so the controller
 	 * keeps the live PTK instead of rekeying. */
 	static struct { char mac[18]; time_t last; } seen[MAX_CLIENTS];
@@ -3142,9 +3212,21 @@ static void post_assoc(const char *ifname, const char *mac, bool authorized,
 			msg.akm = akm;
 	}
 	char psk_name[32] = "";
-	(void)sta_key_info(ifname, mac, NULL, NULL, psk_name, sizeof(psk_name));
+	bool info_ft = false;
+	unsigned info_akm = 0;
+	(void)sta_key_info(ifname, mac, &info_ft, &info_akm, psk_name, sizeof(psk_name));
 	if (psk_name[0])
 		copy_str(msg.psk_name, sizeof(msg.psk_name), psk_name);
+	if (new_assoc) {
+		msg.ft = ft || info_ft;
+		unsigned a = akm ? akm : info_akm;
+		if (a)
+			msg.akm = a;
+	} else if (info_ft) {
+		msg.ft = true;
+		if (info_akm)
+			msg.akm = info_akm;
+	}
 	if (assoc_ms) {
 		msg.assoc_mono_ms = assoc_ms;
 		msg.sent_mono_ms = now_ms();
@@ -3967,7 +4049,7 @@ static void eapol_report_80211(const unsigned char *f, int len, const char *ifac
 	 * profiles need per-SSID PMK selection on the controller). */
 	char bss_iface[IFNAMSIZ];
 	const unsigned char *bssid = (fc & 0x0100) ? addr1 : addr2;
-	/* Controller-keyed BSSes are handled entirely in the controller:
+	/* Controller-handshake BSSes are handled entirely in the controller:
 	 * M1 is generated there and M2 arrives over the raw uplink path, so
 	 * don't report the same EAPOL-Key frames again from the monitor. */
 	{
@@ -4448,6 +4530,95 @@ static void write_bss_identity(json_object *profiles_arr)
 	}
 }
 
+static FILE *open_wavetail_param(const char *const *paths, size_t count)
+{
+	for (size_t i = 0; i < count; i++) {
+		FILE *f = fopen(paths[i], "w");
+		if (f)
+			return f;
+	}
+	return NULL;
+}
+
+struct hostapd_bss_map {
+	char ifname[IFNAMSIZ];
+	char bssid[18];
+};
+
+/* Read ifname -> BSSID from hostapd's generated runtime configs.  Only
+ * configs written at or after min_mtime are considered so a reconf never
+ * matches the previous generation's config. */
+static int load_hostapd_bssids(struct hostapd_bss_map *map, int max,
+			       const struct timespec *min_mtime)
+{
+	int n = 0;
+	DIR *d = opendir("/var/run");
+	if (!d)
+		return 0;
+	struct dirent *e;
+	while ((e = readdir(d)) && n < max) {
+		if (strncmp(e->d_name, "hostapd-", 8) != 0)
+			continue;
+		size_t namelen = strlen(e->d_name);
+		if (namelen < 13 || strcmp(e->d_name + namelen - 5, ".conf") != 0)
+			continue;
+		char path[256];
+		if (snprintf(path, sizeof(path), "/var/run/%s", e->d_name) >= (int)sizeof(path))
+			continue;
+		struct stat st;
+		if (stat(path, &st) != 0)
+			continue;
+		if (min_mtime &&
+		    (st.st_mtim.tv_sec < min_mtime->tv_sec ||
+		     (st.st_mtim.tv_sec == min_mtime->tv_sec &&
+		      st.st_mtim.tv_nsec < min_mtime->tv_nsec)))
+			continue;
+		FILE *f = fopen(path, "r");
+		if (!f)
+			continue;
+		char cur[IFNAMSIZ] = "";
+		char line[256];
+		while (fgets(line, sizeof(line), f)) {
+			char *nl = strchr(line, '\n');
+			if (nl)
+				*nl = 0;
+			if (!strncmp(line, "interface=", 10)) {
+				copy_str(cur, sizeof(cur), line + 10);
+			} else if (!strncmp(line, "bss=", 4)) {
+				copy_str(cur, sizeof(cur), line + 4);
+			} else if (!strncmp(line, "bssid=", 6) && cur[0]) {
+				bool dup = false;
+				for (int i = 0; i < n; i++) {
+					if (!strcmp(map[i].ifname, cur)) {
+						dup = true;
+						break;
+					}
+				}
+				if (!dup) {
+					copy_str(map[n].ifname, sizeof(map[n].ifname), cur);
+					copy_str(map[n].bssid, sizeof(map[n].bssid), line + 6);
+					n++;
+				}
+			}
+		}
+		fclose(f);
+	}
+	closedir(d);
+	return n;
+}
+
+static bool hostapd_bssid_for(const struct hostapd_bss_map *map, int n,
+			      const char *ifname, char *out, size_t outlen)
+{
+	for (int i = 0; i < n; i++) {
+		if (!strcmp(map[i].ifname, ifname)) {
+			copy_str(out, outlen, map[i].bssid);
+			return true;
+		}
+	}
+	return false;
+}
+
 static int apply_profiles_multi(json_object *root, json_object *profiles_arr, json_object *vlans_obj)
 {
 	(void)root;
@@ -4472,15 +4643,12 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 	if (fv) {
 		json_object_object_foreach(vlans_obj, vkey, vval) {
 			const char *tm = json_get_string(vval, "tunnel_mode");
-			json_object *vni_o = NULL, *tag_o = NULL;
+			json_object *vni_o = NULL;
 			int vni = -1;
 			if (json_object_object_get_ex(vval, "vni", &vni_o) && vni_o)
 				vni = json_object_get_int(vni_o);
-			int tagged = 0;
-			if (json_object_object_get_ex(vval, "tagged", &tag_o) && tag_o)
-				tagged = json_object_get_boolean(tag_o) ? 1 : 0;
 			if (tm && safe_value(tm))
-				fprintf(fv, "%s %s %d %d\n", vkey, tm, vni, tagged);
+				fprintf(fv, "%s %s %d %d\n", vkey, tm, vni, 0);
 		}
 		fclose(fv);
 	}
@@ -4513,7 +4681,7 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 		int vlan = -1;
 		if (json_object_object_get_ex(pf, "vlan", &vlan_o) && vlan_o)
 			vlan = json_object_get_int(vlan_o);
-		bool controller_keyed = json_get_bool_or(pf, "controller_keyed", false);
+		bool controller_handshake = json_get_bool_or(pf, "controller_handshake", false);
 		bool dynamic_vlan = json_get_bool_or(pf, "dynamic_vlan", false);
 		json_object *dv_arr = NULL;
 		bool have_dv = json_object_object_get_ex(pf, "dynamic_vlans", &dv_arr) &&
@@ -4540,7 +4708,7 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 		/* Controller-keyed BSSes always ride the raw split-MAC path
 		 * (keyed ⊆ raw); they are tracked separately so the agent can
 		 * authorize stations on the controller's behalf. */
-		if (controller_keyed && nkeyed < (int)(sizeof(keyed_ifnames) / sizeof(keyed_ifnames[0]))) {
+		if (controller_handshake && nkeyed < (int)(sizeof(keyed_ifnames) / sizeof(keyed_ifnames[0]))) {
 			copy_str(keyed_ifnames[nkeyed], sizeof(keyed_ifnames[nkeyed]), ifname);
 			nkeyed++;
 		}
@@ -4548,12 +4716,12 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 			copy_str(ft_ifnames[nft], sizeof(ft_ifnames[nft]), ifname);
 			nft++;
 		}
-		if (((enc_is_sae(enc) && !controller_keyed) || enc_is_owe(enc)) &&
+		if (((enc_is_sae(enc) && !controller_handshake) || enc_is_owe(enc)) &&
 		    nsae < (int)(sizeof(sae_ifnames) / sizeof(sae_ifnames[0]))) {
 			copy_str(sae_ifnames[nsae], sizeof(sae_ifnames[nsae]), ifname);
 			nsae++;
 		}
-		if ((ft || (okc && !controller_keyed)) &&
+		if ((ft || (okc && !controller_handshake)) &&
 		    npmksa < (int)(sizeof(pmksa_ifnames) / sizeof(pmksa_ifnames[0]))) {
 			snprintf(pmksa_ifnames[npmksa], sizeof(pmksa_ifnames[npmksa]),
 				 "%s", ifname);
@@ -4562,7 +4730,7 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 		if (fb && tm && safe_value(tm))
 			fprintf(fb, "%s %d %s %s %d %d\n", ifname, vlan, tm, sec,
 				json_get_bool_or(pf, "splitmac", false) ? 1 : 0,
-				controller_keyed ? 1 : 0);
+				controller_handshake ? 1 : 0);
 		if (fs) fprintf(fs, "%s\n", sec);
 		/* Dynamic VLAN (AP-authenticated BSS): hostapd creates one AP_VLAN
 		 * interface per declared allowlist VLAN up front from vlan_file;
@@ -4577,7 +4745,7 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 			"vlan_bridge vlan_tagged_interface; do "
 			"uci -q delete wireless.%s.$opt; done", sec);
 		(void)system(cmd);
-		if (dynamic_vlan && !controller_keyed && have_dv) {
+		if (dynamic_vlan && !controller_handshake && have_dv) {
 			char dvpath[160], dvtmp[200];
 			int np = snprintf(dvpath, sizeof(dvpath), "/etc/wavetail/dvlan-%s.vlan", sec);
 			int nt = np >= 0 && np < (int)sizeof(dvpath)
@@ -4715,12 +4883,12 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 		psk_path[0] = 0;
 		sae_path[0] = 0;
 		bool have_psk_file = false, have_sae_file = false;
-		if (have_pp && !controller_keyed && enc_is_psk(enc)) {
+		if (have_pp && !controller_handshake && enc_is_psk(enc)) {
 			have_psk_file = write_private_psk_file(sec, "psk", pp_arr, false,
 							       false, NULL, psk_path,
 							       sizeof(psk_path));
 		}
-		if (have_pp && !controller_keyed && enc_is_sae(enc)) {
+		if (have_pp && !controller_handshake && enc_is_sae(enc)) {
 			have_sae_file = write_private_psk_file(sec, "sae", pp_arr, true,
 							       false, key, sae_path,
 							       sizeof(sae_path));
@@ -4755,7 +4923,7 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 		bool enabled = json_get_bool_or(pf, "enabled", true);
 		const char *uci_enc = uci_encryption_for(enc);
 		const char *uci_key = key;
-		if (controller_keyed && (enc_is_psk(enc) || enc_is_sae(enc)))
+		if (controller_handshake && (enc_is_psk(enc) || enc_is_sae(enc)))
 			uci_key = "";
 		fmt_buf(cmd, sizeof(cmd),
 			"uci -q get wireless.%s >/dev/null 2>&1 || uci set wireless.%s=wifi-iface; "
@@ -4818,23 +4986,21 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 		}
 		if (system(cmd) != 0)
 			fprintf(stderr, "multi profile %s pairwise apply failed\n", sec);
-		/* wavetail controller-keyed BSS: the central controller is the
+		/* wavetail controller-handshake BSS: the central controller is the
 		 * authenticator (patched hostapd skips its own 4WH; the agent
 		 * authorizes stations on the controller's behalf). */
-		if (controller_keyed) {
+		if (controller_handshake) {
 			fmt_buf(cmd, sizeof(cmd),
-				"uci -q delete wireless.%s.wifictl_controller_keyed; "
-				"uci set wireless.%s.wavetail_controller_keyed='1'", sec, sec);
+				"uci set wireless.%s.wavetail_controller_handshake='1'", sec);
 		} else {
 			fmt_buf(cmd, sizeof(cmd),
-				"uci -q delete wireless.%s.wifictl_controller_keyed; "
-				"uci -q delete wireless.%s.wavetail_controller_keyed", sec, sec);
+				"uci -q delete wireless.%s.wavetail_controller_handshake", sec);
 		}
 		(void)system(cmd);
 		/* OKC/FT PMKSA cache: non-keyed OKC uses hostapd's own PMKSA
-		 * cache, and controller-keyed FT preloads XXKey PMKSA entries via
+		 * cache, and controller-handshake FT preloads XXKey PMKSA entries via
 		 * PMKSA_ADD (hostapd rejects PMKSA_ADD when caching is disabled). */
-		if (ft || (okc && !controller_keyed) || enc_is_owe(enc)) {
+		if (ft || (okc && !controller_handshake) || enc_is_owe(enc)) {
 			fmt_buf(cmd, sizeof(cmd),
 				"uci set wireless.%s.auth_cache='1'", sec);
 		} else {
@@ -4842,50 +5008,37 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 				"uci -q delete wireless.%s.auth_cache", sec);
 		}
 		(void)system(cmd);
-		/* 802.11r FT: hostapd's built-in FT RRB pushes/pulls PMK-R1
-		 * between the floorplan-neighbor R0KH/R1KH peers supplied by
-		 * the controller. The AP does not fork hostapd for FT. */
+		/* 802.11r FT is enabled on every managed BSS.  The controller is
+		 * the key distributor: it pre-installs per-target PMKSA entries
+		 * and hostapd derives PMK-R1 locally from them.  No AP-side RRB
+		 * peer lists or ft_key material are configured (ft_rrb=0 tells
+		 * wifi-scripts not to synthesize RRB defaults). */
 		const char *ft_iface = json_get_string(pf, "ft_iface");
-		json_object *r0kh_arr = NULL, *r1kh_arr = NULL;
-		bool have_r0kh = json_object_object_get_ex(pf, "r0kh", &r0kh_arr) &&
-			r0kh_arr && json_object_get_type(r0kh_arr) == json_type_array;
-		bool have_r1kh = json_object_object_get_ex(pf, "r1kh", &r1kh_arr) &&
-			r1kh_arr && json_object_get_type(r1kh_arr) == json_type_array;
-		if (ft && ft_md && safe_ft_token(ft_md) && ft_r0 && safe_ft_token(ft_r0) &&
-		    ft_iface && safe_ft_token(ft_iface) && have_r0kh && have_r1kh) {
+		fmt_buf(cmd, sizeof(cmd),
+			"uci set wireless.%s.ieee80211r='1' && "
+			"uci set wireless.%s.ft_psk_generate_local='0' && "
+			"uci set wireless.%s.ft_over_ds='0' && "
+			"uci set wireless.%s.ft_rrb='0' && "
+			"uci -q delete wireless.%s.ft_key; "
+			"uci -q delete wireless.%s.r0kh; "
+			"uci -q delete wireless.%s.r1kh; "
+			"uci -q delete wireless.%s.r1_key_holder; "
+			"uci -q delete wireless.%s.pmk_r1_push",
+			sec, sec, sec, sec, sec, sec, sec, sec, sec);
+		(void)system(cmd);
+		if (ft_md && safe_ft_token(ft_md) && ft_r0 && safe_ft_token(ft_r0) &&
+		    ft_iface && safe_ft_token(ft_iface)) {
 			fmt_buf(cmd, sizeof(cmd),
-				"uci set wireless.%s.ieee80211r='1' && "
 				"uci set wireless.%s.mobility_domain='%s' && "
-				"uci set wireless.%s.ft_psk_generate_local='0' && "
-				"uci set wireless.%s.ft_over_ds='0' && "
-				"uci set wireless.%s.pmk_r1_push='1' && "
 				"uci set wireless.%s.ft_iface='%s' && "
-				"uci set wireless.%s.nasid='%s' && "
-				"uci -q delete wireless.%s.r0kh; "
-				"uci -q delete wireless.%s.r1kh",
-				sec, sec, ft_md, sec, sec, sec, sec, ft_iface, sec, ft_r0,
-				sec, sec);
+				"uci set wireless.%s.nasid='%s'",
+				sec, ft_md, sec, ft_iface, sec, ft_r0);
 			(void)system(cmd);
-			for (int li = 0; li < 2; li++) {
-				json_object *arr = li ? r1kh_arr : r0kh_arr;
-				const char *opt = li ? "r1kh" : "r0kh";
-				size_t ln = json_object_array_length(arr);
-				for (size_t k = 0; k < ln && k < 64; k++) {
-					const char *val = json_object_get_string(json_object_array_get_idx(arr, k));
-					if (!val || !*val || !safe_value(val) || strlen(val) > 200)
-						continue;
-					fmt_buf(cmd, sizeof(cmd),
-						"uci add_list wireless.%s.%s='%s'",
-						sec, opt, val);
-					if (system(cmd) != 0)
-						fprintf(stderr, "multi profile %s %s list apply failed\n", sec, opt);
-				}
-			}
 		} else {
 			fmt_buf(cmd, sizeof(cmd),
-				"for opt in ieee80211r mobility_domain ft_psk_generate_local "
-				"ft_over_ds pmk_r1_push ft_iface nasid r1_key_holder r0kh r1kh; do "
-				"uci -q delete wireless.%s.$opt; done", sec);
+				"uci -q delete wireless.%s.mobility_domain; "
+				"uci -q delete wireless.%s.ft_iface; "
+				"uci -q delete wireless.%s.nasid", sec, sec, sec);
 			(void)system(cmd);
 		}
 		/* Local breakout uses the agent's local-breakout proxy daemon for
@@ -4977,9 +5130,15 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 	if (fb) fclose(fb);
 	if (fs) fclose(fs);
 
-	/* Disable any wifi-iface sections that are no longer desired. */
+	/* Delete any wifi-iface sections that are no longer desired. A section
+	 * left behind is dead config that accumulates on every rename (the
+	 * section name follows the controller's ifname), so remove it instead
+	 * of disabling: wifi-scripts skips disabled ifaces anyway, and a
+	 * disable-only GC grows /etc/config/wireless forever. Sections are
+	 * only ever created by this loop (from desired state), so anything
+	 * not in the desired set was never operator-authored. */
 	(void)system("for sec in $(uci show wireless 2>/dev/null | sed -n 's/^wireless\\.\\([^=]*\\)=wifi-iface$/\\1/p'); do "
-		     "grep -qx \"$sec\" /etc/wavetail/bss.sections || uci -q set wireless.$sec.disabled=1; done");
+		     "grep -qx \"$sec\" /etc/wavetail/bss.sections || { uci -q delete wireless.$sec; }; done");
 	/* Apply radio-level htmode/dtim from the first profile per device. */
 	for (size_t i = 0; i < n; i++) {
 		json_object *pf = json_object_array_get_idx(profiles_arr, i);
@@ -4992,6 +5151,8 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 	 * tunnel-setup multi reconciles its tunnel/VLAN ports below. */
 	(void)system("ip link show br100 >/dev/null 2>&1 || "
 		     "{ ip link add br100 type bridge && ip link set br100 up; }");
+	struct timespec reconf_start;
+	clock_gettime(CLOCK_REALTIME, &reconf_start);
 	if (system("uci commit wireless && wifi reconf") != 0) {
 		fprintf(stderr, "multi wifi reload failed\n");
 		return -1;
@@ -5001,24 +5162,48 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 	g_pmksa_applied_n = 0;
 	g_ondemand_pmksa_n = 0;
 	g_ondemand_pending_n = 0;
-	/* Wait briefly for the BSS netdevs to appear, then tell mt7915 which
-	 * BSSIDs are keyless/raw split-MAC. */
-	for (int t = 0; t < 50; t++) {
+	/* wifi reconf is asynchronous and ath12k creates BSS netdevs over tens
+	 * of seconds.  Wait for the freshly generated hostapd configs (mtime >=
+	 * reconf_start) and for every BSS netdev MAC to match the BSSID hostapd
+	 * is configured to program; otherwise stale netdevs from the previous
+	 * generation or the temporary 00:03:7f address are read into the raw
+	 * and keyed BSSID module parameters. */
+	bool all_ready = false;
+	for (int t = 0; t < 450; t++) {
 		bool all = true;
+		struct hostapd_bss_map hmap[64];
+		int hmap_n = load_hostapd_bssids(hmap, 64, &reconf_start);
 		for (int j = 0; j < nwait; j++) {
-			char path[128], mac[32];
+			char path[128], mac[32], expected[18];
 			snprintf(path, sizeof(path), "/sys/class/net/%.15s/address", wait_ifnames[j]);
-			if (access(path, R_OK) != 0) { all = false; break; }
-			(void)mac;
+			FILE *mf = fopen(path, "r");
+			if (!mf) { all = false; break; }
+			if (!fgets(mac, sizeof(mac), mf)) { fclose(mf); all = false; break; }
+			fclose(mf);
+			char *nl = strchr(mac, '\n');
+			if (nl)
+				*nl = 0;
+			if (hmap_n == 0 ||
+			    !hostapd_bssid_for(hmap, hmap_n, wait_ifnames[j],
+					       expected, sizeof(expected)) ||
+			    strcasecmp(mac, expected) != 0) {
+				all = false;
+				break;
+			}
 		}
 		for (int j = 0; all && j < ndvif_wait; j++) {
 			char path[128];
 			snprintf(path, sizeof(path), "/sys/class/net/%.15s/address", dvif_wait[j]);
 			if (access(path, R_OK) != 0) { all = false; break; }
 		}
-		if (all) break;
+		if (all) {
+			all_ready = true;
+			break;
+		}
 		usleep(200000);
 	}
+	if (!all_ready)
+		fprintf(stderr, "ERROR: BSS MAC wait timed out; raw/keyed BSSID lists may be incomplete\n");
 	write_bss_identity(profiles_arr);
 	/* fw4 resolves flowtable devices at load time; BSS netdevs created
 	 * after boot (custom mt76 modules loaded late) must be in the flowtable.
@@ -5093,21 +5278,33 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 			}
 		}
 	}
-	FILE *fr = fopen("/sys/module/mt76/parameters/wavetail_raw_bssids", "w");
+	static const char *const raw_param_paths[] = {
+		"/sys/module/mt76/parameters/wavetail_raw_bssids",
+		"/sys/module/ath12k/parameters/wavetail_raw_bssids",
+		"/sys/module/ath12k_wifi7/parameters/wavetail_raw_bssids",
+	};
+	static const char *const keyed_param_paths[] = {
+		"/sys/module/mt76/parameters/wavetail_keyed_bssids",
+		"/sys/module/ath12k/parameters/wavetail_keyed_bssids",
+		"/sys/module/ath12k_wifi7/parameters/wavetail_keyed_bssids",
+	};
+	FILE *fr = open_wavetail_param(raw_param_paths,
+				       sizeof(raw_param_paths) / sizeof(raw_param_paths[0]));
 	if (fr) {
 		if (fputs(raw, fr) == EOF || fputc('\n', fr) == EOF || fclose(fr) != 0)
 			fprintf(stderr, "ERROR: wavetail_raw_bssids param write rejected (%s) - raw split-MAC path stale\n", raw);
 	} else {
 		fprintf(stderr, "ERROR: cannot open wavetail_raw_bssids param\n");
 	}
-	fr = fopen("/sys/module/mt76/parameters/wavetail_keyed_bssids", "w");
+	fr = open_wavetail_param(keyed_param_paths,
+				 sizeof(keyed_param_paths) / sizeof(keyed_param_paths[0]));
 	if (fr) {
 		if (fputs(keyed, fr) == EOF || fputc('\n', fr) == EOF || fclose(fr) != 0)
 			fprintf(stderr, "ERROR: wavetail_keyed_bssids param write rejected (%s) - keyed BSSes stay shadow-mode\n", keyed);
 	} else {
 		fprintf(stderr, "ERROR: cannot open wavetail_keyed_bssids param (keyed hostapd patch/driver missing?)\n");
 	}
-	/* Tell the controller which BSSes are controller-keyed (ifname -> BSS
+	/* Tell the controller which BSSes are controller-handshake (ifname -> BSS
 	 * MAC): it triggers M1 on association and builds M3 on verified M2.
 	 * One POST with the full list: the server replaces the whole per-AP
 	 * map, so per-BSS posts would leave only the last BSS registered. */
@@ -5123,12 +5320,12 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 			copy_str(e->mac, sizeof(e->mac), mac);
 		}
 		if (msg.entries_count) {
-			for (int c = 0; c < g_cfg.controller_count; c++) {
-				if (agent_bus_request_pb_to(c, "POST", "/v1/agent/keyed",
-							    &msg, wavetail_KeyedBssList_fields,
-							    NULL, NULL))
-					break;
-			}
+			/* Active/active HA: both controllers must know the keyed
+			 * BSS map so whichever owns a client can build M1/M3. */
+			for (int c = 0; c < g_cfg.controller_count; c++)
+				agent_bus_request_pb_to(c, "POST", "/v1/agent/keyed",
+							&msg, wavetail_KeyedBssList_fields,
+							NULL, NULL);
 		}
 	}
 	/* Report every BSS netdev MAC to the controller so 802.11r can build
@@ -5151,12 +5348,10 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 				 m[0], m[1], m[2], m[3], m[4], m[5]);
 		}
 		if (msg.entries_count) {
-			for (int c = 0; c < g_cfg.controller_count; c++) {
-				if (agent_bus_request_pb_to(c, "POST", "/v1/agent/bss",
-							    &msg, wavetail_BssList_fields,
-							    NULL, NULL))
-					break;
-			}
+			for (int c = 0; c < g_cfg.controller_count; c++)
+				agent_bus_request_pb_to(c, "POST", "/v1/agent/bss",
+							&msg, wavetail_BssList_fields,
+							NULL, NULL);
 		}
 	}
 	fprintf(stderr, "multi profile applied: %d BSS, raw_bssids=%s keyed=%s\n",
@@ -6355,8 +6550,6 @@ static json_object *desired_profile_to_json(const wavetail_DesiredProfile *p)
 	pb_obj_add_str(o, "dae_client", p->dae_client, false);
 	pb_obj_add_str(o, "dae_port", p->dae_port, false);
 	pb_obj_add_str(o, "dae_secret", p->dae_secret, false);
-	pb_obj_add_str(o, "radius_server", p->radius_server, false);
-	pb_obj_add_str(o, "radius_secret", p->radius_secret, false);
 	pb_obj_add_str(o, "tunnel_mode", p->tunnel_mode, false);
 	if (p->has_vlan) json_object_object_add(o, "vlan", json_object_new_int(p->vlan));
 	if (p->has_dynamic_vlan) json_object_object_add(o, "dynamic_vlan", json_object_new_boolean(p->dynamic_vlan));
@@ -6366,7 +6559,7 @@ static json_object *desired_profile_to_json(const wavetail_DesiredProfile *p)
 			json_object_array_add(a, json_object_new_int((int)p->dynamic_vlans[i]));
 		json_object_object_add(o, "dynamic_vlans", a);
 	}
-	if (p->has_controller_keyed) json_object_object_add(o, "controller_keyed", json_object_new_boolean(p->controller_keyed));
+	if (p->has_controller_handshake) json_object_object_add(o, "controller_handshake", json_object_new_boolean(p->controller_handshake));
 	if (p->has_client_isolation) json_object_object_add(o, "client_isolation", json_object_new_boolean(p->client_isolation));
 	if (p->has_ft) json_object_object_add(o, "ft", json_object_new_boolean(p->ft));
 	if (p->has_okc) json_object_object_add(o, "okc", json_object_new_boolean(p->okc));
@@ -6434,17 +6627,12 @@ static json_object *desired_pb_to_json(const wavetail_DesiredState *m)
 	for (pb_size_t i = 0; i < m->profiles_count; i++)
 		json_object_array_add(profiles, desired_profile_to_json(&m->profiles[i]));
 	json_object_object_add(root, "profiles", profiles);
-	if (m->has_profile) {
-		json_object *p = desired_profile_to_json(&m->profile);
-		if (p) json_object_object_add(root, "profile", p);
-	}
 	json_object *vlans = json_object_new_object();
 	for (pb_size_t i = 0; i < m->vlans_count; i++) {
 		const wavetail_DesiredVlanEntry *ve = &m->vlans[i];
 		json_object *v = json_object_new_object();
 		pb_obj_add_str(v, "tunnel_mode", ve->value.tunnel_mode, false);
 		if (ve->value.has_vni) json_object_object_add(v, "vni", json_object_new_int(ve->value.vni));
-		if (ve->value.has_tagged) json_object_object_add(v, "tagged", json_object_new_boolean(ve->value.tagged));
 		json_object_object_add(vlans, ve->key, v);
 	}
 	json_object_object_add(root, "vlans", vlans);
@@ -6632,10 +6820,9 @@ static void poll_desired(void)
 			json_object_put(root);
 			return;
 		}
-		/* Preferred: "profiles" array of per-interface resolved profiles.
-		 * Fallback: legacy single "profile" object. The tunnel mode is
-		 * taken from the first profile that declares one (per-AP tunnel;
-		 * per-SSID tunnels are future work). */
+		/* Desired state: "profiles" array of per-interface resolved
+		 * profiles. The tunnel mode is taken from the first profile that
+		 * declares one (per-AP tunnel; per-SSID tunnels are future work). */
 		json_object *profiles_arr = NULL;
 		bool have_profiles = json_object_object_get_ex(root, "profiles", &profiles_arr) &&
 				     json_object_get_type(profiles_arr) == json_type_array;
@@ -6673,8 +6860,6 @@ static void poll_desired(void)
 				const char *dae_client = json_get_string(pf, "dae_client");
 				const char *dae_port = json_get_string(pf, "dae_port");
 				const char *dae_secret = json_get_string(pf, "dae_secret");
-				if (!auth_server) auth_server = json_get_string(pf, "radius_server");
-				if (!auth_secret) auth_secret = json_get_string(pf, "radius_secret");
 				bool enabled = true;
 				json_object *en = NULL;
 				if (json_object_object_get_ex(pf, "enabled", &en))
@@ -6700,36 +6885,10 @@ static void poll_desired(void)
 					}
 				}
 			}
-		} else {
-			json_object *profile = NULL;
-			if (!json_object_object_get_ex(root, "profile", &profile) ||
-			    !profile || json_object_get_type(profile) != json_type_object) {
-				json_object_put(root);
-				return;
-			}
-			const char *ifaces = json_get_string(profile, "ifaces");
-			const char *ssid = json_get_string(profile, "ssid");
-			const char *encryption = json_get_string(profile, "encryption");
-			const char *key = json_get_string(profile, "key");
-			const char *country = json_get_string(profile, "country");
-			bool enabled = true;
-			json_object *en = NULL;
-			if (json_object_object_get_ex(profile, "enabled", &en))
-				enabled = json_object_get_boolean(en);
-			rc = apply_profile(ifaces ? ifaces : "", ssid ? ssid : "",
-					   encryption ? encryption : "wpa2-psk", key ? key : "",
-					   NULL, NULL, NULL,
-					   NULL, NULL, NULL,
-					   NULL, NULL, NULL, country, enabled, profile);
-			const char *tm = canonical_tunnel_mode(json_get_string(profile, "tunnel_mode"));
-			if (tm && *tm) {
-				int r = -1;
-				for (int ri = 0; ri < 4; ri++)
-					if (strcmp(rank_names[ri], tm) == 0) { r = ri; break; }
-				if (r < 0) r = 0;
-				best_rank = r;
-				copy_str(mode, sizeof(mode), rank_names[r]);
-			}
+		} else if (!have_vlans) {
+			/* No VLANs to apply: keep tunnels/BSSes as-is. */
+			json_object_put(root);
+			return;
 		}
 		/* wifi reconf / profile apply can recreate hostapd BSS objects and
 		 * clear their neighbor DBs; force a fresh rrm_nr_set next poll. */
