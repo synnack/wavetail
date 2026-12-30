@@ -214,3 +214,26 @@ modes reach ~690–860 Mbit/s aggregate.
   regression test); both controllers now show the AP peer and an established
   WireGuard handshake.
 - `local-breakout` remains on `br-lan` and is not WireGuard-encrypted.
+
+### ath12k/NWA130BE multi-core RPS fix (2026-12-30)
+
+The original plain `greplain` DOWN ceiling (~479 Mbit/s) was one AP CPU
+(CPU2) saturated in softirq: all packets of the single outer GRE flow hit
+one EDMA RX queue, and `rps_cpus` was unset. `tunnel-setup.sh` now sets
+`rps_cpus` to every online CPU on `eth0` and on the VXLAN/GRE tunnel
+netdevs when the AP has more than 2 CPUs; 2-core mt76 boards keep their
+existing CPU0/CPU1 NAPI/RPS layout. After applying this on the 4-core
+ath12k AP, CPU2 is no longer saturated and `greplain` DOWN moves from
+479.4 to 848.3 Mbit/s. Plain re-measurement after the RPS change
+(`/tmp/opencode/bench-ath12k/plain-rps-*.log`):
+
+| Mode | UP A2g | UP A5g | UP B2g | UP B5g | **UP agg** | DOWN A2g | DOWN A5g | DOWN B2g | DOWN B5g | **DOWN agg** |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| local-breakout | 56.9 | 247.4 | 75.2 | 249.9 | **629.4** | 39.4 | 507.6 | 79.1 | 276.8 | **902.9** |
+| vxlan | 53.4 | 209.5 | 86.4 | 209.9 | **559.2** | 43.3 | 361.7 | 81.3 | 375.8 | **862.1** |
+| greplain (gre-decrypted) | 42.4 | 328.0 | 86.2 | 346.0 | **802.6** | 40.8 | 227.8 | 78.1 | 501.6 | **848.3** |
+| gre (gre-raw-crypted / split-MAC) | 44.9 | 285.2 | 74.8 | 307.5 | **712.4** | 41.2 | 304.9 | 80.3 | 426.0 | **852.4** |
+
+- The IPsec and WireGuard rows above were captured before this RPS change;
+  their uplink path is still WLAN-NAPI/ESP CPU0-bound, while tunnel DOWN
+  post-decap processing also benefits from the same RPS spread.

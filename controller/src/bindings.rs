@@ -2178,3 +2178,24 @@ fn peer_sync_uses_prost_multiconn_and_typed_updates() {
     assert!(!transport.contains("let body = serde_json::to_vec(msg)"),
             "peer steady-state wire must not JSON-serialize whole messages");
 }
+
+#[test]
+fn l2tun_rps_spreads_rx_over_all_online_cpus() {
+    let script = include_str!("../../ap/tunnel-setup.sh");
+    assert!(script.contains("online_cpu_mask()"), "online CPU mask helper missing");
+    assert!(script.contains("online_cpu_count()"), "online CPU count helper missing");
+    assert!(script.contains("/sys/devices/system/cpu/online"),
+            "RPS mask must derive from online CPUs, not a fixed core count");
+    assert!(script.contains("1 << cpu"), "RPS mask must include every online CPU");
+    assert!(script.contains("[ \"$(online_cpu_count)\" -gt 2 ]"),
+            "multi-CPU RPS must not disturb 2-core mt76 CPU0/CPU1 steering");
+    assert!(script.contains("set_rps_all()"), "multi-CPU RPS helper missing");
+    assert!(script.contains("queues/rx-*/rps_cpus"),
+            "RPS helper must cover every RX queue on the device");
+    assert!(script.contains("set_rps_all eth0"),
+            "underlay RX must be steered across CPUs");
+    assert!(script.matches("set_rps_all \"l2tun${vid}\"").count() >= 2,
+            "decapsulated VXLAN/GRE tunnel RX must be steered across CPUs");
+    assert!(script.matches("set_rps_all \"$dev\"").count() >= 2,
+            "fallback VXLAN/GRE tunnel RX must be steered across CPUs");
+}

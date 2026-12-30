@@ -119,6 +119,7 @@ ensure_bridge() {
         fi
         [ "$TARGET" = "$ETHMTU" ] || ip link set eth0 mtu "$TARGET" 2>/dev/null
     fi
+    set_rps_all eth0
     # netifd rebuilds br100 at boot with only the wifi ports — re-assert tunnel
     # membership on EVERY invocation, not just at device creation, or the tunnel
     # silently drops off the bridge after any reboot/wifi reload.
@@ -126,6 +127,7 @@ ensure_bridge() {
         if ip link show "$t" >/dev/null 2>&1; then
             ip link set "$t" master br100 2>/dev/null
             ip link set "$t" up 2>/dev/null
+            set_rps_all "$t"
         fi
     done
 }
@@ -433,6 +435,55 @@ disable_unknown_unicast_flood() {
 set_rps_cpu1() {
     [ -w "/sys/class/net/$1/queues/rx-0/rps_cpus" ] && \
         echo 2 > "/sys/class/net/$1/queues/rx-0/rps_cpus" 2>/dev/null || true
+}
+
+online_cpu_mask() {
+    local online part start end cpu mask=0
+    online=$(cat /sys/devices/system/cpu/online 2>/dev/null) || return 0
+    for part in $(echo "$online" | tr ',' ' '); do
+        case "$part" in
+            *-*) start=${part%-*}; end=${part#*-} ;;
+            *) start=$part; end=$part ;;
+        esac
+        case "$start$end" in ''|*[!0-9]*) continue ;; esac
+        cpu=$start
+        while [ "$cpu" -le "$end" ]; do
+            mask=$((mask | (1 << cpu)))
+            cpu=$((cpu + 1))
+        done
+    done
+    printf '%x\n' "$mask"
+}
+
+online_cpu_count() {
+    local online part start end count=0
+    online=$(cat /sys/devices/system/cpu/online 2>/dev/null) || return 0
+    for part in $(echo "$online" | tr ',' ' '); do
+        case "$part" in
+            *-*) start=${part%-*}; end=${part#*-} ;;
+            *) start=$part; end=$part ;;
+        esac
+        case "$start$end" in ''|*[!0-9]*) continue ;; esac
+        count=$((count + end - start + 1))
+    done
+    echo "$count"
+}
+
+# Spread a device's RX processing across all online CPUs. A single outer
+# tunnel flow (for example one GRE 4-tuple) lands on one NIC RX queue; RPS
+# hashes the decapsulated inner flows so the bridge/Wi-Fi TX work does not
+# stay pinned to one CPU. Only engage on >2-CPU APs: 2-core mt76 boards
+# already pin mt76 NAPI/TX to CPU0 and steer the upper stack to CPU1.
+set_rps_all() {
+    local dev="$1" mask q
+    [ -n "$dev" ] || return 0
+    [ -d "/sys/class/net/$dev/queues" ] || return 0
+    [ "$(online_cpu_count)" -gt 2 ] || return 0
+    mask=$(online_cpu_mask)
+    [ -n "$mask" ] || return 0
+    for q in /sys/class/net/"$dev"/queues/rx-*/rps_cpus; do
+        [ -w "$q" ] && echo "$mask" > "$q" 2>/dev/null || true
+    done
 }
 
 restore_brlan_mtu() {
@@ -829,6 +880,7 @@ case "$1" in
             [ -n "$MAXMTU" ] && [ "$TARGET" -gt "$MAXMTU" ] && TARGET=$MAXMTU
             [ "$TARGET" = "$(cat /sys/class/net/eth0/mtu)" ] || ip link set eth0 mtu "$TARGET" 2>/dev/null
         fi
+        set_rps_all eth0
 
         # l2tun decapsulates GRE/VXLAN itself and injects raw 802.11 frames
         # straight into the driver's capture netdev.  Never insmod it here:
@@ -866,12 +918,14 @@ case "$1" in
                         ip link set "l2tun${vid}" mtu 1500 2>/dev/null || true
                         ip link set "l2tun${vid}" master br100 2>/dev/null || true
                         ip link set "l2tun${vid}" up
+                        set_rps_all "l2tun${vid}"
                         bridge_port_vlan "l2tun${vid}" "$vid"
                     else
                         [ "$PROTECTION" = none ] || exit 1
                         ip link show "$dev" >/dev/null 2>&1 || \
                             ip link add "$dev" mtu 1500 type vxlan id "$vni" local "$UNDERLAY_IP" dstport 4789 nolearning
                         ip link set "$dev" up
+                        set_rps_all "$dev"
                         ip link set "$dev" master br100 2>/dev/null || true
                         bridge_port_vlan "$dev" "$vid"
                         bridge fdb show dev "$dev" 2>/dev/null | grep -q "dst $CTL1" || \
@@ -887,6 +941,7 @@ case "$1" in
                         ip link set "l2tun${vid}" mtu 1500 2>/dev/null || true
                         ip link set "l2tun${vid}" master br100 2>/dev/null || true
                         ip link set "l2tun${vid}" up
+                        set_rps_all "l2tun${vid}"
                         bridge_port_vlan "l2tun${vid}" "$vid"
                     else
                         [ "$PROTECTION" = none ] || exit 1
@@ -894,6 +949,7 @@ case "$1" in
                             ip link add "$dev" type gretap local "$UNDERLAY_IP" remote "$CTL1" ikey "$vid" okey "$vid"
                         ip link set "$dev" mtu 1500 2>/dev/null || true
                         ip link set "$dev" up
+                        set_rps_all "$dev"
                         ip link set "$dev" master br100 2>/dev/null || true
                         bridge_port_vlan "$dev" "$vid"
                     fi
