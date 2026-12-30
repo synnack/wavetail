@@ -8,12 +8,90 @@ use crate::radius::{
     RADIUS_MAX_PACKET_LEN, TUNNEL_MEDIUM_TYPE_IEEE_802, TUNNEL_TYPE_VLAN,
 };
 use crate::StateStore;
+use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio_rustls::TlsAcceptor;
+
+/// Source identity used to keep a stable upstream UDP source port per NAS
+/// and RADIUS Identifier so upstream duplicate detection works
+/// (RFC 2865 §2.4/§3: retransmissions use the same source port and ID).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum UpstreamClient {
+    Direct,
+    Udp(SocketAddr),
+    RadSec(u64),
+}
+
+struct PooledUpstream {
+    sock: Arc<UdpSocket>,
+    /// Serializes exchanges sharing one RADIUS Identifier/source port.
+    serial: tokio::sync::Mutex<()>,
+    last_used_ms: AtomicU64,
+}
+
+const MAX_UPSTREAM_SOCKETS: usize = 1024;
+const UPSTREAM_SOCKET_IDLE_MS: u64 = 60_000;
+
+/// Persistent upstream UDP sockets keyed by (server, NAS source, Identifier).
+#[derive(Default)]
+pub struct UpstreamPool {
+    entries: tokio::sync::Mutex<HashMap<(SocketAddr, UpstreamClient, u8), Arc<PooledUpstream>>>,
+}
+
+impl UpstreamPool {
+    async fn socket_for(
+        &self,
+        target: SocketAddr,
+        client: UpstreamClient,
+        id: u8,
+    ) -> Result<Arc<PooledUpstream>, String> {
+        let now = crate::now_ms();
+        let mut entries = self.entries.lock().await;
+        if entries.len() >= MAX_UPSTREAM_SOCKETS {
+            entries.retain(|_, e| {
+                now.saturating_sub(e.last_used_ms.load(Ordering::Relaxed))
+                    < UPSTREAM_SOCKET_IDLE_MS
+            });
+            if entries.len() >= MAX_UPSTREAM_SOCKETS {
+                if let Some(oldest) = entries
+                    .iter()
+                    .min_by_key(|(_, e)| e.last_used_ms.load(Ordering::Relaxed))
+                    .map(|(k, _)| *k)
+                {
+                    entries.remove(&oldest);
+                }
+            }
+        }
+        let key = (target, client, id);
+        if let Some(entry) = entries.get(&key) {
+            entry.last_used_ms.store(now, Ordering::Relaxed);
+            return Ok(entry.clone());
+        }
+        let bind_addr: SocketAddr = if target.is_ipv6() {
+            "[::]:0".parse().unwrap()
+        } else {
+            "0.0.0.0:0".parse().unwrap()
+        };
+        let sock = UdpSocket::bind(bind_addr)
+            .await
+            .map_err(|e| format!("upstream socket: {e}"))?;
+        sock.connect(target)
+            .await
+            .map_err(|e| format!("upstream connect: {e}"))?;
+        let entry = Arc::new(PooledUpstream {
+            sock: Arc::new(sock),
+            serial: tokio::sync::Mutex::new(()),
+            last_used_ms: AtomicU64::new(now),
+        });
+        entries.insert(key, entry.clone());
+        Ok(entry)
+    }
+}
 
 #[derive(Clone)]
 pub struct RadiusProxy {
@@ -23,34 +101,58 @@ pub struct RadiusProxy {
     pub upstream_secret: Arc<Vec<u8>>,
     pub store: Arc<StateStore>,
     pub timeout: Duration,
+    pub pool: Arc<UpstreamPool>,
 }
 
 async fn upstream_exchange(
     proxy: &RadiusProxy,
     target: SocketAddr,
     request: &[u8],
+    client: UpstreamClient,
 ) -> Result<Vec<u8>, String> {
-    let bind_addr: SocketAddr = if target.is_ipv6() {
-        "[::]:0".parse().unwrap()
-    } else {
-        "0.0.0.0:0".parse().unwrap()
-    };
-    let sock = UdpSocket::bind(bind_addr)
-        .await
-        .map_err(|e| format!("upstream socket: {e}"))?;
-    sock.connect(target)
-        .await
-        .map_err(|e| format!("upstream connect: {e}"))?;
-    sock.send(request)
-        .await
-        .map_err(|e| format!("upstream send: {e}"))?;
+    if request.len() < RADIUS_HEADER_LEN {
+        return Err("short upstream request".to_string());
+    }
+    let id = request[1];
+    let entry = proxy.pool.socket_for(target, client, id).await?;
+    let _serial = entry.serial.lock().await;
+    // Discard a stale reply left behind by an earlier timed-out exchange on
+    // this identifier.
+    let mut drain = [0u8; RADIUS_MAX_PACKET_LEN];
+    while entry.sock.try_recv(&mut drain).is_ok() {}
+    let deadline = Instant::now() + proxy.timeout;
+    let mut attempts = 0u8;
     let mut buf = vec![0u8; RADIUS_MAX_PACKET_LEN];
-    let n = tokio::time::timeout(proxy.timeout, sock.recv(&mut buf))
-        .await
-        .map_err(|_| "upstream timeout".to_string())?
-        .map_err(|e| format!("upstream recv: {e}"))?;
-    buf.truncate(n);
-    Ok(buf)
+    loop {
+        entry.sock.send(request)
+            .await
+            .map_err(|e| format!("upstream send: {e}"))?;
+        attempts += 1;
+        entry.last_used_ms.store(crate::now_ms(), Ordering::Relaxed);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("upstream timeout".to_string());
+        }
+        // Retransmit the identical request once halfway through the timeout
+        // budget (RFC 2865 §2.4/§3).
+        let wait = if attempts == 1 && remaining >= Duration::from_millis(400) {
+            remaining / 2
+        } else {
+            remaining
+        };
+        match tokio::time::timeout(wait, entry.sock.recv(&mut buf)).await {
+            Ok(Ok(n)) => {
+                buf.truncate(n);
+                return Ok(buf);
+            }
+            Ok(Err(e)) => return Err(format!("upstream recv: {e}")),
+            Err(_) => {
+                if attempts >= 2 || Instant::now() >= deadline {
+                    return Err("upstream timeout".to_string());
+                }
+            }
+        }
+    }
 }
 
 /// Build an EAP-Failure packet (RFC 3748 §4.2: code 4, matching id,
@@ -137,6 +239,14 @@ fn invalidate_stale_sessions(
 /// §2/§3.1/§3.2; accounting follows RFC 2866 §3/§4.1/§4.2; dynamic VLAN and
 /// role attributes follow RFC 2868 §3.1-§3.6 and RFC 2865 §5.11.
 pub async fn handle_packet(proxy: &RadiusProxy, data: &[u8]) -> Option<Vec<u8>> {
+    handle_packet_from(proxy, data, UpstreamClient::Direct).await
+}
+
+async fn handle_packet_from(
+    proxy: &RadiusProxy,
+    data: &[u8],
+    client: UpstreamClient,
+) -> Option<Vec<u8>> {
     let packet = Packet::parse(data).ok()?;
     match packet.code {
         ACCESS_REQUEST => {
@@ -189,7 +299,7 @@ pub async fn handle_packet(proxy: &RadiusProxy, data: &[u8]) -> Option<Vec<u8>> 
             if upstream_pkt.message_authenticator_attr().is_some() {
                 crate::radius::set_message_authenticator(&mut upstream_pkt, None, &proxy.upstream_secret);
             }
-            let upstream_resp = upstream_exchange(proxy, proxy.upstream, &upstream_pkt.encode()).await.ok()?;
+            let upstream_resp = upstream_exchange(proxy, proxy.upstream, &upstream_pkt.encode(), client).await.ok()?;
             let mut resp = Packet::parse(&upstream_resp).ok()?;
             if resp.id != packet.id {
                 return None;
@@ -452,7 +562,7 @@ pub async fn handle_packet(proxy: &RadiusProxy, data: &[u8]) -> Option<Vec<u8>> 
             upstream_pkt.remove(crate::radius::ATTR_MESSAGE_AUTHENTICATOR);
             sign_request_authenticator(&mut upstream_pkt, &proxy.upstream_secret);
             let upstream_auth = upstream_pkt.authenticator;
-            let upstream_resp = upstream_exchange(proxy, proxy.acct_upstream, &upstream_pkt.encode()).await.ok()?;
+            let upstream_resp = upstream_exchange(proxy, proxy.acct_upstream, &upstream_pkt.encode(), client).await.ok()?;
             let mut resp = Packet::parse(&upstream_resp).ok()?;
             if resp.code != ACCOUNTING_RESPONSE || resp.id != packet.id {
                 return None;
@@ -492,7 +602,9 @@ pub async fn run_udp_proxy(
         let proxy = proxy.clone();
         let sock = sock.clone();
         tokio::spawn(async move {
-            if let Some(resp) = handle_packet(&proxy, &data).await {
+            if let Some(resp) =
+                handle_packet_from(&proxy, &data, UpstreamClient::Udp(src)).await
+            {
                 let _ = sock.send_to(&resp, src).await;
             }
         });
@@ -507,6 +619,8 @@ async fn handle_radsec_conn(
     acceptor: TlsAcceptor,
     proxy: RadiusProxy,
 ) {
+    static NEXT_RADSEC_CONN: AtomicU64 = AtomicU64::new(1);
+    let conn_id = NEXT_RADSEC_CONN.fetch_add(1, Ordering::Relaxed);
     let Ok(mut tls) = acceptor.accept(stream).await else {
         return;
     };
@@ -524,7 +638,9 @@ async fn handle_radsec_conn(
         if tls.read_exact(&mut pkt[RADIUS_FIXED_HEADER_LEN..]).await.is_err() {
             return;
         }
-        let Some(resp) = handle_packet(&proxy, &pkt).await else {
+        let Some(resp) =
+            handle_packet_from(&proxy, &pkt, UpstreamClient::RadSec(conn_id)).await
+        else {
             continue;
         };
         if tls.write_all(&resp).await.is_err() {
@@ -642,6 +758,7 @@ mod tests {
             upstream_secret: Arc::new(b"upstream-secret".to_vec()),
             store,
             timeout: Duration::from_secs(2),
+            pool: Arc::default(),
         }
     }
 
@@ -1047,6 +1164,91 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn upstream_retransmissions_keep_same_source_port() {
+        let _eap_lock = crate::eap_relay::test_lock().await;
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<(SocketAddr, Vec<u8>)>::new()));
+        let seen_srv = seen.clone();
+        let task = tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            for _ in 0..2 {
+                let (n, src) = sock.recv_from(&mut buf).await.unwrap();
+                let req = Packet::parse(&buf[..n]).unwrap();
+                seen_srv.lock().unwrap().push((src, buf[..n].to_vec()));
+                let mut resp = Packet {
+                    code: ACCESS_CHALLENGE,
+                    id: req.id,
+                    authenticator: [0; 16],
+                    attrs: Vec::new(),
+                };
+                resp.add(ATTR_EAP_MESSAGE, vec![1, 1, 0, 6, 1, 2]);
+                set_message_authenticator(&mut resp, Some(&req.authenticator), b"upstream-secret");
+                sign_response_authenticator(&mut resp, &req.authenticator, b"upstream-secret");
+                sock.send_to(&resp.encode(), src).await.unwrap();
+            }
+        });
+        let store = Arc::new(StateStore::new("radius-src-port"));
+        let p = proxy(addr, addr, store);
+        let req = make_request(21, b"ap-secret");
+        let data = req.encode();
+        assert!(handle_packet(&p, &data).await.is_some());
+        assert!(handle_packet(&p, &data).await.is_some());
+        task.await.unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].0, seen[1].0, "same upstream source port for retransmission");
+        assert_eq!(seen[0].1, seen[1].1, "identical upstream request bytes");
+    }
+
+    #[tokio::test]
+    async fn upstream_retransmits_once_on_timeout_with_same_request() {
+        let _eap_lock = crate::eap_relay::test_lock().await;
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            let (n1, src1) = tokio::time::timeout(Duration::from_secs(2), sock.recv_from(&mut buf))
+                .await
+                .expect("first request")
+                .unwrap();
+            let first = buf[..n1].to_vec();
+            // Do not answer the first transmission; wait for the retry.
+            let (n2, src2) = tokio::time::timeout(Duration::from_secs(2), sock.recv_from(&mut buf))
+                .await
+                .expect("retransmitted request")
+                .unwrap();
+            let second = buf[..n2].to_vec();
+            assert_eq!(src1, src2, "retry must reuse the upstream source port");
+            assert_eq!(first, second, "retry must be byte-identical");
+            let req = Packet::parse(&second).unwrap();
+            let mut resp = Packet {
+                code: ACCESS_CHALLENGE,
+                id: req.id,
+                authenticator: [0; 16],
+                attrs: Vec::new(),
+            };
+            resp.add(ATTR_EAP_MESSAGE, vec![1, 1, 0, 6, 1, 2]);
+            set_message_authenticator(&mut resp, Some(&req.authenticator), b"upstream-secret");
+            sign_response_authenticator(&mut resp, &req.authenticator, b"upstream-secret");
+            sock.send_to(&resp.encode(), src2).await.unwrap();
+        });
+        let store = Arc::new(StateStore::new("radius-retry"));
+        let mut p = proxy(addr, addr, store);
+        p.timeout = Duration::from_millis(600);
+        let req = make_request(22, b"ap-secret");
+        let resp = tokio::time::timeout(
+            Duration::from_secs(2),
+            handle_packet(&p, &req.encode()),
+        )
+        .await
+        .expect("proxy timeout")
+        .expect("response");
+        assert_eq!(Packet::parse(&resp).unwrap().code, ACCESS_CHALLENGE);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn malformed_eap_access_request_is_dropped() {
         let _eap_lock = crate::eap_relay::test_lock().await;
         let dead: SocketAddr = "127.0.0.1:9".parse().unwrap();
@@ -1168,6 +1370,7 @@ mod radsec_tests {
             upstream_secret,
             store,
             timeout: Duration::from_secs(2),
+            pool: Arc::default(),
         };
 
         let acceptor = TlsAcceptor::from(crate::transport::server_config(&cert, &key, &ca).unwrap());
@@ -1246,6 +1449,7 @@ mod radsec_tests {
             ap_secret: Arc::new(b"ap".to_vec()),
             upstream_secret: Arc::new(b"upstream".to_vec()),
             store, timeout: Duration::from_secs(2),
+            pool: Arc::default(),
         };
         let acceptor = TlsAcceptor::from(crate::transport::server_config(&cert, &key, &ca).unwrap());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1287,6 +1491,7 @@ mod radsec_tests {
             upstream: "127.0.0.1:9".parse().unwrap(), acct_upstream: "127.0.0.1:9".parse().unwrap(),
             ap_secret: Arc::new(b"ap".to_vec()), upstream_secret: Arc::new(b"up".to_vec()),
             store, timeout: Duration::from_millis(200),
+            pool: Arc::default(),
         };
         let srv = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();

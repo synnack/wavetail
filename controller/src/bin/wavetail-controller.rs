@@ -372,6 +372,7 @@ async fn async_main(
             upstream_secret: Arc::new(upstream_secret.into_bytes()),
             store: store.clone(),
             timeout: std::time::Duration::from_millis(cfg.radius_timeout_ms.unwrap_or(5000)),
+            pool: Arc::default(),
         };
         // Controller-keyed enterprise BSSes: the controller is also the NAS.
         // Same upstream secret as the proxy's upstream hop.
