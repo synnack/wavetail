@@ -22,7 +22,7 @@ use dashmap::{DashMap, DashSet};
 use serde_json::json;
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -209,6 +209,7 @@ pub fn test_reset() {
         .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     let old = take_reactor();
     drop(old);
+    REACTOR_WORKER_COUNT.store(DEFAULT_REACTOR_WORKERS, Ordering::Relaxed);
     reset_slot_pool();
     ASYNC_COMPLETIONS.store(0, std::sync::atomic::Ordering::Relaxed);
     if let Some(inflight) = ASYNC_INFLIGHT.get() {
@@ -217,9 +218,14 @@ pub fn test_reset() {
     ASYNC_INFLIGHT_COUNT.store(0, std::sync::atomic::Ordering::Release);
 }
 
-/// Install the relay config (called once from the controller main; a later
-/// call replaces the config, e.g. on reload).
+/// Install the relay config with the default reactor worker count.
 pub fn init(cfg: EapRelayConfig) {
+    init_with_workers(cfg, DEFAULT_REACTOR_WORKERS);
+}
+
+/// Install the relay config with a controller-budgeted reactor worker count.
+pub fn init_with_workers(cfg: EapRelayConfig, reactor_workers: usize) {
+    REACTOR_WORKER_COUNT.store(reactor_workers.max(1), Ordering::Relaxed);
     spawn_reactor(&cfg);
     *CONFIG
         .write()
@@ -480,10 +486,14 @@ static SESSION_SOCK_POOL: OnceLock<Mutex<Vec<(SocketAddr, SessionSock)>>> = Once
 // with sendmmsg and replies drained with recvmmsg, eliminating per-exchange
 // Tokio socket registration, timers, and syscall-per-packet overhead.
 
-const REACTOR_WORKERS: usize = 3;
-const REACTOR_SOCKETS: usize = 18;
-const REACTOR_SOCKETS_PER_WORKER: usize = REACTOR_SOCKETS / REACTOR_WORKERS;
+const DEFAULT_REACTOR_WORKERS: usize = 3;
+const REACTOR_SOCKETS_PER_WORKER: usize = 6;
 const REACTOR_IDS: usize = 256;
+static REACTOR_WORKER_COUNT: AtomicUsize = AtomicUsize::new(DEFAULT_REACTOR_WORKERS);
+
+fn reactor_workers() -> usize {
+    REACTOR_WORKER_COUNT.load(Ordering::Relaxed).max(1)
+}
 
 /// Upstream RADIUS exchanges are retried this many times before the EAP
 /// conversation is failed with an Access-Reject.
@@ -682,22 +692,18 @@ static REACTOR: Mutex<Option<ReactorHandle>> = Mutex::new(None);
 static SLOT_POOL: OnceLock<Mutex<Vec<Vec<u8>>>> = OnceLock::new();
 
 fn slot_pool() -> &'static Mutex<Vec<Vec<u8>>> {
-    SLOT_POOL.get_or_init(|| {
-        let mut pools = Vec::with_capacity(REACTOR_SOCKETS);
-        for _ in 0..REACTOR_SOCKETS {
-            let mut ids: Vec<u8> = (0..REACTOR_IDS).map(|i| i as u8).collect();
-            ids.reverse();
-            pools.push(ids);
-        }
-        Mutex::new(pools)
-    })
+    SLOT_POOL.get_or_init(|| Mutex::new(Vec::new()))
 }
 
 fn reset_slot_pool() {
+    let count = reactor_workers() * REACTOR_SOCKETS_PER_WORKER;
     if let Ok(mut pools) = slot_pool().lock() {
-        for pool in pools.iter_mut() {
-            pool.clear();
-            pool.extend((0..REACTOR_IDS).map(|i| i as u8).rev());
+        pools.clear();
+        pools.reserve(count);
+        for _ in 0..count {
+            let mut ids: Vec<u8> = (0..REACTOR_IDS).map(|i| i as u8).collect();
+            ids.reverse();
+            pools.push(ids);
         }
     }
 }
@@ -714,16 +720,17 @@ fn client_slot_hash(client: impl std::borrow::Borrow<[u8; 6]>) -> usize {
 
 fn client_worker(client: impl std::borrow::Borrow<[u8; 6]>) -> usize {
         let client = std::borrow::Borrow::<[u8; 6]>::borrow(&client);
-    client_slot_hash(client) % REACTOR_WORKERS
+    client_slot_hash(client) % reactor_workers()
 }
 
 fn alloc_reactor_slot(client: impl std::borrow::Borrow<[u8; 6]>) -> Option<(usize, u8)> {
         let client = std::borrow::Borrow::<[u8; 6]>::borrow(&client);
     let mut pools = slot_pool().lock().ok()?;
+    let workers = reactor_workers();
     let hash = client_slot_hash(client);
-    let worker = hash % REACTOR_WORKERS;
+    let worker = hash % workers;
     let base = worker * REACTOR_SOCKETS_PER_WORKER;
-    let preferred = (hash / REACTOR_WORKERS) % REACTOR_SOCKETS_PER_WORKER;
+    let preferred = (hash / workers) % REACTOR_SOCKETS_PER_WORKER;
     for off in 0..REACTOR_SOCKETS_PER_WORKER {
         let local = (preferred + off) % REACTOR_SOCKETS_PER_WORKER;
         let idx = base + local;
@@ -816,8 +823,9 @@ fn spawn_reactor(cfg: &EapRelayConfig) {
     let upstream = cfg.upstream;
     let old = take_reactor();
     drop(old);
-    let mut workers: Vec<Arc<ReactorQueue>> = Vec::with_capacity(REACTOR_WORKERS);
-    for worker_id in 0..REACTOR_WORKERS {
+    let worker_count = reactor_workers();
+    let mut workers: Vec<Arc<ReactorQueue>> = Vec::with_capacity(worker_count);
+    for worker_id in 0..worker_count {
         let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
         if fd < 0 {
             for worker in &workers {
@@ -850,7 +858,7 @@ fn spawn_reactor(cfg: &EapRelayConfig) {
         }));
     }
     reset_slot_pool();
-    let mut threads = Vec::with_capacity(REACTOR_WORKERS);
+    let mut threads = Vec::with_capacity(worker_count);
     for inner in &workers {
         let inner_thread = inner.clone();
         let spawned = std::thread::Builder::new()
@@ -4664,6 +4672,24 @@ pub(crate) mod eap_relay_tests {
             }
         }
         (start.elapsed(), failures)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reactor_worker_budget_sizes_slot_pool() {
+        let _g = TEST_LOCK.lock().await;
+        test_reset();
+        const WORKERS: usize = 5;
+        REACTOR_WORKER_COUNT.store(WORKERS, std::sync::atomic::Ordering::Relaxed);
+        reset_slot_pool();
+        {
+            let pools = slot_pool().lock().unwrap();
+            assert_eq!(pools.len(), WORKERS * REACTOR_SOCKETS_PER_WORKER);
+        }
+        let client = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let (sock, id) = alloc_reactor_slot(client).expect("slot");
+        assert!(sock < WORKERS * REACTOR_SOCKETS_PER_WORKER);
+        release_reactor_slot(sock, id);
+        test_reset();
     }
 
     /// Reauthentication storm, sustained: 256 concurrent clients, each a

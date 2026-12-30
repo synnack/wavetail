@@ -36,7 +36,7 @@ const AMSDU_STACK_BUF: usize = 2048;
 pub const REASM_TTL_MS: u64 = 2000;
 const REASM_BITMAP_WORD_BITS: usize = u64::BITS as usize;
 const FRAG_ID_OFFSET: usize = 2;
-const FRAG_FLOW_OFFSET: usize = 5;
+const FRAG_FLOW_OFFSET: usize = 4;
 const FRAG_OFF_OFFSET: usize = 6;
 const FRAG_TOTAL_OFFSET: usize = 8;
 const WG_WORST_OVERHEAD: u32 = 80;
@@ -49,7 +49,8 @@ const RAW_CHUNK_UDP_OVERHEAD: u32 = UDP_HDR_LEN as u32;
 pub const WAVETAIL_ETH_P: u16 = 0x88B5;
 
 /// Large raw frames (A-MSDU) are chunked by the AP RX hook with this
-/// 10-byte header so each tunnel packet fits the AP underlay MTU.
+/// 10-byte header so each tunnel packet fits the AP underlay MTU. Bytes 4..5
+/// carry a 16-bit client flow/shard hash.
 pub const FRAG_MAGIC: [u8; 2] = [0x57, 0x43]; // "WC"
 pub const FRAG_HDR_LEN: usize = 10;
 pub const MAX_RAW_CHUNK: usize = 1900;
@@ -88,8 +89,7 @@ pub const MAX_RAW_FRAME: usize = 16384;
         let mut frame = Vec::with_capacity(FRAG_HDR_LEN + chunk.len());
         frame.extend_from_slice(&FRAG_MAGIC);
         frame.extend_from_slice(&id.to_be_bytes());
-        frame.push(u8::from(end != raw.len()));
-        frame.push(0);
+        frame.extend_from_slice(&0u16.to_be_bytes());
         frame.extend_from_slice(&(pos as u16).to_be_bytes());
         frame.extend_from_slice(&total.to_be_bytes());
         frame.extend_from_slice(chunk);
@@ -112,7 +112,7 @@ struct PartialFrame {
 }
 
 const MAX_PARTIAL_FRAMES: usize = 64;
-type ReasmKey = (u32, u8, u16);
+type ReasmKey = (u32, u16, u16);
 
 /// Reassembles chunked raw 802.11 frames from the AP. Small frames pass
 /// through unchanged. Scope separates ingress interfaces; flow+id separate
@@ -151,7 +151,7 @@ impl ChunkReassembler {
             return Ok(Some(payload.to_vec()));
         }
         let id = u16::from_be_bytes([payload[FRAG_ID_OFFSET], payload[FRAG_ID_OFFSET + 1]]);
-        let flow = payload[FRAG_FLOW_OFFSET];
+        let flow = u16::from_be_bytes([payload[FRAG_FLOW_OFFSET], payload[FRAG_FLOW_OFFSET + 1]]);
         let off = u16::from_be_bytes([payload[FRAG_OFF_OFFSET], payload[FRAG_OFF_OFFSET + 1]]) as usize;
         let total = u16::from_be_bytes([payload[FRAG_TOTAL_OFFSET], payload[FRAG_TOTAL_OFFSET + 1]]) as usize;
         let chunk = &payload[FRAG_HDR_LEN..];
@@ -1367,7 +1367,7 @@ mod tests {
         assert_eq!(done.unwrap(), other);
 
         for id in 0..100u16 {
-            let mut hdr = vec![0x57, 0x43, (id >> 8) as u8, id as u8, 1, 0, 0, 0, 0, 0x20];
+            let mut hdr = vec![0x57, 0x43, (id >> 8) as u8, id as u8, 0, 0, 0, 0, 0, 0x20];
             hdr.extend_from_slice(&[0u8; 16]);
             r.push_scoped(9, &hdr, 10).unwrap();
         }
@@ -1407,7 +1407,7 @@ mod tests {
         assert_eq!(r.push(&small, 0).unwrap(), Some(small.clone()));
         // 3000-byte frame split into two chunks (1900 + 1100).
         let full: Vec<u8> = (0..3000).map(|i| (i % 251) as u8).collect();
-        let mut c0 = vec![0x57, 0x43, 0, 7, 1, 0, 0, 0, 0x0b, 0xb8];
+        let mut c0 = vec![0x57, 0x43, 0, 7, 0, 0, 0, 0, 0x0b, 0xb8];
         c0.extend_from_slice(&full[..1900]);
         let mut c1 = vec![0x57, 0x43, 0, 7, 0, 0, 0x07, 0x6c, 0x0b, 0xb8];
         c1.extend_from_slice(&full[1900..]);
@@ -1416,10 +1416,29 @@ mod tests {
         // Out-of-order chunks also reassemble.
         let mut a = vec![0x57, 0x43, 0, 9, 0, 0, 0x00, 0x02, 0x00, 0x04];
         a.extend_from_slice(&[3, 4]);
-        let mut b = vec![0x57, 0x43, 0, 9, 1, 0, 0x00, 0x00, 0x00, 0x04];
+        let mut b = vec![0x57, 0x43, 0, 9, 0, 0, 0x00, 0x00, 0x00, 0x04];
         b.extend_from_slice(&[1, 2]);
         assert_eq!(r.push(&a, 3).unwrap(), None);
         assert_eq!(r.push(&b, 4).unwrap(), Some(vec![1, 2, 3, 4]));
+    }
+
+    #[test]
+    fn chunk_reassembler_keys_on_wide_flow_hash() {
+        let full: Vec<u8> = (0..3000).map(|i| (i % 251) as u8).collect();
+        let chunks = chunk_raw_80211(&full, 1900, 7);
+        let mut first = chunks[0].clone();
+        first[4] = 0x12;
+        first[5] = 0x34;
+        let mut other_flow = chunks[1].clone();
+        other_flow[4] = 0x56;
+        other_flow[5] = 0x78;
+        let mut same_flow = chunks[1].clone();
+        same_flow[4] = 0x12;
+        same_flow[5] = 0x34;
+        let mut r = ChunkReassembler::new();
+        assert!(r.push(&first, 1).unwrap().is_none());
+        assert!(r.push(&other_flow, 2).unwrap().is_none());
+        assert_eq!(r.push(&same_flow, 3).unwrap(), Some(full));
     }
 
     #[test]

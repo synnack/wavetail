@@ -1536,12 +1536,15 @@ fn multiprocess_dataplane_worker_wiring() {
     let controller = include_str!("bin/wavetail-controller.rs");
     assert!(controller.contains("dp_supervisor::spawn"), "controller must spawn shard workers");
     assert!(controller.contains("dataplane_shards"), "shard count must be configurable");
+    assert!(controller.contains("control_plane_cores"), "control-plane core budget must be configurable");
     let ansible = include_str!("../../ansible/roles/wavetail/tasks/main.yml");
     assert!(ansible.contains("wavetail-dp-worker"), "ansible must install worker binary");
     assert!(ansible.contains("RuntimeDirectory=wavetail"), "systemd runtime dir for dp socket missing");
     let mt76 = include_str!("../../ap/mt76/999-wavetail-nokey.patch");
-    assert!(mt76.contains("p[5] = flow;"), "AP chunk header must carry client flow hash");
-    assert!(mt76.contains("flow ^= fm[i];"), "AP flow hash must be client-MAC XOR");
+    assert!(mt76.contains("p[4] = flow >> 8;") && mt76.contains("p[5] = flow & 0xff;"),
+            "AP chunk header must carry 16-bit client flow hash");
+    assert!(mt76.contains("h = (a ^ b) * 0x01000193u;"),
+            "AP flow hash must mix both MAC words");
 }
 
 #[test]

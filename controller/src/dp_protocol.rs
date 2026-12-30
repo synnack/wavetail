@@ -3,17 +3,17 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Stable 8-bit client flow hash. The AP raw hook writes the same byte into
-/// every chunk of a chunked raw frame; the fanout BPF program computes it from
-/// the 802.11 client MAC for unchunked frames. Keeping it 8-bit lets the chunk
-/// header carry the exact hash without knowing the shard count.
+/// Stable 16-bit client flow hash. The AP raw hook writes the same 16-bit
+/// hash into every chunk of a chunked raw frame; the fanout BPF program
+/// computes it from the 802.11 client MAC for unchunked frames. Mixing two
+/// MAC words with multiply/xor-fold avoids the old 8-bit XOR skew at high
+/// shard counts while staying cheap in classic BPF.
 #[inline]
-#[must_use] pub fn shard_hash_mac(mac: &[u8; 6]) -> u8 {
-    let mut h = 0u8;
-    for b in mac {
-        h ^= *b;
-    }
-    h
+#[must_use] pub fn shard_hash_mac(mac: &[u8; 6]) -> u16 {
+    let a = u32::from_be_bytes([mac[0], mac[1], mac[2], mac[3]]);
+    let b = u32::from(u16::from_be_bytes([mac[4], mac[5]]));
+    let h = (a ^ b).wrapping_mul(0x0100_0193);
+    (((h >> 16) ^ h) & 0xffff) as u16
 }
 
 #[inline]
@@ -137,6 +137,8 @@ const BPF_ALU: u16 = 0x04;
 const BPF_JMP: u16 = 0x05;
 const BPF_RET: u16 = 0x06;
 const BPF_B: u16 = 0x10;
+const BPF_H: u16 = 0x08;
+const BPF_W: u16 = 0x00;
 const BPF_ABS: u16 = 0x20;
 const BPF_K: u16 = 0x00;
 const BPF_IMM: u16 = 0x00;
@@ -144,6 +146,9 @@ const BPF_X: u16 = 0x08;
 const BPF_A: u16 = 0x10;
 const BPF_XOR: u16 = 0xa0;
 const BPF_MOD: u16 = 0x90;
+const BPF_MUL: u16 = 0x20;
+const BPF_AND: u16 = 0x50;
+const BPF_RSH: u16 = 0x70;
 const BPF_JSET: u16 = 0x40;
 const BPF_JEQ: u16 = 0x10;
 const BPF_JA: u16 = 0x00;
@@ -154,9 +159,9 @@ fn insn(code: u16, jt: u8, jf: u8, k: u32) -> SockFilter {
 
 /// Build the classic-BPF fanout program for one shard. The program returns the
 /// client's shard index:
-///   * chunked raw frame: tag byte at Ethernet offset 14 + 5;
-///   * `ToDS` 802.11 data: XOR of addr2 (Ethernet offsets 14+10..14+15);
-///   * `FromDS` 802.11 data: XOR of addr1 (Ethernet offsets 14+4..14+9);
+///   * chunked raw frame: 16-bit flow hash at Ethernet offsets 14+4..14+5;
+///   * `ToDS` 802.11 data: mixed hash of addr2 (Ethernet offsets 14+10..14+15);
+///   * `FromDS` 802.11 data: mixed hash of addr1 (Ethernet offsets 14+4..14+9);
 ///   * otherwise shard 0.
 /// # Panics
 ///
@@ -179,7 +184,21 @@ fn insn(code: u16, jt: u8, jf: u8, k: u32) -> SockFilter {
     }}; }
     macro_rules! set_label { ($name:expr) => {{ labels.insert($name, out.len()); }}; }
 
-    // if raw[0]=='W' && raw[1]=='C' -> chunked path (tag byte at 19)
+    macro_rules! emit_mac_hash {
+        ($base:expr) => {{
+            emit_i!(BPF_LD | BPF_W | BPF_ABS, $base);
+            emit_i!(BPF_MISC | BPF_TAX, 0);
+            emit_i!(BPF_LD | BPF_H | BPF_ABS, $base + 4);
+            emit_i!(BPF_ALU | BPF_XOR | BPF_X, 0);
+            emit_i!(BPF_ALU | BPF_MUL | BPF_K, 0x0100_0193);
+            emit_i!(BPF_MISC | BPF_TAX, 0);
+            emit_i!(BPF_ALU | BPF_RSH | BPF_K, 16);
+            emit_i!(BPF_ALU | BPF_XOR | BPF_X, 0);
+            emit_i!(BPF_ALU | BPF_AND | BPF_K, 0xffff);
+        }};
+    }
+
+    // if raw[0]=='W' && raw[1]=='C' -> chunked path (16-bit flow at 18..19)
     emit_i!(BPF_LD | BPF_B | BPF_ABS, 14);
     emit_jmp!(BPF_JMP | BPF_JEQ | BPF_K, 0x57, "check_c1", "normal");
     set_label!("check_c1");
@@ -187,7 +206,7 @@ fn insn(code: u16, jt: u8, jf: u8, k: u32) -> SockFilter {
     emit_jmp!(BPF_JMP | BPF_JEQ | BPF_K, 0x43, "chunked", "normal");
 
     set_label!("chunked");
-    emit_i!(BPF_LD | BPF_B | BPF_ABS, 19);
+    emit_i!(BPF_LD | BPF_H | BPF_ABS, 18);
     emit_ja!("finish");
 
     set_label!("normal");
@@ -197,22 +216,7 @@ fn insn(code: u16, jt: u8, jf: u8, k: u32) -> SockFilter {
 
     set_label!("tod_s");
     // addr2 at raw offset 10..15 => Ethernet 24..29
-    emit_i!(BPF_LD | BPF_B | BPF_ABS, 24);
-    emit_i!(BPF_MISC | BPF_TAX, 0);
-    emit_i!(BPF_LD | BPF_B | BPF_ABS, 25);
-    emit_i!(BPF_ALU | BPF_XOR | BPF_X, 0);
-    emit_i!(BPF_MISC | BPF_TAX, 0);
-    emit_i!(BPF_LD | BPF_B | BPF_ABS, 26);
-    emit_i!(BPF_ALU | BPF_XOR | BPF_X, 0);
-    emit_i!(BPF_MISC | BPF_TAX, 0);
-    emit_i!(BPF_LD | BPF_B | BPF_ABS, 27);
-    emit_i!(BPF_ALU | BPF_XOR | BPF_X, 0);
-    emit_i!(BPF_MISC | BPF_TAX, 0);
-    emit_i!(BPF_LD | BPF_B | BPF_ABS, 28);
-    emit_i!(BPF_ALU | BPF_XOR | BPF_X, 0);
-    emit_i!(BPF_MISC | BPF_TAX, 0);
-    emit_i!(BPF_LD | BPF_B | BPF_ABS, 29);
-    emit_i!(BPF_ALU | BPF_XOR | BPF_X, 0);
+    emit_mac_hash!(24);
     emit_ja!("finish");
 
     set_label!("from_ds_check");
@@ -220,22 +224,7 @@ fn insn(code: u16, jt: u8, jf: u8, k: u32) -> SockFilter {
     emit_jmp!(BPF_JMP | BPF_JSET | BPF_K, 0x02, "from_ds", "default");
     set_label!("from_ds");
     // addr1 at raw offset 4..9 => Ethernet 18..23
-    emit_i!(BPF_LD | BPF_B | BPF_ABS, 18);
-    emit_i!(BPF_MISC | BPF_TAX, 0);
-    emit_i!(BPF_LD | BPF_B | BPF_ABS, 19);
-    emit_i!(BPF_ALU | BPF_XOR | BPF_X, 0);
-    emit_i!(BPF_MISC | BPF_TAX, 0);
-    emit_i!(BPF_LD | BPF_B | BPF_ABS, 20);
-    emit_i!(BPF_ALU | BPF_XOR | BPF_X, 0);
-    emit_i!(BPF_MISC | BPF_TAX, 0);
-    emit_i!(BPF_LD | BPF_B | BPF_ABS, 21);
-    emit_i!(BPF_ALU | BPF_XOR | BPF_X, 0);
-    emit_i!(BPF_MISC | BPF_TAX, 0);
-    emit_i!(BPF_LD | BPF_B | BPF_ABS, 22);
-    emit_i!(BPF_ALU | BPF_XOR | BPF_X, 0);
-    emit_i!(BPF_MISC | BPF_TAX, 0);
-    emit_i!(BPF_LD | BPF_B | BPF_ABS, 23);
-    emit_i!(BPF_ALU | BPF_XOR | BPF_X, 0);
+    emit_mac_hash!(18);
     emit_ja!("finish");
 
     set_label!("default");
@@ -389,11 +378,17 @@ mod tests {
                         accumulator = x_reg;
                     }
                 }
-                BPF_ALU => match filter.code & 0xf0 {
-                    BPF_XOR => accumulator ^= x_reg,
-                    BPF_MOD => accumulator %= if filter.code & 0x08 == 0 { filter.k } else { x_reg },
-                    _ => panic!("alu op"),
-                },
+                BPF_ALU => {
+                    let operand = if filter.code & 0x08 == 0 { filter.k } else { x_reg };
+                    match filter.code & 0xf0 {
+                        BPF_XOR => accumulator ^= operand,
+                        BPF_MOD => accumulator %= operand,
+                        BPF_MUL => accumulator = accumulator.wrapping_mul(operand),
+                        BPF_AND => accumulator &= operand,
+                        BPF_RSH => accumulator = accumulator.wrapping_shr(operand),
+                        _ => panic!("alu op"),
+                    }
+                }
                 BPF_JMP => match filter.code & 0xf0 {
                     BPF_JA => {
                         pc += 1 + filter.k as usize;
@@ -443,12 +438,12 @@ mod tests {
         fromds[14 + 10..14 + 16].copy_from_slice(&bssid);
         assert_eq!(eval(&prog, &fromds), expect);
 
-        // Chunked frame: magic 'WC' at raw offset 0, tag at raw offset 5.
+        // Chunked frame: magic 'WC' at raw offset 0, 16-bit flow at 4..5.
         let mut chunk = vec![0u8; 14 + 20];
         chunk[12..14].copy_from_slice(&0x88b5u16.to_be_bytes());
         chunk[14] = 0x57;
         chunk[15] = 0x43;
-        chunk[14 + 5] = shard_hash_mac(&client);
+        chunk[14 + 4..14 + 6].copy_from_slice(&shard_hash_mac(&client).to_be_bytes());
         assert_eq!(eval(&prog, &chunk), expect);
 
         // Accept-filter fallback rejects other shards and accepts ours.
@@ -465,6 +460,25 @@ mod tests {
         // Not guaranteed to differ mod 5, just assert it returns one of the two.
         let r = eval(&accept, &other);
         assert!(r == 0 || r == 0xffff_ffff);
+    }
+
+    #[test]
+    fn shard_hash_distributes_mac_ranges_evenly() {
+        for shards in [7usize, 15, 26, 31] {
+            let mut counts = vec![0usize; shards];
+            for hi in 0..=255u8 {
+                for lo in 0..=255u8 {
+                    let mac = [0x02, 0xaa, 0xbb, 0x00, hi, lo];
+                    counts[shard_for_mac(&mac, shards)] += 1;
+                }
+            }
+            let total: usize = counts.iter().sum();
+            let expected = total / shards;
+            let min = *counts.iter().min().unwrap();
+            let max = *counts.iter().max().unwrap();
+            assert!(max - min <= expected / 5,
+                "shards={shards} counts min={min} max={max} expected={expected}");
+        }
     }
 
     #[test]

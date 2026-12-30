@@ -112,7 +112,22 @@ fn scan_active_ifaces() -> Vec<(String, i32)> {
     out
 }
 
+/// CPUs this process is allowed to run on (respects cgroup/cpuset affinity).
 fn online_cpus() -> Vec<usize> {
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) == 0 {
+            let mut out = Vec::new();
+            for cpu in 0..libc::CPU_SETSIZE as usize {
+                if libc::CPU_ISSET(cpu, &set) {
+                    out.push(cpu);
+                }
+            }
+            if !out.is_empty() {
+                return out;
+            }
+        }
+    }
     let Ok(s) = std::fs::read_to_string("/sys/devices/system/cpu/online") else {
         let n = std::thread::available_parallelism().map(std::num::NonZero::get).unwrap_or(1);
         return (0..n).collect();
@@ -135,15 +150,107 @@ fn online_cpus() -> Vec<usize> {
     out
 }
 
-fn pin_process_threads(cpu: usize) {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CpuLayout {
+    pub dataplane_cpus: Vec<usize>,
+    pub control_cpus: Vec<usize>,
+}
+
+/// Default control share: 20% of cores, minimum one. The dataplane gets the
+/// remaining cores, each pinned to its own worker process.
+/// # Errors
+///
+/// Returns an error when the explicit split is invalid for the available CPUs.
+pub fn plan_cpu_layout(
+    control_plane_cores: Option<usize>,
+    dataplane_shards: Option<usize>,
+) -> Result<CpuLayout, String> {
+    plan_cpu_layout_for(&online_cpus(), control_plane_cores, dataplane_shards)
+}
+
+pub(crate) fn plan_cpu_layout_for(
+    cpus: &[usize],
+    control_plane_cores: Option<usize>,
+    dataplane_shards: Option<usize>,
+) -> Result<CpuLayout, String> {
+    let cores = cpus.len();
+    if cores == 0 {
+        return Err("no online CPUs available".into());
+    }
+    if cores == 1 {
+        if control_plane_cores.is_some_and(|c| c != 1)
+            || dataplane_shards.is_some_and(|d| d != 1)
+        {
+            return Err("single-core controller requires one control and one dataplane CPU".into());
+        }
+        return Ok(CpuLayout {
+            dataplane_cpus: vec![cpus[0]],
+            control_cpus: vec![cpus[0]],
+        });
+    }
+    let control = match (control_plane_cores, dataplane_shards) {
+        (Some(c), Some(d)) => {
+            if c == 0 || d == 0 || c + d != cores {
+                return Err(format!(
+                    "control_plane_cores ({c}) + dataplane_shards ({d}) must equal online CPUs ({cores})"
+                ));
+            }
+            c
+        }
+        (Some(c), None) => {
+            if c == 0 || c >= cores {
+                return Err(format!(
+                    "control_plane_cores must be between 1 and {} (got {c})",
+                    cores - 1
+                ));
+            }
+            c
+        }
+        (None, Some(d)) => {
+            if d == 0 || d >= cores {
+                return Err(format!(
+                    "dataplane_shards must be between 1 and {} (got {d})",
+                    cores - 1
+                ));
+            }
+            cores - d
+        }
+        (None, None) => (cores / 5).max(1),
+    };
+    let dataplane = cores - control;
+    Ok(CpuLayout {
+        dataplane_cpus: cpus[..dataplane].to_vec(),
+        control_cpus: cpus[dataplane..].to_vec(),
+    })
+}
+
+/// Split the control-plane core budget between Tokio request workers and EAP
+/// reactor workers. Each side gets at least one thread; the pool does not grow
+/// beyond the allocated control cores.
+#[must_use] pub fn control_pool_sizes(control_plane_cores: usize) -> (usize, usize) {
+    let cores = control_plane_cores.max(1);
+    let reactors = cores.div_ceil(2).max(1);
+    let tokio = cores.saturating_sub(reactors).max(1);
+    (tokio, reactors)
+}
+
+fn pin_process_threads(cpus: &[usize]) {
+    if cpus.is_empty() {
+        return;
+    }
     let Ok(rd) = std::fs::read_dir("/proc/self/task") else { return };
+    let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    unsafe { libc::CPU_ZERO(&mut set) };
+    for &cpu in cpus {
+        if cpu < libc::CPU_SETSIZE as usize {
+            unsafe { libc::CPU_SET(cpu, &mut set) };
+        }
+    }
     for e in rd.flatten() {
         let Some(tid) = e.file_name().to_string_lossy().parse::<libc::pid_t>().ok() else {
             continue;
         };
         unsafe {
-            let mut set: libc::cpu_set_t = std::mem::zeroed();
-            libc::CPU_SET(cpu, &mut set);
             libc::syscall(
                 libc::SYS_sched_setaffinity,
                 tid,
@@ -389,13 +496,23 @@ async fn handle_conn(
 }
 
 /// Start the shard worker processes and the control-plane supervisor.
-/// `shards` is clamped to the number of online CPUs; one CPU is left for the
-/// control plane when possible.
+/// `shards` is used to derive a CPU layout with a minimum one control core.
 /// # Errors
 ///
 /// Returns an error when the operation fails or input is invalid.
 pub fn spawn(store: Arc<StateStore>, shards: usize) -> Result<(), String> {
-    spawn_with_socket(store, shards, None)
+    let layout = plan_cpu_layout(None, Some(shards))?;
+    spawn_with_layout(store, &layout)
+}
+
+/// # Errors
+///
+/// Returns an error when the worker binary/socket cannot be started.
+pub fn spawn_with_layout(
+    store: impl std::borrow::Borrow<Arc<StateStore>>,
+    layout: &CpuLayout,
+) -> Result<(), String> {
+    spawn_with_socket(store, layout, None)
 }
 
 /// # Errors
@@ -406,13 +523,15 @@ pub fn spawn(store: Arc<StateStore>, shards: usize) -> Result<(), String> {
 /// Panics if an internal invariant is violated.
 pub fn spawn_with_socket(
     store: impl std::borrow::Borrow<Arc<StateStore>>,
-    shards: usize,
+    layout: &CpuLayout,
     socket_path: Option<String>,
 ) -> Result<(), String> {
         let store = store.borrow();
     let bin = worker_binary().ok_or_else(|| "wavetail-dp-worker binary not found".to_string())?;
-    let cpus = online_cpus();
-    let shards = shards.max(1).min(cpus.len().max(1));
+    let shards = layout.dataplane_cpus.len();
+    if shards == 0 || layout.control_cpus.is_empty() {
+        return Err("CPU layout must reserve at least one dataplane and one control CPU".into());
+    }
     let socket_path = socket_path.unwrap_or_else(|| "/run/wavetail/dp.sock".to_string());
     if let Some(parent) = std::path::Path::new(&socket_path).parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("create dp socket dir: {e}"))?;
@@ -449,7 +568,7 @@ pub fn spawn_with_socket(
     let fanout_id = (std::process::id() & 0x7fff) as u16;
     let mut children: Vec<Option<Child>> = Vec::with_capacity(shards);
     let mut started = 0usize;
-    for (shard, &cpu) in cpus.iter().enumerate().take(shards) {
+    for (shard, &cpu) in layout.dataplane_cpus.iter().enumerate() {
         match spawn_worker_process(&bin, shard, shards, &socket_path, cpu, fanout_id) {
             Ok(child) => {
                 children.push(Some(child));
@@ -468,9 +587,7 @@ pub fn spawn_with_socket(
     // Controller-keyed EAPoL raw TX injection stays in the control process.
     crate::dataplane::spawn_eapol_tx_thread(active_ifaces.clone());
     let children = Arc::new(Mutex::new(children));
-    if let Some(ctrl_cpu) = cpus.get(shards).copied() {
-        pin_process_threads(ctrl_cpu);
-    }
+    pin_process_threads(&layout.control_cpus);
 
     // Accept loop.
     {
@@ -501,7 +618,7 @@ pub fn spawn_with_socket(
         let active_ifaces = active_ifaces.clone();
         let bin = bin.clone();
         let socket_path = socket_path.clone();
-        let cpus = cpus.clone();
+        let worker_cpus = layout.dataplane_cpus.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_millis(20));
             let mut last_owner_seq = store.owner_mutation_seq();
@@ -674,7 +791,7 @@ pub fn spawn_with_socket(
                             None => true,
                         };
                         if exited {
-                            let cpu = cpus.get(shard).copied().unwrap_or(shard);
+                            let cpu = worker_cpus.get(shard).copied().unwrap_or(shard);
                             match spawn_worker_process(
                                 &bin,
                                 shard,
@@ -707,6 +824,54 @@ mod tests {
     use super::*;
     use crate::dp_protocol::shard_for_mac;
     use crate::StateKey;
+
+    #[test]
+    fn cpu_layout_defaults_to_eighty_twenty_with_minimum_control() {
+        let cpus: Vec<usize> = (0..32).collect();
+        let layout = plan_cpu_layout_for(&cpus, None, None).unwrap();
+        assert_eq!(layout.control_cpus.len(), 6);
+        assert_eq!(layout.dataplane_cpus.len(), 26);
+        assert_eq!(layout.dataplane_cpus[0], 0);
+        assert_eq!(layout.control_cpus[0], 26);
+        for (cores, control, dataplane) in [(8, 1, 7), (16, 3, 13), (4, 1, 3), (2, 1, 1)] {
+            let cpus: Vec<usize> = (0..cores).collect();
+            let layout = plan_cpu_layout_for(&cpus, None, None).unwrap();
+            assert_eq!(layout.control_cpus.len(), control, "cores={cores}");
+            assert_eq!(layout.dataplane_cpus.len(), dataplane, "cores={cores}");
+        }
+        let one = plan_cpu_layout_for(&[0], None, None).unwrap();
+        assert_eq!(one.control_cpus, vec![0]);
+        assert_eq!(one.dataplane_cpus, vec![0]);
+    }
+
+    #[test]
+    fn cpu_layout_honors_explicit_split_and_rejects_conflicts() {
+        let cpus: Vec<usize> = (0..16).collect();
+        let layout = plan_cpu_layout_for(&cpus, Some(4), None).unwrap();
+        assert_eq!(layout.control_cpus.len(), 4);
+        assert_eq!(layout.dataplane_cpus.len(), 12);
+        let layout = plan_cpu_layout_for(&cpus, None, Some(12)).unwrap();
+        assert_eq!(layout.control_cpus.len(), 4);
+        assert_eq!(layout.dataplane_cpus.len(), 12);
+        let layout = plan_cpu_layout_for(&cpus, Some(4), Some(12)).unwrap();
+        assert_eq!(layout.control_cpus.len(), 4);
+        assert!(plan_cpu_layout_for(&cpus, Some(4), Some(8)).is_err());
+        assert!(plan_cpu_layout_for(&cpus, Some(0), None).is_err());
+        assert!(plan_cpu_layout_for(&cpus, Some(16), None).is_err());
+        assert!(plan_cpu_layout_for(&cpus, None, Some(16)).is_err());
+    }
+
+    #[test]
+    fn control_pool_sizes_follow_control_core_budget() {
+        assert_eq!(control_pool_sizes(1), (1, 1));
+        assert_eq!(control_pool_sizes(2), (1, 1));
+        assert_eq!(control_pool_sizes(3), (1, 2));
+        assert_eq!(control_pool_sizes(6), (3, 3));
+        assert_eq!(control_pool_sizes(8), (4, 4));
+        let tmpl = include_str!("../../ansible/roles/wavetail/templates/controller.toml.j2");
+        assert!(tmpl.contains("wavetail_control_plane_cores"));
+        assert!(tmpl.contains("wavetail_dataplane_shards"));
+    }
 
     #[test]
     fn crypto_snapshot_skips_hostapd_clients() {

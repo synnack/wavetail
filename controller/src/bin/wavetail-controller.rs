@@ -43,6 +43,7 @@ struct Config {
     git_push: Option<bool>,
     git_poll_s: Option<u64>,
     dataplane_shards: Option<usize>,
+    control_plane_cores: Option<usize>,
 }
 
 fn load_config(path: &str) -> Result<Config, Box<dyn Error>> {
@@ -123,34 +124,44 @@ fn check_uplink_health() -> bool {
     false
 }
 
+fn config_path_from_args() -> Result<String, Box<dyn Error>> {
+    let mut args = std::env::args().skip(1);
+    match args.next() {
+        Some(flag) if flag == "--config" => Ok(args
+            .next()
+            .ok_or("--config requires a path")?),
+        Some(path) => Ok(path),
+        None => Ok("/etc/wavetail/controller.toml".to_string()),
+    }
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     // Bound blocking-pool growth: EAP/RADIUS and agent-bus traffic are async
     // tasks, so only rare control-plane helpers use spawn_blocking. A fixed
     // small cap (well under 4) keeps thread count flat under client storms.
     const MAX_BLOCKING_THREADS: usize = 3;
-    // Bounded Tokio pool for association/DHCP/EAP request work. Reauthentication
-    // storms overlap association, DHCP completion and EAP exchanges, so a
-    // single worker serializes the whole control path.
-    const CONTROL_PLANE_WORKERS: usize = 4;
+    let config_path = config_path_from_args()?;
+    let cfg = load_config(&config_path)?;
+    let layout = wavetail_core::dp_supervisor::plan_cpu_layout(
+        cfg.control_plane_cores,
+        cfg.dataplane_shards,
+    )?;
+    let (tokio_workers, reactor_workers) =
+        wavetail_core::dp_supervisor::control_pool_sizes(layout.control_cpus.len());
     let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(CONTROL_PLANE_WORKERS)
+        .worker_threads(tokio_workers)
         .max_blocking_threads(MAX_BLOCKING_THREADS)
         .enable_all()
         .build()?;
-    rt.block_on(async_main())
+    rt.block_on(async_main(cfg, layout, reactor_workers))
 }
 
-async fn async_main() -> Result<(), Box<dyn Error>> {
+async fn async_main(
+    cfg: Config,
+    layout: wavetail_core::dp_supervisor::CpuLayout,
+    reactor_workers: usize,
+) -> Result<(), Box<dyn Error>> {
     wavetail_core::eap_relay::capture_runtime_handle();
-    let mut args = std::env::args().skip(1);
-    let config_path = match args.next() {
-        Some(flag) if flag == "--config" => args
-            .next()
-            .ok_or("--config requires a path")?,
-        Some(path) => path,
-        None => "/etc/wavetail/controller.toml".to_string(),
-    };
-    let cfg = load_config(&config_path)?;
     wavetail_core::telemetry::set_clickhouse_url(cfg.clickhouse_url.clone());
     let fleet_path = cfg.fleet_path.clone().unwrap_or_else(|| "/etc/wavetail/fleet.kdl".to_string());
 
@@ -191,14 +202,7 @@ async fn async_main() -> Result<(), Box<dyn Error>> {
         PathBuf::from(&fleet_path),
         git_cfg,
     ));
-    let cores = std::thread::available_parallelism()
-        .map(std::num::NonZero::get)
-        .unwrap_or(1);
-    let shards = cfg
-        .dataplane_shards
-        .unwrap_or_else(|| cores.saturating_sub(1).max(1))
-        .clamp(1, cores.max(1));
-    if let Err(e) = wavetail_core::dp_supervisor::spawn(store.clone(), shards) {
+    if let Err(e) = wavetail_core::dp_supervisor::spawn_with_layout(store.clone(), &layout) {
         eprintln!("dp supervisor unavailable ({e}); falling back to in-process dataplane");
         wavetail_core::dataplane::spawn(store.clone());
     }
@@ -378,7 +382,7 @@ async fn async_main() -> Result<(), Box<dyn Error>> {
             nas_identifier: format!("wavetail-{}", cfg.controller_id),
             timeout: proxy.timeout,
         };
-        wavetail_core::eap_relay::init(relay_cfg);
+        wavetail_core::eap_relay::init_with_workers(relay_cfg, reactor_workers);
         wavetail_core::eap_relay::warm_up();
         wavetail_core::eap_relay::spawn_accounting(store.clone());
         if let Some(listen) = cfg.radius_listen.clone() {

@@ -10,6 +10,10 @@ all:
     # controller.toml automatically; set them here to override explicitly.
     # radius_ap_secret: "wavetail-ap-secret"
     # radius_upstream_secret: "wavetail-upstream-secret"
+    # Optional CPU split. Default reserves 20% of cores (min 1) for the
+    # control plane and gives the rest to dataplane shard workers.
+    # control_plane_cores: 6
+    # dataplane_shards: 26
   children:
     controllers:
       vars:

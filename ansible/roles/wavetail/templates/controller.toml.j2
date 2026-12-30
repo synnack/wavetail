@@ -22,6 +22,12 @@ git_branch = "{{ wavetail_git_branch | default('main') }}"
 git_push = {{ wavetail_git_push | lower }}
 {% endif %}
 git_poll_s = 30
+{% if wavetail_control_plane_cores is defined and wavetail_control_plane_cores %}
+control_plane_cores = {{ wavetail_control_plane_cores }}
+{% endif %}
+{% if wavetail_dataplane_shards is defined and wavetail_dataplane_shards %}
+dataplane_shards = {{ wavetail_dataplane_shards }}
+{% endif %}
 expire_interval_s = 30
 binding_max_age_s = 1800
 radius_listen = "[::]:1812"

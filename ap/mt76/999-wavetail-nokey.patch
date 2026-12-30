@@ -58,7 +58,7 @@
 +	struct sk_buff *nskb;
 +	struct ethhdr *eth;
 +	u8 src[ETH_ALEN];
-+	u8 flow = 0;
++	u16 flow = 0;
 +	int off, len, pos, chunk;
 +	u16 id;
 +	unsigned int frag_size = READ_ONCE(wavetail_frag_size);
@@ -147,20 +147,26 @@
 +	}
 +
 +	/* Chunk large raw frames (A-MSDUs) so each Ethernet frame fits the
-+	 * underlay path without IP fragmentation. Carry a stable client flow
-+	 * hash in every chunk so the controller's kernel fanout keeps all
++	 * underlay path without IP fragmentation. Carry a stable 16-bit client
++	 * flow hash in every chunk so the controller's kernel fanout keeps all
 +	 * chunks of one client on the same dataplane shard. */
 +	{
 +		const u8 *fm = NULL;
++		u32 h;
 +		int i;
 +
 +		if (ieee80211_has_tods(hdr->frame_control))
 +			fm = hdr->addr2;
 +		else if (ieee80211_has_fromds(hdr->frame_control))
 +			fm = hdr->addr1;
-+		if (fm)
-+			for (i = 0; i < ETH_ALEN; i++)
-+				flow ^= fm[i];
++		if (fm) {
++			u32 a = ((u32)fm[0] << 24) | ((u32)fm[1] << 16) |
++				((u32)fm[2] << 8) | fm[3];
++			u32 b = ((u32)fm[4] << 8) | fm[5];
++			h = (a ^ b) * 0x01000193u;
++			h ^= h >> 16;
++			flow = (u16)(h & 0xffff);
++		}
 +	}
 +	if (unlikely(!dev->wavetail_frag_id))
 +		dev->wavetail_frag_id = (u16)get_random_u32();
@@ -183,8 +189,8 @@
 +		p[1] = 0x43;
 +		p[2] = id >> 8;
 +		p[3] = id & 0xff;
-+		p[4] = (pos + chunk >= len) ? 0 : 1;
-+		p[5] = flow;
++		p[4] = flow >> 8;
++		p[5] = flow & 0xff;
 +		p[6] = pos >> 8;
 +		p[7] = pos & 0xff;
 +		p[8] = len >> 8;

@@ -461,11 +461,11 @@ fn next_raw_frag_id() -> u16 {
     RAW_FRAG_ID.get_or_init(|| AtomicU16::new(seed)).fetch_add(1, Ordering::Relaxed)
 }
 
-fn raw_frag_flow() -> u8 {
-    static FLOW: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+fn raw_frag_flow() -> u16 {
+    static FLOW: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
     *FLOW.get_or_init(|| {
         let pid = std::process::id();
-        ((pid ^ (pid >> 8)) & 0xff) as u8
+        ((pid ^ (pid >> 8) ^ (pid >> 16)) & 0xffff) as u16
     })
 }
 
@@ -644,8 +644,7 @@ fn send_raw_chunks_for_client_with<F: FnMut(i32, &[u8])>(
         wire.extend_from_slice(&WAVETAIL_ETH_P.to_be_bytes());
         wire.extend_from_slice(&splitmac::FRAG_MAGIC);
         wire.extend_from_slice(&id.to_be_bytes());
-        wire.push(u8::from(end != raw.len()));
-        wire.push(flow);
+        wire.extend_from_slice(&flow.to_be_bytes());
         wire.extend_from_slice(&(pos as u16).to_be_bytes());
         wire.extend_from_slice(&total.to_be_bytes());
         wire.extend_from_slice(chunk);

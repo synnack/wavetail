@@ -78,7 +78,7 @@ struct l2tun_peer {
 struct l2tun_raw_reasm {
 	u16 id;
 	u16 total;
-	u8 flow;
+	u16 flow;
 	u8 *data;
 	u8 *got;
 	unsigned int received;
@@ -677,7 +677,7 @@ static struct sk_buff *l2tun_reasm_push(struct l2tun_priv *priv,
 	const u8 *p;
 	u8 eth_copy[ETH_HLEN];
 	u16 id, off, total;
-	u8 flow;
+	u16 flow;
 	unsigned int chunk_len, need_got;
 	int i, copy_len;
 
@@ -689,7 +689,7 @@ static struct sk_buff *l2tun_reasm_push(struct l2tun_priv *priv,
 	if (p[0] != 0x57 || p[1] != 0x43 || eth->h_proto != L2TUN_RAW_ETH_P)
 		goto drop;
 	id = get_unaligned_be16(p + 2);
-	flow = p[5];
+	flow = get_unaligned_be16(p + 4);
 	off = get_unaligned_be16(p + 6);
 	total = get_unaligned_be16(p + 8);
 	chunk_len = skb->len - ETH_HLEN - L2TUN_RAW_HDR_LEN;

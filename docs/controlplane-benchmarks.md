@@ -38,7 +38,7 @@ phases can be isolated with `SCALE_SKIP_ASSOC=1`, `SCALE_SKIP_EAP=1`, and
 | Fused EAP reactor completion + prost multi-connection peer sync | 103-131 ms | 15.2-19.4k | ~129-168 ms | Best observed 103.0 ms (~19.4k) under high host load; production `submit_async` no longer spawns a task per exchange, benchmark `submit_owned` still wakes a oneshot waiter |
 | Staged accept batch + PMK/PMKSA indexes + two-phase reactor drain | 135-229 ms | 8.7-14.7k | ~168-278 ms | Measured while a separate OpenWRT image build loaded the shared host; state time stayed ~12-17 ms for 8,007 keys across 2,000 accept batches, so the elapsed delta is host noise rather than a clear regression |
 | Accept-context M1, sharded sessions/inflight, OpenSSL MD5, 2 reactor workers, completion offload | 69.2-107.3 ms async; 79.8-107.5 ms owned | 18.6-28.9k async; 18.6-25.1k owned | ~132-196 ms | Best 69.2 ms (~28.9k full auth/s) under load ~9-12; median ~94 ms async / ~87 ms owned. Three bounded control-plane threads (2 reactor workers + 1 Tokio worker); pure production `submit_async` path with per-client pipelining |
-| Full-auth association/DHCP state-path cuts + 3 EAP reactors + 4 Tokio workers | 69.7-91.6 ms | 21.8-28.7k | ~322-417 ms | Best **69.7 ms (28.7k full auth/s)**, median ~86.9 ms (~23.0k/s) over five runs on the shared dev host under load 3.7-8.0. Protobuf association through DHCPv4/v6 completion, 52,007 state writes, 7 bounded control-plane threads (4 Tokio + 3 EAP reactors) |
+| Full-auth association/DHCP state-path cuts + 3 EAP reactors + 4 Tokio workers | 69.7-91.6 ms | 21.8-28.7k | ~322-417 ms | Best **69.7 ms (28.7k full auth/s)**, median ~86.9 ms (~23.0k/s) over five runs on the shared dev host under load 3.7-8.0. Protobuf association through DHCPv4/v6 completion, 52,007 state writes. Benchmark runs unpinned with 4 Tokio + 3 EAP reactor threads; production derives both pools from the control-core budget |
 
 Full association + binding + EAP storm (HTTP JSON assoc/binding, 2,000 clients,
 6 EAP rounds, 80k active) measured ~226-241 ms (~8.3-8.8k auth/s) before the
@@ -71,12 +71,23 @@ path.
   extraction, and direct 802.11 frame construction for EAPOL and M1.
 - Batched ANonce generation (4 KiB thread-local RNG buffer) and reused EAP
   session identity/SSID `Arc`s across challenge rounds.
-- Kept a bounded control-plane pool (four Tokio workers plus three EAP
-  reactor workers); no per-request threads, forks, or blocking API calls.
-- Sharded the RADIUS reactor across three client-hash-selected workers (6
-  connected UDP sockets and 1,536 slots each), with per-worker epoll/eventfd
-  loops. Fused completions run inline on the reactor worker after draining
-  ready sockets, parallelizing EAP accept CPU across the reactor workers.
+- Kept a bounded control-plane pool sized from the controller's CPU budget
+  (default 20% of cores, minimum one control core; the rest are dataplane
+  shards). Tokio request workers and EAP reactor workers split the control
+  cores; no per-request threads, forks, or blocking API calls.
+- Sharded the RADIUS reactor across the budgeted reactor workers (6 connected
+  UDP sockets and 1,536 slots each), with per-worker epoll/eventfd loops.
+  Fused completions run inline on the reactor worker after draining ready
+  sockets, parallelizing EAP accept CPU across the reactor workers.
+- CPU affinity: controller/control-plane threads are confined to the control
+  CPU set (respecting cgroup/cpuset affinity); each dataplane worker process is
+  pinned 1:1 to a remaining dataplane CPU. `control_plane_cores` and
+  `dataplane_shards` are controller config keys templated from Ansible
+  (`wavetail_control_plane_cores`, `wavetail_dataplane_shards`).
+- Uplink shard steering uses a widened 16-bit mixed client-MAC hash carried in
+  the 10-byte raw chunk header (bytes 4..5), matching the classic-BPF fanout
+  program, AP mt76/ath12k hooks and l2tun reassembly. This removes the old
+  8-bit XOR skew at high shard counts.
 - Replaced the global session and in-flight maps with sharded `DashMap`/
   `DashSet` lookups so reactor prepare and worker completion no longer
   contend on one mutex.
@@ -194,8 +205,8 @@ multi-connection live-update pool (rolling-upgrade JSON fallback remains).
   results. The production path uses `submit_async` (no per-exchange task or
   oneshot); the legacy async path remains fallback.
 - Must remain a bounded fixed pool and must not introduce per-request threads,
-  forks, or blocking timers. Verified: three EAP reactor threads plus four
-  Tokio workers (seven bounded control-plane threads total).
+  forks, or blocking timers. Verified: Tokio and reactor pools derive from the
+  control-core budget, with one control core minimum and 80/20 default split.
 - ~~Benchmark the pure production `submit_async` path without the benchmark's
   oneshot waiter, and evaluate moving completion back to the worker if
   reactor-thread serialization limits wall throughput.~~ Done: `SCALE_PURE_ASYNC=1`
