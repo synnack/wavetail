@@ -1,0 +1,24 @@
+From: wavetail <dev@wavetail.invalid>
+Subject: [PATCH] wifi-scripts: hostapd: emit disable_dgaf without hs20
+
+Allow disable_dgaf to be emitted independently of hs20 so hostapd can
+issue per-STA random GTKs/IGTKs without enabling HS20/ANQP.
+
+--- a/package/network/config/wifi-scripts/files/lib/netifd/hostapd.sh
++++ b/package/network/config/wifi-scripts/files/lib/netifd/hostapd.sh
+@@ -1237,7 +1237,6 @@
+ 	set_default hs20_deauth_req_timeout 60
+ 	if [ "$hs20" = "1" ]; then
+ 		append bss_conf "hs20=1" "$N"
+-		append bss_conf "disable_dgaf=$disable_dgaf" "$N"
+ 		append bss_conf "anqp_domain_id=$anqp_domain_id" "$N"
+ 		append bss_conf "hs20_deauth_req_timeout=$hs20_deauth_req_timeout" "$N"
+ 		[ -n "$hs20_wan_metrics" ] && append bss_conf "hs20_wan_metrics=$hs20_wan_metrics" "$N"
+@@ -1247,6 +1246,7 @@
+ 		[ -n "$hs20_t_c_server_url" ] && append bss_conf "hs20_t_c_server_url=$hs20_t_c_server_url" "$N"
+ 		json_for_each_item append_hs20_conn_capab hs20_conn_capab
+ 	fi
++	[ "$disable_dgaf" -gt 0 ] && append bss_conf "disable_dgaf=$disable_dgaf" "$N"
+ 
+ 	if [ "$eap_server" = "1" ]; then
+ 		append bss_conf "eap_server=1" "$N"

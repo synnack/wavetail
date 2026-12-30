@@ -575,7 +575,10 @@ fn agent_applies_multi_profile_bss_and_raw_bssids() {
     assert!(src.contains("delete wireless.%s.proxy_arp"), "stale hostapd proxy_arp cleanup missing");
     assert!(src.contains("delete wireless.%s.na_mcast_to_ucast"), "stale hostapd ND conversion cleanup missing");
     assert!(src.contains("delete wireless.%s.hs20"), "stale hostapd HS20 config cleanup missing");
-    assert!(src.contains("delete wireless.%s.disable_dgaf"), "stale hostapd DGAF conversion cleanup missing");
+    assert!(src.contains("set wireless.%s.disable_dgaf='1'"),
+            "hostapd must always enable disable_dgaf for per-STA GTK");
+    assert!(!src.contains("delete wireless.%s.disable_dgaf"),
+            "disable_dgaf must not be cleaned up");
     assert!(src.contains("set wireless.%s.network='lan'"), "local breakout bridge network missing");
     assert!(src.contains("client_isolation") &&
             src.contains("set wireless.%s.isolate='1'") &&
@@ -635,8 +638,8 @@ fn agent_applies_multi_profile_bss_and_raw_bssids() {
             "local breakout proxy objects must be in the AP package build");
     assert!(build_pkg.contains("set -- ") && build_pkg.contains("\"$@\""),
             "AP package build must preserve multiple source paths safely");
-    assert!(!src.contains("set wireless.%s.disable_dgaf='1'"),
-            "hostapd DGAF conversion would convert DHCP/NA to all stations");
+    assert!(!src.contains("set wireless.%s.hs20='1'"),
+            "disable_dgaf must be emitted without enabling HS20/ANQP");
     assert!(!src.contains("set wireless.%s.na_mcast_to_ucast='1'"),
             "hostapd NA conversion would convert NA to all stations");
     assert!(src.contains("strstr(line, \"dstip=\")"), "l2tun peer IP matching missing");
@@ -1524,6 +1527,15 @@ fn controller_handshake_ft_and_okc_are_wired() {
     let ucode_ws = include_str!("../../ap/wifi-scripts/0002-ucode-ap-ft-rrb.patch");
     assert!(ucode_ws.contains("ft_rrb") && ucode_ws.contains("config.ft_rrb"),
             "OpenWrt 25.12 ucode must allow disabling FT RRB auto peers");
+    let dgaf_tip = include_str!("../../ap/wifi-scripts/0003-hostapd-disable-dgaf.patch");
+    assert!(dgaf_tip.contains("disable_dgaf") && dgaf_tip.contains("hs20_conn_capab"),
+            "TIP hostapd.sh must emit disable_dgaf without hs20");
+    let dgaf_ucode = include_str!("../../ap/wifi-scripts/0004-ucode-disable-dgaf.patch");
+    assert!(dgaf_ucode.contains("config.disable_dgaf") && dgaf_ucode.contains("iface_hs20"),
+            "OpenWrt 25.12 ucode must emit disable_dgaf without hs20");
+    let ap_tasks = include_str!("../../ansible/roles/ap/tasks/main.yml");
+    assert!(ap_tasks.contains("if (config.disable_dgaf)"),
+            "AP runtime task must patch ucode disable_dgaf without hs20");
     assert!(!agent.contains("uci set wireless.%s.ft_key="),
             "agent must not configure RRB ft_key material");
     assert!(agent.contains("uci set wireless.%s.ft_rrb='0'"),

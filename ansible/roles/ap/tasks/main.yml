@@ -79,6 +79,11 @@
       sed -i "s|if (!config.r0kh || !config.r1kh) {|if (config.ft_rrb \&\& (!config.r0kh || !config.r1kh)) {|" "$f"
       changed=1
     fi
+    if [ -f "$f" ] && ! grep -q "if (config.disable_dgaf)" "$f"; then
+      sed -i "s|function iface_hs20(config) {|function iface_hs20(config) {\n\tif (config.disable_dgaf)\n\t\tappend_vars(config, [ 'disable_dgaf' ]);\n|" "$f"
+      sed -i "s|'hs20', 'disable_dgaf',|'hs20',|" "$f"
+      changed=1
+    fi
     g=/usr/share/schema/wireless.wifi-iface.json
     if [ -f "$g" ] && ! grep -q '"wavetail_controller_handshake"' "$g"; then
       sed -i '/"wpa_pairwise": { "type": "string" },/a\		"wavetail_controller_handshake": { "type": "string" },' "$g"

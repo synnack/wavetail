@@ -1,0 +1,24 @@
+From: wavetail <dev@wavetail.invalid>
+Subject: [PATCH] wifi-scripts: ucode: emit disable_dgaf without hs20
+
+Allow disable_dgaf to be emitted independently of hs20 so hostapd can
+issue per-STA random GTKs/IGTKs without enabling HS20/ANQP.
+
+--- a/package/network/config/wifi-scripts/files-ucode/usr/share/ucode/wifi/ap.uc
++++ b/package/network/config/wifi-scripts/files-ucode/usr/share/ucode/wifi/ap.uc
+@@ -435,11 +435,14 @@
+ }
+ 
+ function iface_hs20(config) {
++	if (config.disable_dgaf)
++		append_vars(config, [ 'disable_dgaf' ]);
++
+ 	if (!config.hs20)
+ 		return;
+ 
+ 	append_vars(config, [
+-		'hs20', 'disable_dgaf', 'anqp_domain_id', 'hs20_deauth_req_timeout',
++		'hs20', 'anqp_domain_id', 'hs20_deauth_req_timeout',
+ 		'hs20_wan_metrics', 'hs20_operating_class', 'hs20_t_c_filename', 'hs20_t_c_timestamp',
+ 		'hs20_t_c_server_url', 'hs20_conn_capab'
+ 	]);

@@ -5573,18 +5573,18 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 				"uci -q delete wireless.%s.nasid", sec, sec, sec);
 			(void)system(cmd);
 		}
-		/* Local breakout uses the agent's local-breakout proxy daemon for
-		 * ARP/ND suppression and exact-copy per-client RA + DHCPv4
-		 * broadcast-reply relay. Do not enable hostapd proxy_arp/DGAF
-		 * conversion (it converts DHCP/NA to all stations). Tunneled SSIDs
-		 * keep normal bridge/manual wiring. */
+		/* Always disable DGAF: hostapd issues a random per-STA GTK/IGTK
+		 * (disable_gtk) and no downstream group-addressed forwarding is
+		 * needed. Keep hs20 unset (no ANQP/HS20 IE) and keep hostapd
+		 * proxy_arp/NA conversion off: local breakout uses the agent proxy
+		 * for exact-copy per-client RA + DHCPv4 broadcast-reply relay. */
 		if (tm && !strcmp(tm, "local-breakout")) {
 			fmt_buf(cmd, sizeof(cmd),
 				"uci set wireless.%s.network='lan'; "
 				"uci -q delete wireless.%s.proxy_arp; "
 				"uci -q delete wireless.%s.na_mcast_to_ucast; "
 				"uci -q delete wireless.%s.hs20; "
-				"uci -q delete wireless.%s.disable_dgaf",
+				"uci set wireless.%s.disable_dgaf='1'",
 				sec, sec, sec, sec, sec);
 		} else {
 			fmt_buf(cmd, sizeof(cmd),
@@ -5592,7 +5592,7 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 				"uci -q delete wireless.%s.proxy_arp; "
 				"uci -q delete wireless.%s.na_mcast_to_ucast; "
 				"uci -q delete wireless.%s.hs20; "
-				"uci -q delete wireless.%s.disable_dgaf",
+				"uci set wireless.%s.disable_dgaf='1'",
 				sec, sec, sec, sec, sec);
 		}
 		(void)system(cmd);
