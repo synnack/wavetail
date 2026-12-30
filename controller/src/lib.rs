@@ -847,12 +847,12 @@ pub struct StateStore {
     /// Field name -> set of client ids for the few fields that are enumerated
     /// on the hot path (crypto, ACL, ...). Values stay in `map`; this index
     /// only avoids scanning all client fields to find one field.
-    field_keys: FastMap<String, FastMap<String, ()>>,
+    field_keys: FastMap<String, std::collections::HashMap<String, (), FastBuild>>,
     /// Field name -> client id -> canonical Arc<StateKey>. Lets hot getters
     /// and repeated setters avoid allocating client/field Strings just to
     /// probe the main map. EAPOL-scoped keys (`eapol:<mac>`) are indexed under
     /// `eapol:<field>` keyed by the bare MAC.
-    field_key_index: FastMap<String, FastMap<String, Arc<StateKey>>>,
+    field_key_index: FastMap<String, std::collections::HashMap<String, Arc<StateKey>, FastBuild>>,
     /// Coalesced client-MAC change sets for incremental consumers. Each
     /// consumer drains its own set; no full-state snapshot per request.
     crypto_dirty: Mutex<HashSet<String>>,
@@ -1243,10 +1243,7 @@ impl StateStore {
     }
 
     fn hot_user_key(&self, field: &str, client: &str) -> Option<Arc<StateKey>> {
-        self.field_key_index
-            .get(field)?
-            .get(client)
-            .map(|e| e.value().clone())
+        self.field_key_index.get(field)?.get(client).cloned()
     }
 
     pub(crate) fn get_hot_user_field(
@@ -1288,28 +1285,39 @@ impl StateStore {
         if field.starts_with("pmksa:") {
             return;
         }
-        let (idx_field, idx_client) = if let Some(raw) = client.strip_prefix("eapol:") {
-            (format!("eapol:{field}"), raw)
+        if let Some(raw) = client.strip_prefix("eapol:") {
+            let idx_field = format!("eapol:{field}");
+            if let Some(mut inner) = self.field_key_index.get_mut(&idx_field) {
+                inner.insert(raw.to_string(), key_arc.clone());
+            } else {
+                self.field_key_index
+                    .entry(idx_field)
+                    .or_default()
+                    .insert(raw.to_string(), key_arc.clone());
+            }
+            return;
+        }
+        if let Some(mut inner) = self.field_key_index.get_mut(field.as_str()) {
+            inner.insert(client.clone(), key_arc.clone());
         } else {
-            (field.clone(), client.as_str())
-        };
-        self.field_key_index
-            .entry(idx_field)
-            .or_default()
-            .insert(idx_client.to_string(), key_arc.clone());
+            self.field_key_index
+                .entry(field.clone())
+                .or_default()
+                .insert(client.clone(), key_arc.clone());
+        }
     }
 
     fn remove_user_key_index(&self, client: &str, field: &str) {
         if field.starts_with("pmksa:") {
             return;
         }
-        let (idx_field, idx_client) = if let Some(raw) = client.strip_prefix("eapol:") {
-            (format!("eapol:{field}"), raw.to_string())
-        } else {
-            (field.to_string(), client.to_string())
-        };
-        if let Some(inner) = self.field_key_index.get(&idx_field) {
-            inner.remove(&idx_client);
+        if let Some(raw) = client.strip_prefix("eapol:") {
+            let idx_field = format!("eapol:{field}");
+            if let Some(mut inner) = self.field_key_index.get_mut(&idx_field) {
+                inner.remove(raw);
+            }
+        } else if let Some(mut inner) = self.field_key_index.get_mut(field) {
+            inner.remove(client);
         }
     }
 
@@ -2003,15 +2011,13 @@ impl StateStore {
                         .insert(field.clone(), stored.clone());
                 }
                 if snapshot_client_field(field) {
-                    if let Some(set) = self.field_keys.get_mut(field) {
-                        if !set.contains_key(client) {
-                            set.insert(client.to_string(), ());
-                        }
+                    if let Some(mut set) = self.field_keys.get_mut(field) {
+                        set.insert(client.clone(), ());
                     } else {
                         self.field_keys
                             .entry(field.clone())
                             .or_default()
-                            .insert(client.to_string(), ());
+                            .insert(client.clone(), ());
                     }
                 }
                 if track {
@@ -2186,7 +2192,7 @@ impl StateStore {
                 }
             }
             if snapshot_client_field(field) {
-                if let Some(set) = self.field_keys.get(field) {
+                if let Some(mut set) = self.field_keys.get_mut(field) {
                     set.remove(client);
                 }
             }
@@ -2237,7 +2243,7 @@ impl StateStore {
     pub fn client_field_snapshot(&self, field: &str, at_ms: u64) -> Vec<StateUpdate> {
         let mut out = Vec::new();
         let Some(clients) = self.field_keys.get(field) else { return out };
-        let clients: Vec<String> = clients.iter().map(|e| e.key().clone()).collect();
+        let clients: Vec<String> = clients.keys().cloned().collect();
         for client in clients {
             let key = StateKey::UserField { client, field: field.to_string() };
             if let Some(entry) = self.map.get(&key) {
