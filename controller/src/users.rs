@@ -1149,8 +1149,7 @@ pub(crate) fn blacklist_entries(store: &StateStore, at_ms: u64) -> Vec<Blacklist
 /// session, PMK/XXKey or an AP-preloaded PMKSA.
 pub(crate) fn radius_vlan_for(store: &StateStore, mac: &str, at_ms: u64) -> Option<u16> {
     store
-        .get_hot_user_field("radius_vlan", mac, at_ms)
-        .and_then(|v| v.as_u64())
+        .user_field_u64(mac, "radius_vlan", "", at_ms)
         .filter(|n| (1..=4094).contains(n))
         .map(|n| n as u16)
 }

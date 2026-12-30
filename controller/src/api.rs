@@ -444,24 +444,17 @@ async fn read_request(
 
 fn record_owner(store: &StateStore, mac: &str, owner: &str, expires: Option<u64>) -> u64 {
     let now = now_ms();
-    let prev_owner = store
-        .get_hot_user_field("owner", mac, now)
-        .and_then(|v| v.as_str().map(String::from));
-    let stored_epoch = store.get_hot_user_field("owner_epoch", mac, now);
-    let mut epoch = stored_epoch.as_ref().and_then(serde_json::Value::as_u64).unwrap_or(0);
-    if prev_owner.as_deref() != Some(owner) {
+    let same_owner = store.user_field_str_eq(mac, "owner", "", owner, now);
+    let stored_epoch = store.user_field_u64(mac, "owner_epoch", "", now);
+    let mut epoch = stored_epoch.unwrap_or(0);
+    if !same_owner {
         epoch = epoch.saturating_add(1);
         store.set_user_field_state_if_changed_refresh(mac, "owner_epoch", crate::StateValue::U64(epoch), expires);
     } else if stored_epoch.is_none() {
         epoch = 1;
         store.set_user_field_state_if_changed_refresh(mac, "owner_epoch", crate::StateValue::U64(epoch), expires);
     }
-    store.set_user_field_state_if_changed_refresh(
-        mac,
-        "owner",
-        crate::StateValue::Json(serde_json::Value::String(owner.to_string())),
-        expires,
-    );
+    store.set_user_field_str_if_changed_refresh(mac, "owner", owner, expires);
     epoch
 }
 
@@ -687,19 +680,17 @@ fn handle_agent_client(
             let _ = crate::users::queue_client_action(store, &req.mac, "kick", "blacklist", assoc_now);
         }
         let expires = Some(now_ms().saturating_add(3_600_000));
-        let ap_id = cn.to_string();
         // Roam-back detection for BTM steering: a client that returns to
         // the AP we steered it away from ping-pongs — blacklist it from
         // further BTMs for an hour.
-        {
+        if !store.user_field_str_eq(&req.mac, "ap", "", cn, assoc_now) {
             let prev_ap = store
                 .get_hot_user_field("ap", &req.mac, assoc_now)
                 .and_then(|v| v.as_str().map(String::from));
-            if prev_ap.as_deref() != Some(ap_id.as_str()) {
-                if let Some(last) = store.get_hot_user_field("btm_last", &req.mac, assoc_now) {
-                    let from = last.get("from").and_then(|v| v.as_str());
-                    let to = last.get("to").and_then(|v| v.as_str());
-                    if from == Some(ap_id.as_str()) && to == prev_ap.as_deref() {
+            if let Some(last) = store.get_hot_user_field("btm_last", &req.mac, assoc_now) {
+                let from = last.get("from").and_then(|v| v.as_str());
+                let to = last.get("to").and_then(|v| v.as_str());
+                if from == Some(cn) && to == prev_ap.as_deref() {
                         store.set_local(
                             StateKey::UserField {
                                 client: req.mac.clone(),
@@ -708,16 +699,10 @@ fn handle_agent_client(
                             serde_json::json!(now_ms() + 3_600_000),
                             Some(now_ms() + 3_600_000),
                         );
-                    }
                 }
             }
         }
-        store.set_user_field_state_if_changed_refresh(
-            &req.mac,
-            "ap",
-            crate::StateValue::Json(serde_json::Value::String(ap_id)),
-            expires,
-        );
+        store.set_user_field_str_if_changed_refresh(&req.mac, "ap", cn, expires);
         let profile = req
             .iface
             .as_deref()
@@ -747,13 +732,8 @@ fn handle_agent_client(
                 expires,
             );
         }
-        if let Some(band) = req.band {
-            store.set_user_field_state_if_changed_refresh(
-                &req.mac,
-                "band",
-                crate::StateValue::Json(serde_json::Value::String(band)),
-                expires,
-            );
+        if let Some(band) = req.band.as_deref() {
+            store.set_user_field_str_if_changed_refresh(&req.mac, "band", band, expires);
         }
         // Serving channel + width, for the band/Ch/W client display and
         // steering records. Channel/op-class come from the AP's own BSS
@@ -782,13 +762,8 @@ fn handle_agent_client(
                 );
             }
         }
-        if let Some(ssid) = req.ssid {
-            store.set_user_field_state_if_changed_refresh(
-                &req.mac,
-                "ssid",
-                crate::StateValue::Json(serde_json::Value::String(ssid)),
-                expires,
-            );
+        if let Some(ssid) = req.ssid.as_deref() {
+            store.set_user_field_str_if_changed_refresh(&req.mac, "ssid", ssid, expires);
         }
         store.set_user_field_state_if_changed_refresh(
             &req.mac,
@@ -798,7 +773,7 @@ fn handle_agent_client(
         );
         if req.new_assoc || req.ft.is_some() {
             let ft = req.ft.unwrap_or(false);
-            if ft || store.get_hot_user_field("assoc_ft", &req.mac, assoc_now).is_some() {
+            if ft || store.with_hot_user_field("assoc_ft", &req.mac, assoc_now, |_| ()).is_some() {
                 store.set_user_field_state_if_changed_refresh(
                     &req.mac,
                     "assoc_ft",
@@ -809,7 +784,7 @@ fn handle_agent_client(
         }
         if req.new_assoc || req.akm.is_some() {
             let akm = u64::from(req.akm.unwrap_or(0));
-            if akm != 0 || store.get_hot_user_field("assoc_akm", &req.mac, assoc_now).is_some() {
+            if akm != 0 || store.with_hot_user_field("assoc_akm", &req.mac, assoc_now, |_| ()).is_some() {
                 store.set_user_field_state_if_changed_refresh(
                     &req.mac,
                     "assoc_akm",
@@ -818,23 +793,32 @@ fn handle_agent_client(
                 );
             }
         }
-        let pair: Option<Vec<String>> = store
-            .ap_field_get(cn, "pair", now_ms())
-            .and_then(|v| serde_json::from_value(v).ok());
-        let owner = pair
-            .as_ref()
-            .and_then(|p| crate::ha::select_owner(p, &req.mac).ok().map(std::string::ToString::to_string));
+        let owner = store
+            .ap_field_with(cn, "pair", now_ms(), |v| {
+                let crate::StateValue::Json(serde_json::Value::Array(items)) = v else {
+                    return None;
+                };
+                match items.as_slice() {
+                    [one] => one.as_str().map(String::from),
+                    [_, _] => {
+                        let mac = crate::splitmac::parse_mac(&req.mac)?;
+                        items[crate::ha::mac_hash_index(&mac)]
+                            .as_str()
+                            .map(String::from)
+                    }
+                    _ => None,
+                }
+            })
+            .flatten();
         let owner_epoch = if let Some(owner) = &owner {
             record_owner(store, &req.mac, owner, expires)
         } else {
             0
         };
         if req.new_assoc {
-            if let Some(d) = store.get_hot_user_field("last_disconnect", &req.mac, assoc_now) {
-                if let Some(at) = d.get("at_ms").and_then(serde_json::Value::as_u64) {
-                    if assoc_now.saturating_sub(at) <= 30_000 {
-                        crate::users::bump_counter(store, &req.mac, "fast_reconnects");
-                    }
+            if let Some(at) = store.user_field_u64(&req.mac, "last_disconnect", "at_ms", assoc_now) {
+                if assoc_now.saturating_sub(at) <= 30_000 {
+                    crate::users::bump_counter(store, &req.mac, "fast_reconnects");
                 }
             }
         }
@@ -920,26 +904,23 @@ fn handle_agent_client(
             // AP-side authorize is still pending.
             let mut fresh_tk = false;
             let mut tk_age_ms = u64::MAX;
-            if let (Some(tk), Some(bssid)) = (
-                store.get_hot_user_field("tk", &req.mac, now),
-                bssid,
-            ) {
-                let kck = tk
-                    .get("kck_verified")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false);
-                let aa_ok = tk
-                    .get("aa")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|a| a.eq_ignore_ascii_case(&crate::splitmac::mac_str(&bssid)));
-                let tk_at = tk.get("at_ms").and_then(serde_json::Value::as_u64).unwrap_or(0);
-                let m1_at = store
-                    .get_hot_user_field("eapol:m1", &req.mac, now)
-                    .and_then(|v| v.get("at_ms").and_then(serde_json::Value::as_u64))
-                    .unwrap_or(0);
-                if kck && aa_ok && (m1_at == 0 || tk_at >= m1_at) {
-                    fresh_tk = true;
-                    tk_age_ms = now.saturating_sub(tk_at);
+            if let Some(bssid) = bssid {
+                let bssid_s = crate::splitmac::mac_str(&bssid);
+                let tk_state = store.with_hot_user_field("tk", &req.mac, now, |tk| {
+                    let kck = tk.get_bool("kck_verified").unwrap_or(false);
+                    let aa_ok = tk
+                        .get_str("aa")
+                        .is_some_and(|a| a.eq_ignore_ascii_case(&bssid_s));
+                    (kck && aa_ok, tk.get_u64("at_ms").unwrap_or(0))
+                });
+                if let Some((kck_aa_ok, tk_at)) = tk_state {
+                    let m1_at = store
+                        .user_field_u64(&req.mac, "eapol:m1", "at_ms", now)
+                        .unwrap_or(0);
+                    if kck_aa_ok && (m1_at == 0 || tk_at >= m1_at) {
+                        fresh_tk = true;
+                        tk_age_ms = now.saturating_sub(tk_at);
+                    }
                 }
             }
             let eap_active = crate::eap_relay::session_active(&client_mac);
@@ -1065,12 +1046,7 @@ fn handle_agent_client(
         // floorplan neighbors and replaces the preprovisioned PMK-R1
         // set on those APs. Controller-keyed BSSes need no neighbor keys.
         if let Some(iface) = req.iface.as_deref() {
-            store.set_user_field_state_if_changed_refresh(
-                &req.mac,
-                "iface",
-                crate::StateValue::Json(serde_json::Value::String(iface.to_string())),
-                expires,
-            );
+            store.set_user_field_str_if_changed_refresh(&req.mac, "iface", iface, expires);
             if !blacklisted {
                 if !profile.as_ref().is_some_and(|p| p.controller_handshake) {
                     crate::ft::on_client_assoc(

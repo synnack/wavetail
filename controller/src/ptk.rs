@@ -3544,8 +3544,7 @@ pub fn keyed_bssid_for(
     iface: &str,
     at: u64,
 ) -> Option<[u8; 6]> {
-    let mac = store.ap_field_str_in_map(ap_cn, "keyed_bss", iface, at)?;
-    crate::ha::parse_mac(&mac).ok()
+    store.ap_field_mac_in_map(ap_cn, "keyed_bss", iface, at)
 }
 
 /// True when the BSSID belongs to a controller-handshake BSS of this AP.

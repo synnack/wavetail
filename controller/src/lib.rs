@@ -897,6 +897,8 @@ pub struct StateStore {
     pub(crate) keyed_target_cache: Mutex<CachedTargets>,
 }
 
+const TTL_REFRESH_SLACK_MS: u64 = 60_000;
+
 fn snapshot_client_field(field: &str) -> bool {
     matches!(
         field,
@@ -1868,7 +1870,6 @@ impl StateStore {
         value: StateValue,
         expires_at_ms: Option<u64>,
     ) -> bool {
-        const TTL_REFRESH_SLACK_MS: u64 = 60_000;
         if let Some(key) = self.hot_user_key(field, client) {
             if let Some(existing) = self.map.get(&key) {
                 if existing.value.as_ref() == &value {
@@ -1887,6 +1888,46 @@ impl StateStore {
             return true;
         }
         self.set_user_field_state_if_changed(client, field, value, expires_at_ms)
+    }
+
+    /// Like `set_user_field_state_if_changed_refresh` for string values,
+    /// avoiding a new String allocation when the value is unchanged.
+    pub(crate) fn set_user_field_str_if_changed_refresh(
+        &self,
+        client: &str,
+        field: &str,
+        value: &str,
+        expires_at_ms: Option<u64>,
+    ) -> bool {
+        if let Some(key) = self.hot_user_key(field, client) {
+            if let Some(existing) = self.map.get(&key) {
+                if existing.value.as_str() == Some(value) {
+                    match (existing.expires_at_ms, expires_at_ms) {
+                        (Some(old), Some(new))
+                            if old >= new.saturating_sub(TTL_REFRESH_SLACK_MS) =>
+                        {
+                            return false;
+                        }
+                        (None, None) => return false,
+                        _ => {}
+                    }
+                }
+            }
+            self.apply_new_local_arc(
+                key,
+                StateValue::Json(serde_json::Value::String(value.to_string())),
+                expires_at_ms,
+                true,
+                true,
+            );
+            return true;
+        }
+        self.set_user_field_state_if_changed(
+            client,
+            field,
+            StateValue::Json(serde_json::Value::String(value.to_string())),
+            expires_at_ms,
+        )
     }
 
     /// Local replacement that does not queue the update for peer sync. Used
@@ -2684,6 +2725,41 @@ impl StateStore {
             return None;
         }
         Some(entry.value.to_json())
+    }
+
+    pub(crate) fn ap_field_with<R>(
+        &self,
+        ap_cn: &str,
+        field: &str,
+        at_ms: u64,
+        f: impl FnOnce(&StateValue) -> R,
+    ) -> Option<R> {
+        let bucket = if field.starts_with("pmksa:") {
+            &self.ap_pmksa_entries
+        } else {
+            &self.ap_config_entries
+        };
+        let map = bucket.get(ap_cn)?;
+        let entry = map.get(field)?;
+        if entry.expires_at_ms.is_some_and(|exp| exp <= at_ms) {
+            return None;
+        }
+        Some(f(&entry.value))
+    }
+
+    pub(crate) fn ap_field_mac_in_map(
+        &self,
+        ap_cn: &str,
+        field: &str,
+        map_key: &str,
+        at_ms: u64,
+    ) -> Option<[u8; 6]> {
+        self.ap_field_with(ap_cn, field, at_ms, |value| {
+            value
+                .get_str(map_key)
+                .and_then(crate::splitmac::parse_mac)
+        })
+        .flatten()
     }
 
     /// Look up `map_key` inside an AP field that holds a JSON object, e.g.
@@ -3842,6 +3918,33 @@ mod state_tests {
         assert!(s.set_user_field_state_if_changed_refresh(
             client, field, StateValue::Json(serde_json::json!("ap2")), Some(now + 3_600_010),
         ));
+    }
+
+    #[test]
+    fn string_refresh_skips_unchanged_and_ap_map_mac_parses_without_string() {
+        let s = StateStore::new("a");
+        let client = "02:00:00:00:00:01";
+        let now = now_ms();
+        assert!(s.set_user_field_str_if_changed_refresh(
+            client, "iface", "w2v5", Some(now + 3_600_000),
+        ));
+        let seq = s.seq.load(Ordering::Relaxed);
+        assert!(!s.set_user_field_str_if_changed_refresh(
+            client, "iface", "w2v5", Some(now + 3_600_010),
+        ));
+        assert_eq!(s.seq.load(Ordering::Relaxed), seq);
+        assert!(s.set_user_field_str_if_changed_refresh(
+            client, "iface", "w2v6", Some(now + 3_600_010),
+        ));
+        s.set_local(
+            StateKey::UserField { client: "ap:ap1".into(), field: "keyed_bss".into() },
+            serde_json::json!({"w2v5": "02:00:00:00:00:02"}),
+            None,
+        );
+        assert_eq!(
+            s.ap_field_mac_in_map("ap1", "keyed_bss", "w2v5", now),
+            Some([0x02, 0, 0, 0, 0, 0x02]),
+        );
     }
 
     #[test]
