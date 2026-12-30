@@ -448,6 +448,10 @@ pub struct NdNeighborSolicitation {
     if frame.len() < 14 + 40 + 24 || u16::from_be_bytes([frame[12], frame[13]]) != 0x86dd {
         return None;
     }
+    let eth_src: [u8; 6] = frame[6..12].try_into().ok()?;
+    if eth_src == [0; 6] || (eth_src[0] & 1) != 0 {
+        return None;
+    }
     let ip = &frame[14..];
     if ip[0] >> 4 != 6 || ip[6] != 58 || ip[7] != 255 {
         return None;
@@ -478,12 +482,29 @@ pub struct NdNeighborSolicitation {
     if target_ipv6[0] == 0xff {
         return None; // target must be unicast
     }
+    let dad = src_ipv6 == [0u8; 16];
+    if dad {
+        // RFC 4861 §4.3/§6.1.1 + RFC 4862 §5.4.2: DAD NS targets the
+        // solicited-node multicast address and carries no SLLAO.
+        let mut want = [0u8; 16];
+        want[0] = 0xff;
+        want[1] = 0x02;
+        want[11] = 0x01;
+        want[12] = 0xff;
+        want[13..16].copy_from_slice(&target_ipv6[13..16]);
+        if dst_ipv6 != want {
+            return None;
+        }
+    }
     let mut src_mac = None;
     let mut off = 24;
     while off + 2 <= icmp.len() {
         let typ = icmp[off];
         let units = icmp[off + 1] as usize;
-        if typ == 1 && units >= 1 {
+        if typ == 1 {
+            if units != 1 || dad || src_mac.is_some() {
+                return None;
+            }
             let mut m = [0u8; 6];
             m.copy_from_slice(&icmp[off + 2..off + 8]);
             src_mac = Some(m);
@@ -493,22 +514,22 @@ pub struct NdNeighborSolicitation {
     Some(NdNeighborSolicitation { src_mac, src_ipv6, target_ipv6 })
 }
 
-/// Build a unicast `ProxyND` Neighbor Advertisement preserving the target's
-/// real MAC/IPv6 identity. RFC 4861 §4.4/§7.2.4/§7.2.8: type 136, solicited
-/// flag set for a solicited reply, target link-layer address option type 2.
-/// Deviation: Override is set to 1 so the real client identity wins across
-/// controller failover, whereas §7.2.8 requires Override=0 for solicited
-/// proxy advertisements.
+/// Build a `ProxyND` Neighbor Advertisement preserving the target's real
+/// MAC/IPv6 identity. RFC 4861 §4.4/§7.2.4/§7.2.8: type 136, Solicited set
+/// only when the NS source is not unspecified (DAD uses Solicited=0 and the
+/// all-nodes multicast destination), Override=0 for proxy advertisements, and
+/// target link-layer address option type 2.
 #[must_use] pub fn build_nd_na(
     target_ipv6: &[u8; 16],
     target_mac: [u8; 6],
     requester_ipv6: &[u8; 16],
     requester_mac: [u8; 6],
 ) -> Vec<u8> {
+    let multicast = requester_ipv6[0] == 0xff;
     let mut icmp = vec![0u8; 24 + 8];
     icmp[0] = 136; // Neighbor Advertisement
     icmp[1] = 0;
-    icmp[4] = 0x60; // Solicited + Override
+    icmp[4] = if multicast { 0x00 } else { 0x40 }; // Solicited only; proxy Override=0
     icmp[8..24].copy_from_slice(target_ipv6);
     icmp[24] = 2; // target link-layer address
     icmp[25] = 1;
@@ -517,7 +538,11 @@ pub struct NdNeighborSolicitation {
     icmp[2..4].copy_from_slice(&csum.to_be_bytes());
 
     let mut out = Vec::with_capacity(14 + 40 + icmp.len());
-    out.extend_from_slice(&requester_mac);
+    if multicast {
+        out.extend_from_slice(&[0x33, 0x33, requester_ipv6[12], requester_ipv6[13], requester_ipv6[14], requester_ipv6[15]]);
+    } else {
+        out.extend_from_slice(&requester_mac);
+    }
     out.extend_from_slice(&target_mac);
     out.extend_from_slice(&0x86ddu16.to_be_bytes());
     out.extend_from_slice(&[0x60, 0, 0, 0]);
@@ -1060,6 +1085,7 @@ mod tests {
         assert_eq!(&na[0..6], &req_mac);
         assert_eq!(&na[6..12], &target_mac);
         assert_eq!(na[54], 136);
+        assert_eq!(na[54 + 4], 0x40, "solicited proxy NA: Solicited=1, Override=0");
         assert_eq!(&na[62..78], &target);
         // Verify checksum over pseudo-header + ICMPv6.
         let ip = &na[14..];
@@ -1068,6 +1094,43 @@ mod tests {
         zero[3] = 0;
         let csum = icmpv6_checksum(&target, &requester, &zero);
         assert_eq!(csum, u16::from_be_bytes([ip[42], ip[43]]));
+
+        // DAD NS: unspecified source, solicited-node multicast destination,
+        // no SLLAO. Proxy NA uses Solicited=0, Override=0 and all-nodes.
+        let mut dad = Vec::new();
+        dad.extend_from_slice(&[0x33, 0x33, 0xff, 0, 0, 0x99]);
+        dad.extend_from_slice(&req_mac);
+        dad.extend_from_slice(&0x86ddu16.to_be_bytes());
+        dad.extend_from_slice(&[0x60, 0, 0, 0]);
+        dad.extend_from_slice(&24u16.to_be_bytes());
+        dad.push(58);
+        dad.push(255);
+        dad.extend_from_slice(&[0u8; 16]);
+        dad.extend_from_slice(&[0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0xff, 0, 0, 0x99]);
+        dad.push(135);
+        dad.push(0);
+        dad.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+        dad.extend_from_slice(&target);
+        finish_icmpv6(&mut dad);
+        let parsed = parse_nd_ns(&dad).expect("valid DAD NS");
+        assert_eq!(parsed.src_mac, None);
+        let all_nodes = [0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let na = build_nd_na(&target, target_mac, &all_nodes, req_mac);
+        assert_eq!(&na[0..6], &[0x33, 0x33, 0, 0, 0, 1]);
+        assert_eq!(na[54 + 4], 0x00, "DAD NA: Solicited=0, Override=0");
+        assert_eq!(&na[14 + 24..14 + 40], &all_nodes);
+        // DAD NS with an SLLAO or wrong destination is invalid.
+        let mut bad = dad.clone();
+        let plen = 32u16;
+        bad[14 + 4..14 + 6].copy_from_slice(&plen.to_be_bytes());
+        bad.extend_from_slice(&[1, 1]);
+        bad.extend_from_slice(&req_mac);
+        finish_icmpv6(&mut bad);
+        assert!(parse_nd_ns(&bad).is_none());
+        let mut bad = dad.clone();
+        bad[14 + 24 + 15] = 0x98; // wrong solicited-node suffix
+        finish_icmpv6(&mut bad);
+        assert!(parse_nd_ns(&bad).is_none());
     }
 
     #[test]

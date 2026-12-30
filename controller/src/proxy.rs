@@ -921,7 +921,9 @@ mod tests {
         f.extend_from_slice(&src_mac);
         f.extend_from_slice(&0x86ddu16.to_be_bytes());
         f.extend_from_slice(&[0x60, 0, 0, 0]);
-        f.extend_from_slice(&32u16.to_be_bytes());
+        let dad = src_ip == [0u8; 16];
+        let plen: u16 = if dad { 24 } else { 32 };
+        f.extend_from_slice(&plen.to_be_bytes());
         f.push(58);
         f.push(255);
         f.extend_from_slice(&src_ip);
@@ -930,8 +932,10 @@ mod tests {
         f.push(0);
         f.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
         f.extend_from_slice(&target);
-        f.extend_from_slice(&[1, 1]);
-        f.extend_from_slice(&src_mac);
+        if !dad {
+            f.extend_from_slice(&[1, 1]);
+            f.extend_from_slice(&src_mac);
+        }
         finish_icmpv6(&mut f);
         f
     }

@@ -127,7 +127,7 @@ uint16_t lb_icmp6_checksum(const uint8_t src6[16], const uint8_t dst6[16],
 size_t lb_build_na(uint8_t *out, size_t outlen,
 		   const uint8_t dst_mac[6], const uint8_t src_mac[6],
 		   const uint8_t src_ip6[16], const uint8_t dst_ip6[16],
-		   const uint8_t target_ip6[16]);
+		   const uint8_t target_ip6[16], uint8_t flags);
 
 /* Return the number of local wireless clients that should receive an exact
  * L2 unicast copy of a multicast RA/NA frame; dsts receives their MACs. */

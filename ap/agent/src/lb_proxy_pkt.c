@@ -719,7 +719,7 @@ uint16_t lb_icmp6_checksum(const uint8_t src6[16], const uint8_t dst6[16],
 size_t lb_build_na(uint8_t *out, size_t outlen,
 		   const uint8_t dst_mac[6], const uint8_t src_mac[6],
 		   const uint8_t src_ip6[16], const uint8_t dst_ip6[16],
-		   const uint8_t target_ip6[16])
+		   const uint8_t target_ip6[16], uint8_t flags)
 {
 	size_t total = ETH_HLEN + IPV6_HLEN + ICMP6_NA_LEN;
 	if (outlen < total)
@@ -739,8 +739,7 @@ size_t lb_build_na(uint8_t *out, size_t outlen,
 	uint8_t *na = ip6 + IPV6_HLEN;
 	na[0] = 136; /* NDISC_NEIGHBOUR_ADVERTISEMENT */
 	na[1] = 0;
-	/* Solicited + override, router=0. */
-	na[4] = 0x60;
+	na[4] = flags; /* Solicited as applicable; proxy Override=0. */
 	na[5] = 0x00;
 	na[6] = 0x00;
 	na[7] = 0x00;
@@ -858,10 +857,14 @@ int lb_handle_nd_frame(struct lb_table *t, const uint8_t *buf, size_t len,
 	bool has_lladdr = false;
 	if (!lb_parse_nd(buf, len, &type, eth_src, src6, dst6, target6, lladdr, &has_lladdr))
 		return 0;
+	if (!lb_mac_valid_unicast(eth_src))
+		return 0;
 	if (has_lladdr && memcmp(lladdr, eth_src, 6))
 		return 0; /* ND link-layer option must match Ethernet source */
 
 	if (type == 136) { /* NA */
+		if (!lb_ipv6_valid_unicast(target6))
+			return 0;
 		if (has_lladdr)
 			lb_learn_v6(t, target6, eth_src, now);
 		return 0;
@@ -875,13 +878,20 @@ int lb_handle_nd_frame(struct lb_table *t, const uint8_t *buf, size_t len,
 		return 0;
 
 	bool unspecified = all_zero(src6, IPV6_ADDR_LEN);
-	if (has_lladdr) {
-		if (!unspecified)
-			lb_learn_v6(t, src6, eth_src, now);
-		else if (!lb_lookup_v6(t, target6, now))
-			lb_learn_v6(t, target6, eth_src, now); /* DAD of unbound addr */
-	} else if (!unspecified) {
+	if (unspecified) {
+		/* RFC 4861 §4.3/§6.1.1 + RFC 4862 §5.4.2: DAD NS has no SLLAO and
+		 * targets the solicited-node multicast address of the target. */
+		if (has_lladdr)
+			return 0;
+		uint8_t want[16] = {0xff, 0x02, 0, 0, 0, 0, 0, 0,
+				    0, 0, 0, 1, 0xff, target6[13], target6[14], target6[15]};
+		if (memcmp(dst6, want, 16))
+			return 0;
+	}
+	if (!unspecified) {
 		lb_learn_v6(t, src6, eth_src, now);
+	} else if (!lb_lookup_v6(t, target6, now)) {
+		lb_learn_v6(t, target6, eth_src, now); /* DAD of unbound addr */
 	}
 	if (!unspecified && !lb_ipv6_valid_unicast(src6))
 		return 0;
@@ -890,12 +900,13 @@ int lb_handle_nd_frame(struct lb_table *t, const uint8_t *buf, size_t len,
 	const struct lb_binding *b = lb_lookup_v6(t, target6, now);
 	if (!b || !lb_mac_is_local_wifi(t, b->mac))
 		return 0;
-	if (!lb_mac_valid_unicast(eth_src))
-		return 0;
 	if (!memcmp(b->mac, eth_src, ETH_ADDR_LEN))
 		return 0; /* self NS/DAD must not loop back */
 	const uint8_t *na_dst = unspecified ? LB_IPV6_ALL_NODES_MULTICAST : src6;
-	size_t n = lb_build_na(out, outlen, eth_src, b->mac, target6, na_dst, target6);
+	const uint8_t all_nodes_mac[6] = {0x33, 0x33, 0, 0, 0, 1};
+	const uint8_t *na_dst_mac = unspecified ? all_nodes_mac : eth_src;
+	uint8_t na_flags = unspecified ? 0x00 : 0x40; /* S only; proxy Override=0 */
+	size_t n = lb_build_na(out, outlen, na_dst_mac, b->mac, target6, na_dst, target6, na_flags);
 	if (!n)
 		return 0;
 	*out_len = n;

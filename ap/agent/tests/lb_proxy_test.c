@@ -459,16 +459,25 @@ int main(void)
 	uint8_t sn_dst[16];
 	fill_v6_solicited_dst(client_global, sn_dst);
 	size_t n = build_nd(buf, 135, client_mac, unspec, sn_dst,
-			    client_global, 1, client_mac);
+			    client_global, 0, NULL);
 	assert(lb_handle_nd_frame(&t, buf, n, out, sizeof(out), &olen, now) == 0);
 	assert(lb_lookup_v6(&t, client_global, now) != NULL);
 
-	/* Another host's DAD probe for the client's address is proxied. */
+	/* DAD NS carrying an SLLAO violates RFC 4862 §5.4.2 and is rejected. */
+	n = build_nd(buf, 135, client_mac, unspec, sn_dst,
+		     client_global, 1, client_mac);
+	assert(lb_handle_nd_frame(&t, buf, n, out, sizeof(out), &olen, now) == 0);
+
+	/* Another host's DAD probe for the client's address is proxied with
+	 * Solicited=0, Override=0 and the all-nodes multicast destination. */
 	n = build_nd(buf, 135, wired_mac, unspec, sn_dst,
-		     client_global, 1, wired_mac);
+		     client_global, 0, NULL);
 	assert(lb_handle_nd_frame(&t, buf, n, out, sizeof(out), &olen, now) == 1);
-	assert(!memcmp(out, wired_mac, 6));
+	assert(!memcmp(out, (const uint8_t[]){0x33,0x33,0,0,0,1}, 6));
 	assert(!memcmp(out + 6, client_mac, 6));
+	assert(out[14 + 40 + 4] == 0x00);
+	assert(!memcmp(out + 14 + 24,
+		       (const uint8_t[]){0xff,0x02,0,0,0,0,0,0,0,0,0,0,0,0,0,1}, 16));
 
 	/* Client NS for its own address (non-DAD) must not loop back. */
 	n = build_nd(buf, 135, client_mac, client_ll, sn_dst,
@@ -498,7 +507,8 @@ int main(void)
 	assert(has_ll && !memcmp(lladdr, client_mac, 6));
 	const uint8_t *icmp = out + 14 + 40;
 	assert(icmp[0] == 136 && icmp[1] == 0);
-	assert(icmp[4] == 0x60 && icmp[5] == 0 && icmp[6] == 0 && icmp[7] == 0);
+	/* Solicited=1, proxy Override=0 (RFC 4861 §7.2.8). */
+	assert(icmp[4] == 0x40 && icmp[5] == 0 && icmp[6] == 0 && icmp[7] == 0);
 	assert(lb_icmp6_checksum(src6, dst6, icmp, 32) == 0);
 
 	/* Wireless NS for another wireless client is also proxied. */
