@@ -31,15 +31,18 @@ the desired-state response (`authorize: [mac,...]`) and via
 
 - M1: EAPOL-Key v2, key_info = ACK|PAIRWISE, zero MIC, ANonce only.
 - M3: EAPOL-Key v2, key_info = ACK|MIC|PAIRWISE|SECURE, ANonce repeated,
-  Key Data = AES-Key-Wrap(KEK, entire KDE blob) containing the GTK KDE
-  `dd <len> 00:0f:ac:01 <GN|tx> <gtk>` (RSC goes in the EAPOL-Key Key RSC
-  field). GTK KDE layout confirmed in `wpa_auth.c`
+  Key Data = AES-Key-Wrap(KEK, entire KDE blob) containing a fresh random
+  per-STA GTK KDE `dd <len> 00:0f:ac:01 <GN|tx> <gtk>` (RSC goes in the
+  EAPOL-Key Key RSC field). GTK KDE layout confirmed in `wpa_auth.c`
   (`wpa_add_kde(pos, RSN_KEY_DATA_GROUPKEY, hdr, 2, gtk, gtk_len)`,
   `hdr = {GN & 0x03, 0}`), whole-Key-Data wrapping confirmed in
   `wpa_supplicant_decrypt_key_data` (`aes_unwrap` over the full blob,
   len must be a multiple of 8).
 - The client never receives a TK: it derives it. Only the (KEK-wrapped)
-  GTK crosses the air, wrapped with a key the client derived.
+  GTK crosses the air, wrapped with a key the client derived. The GTK is
+  per-STA and is never stored or rotated; client Group Key Requests are
+  ignored. AP-authenticated/hostapd BSSes also always run with
+  `disable_dgaf=1` (per-STA random GTK) without enabling HS20/ANQP.
 
 ## Status
 
@@ -63,14 +66,16 @@ the desired-state response (`authorize: [mac,...]`) and via
      session opened, M1 triggered. The PMK never reaches the AP.
      Configured automatically in the controller main when RADIUS
      upstream is configured.
-  4. **M3 on verified M2** with **GTK + IGTK**: per-BSS GTK and
-     IGTK (BIP-CMAC-128 + IPN) generated/stored per BSSID, both KDEs
-     AES-Key-Wrapped in M3's Key Data (zero-padded to 8 bytes like
-     wpa_auth). The keys are delivered **to the clients only** — under
+  4. **M3 on verified M2** with **per-STA GTK + IGTK**: a fresh random
+     GTK and IGTK (BIP-CMAC-128 + IPN) are generated for each M3 and both
+     KDEs are AES-Key-Wrapped in M3's Key Data (zero-padded to 8 bytes
+     like wpa_auth). The keys are delivered **to the clients only** — under
      RSNA the client protects its group-addressed uplink with its PTK
      (RA = BSSID), so the AP never needs a group key; the GTK KDE is
      mandatory in M3 (wpa_supplicant fails "no GTK in msg 3") and the
-     IGTK covers PMF group robust management.
+     IGTK covers PMF group robust management. No GTK/IGTK state is stored
+     or rotated; `disable_dgaf=1` gives the same per-STA behavior on
+     AP-authenticated BSSes.
   5. **Authorize**: `run_authorize` on the M2 response sets the mac80211
      authorized bit via the patched hostapd's ubus method — the port
      opens the moment the controller verifies the KCK MIC.
@@ -81,15 +86,16 @@ the desired-state response (`authorize: [mac,...]`) and via
      client), Stop with Idle Timeout when the TK dies. Sessions mirror
      into `radius_session` state so `wavetail show users` and ClickHouse
      see keyed sessions exactly like proxied ones.
+- **Protected deauth for PMF clients**: before clearing the PTKSA on
+  kick/reauth/blacklist, the controller builds an 802.11w CCMP/GCMP
+  protected Deauthentication frame with the client's TK (802.11-2020
+  §12.5.3.3/§12.5.5.3) and injects it over the raw split-MAC path. The
+  mt76/ath12k raw TX paths accept management frames for associated
+  stations; the agent's `del_client` remains the non-PMF path.
 - Remaining:
-  - **Protected deauth for PMF clients** — the one real gap. The AP
-    holds no PTK, so its own deauth is unprotected, and PMF clients
-    ignore unprotected deauth while their PTKSA is valid. The controller
-    has the PTK and can build+inject the protected deauth over the raw
-    path (~40 lines); interim: CoA + client idle-timeout.
   - **SDK compile** of the hostapd patch (context lines may need a
     rebase like any OpenWrt patch).
   - GTK rotation / group 2-way shadow: **not needed** — the GTK is
-    never used on air in this architecture (no downlink group frames,
-    uplink group frames are PTK-protected), so there is nothing to
-    rotate. `wavetail_group_key` stays dormant for exotic contexts.
+    per-STA and never stored or used on air for group traffic in this
+    architecture (no downlink group frames, uplink group frames are
+    PTK-protected).

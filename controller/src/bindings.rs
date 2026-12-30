@@ -743,6 +743,11 @@ fn controller_handshake_uci_layer_is_wired() {
             api.contains("802.11-2020 11.3.5.3 l)/p)"),
             "controller must invalidate the old PTKSA on new association while preserving the PMK");
     let ptk = include_str!("../src/ptk.rs");
+    assert!(ptk.contains("build_protected_deauth") &&
+            ptk.contains("protected_deauth_pn") &&
+            include_str!("../src/users.rs").contains("send_protected_deauth") &&
+            include_str!("../src/users.rs").contains("DEAUTH_REASON_STA_LEAVING"),
+            "PMF-protected deauth must be built and sent before PTKSA teardown");
     assert!(ptk.contains("pub fn invalidate_client_tk") &&
             ptk.contains("802.11-2020 11.3.5.3 l)/p)") &&
             ptk.contains("802.11-2020 12.7.6.4/12.7.6.5") &&
@@ -773,10 +778,10 @@ fn controller_handshake_uci_layer_is_wired() {
             "hostapd must re-arm rather than disassociate inactive controller-handshake stations without spinning on zero timeout");
     assert!(patch.contains("pos2 += 15;"),
             "hostapd wavetail_name parser must skip the '=' separator");
-    assert!(patch.contains("key_index < 0 || key_index > 5") &&
-            patch.contains("os_strlen(gtk_hex) % 2") &&
+    assert!(patch.contains("frame_len % 2") &&
+            patch.contains("WLAN_FC_STYPE_AUTH") &&
             patch.contains("WPA_KEY_MGMT_FT_SAE_EXT_KEY"),
-            "hostapd ubus key/PMKSA handlers must validate input ranges and lengths");
+            "hostapd ubus auth-tx/PMKSA handlers must validate input ranges and lengths");
     assert!(src.contains("eapol_drop_keyed_monitors") && src.contains("g_bss_map_ready") &&
             src.contains("stable_needed") && src.contains("stable_polls"),
             "agent must wait for a stable BSS window and drop monitors for controller-handshake BSSes");
@@ -950,6 +955,10 @@ fn mt76_raw_bssids_filters_per_bss() {
         patch.contains("IEEE80211_KEY_FLAG_PAIRWISE"),
         "keyless override must leave GTK/IGTK install enabled"
     );
+    assert!(
+        patch.contains("!ieee80211_is_mgmt(hdr->frame_control)"),
+        "mt76 raw TX must allow controller-encrypted PMF management frames"
+    );
 }
 
 #[test]
@@ -966,6 +975,8 @@ fn ath12k_raw_bssids_filters_per_bss() {
     assert!(patch.contains("wavetail_inject_frame") &&
             patch.contains("IEEE80211_TX_CTL_INJECTED"),
             "ath12k raw downlink injection path missing");
+    assert!(patch.contains("!ieee80211_is_mgmt(hdr->frame_control)"),
+            "ath12k raw TX must allow controller-encrypted PMF management frames");
     let per_bss = include_str!("../../ap/ath12k/0004-wavetail-perbss-crypto.patch");
     assert!(per_bss.contains("arg->hw_crypto_disabled = ath12k_wavetail_bssid_is_raw(arvif->bssid);"),
             "ath12k peer assoc must disable hardware crypto per raw BSS");

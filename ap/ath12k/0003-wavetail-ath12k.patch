@@ -446,7 +446,9 @@ diff --git a/drivers/net/wireless/ath/ath12k/wavetail.c b/drivers/net/wireless/a
 +		goto drop;
 +	hdr = (struct ieee80211_hdr *)skb->data;
 +	hdrlen = ieee80211_hdrlen(hdr->frame_control);
-+	if (skb->len < hdrlen || !ieee80211_is_data(hdr->frame_control))
++	if (skb->len < hdrlen ||
++	    (!ieee80211_is_data(hdr->frame_control) &&
++	     !ieee80211_is_mgmt(hdr->frame_control)))
 +		goto drop;
 +	if (!ath12k_wavetail_bssid_is_raw(hdr->addr2))
 +		goto drop;

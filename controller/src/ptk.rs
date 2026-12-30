@@ -2211,6 +2211,34 @@ fn have_vaes_vpclmul() -> bool {
     })
 }
 
+/// 802.11-2020 §12.5.3.3.3: CCMP AAD for a non-QoS Management frame
+/// (22-octet AAD plus the 2-octet CCM length prefix; no `QoS` Control field).
+fn ccmp_aad_mgmt(
+    fc: u16,
+    a2: impl std::borrow::Borrow<[u8; 6]>,
+    a1: impl std::borrow::Borrow<[u8; 6]>,
+    a3: impl std::borrow::Borrow<[u8; 6]>,
+    sc: u16,
+) -> [u8; 24] {
+    let a2 = std::borrow::Borrow::<[u8; 6]>::borrow(&a2);
+    let a1 = std::borrow::Borrow::<[u8; 6]>::borrow(&a1);
+    let a3 = std::borrow::Borrow::<[u8; 6]>::borrow(&a3);
+    let mut mask_fc = fc & !0x3800;
+    if (fc & 0x000c) != 0 {
+        mask_fc &= !0x0070;
+    }
+    mask_fc &= !0x8000;
+    mask_fc |= 0x4000;
+    let mut aad = [0u8; 24];
+    aad[0..2].copy_from_slice(&22u16.to_be_bytes());
+    aad[2..4].copy_from_slice(&mask_fc.to_le_bytes());
+    aad[4..10].copy_from_slice(a1);
+    aad[10..16].copy_from_slice(a2);
+    aad[16..22].copy_from_slice(a3);
+    aad[22..24].copy_from_slice(&(sc & 0x000f).to_le_bytes());
+    aad
+}
+
 fn ccmp_aad_encrypt(
     fc: u16,
     a2: impl std::borrow::Borrow<[u8; 6]>,
@@ -3438,6 +3466,65 @@ fn gcmp_encrypt_in_place(
     let tag = gcmp_encrypt_in_place(tk, &nonce, &aad, &mut out[start..]);
     out.extend_from_slice(&tag);
     out
+}
+
+/// Build a PMF-protected Deauthentication frame (802.11-2020 §9.3.3.13
+/// Deauthentication frame format, §12.5.3.3 CCMP / §12.5.5.3 GCMP
+/// encapsulation for individually addressed robust Management frames).
+/// The frame is fully encrypted by the controller because the AP holds no
+/// PTK; it is injected through the raw split-MAC path.
+/// # Errors
+///
+/// Returns an error when the pairwise cipher suite is unknown.
+pub fn build_protected_deauth(
+    tk: &[u8; 16],
+    pn: u64,
+    bssid: &[u8; 6],
+    sta: &[u8; 6],
+    reason: u16,
+    suite: &str,
+) -> Result<Vec<u8>, String> {
+    const FC_MGMT_DEAUTH_PROTECTED: u16 = 0x40c0;
+    let fc = FC_MGMT_DEAUTH_PROTECTED;
+    let sc = 0u16;
+    let mut out = Vec::with_capacity(24 + 8 + 2 + 16);
+    out.extend_from_slice(&fc.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(sta);
+    out.extend_from_slice(bssid);
+    out.extend_from_slice(bssid);
+    out.extend_from_slice(&sc.to_le_bytes());
+    let be = pn.to_be_bytes();
+    out.extend_from_slice(&[be[7], be[6], 0, 0x20, be[5], be[4], be[3], be[2]]);
+    let mut body = reason.to_le_bytes().to_vec();
+    match suite {
+        "ccmp" => {
+            let aad = ccmp_aad_mgmt(fc, bssid, sta, bssid, sc);
+            let nonce = ccmp_nonce(0, bssid, pn);
+            let mic = ccmp_encrypt_in_place(tk, &nonce, &aad, &mut body);
+            out.extend_from_slice(&body);
+            out.extend_from_slice(&mic);
+        }
+        "gcmp" => {
+            let aad = gcmp_aad_encrypt(fc, bssid, 0, sta, bssid, sc);
+            let nonce = gcmp_nonce(bssid, pn);
+            let tag = gcmp_encrypt_in_place(tk, &nonce, &aad[..22], &mut body);
+            out.extend_from_slice(&body);
+            out.extend_from_slice(&tag);
+        }
+        other => return Err(format!("unsupported cipher suite {other}")),
+    }
+    Ok(out)
+}
+
+/// Choose a PN for a PMF-protected Deauthentication frame. Data frames use
+/// `(now_ms << 8) | n`; robust Management frames have a separate receiver
+/// replay counter but the PN still must not collide with the same TK's data
+/// PN sequence, so offset the low byte.
+#[must_use] pub fn protected_deauth_pn(now_ms: u64) -> u64 {
+    const DOT11_PN_MASK: u64 = 0x0000_ffff_ffff_ffff;
+    const MGMT_PN_OFFSET: u64 = 0x80;
+    ((now_ms << 8) | MGMT_PN_OFFSET) & DOT11_PN_MASK
 }
 
 /// Build a GCMP-encrypted `QoS` data frame (downlink AP → client).
@@ -7326,6 +7413,34 @@ mod gcmp_tests {
         let mut bad = frame.clone();
         bad[26 + 8] ^= 1;
         assert!(gcmp_decrypt_pn_into(&tk, &bad, &mut out).is_err());
+    }
+
+    #[test]
+    fn protected_deauth_frames_roundtrip_ccmp_and_gcmp() {
+        let tk = [0x11u8; 16];
+        let bssid = [0x02, 0x00, 0x00, 0x00, 0x00, 0x22];
+        let sta = [0x02, 0x00, 0x00, 0x00, 0x00, 0x77];
+        let reason = 3u16;
+        let pn = protected_deauth_pn(1_234);
+        assert_eq!(pn, ((1_234u64 << 8) | 0x80) & 0x0000_ffff_ffff_ffff);
+        for suite in ["ccmp", "gcmp"] {
+            let frame = build_protected_deauth(&tk, pn, &bssid, &sta, reason, suite).unwrap();
+            assert_eq!(&frame[..2], &0x40c0u16.to_le_bytes(), "{suite}: deauth protected");
+            assert_eq!(&frame[4..10], &sta, "{suite}: DA");
+            assert_eq!(&frame[10..16], &bssid, "{suite}: SA");
+            assert_eq!(&frame[16..22], &bssid, "{suite}: BSSID");
+            if suite == "ccmp" {
+                let (pt, got_pn) = ccmp_decrypt_pn(&tk, &frame).unwrap();
+                assert_eq!(pt, reason.to_le_bytes());
+                assert_eq!(got_pn, pn);
+            } else {
+                let mut out = [0u8; 2];
+                let got_pn = gcmp_decrypt_pn_into(&tk, &frame, &mut out).unwrap();
+                assert_eq!(out, reason.to_le_bytes());
+                assert_eq!(got_pn, pn);
+            }
+        }
+        assert!(build_protected_deauth(&tk, pn, &bssid, &sta, reason, "tkip").is_err());
     }
 
     #[test]

@@ -1417,6 +1417,41 @@ fn mark_client_withdrawn(store: &StateStore, mac: &str, at_ms: u64) {
     );
 }
 
+/// 802.11-2020 Table 9-49 reason codes used by the controller-initiated
+/// protected deauthentication path.
+const DEAUTH_REASON_PREV_AUTH_NOT_VALID: u16 = 2;
+const DEAUTH_REASON_STA_LEAVING: u16 = 3;
+
+/// Send a PMF-protected Deauthentication frame to a controller-handshake
+/// client before its PTKSA is cleared. The AP holds no PTK, so an AP-side
+/// deauth is unprotected and ignored by 802.11w clients while their PTKSA is
+/// valid (802.11-2020 §12.5.3.1/§12.5.5.1).
+fn send_protected_deauth(store: &StateStore, mac: &str, reason: u16, at_ms: u64) {
+    let Some(tk_v) = store.get(
+        &StateKey::UserField { client: mac.to_string(), field: "tk".into() },
+        at_ms,
+    ) else {
+        return;
+    };
+    if !tk_v.get("kck_verified").and_then(serde_json::Value::as_bool).unwrap_or(false)
+        || !tk_v.get("pmf").and_then(serde_json::Value::as_bool).unwrap_or(false)
+    {
+        return;
+    }
+    let Some(tk_hex) = tk_v.get("tk").and_then(serde_json::Value::as_str) else { return };
+    let Some(aa) = tk_v.get("aa").and_then(serde_json::Value::as_str) else { return };
+    let suite = tk_v.get("suite").and_then(serde_json::Value::as_str).unwrap_or("ccmp");
+    let Some(tk_vec) = crate::dp_protocol::hex_decode(tk_hex) else { return };
+    let Ok(tk) = <[u8; 16]>::try_from(tk_vec.as_slice()) else { return };
+    let Ok(sta) = normalize_mac(mac) else { return };
+    let Ok(sta) = crate::ha::parse_mac(&sta) else { return };
+    let Ok(bssid) = crate::ha::parse_mac(aa) else { return };
+    let pn = crate::ptk::protected_deauth_pn(at_ms);
+    if let Ok(frame) = crate::ptk::build_protected_deauth(&tk, pn, &bssid, &sta, reason, suite) {
+        crate::dataplane::send_raw_client_frame(frame);
+    }
+}
+
 pub(crate) fn blacklist_client(
     store: &StateStore,
     mac: &str,
@@ -1441,6 +1476,7 @@ pub(crate) fn blacklist_client(
         "added_at_ms": at_ms,
     });
     store.set_local(key, value, None);
+    send_protected_deauth(store, &mac, DEAUTH_REASON_STA_LEAVING, at_ms);
     invalidate_client_sessions(store, &mac, at_ms);
     mark_client_withdrawn(store, &mac, at_ms);
     let msg = crate::agent_bus_pb::BlacklistPush { mac: mac.clone(), banned: true };
@@ -1530,6 +1566,7 @@ pub(crate) fn queue_client_action(
 
 pub(crate) fn kick_client(store: &StateStore, mac: &str, by: &str, at_ms: u64) -> Result<(), String> {
     let mac = normalize_mac(mac)?;
+    send_protected_deauth(store, &mac, DEAUTH_REASON_STA_LEAVING, at_ms);
     invalidate_client_sessions(store, &mac, at_ms);
     mark_client_withdrawn(store, &mac, at_ms);
     queue_client_action(store, &mac, "kick", by, at_ms)
@@ -1550,6 +1587,7 @@ pub(crate) fn logoff_client(store: &StateStore, mac: &str, at_ms: u64) {
 
 pub(crate) fn force_reauth_client(store: &StateStore, mac: &str, by: &str, at_ms: u64) -> Result<(), String> {
     let mac = normalize_mac(mac)?;
+    send_protected_deauth(store, &mac, DEAUTH_REASON_PREV_AUTH_NOT_VALID, at_ms);
     invalidate_client_sessions(store, &mac, at_ms);
     mark_client_withdrawn(store, &mac, at_ms);
     queue_client_action(store, &mac, "reauth", by, at_ms)
@@ -2533,6 +2571,44 @@ mod session_withdrawal_tests {
             let rows = build_users(&store, now + 1000);
             assert!(rows.iter().any(|r| r.mac == mac), "{action}: row must return after reassociation");
         }
+    }
+
+    #[test]
+    fn kick_sends_pmf_protected_deauth_before_clearing_ptksa() {
+        let _ = crate::dataplane::take_test_raw_frames();
+        let store = StateStore::new("controller0");
+        let now = crate::now_ms();
+        let mac = "02:00:00:00:00:a3";
+        let tk = [0x42u8; 16];
+        seed_active(&store, mac, now);
+        store.set_local(
+            StateKey::UserField { client: mac.into(), field: "tk".into() },
+            json!({
+                "tk": crate::dp_protocol::hex_encode(&tk),
+                "aa": "02:00:00:00:00:22",
+                "kck_verified": true,
+                "suite": "ccmp",
+                "pmf": true,
+                "at_ms": now,
+            }),
+            None,
+        );
+        kick_client(&store, mac, "tester", now).unwrap();
+        let frames = crate::dataplane::take_test_raw_frames();
+        assert_eq!(frames.len(), 1, "PMF kick sends one protected deauth");
+        assert_eq!(&frames[0][..2], &0x40c0u16.to_le_bytes());
+        let (plain, pn) = crate::ptk::ccmp_decrypt_pn(&tk, &frames[0]).unwrap();
+        assert_eq!(plain, 3u16.to_le_bytes(), "STA leaving reason code");
+        assert_eq!(pn, crate::ptk::protected_deauth_pn(now));
+
+        // A non-PMF client has no protected deauth to send; the agent's
+        // unprotected del_client path handles it.
+        let store = StateStore::new("controller0");
+        let mac = "02:00:00:00:00:a4";
+        seed_active(&store, mac, now);
+        let _ = crate::dataplane::take_test_raw_frames();
+        kick_client(&store, mac, "tester", now).unwrap();
+        assert!(crate::dataplane::take_test_raw_frames().is_empty());
     }
 
     #[test]

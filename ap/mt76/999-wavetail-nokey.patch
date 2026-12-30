@@ -456,7 +456,8 @@
 +	hdr = (struct ieee80211_hdr *)skb->data;
 +	if (skb->len < ieee80211_hdrlen(hdr->frame_control))
 +		goto drop;
-+	if (!ieee80211_is_data(hdr->frame_control))
++	if (!ieee80211_is_data(hdr->frame_control) &&
++	    !ieee80211_is_mgmt(hdr->frame_control))
 +		goto drop;
 +	if (!ieee80211_has_protected(hdr->frame_control)) {
 +		/* Unprotected data on a controller-keyed BSS: EAPoL (M1/M3)

@@ -188,7 +188,7 @@ diff --git a/src/ap/ubus.c b/src/ap/ubus.c
  #include "ubus.h"
  #include "ap_drv_ops.h"
  #include "beacon.h"
-@@ -1670,9 +1676,470 @@
+@@ -1670,9 +1676,403 @@
  #endif
  
  
@@ -288,73 +288,6 @@ diff --git a/src/ap/ubus.c b/src/ap/ubus.c
 +			mlme_authenticate_indication(hapd, sta);
 +		}
 +	}
-+	return 0;
-+}
-+
-+/* Group-key install (GTK/IGTK) on the BSS. The controller is the
-+ * authenticator for keyed BSSes, so nothing else ever calls set_key with
-+ * addr == NULL; this performs exactly the driver call wpa_auth's group
-+ * state machine would have made. The AP never holds pairwise keys. */
-+static const struct blobmsg_policy wavetail_group_key_policy[] = {
-+	{ "key_index", BLOBMSG_TYPE_INT32 },
-+	{ "gtk", BLOBMSG_TYPE_STRING },
-+	{ "igtk", BLOBMSG_TYPE_STRING },
-+	{ "ipn", BLOBMSG_TYPE_STRING },
-+};
-+
-+static int
-+hostapd_bss_wavetail_group_key(struct ubus_context *ctx,
-+			      struct ubus_object *obj,
-+			      struct ubus_request_data *req,
-+			      const char *method, struct blob_attr *msg)
-+{
-+	struct blob_attr *tb[4];
-+	struct hostapd_data *hapd = get_hapd_from_object(obj);
-+	int key_index;
-+	const char *gtk_hex, *igtk_hex, *ipn_hex;
-+	u8 gtk[32], igtk[32], ipn[6];
-+	size_t gtk_len;
-+
-+	if (!hapd->conf->wavetail_controller_handshake)
-+		return UBUS_STATUS_NOT_SUPPORTED;
-+	blobmsg_parse(wavetail_group_key_policy, 4, tb,
-+		      blob_data(msg), blob_len(msg));
-+	if (!tb[0] || !tb[1])
-+		return UBUS_STATUS_INVALID_ARGUMENT;
-+
-+	key_index = (int) blobmsg_get_u32(tb[0]);
-+	if (key_index < 0 || key_index > 5)
-+		return UBUS_STATUS_INVALID_ARGUMENT;
-+	gtk_hex = blobmsg_get_string(tb[1]);
-+	if (os_strlen(gtk_hex) % 2)
-+		return UBUS_STATUS_INVALID_ARGUMENT;
-+	gtk_len = os_strlen(gtk_hex) / 2;
-+	if (gtk_len < 5 || gtk_len > sizeof(gtk))
-+		return UBUS_STATUS_INVALID_ARGUMENT;
-+	if (hexstr2bin(gtk_hex, gtk, gtk_len))
-+		return UBUS_STATUS_INVALID_ARGUMENT;
-+
-+	/* CCMP-128 group key; the seq (Key RSC) resets on install. */
-+	os_memset(ipn, 0, sizeof(ipn));
-+	if (tb[3] && (ipn_hex = blobmsg_get_string(tb[3])) &&
-+	    os_strlen(ipn_hex) == 2 * (int) sizeof(ipn) &&
-+	    hexstr2bin(ipn_hex, ipn, sizeof(ipn)))
-+		return UBUS_STATUS_INVALID_ARGUMENT;
-+
-+	if (hostapd_drv_set_key(hapd->conf->iface, hapd, WPA_ALG_CCMP, NULL,
-+				key_index, 0, 1, ipn, sizeof(ipn), gtk,
-+				gtk_len, KEY_FLAG_GROUP_RX_TX))
-+		return UBUS_STATUS_UNKNOWN_ERROR;
-+
-+	/* IGTK (BIP-CMAC-128) for PMF-capable clients; optional. */
-+	if (tb[2] && (igtk_hex = blobmsg_get_string(tb[2])) &&
-+	    os_strlen(igtk_hex) == 2 * 16 &&
-+	    hexstr2bin(igtk_hex, igtk, 16) == 0)
-+		hostapd_drv_set_key(hapd->conf->iface, hapd,
-+				    WPA_ALG_BIP_CMAC_128, NULL, key_index, 0,
-+				    0, ipn, sizeof(ipn), igtk, 16,
-+				    KEY_FLAG_GROUP_RX_TX);
-+
 +	return 0;
 +}
 +
@@ -646,8 +579,6 @@ diff --git a/src/ap/ubus.c b/src/ap/ubus.c
 +		    wavetail_authorize_policy),
 +	UBUS_METHOD("wavetail_auth_tx", hostapd_bss_wavetail_auth_tx,
 +		    wavetail_auth_tx_policy),
-+	UBUS_METHOD("wavetail_group_key", hostapd_bss_wavetail_group_key,
-+		    wavetail_group_key_policy),
 +	UBUS_METHOD("wavetail_sta_key", hostapd_bss_wavetail_sta_key,
 +		    wavetail_sta_key_policy),
 +	UBUS_METHOD("wavetail_sta_pmk", hostapd_bss_wavetail_sta_pmk,
@@ -661,7 +592,7 @@ diff --git a/src/ap/ubus.c b/src/ap/ubus.c
  #ifdef CONFIG_TAXONOMY
  	UBUS_METHOD("get_sta_ies", hostapd_bss_get_sta_ies, addr_policy),
  #endif
-@@ -1832,6 +2299,11 @@
+@@ -1832,6 +2232,11 @@
  	if (ban)
  		return WLAN_STATUS_AP_UNABLE_TO_HANDLE_NEW_STA;
  
