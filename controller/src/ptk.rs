@@ -3687,6 +3687,45 @@ pub(crate) fn build_eapol_key(
     out
 }
 
+/// Test helper: build M4 with zero nonce and valid KCK MIC. `owe` selects
+/// HMAC-SHA256 for descriptor v0 (OWE); otherwise v0/v3 use AES-CMAC.
+#[cfg(test)]
+fn test_build_m4(
+    ver: u8,
+    rc: u64,
+    kck: &[u8; 16],
+    dst: impl std::borrow::Borrow<[u8; 6]>,
+    src: impl std::borrow::Borrow<[u8; 6]>,
+    owe: bool,
+) -> Vec<u8> {
+    let dst = std::borrow::Borrow::<[u8; 6]>::borrow(&dst);
+    let src = std::borrow::Borrow::<[u8; 6]>::borrow(&src);
+    let mut eth = build_eapol_key(
+        0x0008 | 0x0100 | 0x0200 | u16::from(ver),
+        16,
+        rc,
+        &[0u8; 32],
+        &[],
+        None,
+        dst,
+        src,
+    );
+    let eapol = &mut eth[14..];
+    let mic = if owe {
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, kck);
+        let tag = ring::hmac::sign(&key, eapol);
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&tag.as_ref()[..16]);
+        out
+    } else if ver == 3 || ver == 0 {
+        aes_cmac(kck, eapol)
+    } else {
+        eapol_mic(kck, eapol)
+    };
+    eapol[81..97].copy_from_slice(&mic);
+    eth[14..].to_vec()
+}
+
 /// Build an M1 for a controller-handshake BSS: dst = client, src = BSSID,
 /// `key_info` = ver|PAIRWISE|ACK, zero MIC, `ANonce` only.
 #[must_use] pub fn build_eapol_m1(
@@ -4266,6 +4305,62 @@ pub fn store_tk(
     }
 }
 
+/// Store the PTK derived at M2 without marking it verified/authorized yet.
+/// 802.11-2020 §12.7.6.5 installs the PTK and opens the controlled port at
+/// PTKINITDONE (after M4); the pending record carries the KCK and expected
+/// M3 replay counter needed to verify M4. Returns false if blacklisted.
+#[allow(clippy::too_many_arguments)]
+fn store_pending_tk(
+    store: &StateStore,
+    client: &str,
+    aa: &str,
+    ssid: &str,
+    tk: &[u8; 16],
+    kek: &[u8; 16],
+    kck: &[u8; 16],
+    suite: &str,
+    auth_method: &str,
+    mic_kind: &str,
+    m3_rc: u64,
+    pmf_negotiated: bool,
+) -> bool {
+    let now = crate::now_ms();
+    if crate::users::is_client_blacklisted(store, client, now) {
+        invalidate_client_handshake(store, client);
+        return false;
+    }
+    let value = serde_json::json!({
+        "tk": crate::dp_protocol::hex_encode(tk),
+        "kek": crate::dp_protocol::hex_encode(kek),
+        "kck": crate::dp_protocol::hex_encode(kck),
+        "aa": aa,
+        "ssid": ssid,
+        "kck_verified": false,
+        "pending_m4": true,
+        "suite": suite,
+        "auth_method": auth_method,
+        "mic": mic_kind,
+        "m3_rc": m3_rc,
+        "pmf": pmf_negotiated,
+        "at_ms": now,
+    });
+    store.set_local(
+        StateKey::UserField { client: client.to_string(), field: "tk".into() },
+        value,
+        Some(now + crate::DAY_MS),
+    );
+    store.set_local(
+        StateKey::UserField { client: client.to_string(), field: "open_bss".into() },
+        serde_json::Value::Null,
+        None,
+    );
+    if crate::users::is_client_blacklisted(store, client, crate::now_ms()) {
+        invalidate_client_handshake(store, client);
+        return false;
+    }
+    true
+}
+
 #[cfg(test)]
 mod keyed_tests {
     use super::*;
@@ -4789,7 +4884,18 @@ mod eap_relay_tests {
         let r = handle_eapol(&store, cn, &client, &bssid, &m2[14..], Some("phy0-ap0")).unwrap();
         assert_eq!(r["detail"], "ptk derived and tk stored");
         assert!(r.get("gtk").is_some(), "keyed M2 returns GTK for the agent");
-        assert_eq!(r["authorize"][0]["method"], "eap", "{r}");
+        assert!(r.get("authorize").is_none(), "port authorization waits for M4: {r}");
+        let m3_rc = store
+            .get(
+                &StateKey::UserField { client: format!("eapol:{client_s}"), field: "tx_replay".into() },
+                crate::now_ms(),
+            )
+            .and_then(|v| v.as_u64())
+            .expect("M3 replay counter");
+        let m4 = test_build_m4(2, m3_rc, &kck, bssid, client, false);
+        let r4 = handle_eapol(&store, cn, &client, &bssid, &m4, Some("phy0-ap0")).unwrap();
+        assert_eq!(r4["detail"], "m4 verified and port authorized", "{r4}");
+        assert_eq!(r4["authorize"][0]["method"], "eap", "{r4}");
         assert_eq!(
             store
                 .get(
@@ -4992,6 +5098,7 @@ mod identity_lifecycle_tests {
                 "bssid": "02:00:00:00:00:02",
                 "anonce": anonce_hex,
                 "client": "02:00:00:00:00:42",
+                "rc": 1u64,
             }),
             Some(now + 300_000),
         );
@@ -5056,6 +5163,7 @@ mod identity_lifecycle_tests {
                 "bssid": "02:00:00:00:00:02",
                 "anonce": anonce_hex,
                 "client": "02:00:00:00:00:43",
+                "rc": 1u64,
             }),
             Some(now + 300_000),
         );
@@ -5413,10 +5521,11 @@ mod tests {
         let snonce = [9u8; 32];
         let ptk = derive_ptk(&pmk, &bssid, &client, &anonce, &snonce);
         let kck: [u8; 16] = ptk[0..16].try_into().unwrap();
+        let m1_rc = m1_rec["rc"].as_u64().unwrap();
         let m2 = build_eapol_key(
             0x0008 | 0x0100 | 2,
             16,
-            1,
+            m1_rc,
             &snonce,
             &rsn_ie(4, 1),
             Some(&kck),
@@ -5425,16 +5534,7 @@ mod tests {
         );
         let r = handle_eapol(&store, cn, &client, &bssid, &m2[14..], Some("phy0-ap0")).unwrap();
         assert_eq!(r["detail"], "ptk derived and tk stored");
-        assert_eq!(r["authorize"][0]["method"], "4wh", "{r}");
-        assert_eq!(
-            store
-                .get(
-                    &StateKey::UserField { client: "02:00:00:00:00:01".into(), field: "auth_method".into() },
-                    now,
-                )
-                .and_then(|v| v.as_str().map(String::from)),
-            Some("4wh".to_string())
-        );
+        assert!(r.get("authorize").is_none(), "M2 must not authorize: {r}");
         // Keyed BSS: GTK materialized per BSSID and exposed for the agent.
         assert!(r.get("gtk").is_some(), "keyed M2 must return gtk: {r}");
         let gtkv = store
@@ -5444,7 +5544,35 @@ mod tests {
             )
             .unwrap();
         assert!(gtkv.get("gtk").and_then(|g| g.as_str()).is_some());
-        // TK verified — the client's KCK MIC proved our PMK was right.
+        // Pending TK is not verified/authorized until M4.
+        let tkv = store
+            .get(
+                &StateKey::UserField { client: "02:00:00:00:00:01".into(), field: "tk".into() },
+                now,
+            )
+            .unwrap();
+        assert_eq!(tkv["kck_verified"], false);
+        assert_eq!(tkv["pending_m4"], true);
+        let m3_rc = store
+            .get(
+                &StateKey::UserField { client: "eapol:02:00:00:00:00:01".into(), field: "tx_replay".into() },
+                now,
+            )
+            .and_then(|v| v.as_u64())
+            .unwrap();
+        let m4 = test_build_m4(2, m3_rc, &kck, bssid, client, false);
+        let r4 = handle_eapol(&store, cn, &client, &bssid, &m4, Some("phy0-ap0")).unwrap();
+        assert_eq!(r4["detail"], "m4 verified and port authorized", "{r4}");
+        assert_eq!(r4["authorize"][0]["method"], "4wh", "{r4}");
+        assert_eq!(
+            store
+                .get(
+                    &StateKey::UserField { client: "02:00:00:00:00:01".into(), field: "auth_method".into() },
+                    now,
+                )
+                .and_then(|v| v.as_str().map(String::from)),
+            Some("4wh".to_string())
+        );
         let tkv = store
             .get(
                 &StateKey::UserField { client: "02:00:00:00:00:01".into(), field: "tk".into() },
@@ -5515,7 +5643,7 @@ mod tests {
         let m2 = build_eapol_key(
             0x0008 | 0x0100 | 2,
             16,
-            1,
+            m1_rc,
             &snonce,
             &rsn_ie(4, 1),
             Some(&kck),
@@ -5531,6 +5659,9 @@ mod tests {
         assert_eq!(m3_rc, 12, "M3 must advance past M1, not reuse stale tx_replay");
         assert!(m3_rc > m1_rc);
         assert_eq!(m3.nonce, m1.nonce);
+        let m4 = test_build_m4(2, m3_rc, &kck, bssid, client, false);
+        let r4 = handle_eapol(&store, cn, &client, &bssid, &m4, Some("phy0-ap0")).unwrap();
+        assert_eq!(r4["detail"], "m4 verified and port authorized", "{r4}");
     }
 
     #[test]
@@ -5587,6 +5718,7 @@ mod tests {
                 "bssid": "02:00:00:00:00:02",
                 "anonce": anonce_hex,
                 "client": "02:00:00:00:00:01",
+                "rc": 1u64,
             }),
             Some(now + 300_000),
         );
@@ -5597,6 +5729,7 @@ mod tests {
             0x0008 | 0x0100 | 2, 16, 1, &snonce, &rsn_ie(4, 1), Some(&kck), bssid, client,
         );
         let r = handle_eapol(&store, "ap1", &client, &bssid, &m2[14..], Some("phy0-ap0")).unwrap();
+        assert_eq!(r["ok"], true, "{r}");
         assert!(r.get("gtk").is_none(), "shadow mode must not emit gtk: {r}");
         assert!(
             store
@@ -5925,6 +6058,12 @@ pub fn handle_eapol(
         && !mic_is_zero
         && ek.nonce.iter().any(|&b| b != 0);
 
+    let is_m4 = pairwise
+        && !ack_bit
+        && mic_bit
+        && !mic_is_zero
+        && ek.nonce.iter().all(|&b| b == 0);
+
     let is_m3 = pairwise && ack_bit && mic_bit;
 
     if is_m1 {
@@ -5991,10 +6130,26 @@ pub fn handle_eapol(
             }
         }
 
-        // SNonce from M2; ANonce from the recorded M1.
-        let anonce_hex = store
+        // SNonce from M2; ANonce and replay counter from the recorded M1.
+        let m1_value = store
             .get(&StateKey::UserField { client: format!("eapol:{client}"), field: "m1".into() }, now)
-            .and_then(|v| v.get("anonce").and_then(|a| a.as_str()).map(std::string::ToString::to_string))
+            .ok_or("no M1 recorded for this client")?;
+        if m1_value
+            .get("bssid")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|b| !b.eq_ignore_ascii_case(&bssid))
+        {
+            return Err("m2 bssid mismatch".into());
+        }
+        // 802.11-2020 §12.7.6.3: M2 Replay Counter equals the M1 counter.
+        let m1_rc = m1_value.get("rc").and_then(serde_json::Value::as_u64).unwrap_or(0);
+        if u64::from_be_bytes(ek.replay) != m1_rc {
+            return Ok(report(false, "m2 replay counter mismatch"));
+        }
+        let anonce_hex = m1_value
+            .get("anonce")
+            .and_then(|a| a.as_str())
+            .map(std::string::ToString::to_string)
             .ok_or("no M1 recorded for this client")?;
         let anonce_bytes = crate::dp_protocol::hex_decode(&anonce_hex)
             .ok_or("bad anonce hex")?;
@@ -6025,7 +6180,7 @@ pub fn handle_eapol(
             },
             |p| p.ft,
         );
-        type MatchedPmk = ([u8; 32], Option<crate::fleet::PrivatePskConfig>, [u8; 64], Option<FtCtx>);
+        type MatchedPmk = ([u8; 32], Option<crate::fleet::PrivatePskConfig>, [u8; 64], Option<FtCtx>, &'static str);
         let mut matched: Option<MatchedPmk> = None;
         let mut ft_mismatch = false;
         for (cand_pmk, cand_psk) in candidates {
@@ -6103,21 +6258,26 @@ pub fn handle_eapol(
                 derive_ptk(&cand_pmk, &bssid_mac(&bssid), src, &anonce, &snonce)
             };
             let kck: [u8; 16] = ptk[0..16].try_into().unwrap();
-            let mic_verified = if is_owe_profile && ver == 0 {
-                verify_mic_sha256(&kck, &ek.frame_mic_zeroed, &ek.mic)
+            let mic_kind = if is_owe_profile && ver == 0 {
+                "hmac-sha256"
             } else if ver == 3 || (ver == 0 && (is_sae_profile || ft_ctx.is_some())) {
-                verify_mic_cmac(&kck, &ek.frame_mic_zeroed, &ek.mic)
+                "cmac"
             } else if sha256_akm {
-                verify_mic_sha256(&kck, &ek.frame_mic_zeroed, &ek.mic)
+                "hmac-sha256"
             } else {
-                verify_mic(&kck, &ek.frame_mic_zeroed, &ek.mic)
+                "hmac-sha1"
+            };
+            let mic_verified = match mic_kind {
+                "cmac" => verify_mic_cmac(&kck, &ek.frame_mic_zeroed, &ek.mic),
+                "hmac-sha256" => verify_mic_sha256(&kck, &ek.frame_mic_zeroed, &ek.mic),
+                _ => verify_mic(&kck, &ek.frame_mic_zeroed, &ek.mic),
             };
             if mic_verified {
-                matched = Some((cand_pmk, cand_psk, ptk, ft_ctx));
+                matched = Some((cand_pmk, cand_psk, ptk, ft_ctx, mic_kind));
                 break;
             }
         }
-        let Some((pmk, matched_psk, ptk, ft_ctx)) = matched else {
+        let Some((pmk, matched_psk, ptk, ft_ctx, mic_kind)) = matched else {
             crate::users::bump_counter(store, &client, "auth_failures");
             return Ok(report(
                 false,
@@ -6128,6 +6288,25 @@ pub fn handle_eapol(
                 },
             ));
         };
+        let keyed = bss_is_keyed(store, ap_cn, &bssid_mac(&bssid), now);
+        // A retransmitted M2 after PTKINITDONE (M4 already verified) must not
+        // overwrite the installed PTK with pending state or regress the port.
+        if keyed {
+            if let Some(existing) = store.get(
+                &StateKey::UserField { client: client.clone(), field: "tk".into() },
+                now,
+            ) {
+                let completed = existing.get("kck_verified").and_then(serde_json::Value::as_bool) == Some(true)
+                    && existing.get("pending_m4").and_then(serde_json::Value::as_bool) != Some(true)
+                    && existing
+                        .get("aa")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|a| a.eq_ignore_ascii_case(&bssid));
+                if completed {
+                    return Ok(report(true, "m2 after completion ignored"));
+                }
+            }
+        }
         // Apply the matched private PSK's role/VLAN policy (WPA2-PSK: chosen
         // by M2 MIC; SAE: named by hostapd in the association report).
         let is_psk_prof = crate::encryption::is_psk(&enc);
@@ -6231,15 +6410,25 @@ pub fn handle_eapol(
                 "ccmp"
             }
         });
-        store_tk(store, &client, &bssid, &ssid, true, &tk, &kek, suite);
-        crate::users::record_auth(store, &client, ap_cn, auth_method, now);
-        eprintln!(
-            "authorize {} on {}/{}: method={}",
-            client,
-            ap_cn,
-            iface.unwrap_or("-"),
-            auth_method
-        );
+        // 802.11-2020 §12.7.6.1/§12.7.6.2: include the IGTK when PMF is
+        // negotiated with this client (M2 RSNE MFPC), not only when the
+        // profile mandates PMF.
+        let client_pmf = eapol_key_data(frame)
+            .and_then(|kd| crate::ft_keys::find_ie(kd, 48))
+            .and_then(crate::ft_keys::parse_rsn_ie)
+            .is_some_and(|rsn| rsn.caps & 0x0080 != 0);
+        let pmf_negotiated = crate::encryption::pmf_required(&enc) || client_pmf;
+        if !keyed {
+            store_tk(store, &client, &bssid, &ssid, true, &tk, &kek, suite);
+            crate::users::record_auth(store, &client, ap_cn, auth_method, now);
+            eprintln!(
+                "authorize {} on {}/{}: method={}",
+                client,
+                ap_cn,
+                iface.unwrap_or("-"),
+                auth_method
+            );
+        }
         // Identity bookkeeping on every new handshake. A PSK BSS has no
         // RADIUS identity: the user IS the STA MAC, and any stale identity
         // (from a previous association to a different BSS/SSID — different
@@ -6318,20 +6507,22 @@ pub fn handle_eapol(
                 );
             }
         }
-        // The agent can authorize the STA the moment M2 verifies (the
-        // authorize action is a no-op unless the client is on a
-        // controller-handshake BSS — the agent filters by its own BSS MACs).
+        // Shadow-mode BSS (hostapd is the authenticator): record the TK and
+        // expose the authorize hint as before. For controller-keyed BSSes
+        // authorization is deferred until M4 verification (PTKINITDONE).
         let mut r = report(true, "ptk derived and tk stored");
-        if let Some(o) = r.as_object_mut() {
-            o.insert(
-                "authorize".into(),
-                serde_json::json!([{ "mac": client, "method": auth_method }]),
-            );
+        if !keyed {
+            if let Some(o) = r.as_object_mut() {
+                o.insert(
+                    "authorize".into(),
+                    serde_json::json!([{ "mac": client, "method": auth_method }]),
+                );
+            }
         }
         // Controller-keyed BSS: we are the authenticator — deliver the GTK
         // in our own M3 (raw inject) and hand it to the agent for the
         // driver (group uplink decrypt; install pending the firmware test).
-        if bss_is_keyed(store, ap_cn, &bssid_mac(&bssid), now) {
+        if keyed {
             let gtk_key = StateKey::UserField {
                 client: format!("gtk:{bssid}"),
                 field: "gtk".into(),
@@ -6401,9 +6592,9 @@ pub fn handle_eapol(
             if let Some(ctx) = &ft_ctx {
                 rsn_ie.extend_from_slice(&crate::ft_keys::mdie(&ctx.md));
             }
-            // hostapd only includes the IGTK KDE when PMF is negotiated
-            // (the agent sets ieee80211w=2 for wpa3/sae/owe profiles).
-            let mut extra = if crate::encryption::pmf_required(&enc) {
+            // Include the IGTK KDE whenever PMF is negotiated for this
+            // association (profile-required or client RSNE MFPC).
+            let mut extra = if pmf_negotiated {
                 igtk_kde(&igtk, 0, &ipn)
             } else {
                 Vec::new()
@@ -6418,11 +6609,20 @@ pub fn handle_eapol(
                 extra.extend_from_slice(&crate::ft_keys::tie(1, 20_000));
                 extra.extend_from_slice(&crate::ft_keys::tie(2, 10_000));
             }
-            if let Ok(m3) = build_eapol_m3_mic(
+            let m3 = build_eapol_m3_mic(
                 src, &bssid_mac(&bssid), &anonce, &kck, &kek, &rsn_ie, &gtk, kid, &extra, rc,
                 ver as u8, crate::encryption::is_owe(&enc),
-            ) {
+            );
+            if let Ok(m3) = m3 {
+                if !store_pending_tk(
+                    store, &client, &bssid, &ssid, &tk, &kek, &kck, suite, auth_method,
+                    mic_kind, rc, pmf_negotiated,
+                ) {
+                    return Ok(report(false, "client blacklisted"));
+                }
                 crate::dataplane::send_raw_client_frame(eapol_eth_to_80211(&m3));
+            } else {
+                return Ok(report(false, "m3 build failed"));
             }
             if let Some(o) = r.as_object_mut() {
                 o.insert(
@@ -6436,6 +6636,89 @@ pub fn handle_eapol(
                     }),
                 );
             }
+        }
+        return Ok(r);
+    }
+
+    if is_m4 {
+        // M4 from the client: verify replay counter and KCK MIC, then install
+        // the PTK and authorize the port (802.11-2020 §12.7.6.5/§12.7.10).
+        let client = mac_str(src);
+        let bssid = mac_str(dst);
+        let tk_key = StateKey::UserField { client: client.clone(), field: "tk".into() };
+        let Some(tk_v) = store.get(&tk_key, now) else {
+            return Ok(report(false, "m4 without pending ptk"));
+        };
+        if tk_v.get("pending_m4").and_then(serde_json::Value::as_bool) != Some(true) {
+            if tk_v.get("kck_verified").and_then(serde_json::Value::as_bool) == Some(true) {
+                return Ok(report(true, "m4 noted"));
+            }
+            return Ok(report(false, "m4 without pending ptk"));
+        }
+        let m3_rc = tk_v.get("m3_rc").and_then(serde_json::Value::as_u64).unwrap_or(0);
+        if u64::from_be_bytes(ek.replay) != m3_rc {
+            return Ok(report(false, "m4 replay counter mismatch"));
+        }
+        if !tk_v
+            .get("aa")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|a| a.eq_ignore_ascii_case(&bssid))
+        {
+            return Ok(report(false, "m4 bssid mismatch"));
+        }
+        let Some(kck_hex) = tk_v.get("kck").and_then(serde_json::Value::as_str) else {
+            return Ok(report(false, "m4 pending ptk missing kck"));
+        };
+        let kck = hex_fixed::<16>(kck_hex);
+        let mic_kind = tk_v
+            .get("mic")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("hmac-sha1");
+        let mic_ok = match mic_kind {
+            "cmac" => verify_mic_cmac(&kck, &ek.frame_mic_zeroed, &ek.mic),
+            "hmac-sha256" => verify_mic_sha256(&kck, &ek.frame_mic_zeroed, &ek.mic),
+            _ => verify_mic(&kck, &ek.frame_mic_zeroed, &ek.mic),
+        };
+        if !mic_ok {
+            return Ok(report(false, "m4 mic mismatch"));
+        }
+        if crate::users::is_client_blacklisted(store, &client, now) {
+            invalidate_client_tk(store, &client);
+            return Ok(report(false, "client blacklisted"));
+        }
+        let tk = hex_fixed::<16>(
+            tk_v.get("tk").and_then(serde_json::Value::as_str).unwrap_or(""),
+        );
+        let kek = hex_fixed::<16>(
+            tk_v.get("kek").and_then(serde_json::Value::as_str).unwrap_or(""),
+        );
+        let suite = tk_v
+            .get("suite")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("ccmp");
+        let ssid = tk_v
+            .get("ssid")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let auth_method = tk_v
+            .get("auth_method")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("4wh");
+        store_tk(store, &client, &bssid, ssid, true, &tk, &kek, suite);
+        crate::users::record_auth(store, &client, ap_cn, auth_method, now);
+        eprintln!(
+            "authorize {} on {}/{}: method={}",
+            client,
+            ap_cn,
+            iface.unwrap_or("-"),
+            auth_method
+        );
+        let mut r = report(true, "m4 verified and port authorized");
+        if let Some(o) = r.as_object_mut() {
+            o.insert(
+                "authorize".into(),
+                serde_json::json!([{ "mac": client, "method": auth_method }]),
+            );
         }
         return Ok(r);
     }
@@ -7066,6 +7349,227 @@ mod enterprise_eap_tests {
     }
 
     #[test]
+    fn keyed_m2_replay_counter_mismatch_is_rejected() {
+        let store = StateStore::new("m2-replay-test");
+        let cn = "ap2";
+        store.set_local(
+            StateKey::UserField { client: format!("ap:{cn}"), field: "keyed_bss".into() },
+            serde_json::json!({"phy0-ap0": "02:00:00:00:00:02"}),
+            None,
+        );
+        store.set_local(
+            StateKey::UserField {
+                client: format!("ap:{cn}"),
+                field: "profile:default_radio0".into(),
+            },
+            serde_json::json!({"ifaces": "default_radio0", "ifname": "phy0-ap0",
+                               "ssid": "wavetail-keyed", "encryption": "psk2",
+                               "key": "hunter2"}),
+            None,
+        );
+        let client = [0x02u8, 0, 0, 0, 0, 1];
+        let bssid = [0x02u8, 0, 0, 0, 0, 2];
+        let now = crate::now_ms();
+        let _ = handle_assoc_keyed(&store, cn, &client, "phy0-ap0", now).unwrap();
+        let m1 = store
+            .get(
+                &StateKey::UserField { client: "eapol:02:00:00:00:00:01".into(), field: "m1".into() },
+                now,
+            )
+            .unwrap();
+        let m1_rc = m1["rc"].as_u64().unwrap();
+        let mut anonce = [0u8; 32];
+        let anonce_hex = m1["anonce"].as_str().unwrap();
+        for (i, ch) in anonce_hex.as_bytes().chunks(2).enumerate() {
+            anonce[i] = u8::from_str_radix(std::str::from_utf8(ch).unwrap(), 16).unwrap();
+        }
+        let pmk = pmk_from_psk("hunter2", "wavetail-keyed");
+        let snonce = [9u8; 32];
+        let ptk = derive_ptk(&pmk, &bssid, &client, &anonce, &snonce);
+        let kck: [u8; 16] = ptk[0..16].try_into().unwrap();
+        let bad_rc = m1_rc + 7;
+        let m2 = build_eapol_key(
+            0x0008 | 0x0100 | 2,
+            16,
+            bad_rc,
+            &snonce,
+            &rsn_ie(4, 1),
+            Some(&kck),
+            bssid,
+            client,
+        );
+        let _ = crate::dataplane::take_test_raw_frames();
+        let r = handle_eapol(&store, cn, &client, &bssid, &m2[14..], Some("phy0-ap0")).unwrap();
+        assert_eq!(r["ok"], false, "{r}");
+        assert_eq!(r["detail"], "m2 replay counter mismatch", "{r}");
+        assert!(crate::dataplane::take_test_raw_frames().is_empty(), "no M3 on replay mismatch");
+        assert!(store
+            .get(&StateKey::UserField { client: "02:00:00:00:00:01".into(), field: "tk".into() }, now)
+            .is_none());
+    }
+
+    #[test]
+    fn keyed_m4_verifies_mic_replay_and_ignores_late_m2() {
+        let store = StateStore::new("m4-test");
+        let cn = "ap2";
+        store.set_local(
+            StateKey::UserField { client: format!("ap:{cn}"), field: "keyed_bss".into() },
+            serde_json::json!({"phy0-ap0": "02:00:00:00:00:02"}),
+            None,
+        );
+        store.set_local(
+            StateKey::UserField {
+                client: format!("ap:{cn}"),
+                field: "profile:default_radio0".into(),
+            },
+            serde_json::json!({"ifaces": "default_radio0", "ifname": "phy0-ap0",
+                               "ssid": "wavetail-keyed", "encryption": "psk2",
+                               "key": "hunter2"}),
+            None,
+        );
+        let client = [0x02u8, 0, 0, 0, 0, 1];
+        let bssid = [0x02u8, 0, 0, 0, 0, 2];
+        let now = crate::now_ms();
+        let _ = handle_assoc_keyed(&store, cn, &client, "phy0-ap0", now).unwrap();
+        let m1 = store
+            .get(
+                &StateKey::UserField { client: "eapol:02:00:00:00:00:01".into(), field: "m1".into() },
+                now,
+            )
+            .unwrap();
+        let m1_rc = m1["rc"].as_u64().unwrap();
+        let mut anonce = [0u8; 32];
+        let anonce_hex = m1["anonce"].as_str().unwrap();
+        for (i, ch) in anonce_hex.as_bytes().chunks(2).enumerate() {
+            anonce[i] = u8::from_str_radix(std::str::from_utf8(ch).unwrap(), 16).unwrap();
+        }
+        let pmk = pmk_from_psk("hunter2", "wavetail-keyed");
+        let snonce = [9u8; 32];
+        let ptk = derive_ptk(&pmk, &bssid, &client, &anonce, &snonce);
+        let kck: [u8; 16] = ptk[0..16].try_into().unwrap();
+        let m2 = build_eapol_key(
+            0x0008 | 0x0100 | 2,
+            16,
+            m1_rc,
+            &snonce,
+            &rsn_ie(4, 1),
+            Some(&kck),
+            bssid,
+            client,
+        );
+        let r2 = handle_eapol(&store, cn, &client, &bssid, &m2[14..], Some("phy0-ap0")).unwrap();
+        assert_eq!(r2["ok"], true, "{r2}");
+        let m3_rc = store
+            .get(
+                &StateKey::UserField { client: "eapol:02:00:00:00:00:01".into(), field: "tx_replay".into() },
+                now,
+            )
+            .and_then(|v| v.as_u64())
+            .unwrap();
+        // Wrong replay counter.
+        let m4_bad_rc = test_build_m4(2, m3_rc + 1, &kck, bssid, client, false);
+        let r = handle_eapol(&store, cn, &client, &bssid, &m4_bad_rc, Some("phy0-ap0")).unwrap();
+        assert_eq!(r["ok"], false, "{r}");
+        assert_eq!(r["detail"], "m4 replay counter mismatch", "{r}");
+        // Correct replay counter but corrupted MIC.
+        let mut m4_bad_mic = test_build_m4(2, m3_rc, &kck, bssid, client, false);
+        let mic_off = 81;
+        m4_bad_mic[mic_off] ^= 0x01;
+        let r = handle_eapol(&store, cn, &client, &bssid, &m4_bad_mic, Some("phy0-ap0")).unwrap();
+        assert_eq!(r["ok"], false, "{r}");
+        assert_eq!(r["detail"], "m4 mic mismatch", "{r}");
+        let pending = store
+            .get(&StateKey::UserField { client: "02:00:00:00:00:01".into(), field: "tk".into() }, now)
+            .unwrap();
+        assert_eq!(pending["kck_verified"], false);
+        // Valid M4 authorizes and installs the PTK.
+        let m4 = test_build_m4(2, m3_rc, &kck, bssid, client, false);
+        let r4 = handle_eapol(&store, cn, &client, &bssid, &m4, Some("phy0-ap0")).unwrap();
+        assert_eq!(r4["detail"], "m4 verified and port authorized", "{r4}");
+        assert_eq!(r4["authorize"][0]["method"], "4wh", "{r4}");
+        let tkv = store
+            .get(&StateKey::UserField { client: "02:00:00:00:00:01".into(), field: "tk".into() }, now)
+            .unwrap();
+        assert_eq!(tkv["kck_verified"], true);
+        // A late duplicate M2 must not regress the installed PTK.
+        let r2b = handle_eapol(&store, cn, &client, &bssid, &m2[14..], Some("phy0-ap0")).unwrap();
+        assert_eq!(r2b["ok"], true, "{r2b}");
+        assert_eq!(r2b["detail"], "m2 after completion ignored", "{r2b}");
+        let tkv = store
+            .get(&StateKey::UserField { client: "02:00:00:00:00:01".into(), field: "tk".into() }, now)
+            .unwrap();
+        assert_eq!(tkv["kck_verified"], true);
+    }
+
+    #[test]
+    fn keyed_wpa2_negotiated_pmf_includes_igtk_kde() {
+        let store = StateStore::new("pmf-negotiated-test");
+        let cn = "ap2";
+        store.set_local(
+            StateKey::UserField { client: format!("ap:{cn}"), field: "keyed_bss".into() },
+            serde_json::json!({"phy0-ap0": "02:00:00:00:00:02"}),
+            None,
+        );
+        store.set_local(
+            StateKey::UserField {
+                client: format!("ap:{cn}"),
+                field: "profile:default_radio0".into(),
+            },
+            serde_json::json!({"ifaces": "default_radio0", "ifname": "phy0-ap0",
+                               "ssid": "wavetail-keyed", "encryption": "psk2",
+                               "key": "hunter2"}),
+            None,
+        );
+        let client = [0x02u8, 0, 0, 0, 0, 1];
+        let bssid = [0x02u8, 0, 0, 0, 0, 2];
+        let now = crate::now_ms();
+        let _ = handle_assoc_keyed(&store, cn, &client, "phy0-ap0", now).unwrap();
+        let m1 = store
+            .get(
+                &StateKey::UserField { client: "eapol:02:00:00:00:00:01".into(), field: "m1".into() },
+                now,
+            )
+            .unwrap();
+        let m1_rc = m1["rc"].as_u64().unwrap();
+        let mut anonce = [0u8; 32];
+        let anonce_hex = m1["anonce"].as_str().unwrap();
+        for (i, ch) in anonce_hex.as_bytes().chunks(2).enumerate() {
+            anonce[i] = u8::from_str_radix(std::str::from_utf8(ch).unwrap(), 16).unwrap();
+        }
+        let pmk = pmk_from_psk("hunter2", "wavetail-keyed");
+        let snonce = [9u8; 32];
+        let ptk = derive_ptk(&pmk, &bssid, &client, &anonce, &snonce);
+        let kck: [u8; 16] = ptk[0..16].try_into().unwrap();
+        let kek: [u8; 16] = ptk[16..32].try_into().unwrap();
+        // WPA2 profile (PMF optional), but the client's M2 RSNE advertises
+        // MFPC: PMF is negotiated and M3 must carry the IGTK KDE.
+        let mut rsn = rsn_ie(4, 1);
+        let caps_off = rsn.len() - 2;
+        rsn[caps_off..].copy_from_slice(&0x0080u16.to_le_bytes());
+        let m2 = build_eapol_key(
+            0x0008 | 0x0100 | 2,
+            16,
+            m1_rc,
+            &snonce,
+            &rsn,
+            Some(&kck),
+            bssid,
+            client,
+        );
+        let _ = crate::dataplane::take_test_raw_frames();
+        let r = handle_eapol(&store, cn, &client, &bssid, &m2[14..], Some("phy0-ap0")).unwrap();
+        assert_eq!(r["ok"], true, "{r}");
+        let frames = crate::dataplane::take_test_raw_frames();
+        assert_eq!(frames.len(), 1, "M3 injected");
+        let m3 = &frames[0][32..];
+        let plain = aes_key_unwrap(&kek, eapol_key_data(m3).unwrap()).unwrap();
+        assert!(
+            plain.windows(4).any(|w| w == [0x00, 0x0f, 0xac, 0x09]),
+            "negotiated PMF requires IGTK KDE in M3"
+        );
+    }
+
+    #[test]
     fn malformed_ccmp_and_gcmp_frames_are_rejected() {
         let tk = [0x11u8; 16];
         assert!(ccmp_decrypt(&tk, &[]).is_err());
@@ -7426,7 +7930,25 @@ mod ft_controller_tests {
         let r = handle_eapol(&s, AP, &CLIENT, &BSSID, &m2, Some(IFACE)).unwrap();
         assert_eq!(r["ok"], true, "{r}");
         assert_eq!(r["detail"], "ptk derived and tk stored", "{r}");
-        assert_eq!(r["authorize"][0]["method"], "11r", "{r}");
+        if keyed {
+            assert!(r.get("authorize").is_none(), "authorize deferred to M4: {r}");
+            let m3_rc = s
+                .get(
+                    &StateKey::UserField {
+                        client: format!("eapol:{}", mac_str(&CLIENT)),
+                        field: "tx_replay".into(),
+                    },
+                    now,
+                )
+                .and_then(|v| v.as_u64())
+                .unwrap();
+            let m4 = test_build_m4(ver, m3_rc, &kck, BSSID, CLIENT, false);
+            let r4 = handle_eapol(&s, AP, &CLIENT, &BSSID, &m4, Some(IFACE)).unwrap();
+            assert_eq!(r4["detail"], "m4 verified and port authorized", "{r4}");
+            assert_eq!(r4["authorize"][0]["method"], "11r", "{r4}");
+        } else {
+            assert_eq!(r["authorize"][0]["method"], "11r", "{r}");
+        }
         assert_eq!(
             s.get(
                 &StateKey::UserField { client: mac_str(&CLIENT), field: "auth_method".into() },
@@ -7601,8 +8123,7 @@ mod ft_controller_tests {
         let r = handle_eapol(&s, AP, &CLIENT, &BSSID, &m2, Some(IFACE)).unwrap();
         assert_eq!(r["ok"], true, "{r}");
         assert_eq!(r["detail"], "ptk derived and tk stored", "{r}");
-        let got = crate::splitmac::lookup_tk(&s, &mac_str(&CLIENT), now).expect("TK");
-        assert_eq!(got.tk, ptk[32..48]);
+        assert!(r.get("authorize").is_none(), "authorize deferred to M4: {r}");
 
         let frames = crate::dataplane::take_test_raw_frames();
         assert_eq!(frames.len(), 1, "one OWE M3 injected");
@@ -7617,6 +8138,13 @@ mod ft_controller_tests {
         assert_eq!(info.akms, vec![18]);
         assert!(plain.windows(4).any(|w| w == [0x00, 0x0f, 0xac, 0x09]),
                 "PMF requires an IGTK KDE in M3");
+        let m3_rc = u64::from_be_bytes(ek3.replay);
+        let m4 = test_build_m4(0, m3_rc, &kck, BSSID, CLIENT, true);
+        let r4 = handle_eapol(&s, AP, &CLIENT, &BSSID, &m4, Some(IFACE)).unwrap();
+        assert_eq!(r4["detail"], "m4 verified and port authorized", "{r4}");
+        assert_eq!(r4["authorize"][0]["method"], "4wh", "{r4}");
+        let got = crate::splitmac::lookup_tk(&s, &mac_str(&CLIENT), now).expect("TK");
+        assert_eq!(got.tk, ptk[32..48]);
 
         // Wrong OWE MIC must be rejected.
         let s2 = setup("enhanced-open", true, false, "");
@@ -7672,7 +8200,21 @@ mod ft_controller_tests {
         let m2 = build_m2(2, u64::from_be_bytes(ek.replay), &snonce, &rsn, &kck);
         let r = handle_eapol(&s, AP, &CLIENT, &BSSID, &m2, Some(IFACE)).unwrap();
         assert_eq!(r["detail"], "ptk derived and tk stored", "{r}");
-        assert_eq!(r["authorize"][0]["method"], "okc", "{r}");
+        assert!(r.get("authorize").is_none(), "authorize deferred to M4: {r}");
+        let m3_rc = s
+            .get(
+                &StateKey::UserField {
+                    client: format!("eapol:{}", mac_str(&CLIENT)),
+                    field: "tx_replay".into(),
+                },
+                now,
+            )
+            .and_then(|v| v.as_u64())
+            .unwrap();
+        let m4 = test_build_m4(2, m3_rc, &kck, BSSID, CLIENT, false);
+        let r4 = handle_eapol(&s, AP, &CLIENT, &BSSID, &m4, Some(IFACE)).unwrap();
+        assert_eq!(r4["detail"], "m4 verified and port authorized", "{r4}");
+        assert_eq!(r4["authorize"][0]["method"], "okc", "{r4}");
         assert_eq!(
             s.get(
                 &StateKey::UserField { client: mac_str(&CLIENT), field: "auth_method".into() },

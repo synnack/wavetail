@@ -213,6 +213,34 @@ fn build_m2_for(
     eth[14..].to_vec()
 }
 
+fn build_m4_for(
+    bssid: impl std::borrow::Borrow<[u8; 6]>,
+    ver: u8,
+    rc: u64,
+    kck: &[u8; 16],
+    cmac: bool,
+) -> Vec<u8> {
+    let bssid = std::borrow::Borrow::<[u8; 6]>::borrow(&bssid);
+    let mut eth = ptk::build_eapol_key(
+        0x0008 | 0x0100 | 0x0200 | u16::from(ver),
+        16,
+        rc,
+        &[0u8; 32],
+        &[],
+        None,
+        bssid,
+        CLIENT,
+    );
+    let eapol = &mut eth[14..];
+    let mic = if cmac {
+        ptk::aes_cmac(kck, eapol)
+    } else {
+        hmac_sha1_mic(kck, eapol)
+    };
+    eapol[81..97].copy_from_slice(&mic);
+    eth[14..].to_vec()
+}
+
 fn rsn_ie_client(
     akm_sel: u8,
     gcmp_only: bool,
@@ -407,8 +435,18 @@ async fn keyed_ft_initial(
         BSSID1,
         enc.contains("sae"),
     );
+    // Complete the handshake with M4: PTK install/authorization happens at
+    // PTKINITDONE (802.11-2020 §12.7.6.5).
+    let m3_rc = u64::from_be_bytes(EapolKey::parse(&frames[0]).unwrap().replay);
+    let m4 = build_m4_for(BSSID1, ver, m3_rc, &kck, true);
+    assert!(
+        crate::dataplane::handle_raw_eapol_frame(
+            store.clone(),
+            &raw_uplink_eapol(CLIENT, BSSID1, &m4)
+        ).unwrap()
+    );
     let got = crate::splitmac::lookup_tk(&store, &mac_str(CLIENT), crate::now_ms())
-        .expect("TK stored after FT M2");
+        .expect("TK stored after FT M4");
     assert_eq!(got.tk, tk);
     assert_eq!(got.aa, BSSID1);
     assert_eq!(got.suite, if gcmp_only { "gcmp" } else { "ccmp" });
@@ -556,6 +594,14 @@ async fn emulated_keyed_ft_eap_roam_uses_msk_xxkey() {
         BSSID1,
         false,
     );
+    let m3_rc = u64::from_be_bytes(EapolKey::parse(&frames[0]).unwrap().replay);
+    let m4 = build_m4_for(BSSID1, 3, m3_rc, &kck, true);
+    assert!(
+        crate::dataplane::handle_raw_eapol_frame(
+            store.clone(),
+            &raw_uplink_eapol(CLIENT, BSSID1, &m4)
+        ).unwrap()
+    );
     let got = crate::splitmac::lookup_tk(&store, &mac_str(CLIENT), crate::now_ms()).unwrap();
     assert_eq!(got.tk, tk);
     assert_eq!(got.aa, BSSID1);
@@ -641,6 +687,14 @@ async fn emulated_keyed_okc_roam_reuses_pmk_with_target_pmkid() {
     );
     let frames = take_injected_eapol();
     assert_eq!(frames.len(), 1, "standard M3 injected");
+    let m3_rc = u64::from_be_bytes(EapolKey::parse(&frames[0]).unwrap().replay);
+    let m4 = build_m4_for(BSSID1, 2, m3_rc, &kck1, false);
+    assert!(
+        crate::dataplane::handle_raw_eapol_frame(
+            store.clone(),
+            &raw_uplink_eapol(CLIENT, BSSID1, &m4)
+        ).unwrap()
+    );
     let old_tk = crate::splitmac::lookup_tk(&store, &mac_str(CLIENT), crate::now_ms())
         .unwrap()
         .tk;
@@ -691,6 +745,14 @@ async fn emulated_keyed_okc_roam_reuses_pmk_with_target_pmkid() {
         &ek3.frame_mic_zeroed,
         &ek3.mic
     ));
+    let m3_rc = u64::from_be_bytes(ek3.replay);
+    let m4 = build_m4_for(BSSID2, 2, m3_rc, &kck2, false);
+    assert!(
+        crate::dataplane::handle_raw_eapol_frame(
+            store.clone(),
+            &raw_uplink_eapol(CLIENT, BSSID2, &m4)
+        ).unwrap()
+    );
     let new_tk = crate::splitmac::lookup_tk(&store, &mac_str(CLIENT), crate::now_ms()).unwrap();
     assert_eq!(new_tk.aa, BSSID2);
     assert_eq!(new_tk.tk, ptk2[32..48]);

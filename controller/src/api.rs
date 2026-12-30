@@ -915,11 +915,16 @@ fn handle_agent_client(
             if let Some(bssid) = bssid {
                 let bssid_s = crate::splitmac::mac_str(&bssid);
                 let tk_state = store.with_hot_user_field("tk", &req.mac, now, |tk| {
-                    let kck = tk.get_bool("kck_verified").unwrap_or(false);
+                    // A pending M2 (awaiting M4) is an in-progress handshake
+                    // for this BSS: do not rotate M1 or invalidate it on a
+                    // duplicate association report. Authorization still
+                    // requires kck_verified=true (set at M4).
+                    let live = tk.get_bool("kck_verified").unwrap_or(false)
+                        || tk.get_bool("pending_m4").unwrap_or(false);
                     let aa_ok = tk
                         .get_str("aa")
                         .is_some_and(|a| a.eq_ignore_ascii_case(&bssid_s));
-                    (kck && aa_ok, tk.get_u64("at_ms").unwrap_or(0))
+                    (live && aa_ok, tk.get_u64("at_ms").unwrap_or(0))
                 });
                 if let Some((kck_aa_ok, at)) = tk_state {
                     let m1_at = store

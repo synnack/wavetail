@@ -263,6 +263,8 @@ fn sha256(parts: &[&[u8]]) -> [u8; 32] {
 pub struct RsnIeInfo {
     pub akms: Vec<u8>,
     pub pmkids: Vec<[u8; 16]>,
+    /// RSN Capabilities field (802.11-2020 §9.4.2.24): bit 6 MFPR, bit 7 MFPC.
+    pub caps: u16,
 }
 
 /// Parse an RSN element (including tag and length) and extract AKM selectors
@@ -306,6 +308,7 @@ pub struct RsnIeInfo {
     if off + 2 > p.len() {
         return None;
     }
+    let caps = u16::from_le_bytes([p[off], p[off + 1]]);
     off += 2; // RSN capabilities
     let mut pmkids = Vec::new();
     if off + 2 <= p.len() {
@@ -319,7 +322,7 @@ pub struct RsnIeInfo {
             }
         }
     }
-    Some(RsnIeInfo { akms, pmkids })
+    Some(RsnIeInfo { akms, pmkids, caps })
 }
 
 /// Walk TLVs in EAPOL-Key key data (RSN IE, MDIE, FTIE, KDEs)

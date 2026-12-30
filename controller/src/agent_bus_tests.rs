@@ -2115,6 +2115,35 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
         raw.extend_from_slice(&[0xaa, 0xaa, 0x03, 0, 0, 0, 0x88, 0x8e]);
         raw.extend_from_slice(eapol);
         assert!(crate::dataplane::handle_raw_eapol_frame(store.clone(), &raw).unwrap());
+        // Port authorization happens on M4 (PTKINITDONE), not M2.
+        let m3_rc = store
+            .get(
+                &crate::StateKey::UserField {
+                    client: format!("eapol:{}", crate::splitmac::mac_str(&client)),
+                    field: "tx_replay".into(),
+                },
+                crate::now_ms(),
+            )
+            .and_then(|v| v.as_u64())
+            .unwrap();
+        let m4_eth = crate::ptk::build_eapol_key(
+            0x0008 | 0x0100 | 0x0200 | 2,
+            16,
+            m3_rc,
+            &[0u8; 32],
+            &[],
+            Some(&kck),
+            bssid,
+            client,
+        );
+        let mut raw4 = vec![0x08, 0x01, 0x00, 0x00];
+        raw4.extend_from_slice(&bssid);
+        raw4.extend_from_slice(&client);
+        raw4.extend_from_slice(&[0xff; 6]);
+        raw4.extend_from_slice(&[0, 0]);
+        raw4.extend_from_slice(&[0xaa, 0xaa, 0x03, 0, 0, 0, 0x88, 0x8e]);
+        raw4.extend_from_slice(&m4_eth[14..]);
+        assert!(crate::dataplane::handle_raw_eapol_frame(store.clone(), &raw4).unwrap());
         let line = h.read_line();
         assert!(line.starts_with("PUSH /v1/agent/authorize "), "{line}");
         assert!(line.contains(r#""authorize":[{"mac":"02:00:00:00:00:01","method":"4wh"}]"#), "{line}");
@@ -2891,7 +2920,39 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
         assert_eq!(st, "200 OK");
         let v: serde_json::Value = serde_json::from_str(&resp).unwrap();
         assert_eq!(v["ok"], true, "{v}");
-        assert_eq!(v["authorize"][0]["method"], "4wh", "{v}");
+        assert!(v.get("authorize").is_none(), "authorize deferred to M4: {v}");
+        let m3_rc = store
+            .get(
+                &crate::StateKey::UserField {
+                    client: format!("eapol:{}", crate::splitmac::mac_str(&client)),
+                    field: "tx_replay".into(),
+                },
+                crate::now_ms(),
+            )
+            .and_then(|v| v.as_u64())
+            .unwrap();
+        let m4_eth = crate::ptk::build_eapol_key(
+            0x0008 | 0x0100 | 0x0200 | 2,
+            16,
+            m3_rc,
+            &[0u8; 32],
+            &[],
+            Some(&kck),
+            bssid,
+            client,
+        );
+        let body4 = serde_json::json!({
+            "src": crate::splitmac::mac_str(&client),
+            "dst": crate::splitmac::mac_str(&bssid),
+            "iface": "w2v5",
+            "frame": crate::dp_protocol::hex_encode(&m4_eth[14..]),
+        }).to_string();
+        let (st4, resp4) = run_harness_request(&harness, "POST", addr.port(), &certs,
+                                               "/v1/agent/eapol", &body4).await;
+        assert_eq!(st4, "200 OK");
+        let v4: serde_json::Value = serde_json::from_str(&resp4).unwrap();
+        assert_eq!(v4["ok"], true, "{v4}");
+        assert_eq!(v4["authorize"][0]["method"], "4wh", "{v4}");
         let tk = store.get(
             &crate::StateKey::UserField {
                 client: crate::splitmac::mac_str(&client),
