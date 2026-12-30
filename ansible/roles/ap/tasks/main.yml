@@ -162,6 +162,16 @@
   # inventories can still explicitly set ap_ipsec: false to skip them.
   when: (hostvars[inventory_hostname].ap_ipsec | default(true) | bool)
 
+- name: Use ath12k hardware WLAN crypto and ARMv8 GHASH CE
+  ansible.builtin.raw: |
+    if [ -f /etc/modules.d/ath12k-qca ]; then
+      sed -i 's/\bcrypto_mode=[0-9]*/crypto_mode=0/g' /etc/modules.d/ath12k-qca
+    fi
+    if [ -f "/lib/modules/$(uname -r)/ghash-ce.ko" ]; then
+      echo ghash-ce > /etc/modules.d/90-crypto-ghash-ce
+      modprobe ghash-ce 2>/dev/null || insmod "/lib/modules/$(uname -r)/ghash-ce.ko" 2>/dev/null || true
+    fi
+
 - name: Enable bridge netfilter so hardware flow offload sees bridged local-breakout flows
   ansible.builtin.raw: |
     apk info -e kmod-br-netfilter >/dev/null 2>&1 || apk add --no-cache kmod-br-netfilter

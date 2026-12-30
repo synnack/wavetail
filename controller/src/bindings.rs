@@ -2023,6 +2023,19 @@ fn internal_certificates_and_control_urls_default_to_ipv6() {
 }
 
 #[test]
+fn ath12k_uses_hw_crypto_with_per_bss_override_and_ghash_ce() {
+    let ap = include_str!("../../ansible/roles/ap/tasks/main.yml");
+    assert!(ap.contains("crypto_mode=0"),
+            "ath12k must boot with hardware WLAN crypto; raw BSSes opt out per-BSS");
+    assert!(ap.contains("90-crypto-ghash-ce") && ap.contains("ghash-ce.ko"),
+            "ARMv8 GHASH CE must be loaded for IPsec ESP GCM");
+    let patch = include_str!("../../ap/ath12k/0004-wavetail-perbss-crypto.patch");
+    assert!(patch.contains("arg->hw_crypto_disabled = ath12k_wavetail_bssid_is_raw(arvif->bssid)") &&
+            patch.contains("arg.hw_crypto_disabled = ath12k_wavetail_bssid_is_raw(arvif->bssid)"),
+            "raw split-MAC BSSes must disable hardware crypto per BSS");
+}
+
+#[test]
 fn agent_client_poll_is_a_30s_full_sweep_not_a_500ms_auth_timer() {
     let agent = include_str!("../../ap/agent/src/agent.c");
     let poll_start = agent.find("static void poll_clients(void)").expect("poll_clients");
