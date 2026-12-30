@@ -44,6 +44,9 @@ const FOUR_WAY_MAX_ATTEMPTS: u8 = 4;
 const GROUP_KEY_TIMEOUT_FIRST_MS: u64 = 500;
 const GROUP_KEY_TIMEOUT_SUBSEQUENT_MS: u64 = 1_000;
 const GROUP_KEY_MAX_ATTEMPTS: u8 = 4;
+/// Periodic BSS GTK/IGTK rekey interval (hostapd `wpa_group_rekey` defaults
+/// to 86400 s for CCMP/GCMP; this deployment uses 600 s).
+const GROUP_KEY_REKEY_INTERVAL_MS: u64 = 600_000;
 
 #[derive(Clone)]
 struct GroupKeyRetx {
@@ -287,7 +290,12 @@ pub fn spawn_four_way_sweeper(store: Arc<StateStore>) {
     handle.spawn(async move {
         loop {
             let now = crate::now_ms();
-            let next = four_way_retransmit_sweep(&store, now, None);
+            let next_retx = four_way_retransmit_sweep(&store, now, None);
+            let next_gtk = group_key_rotation_sweep(&store, now);
+            let next = match (next_retx, next_gtk) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
             let sleep_ms = next.map_or(60_000, |at| at.saturating_sub(now).max(1));
             tokio::select! {
                 () = tokio::time::sleep(std::time::Duration::from_millis(sleep_ms)) => {}
@@ -6485,14 +6493,98 @@ fn next_eapol_tx_replay(store: &StateStore, client: &str, now: u64) -> u64 {
     rc
 }
 
+fn group_key_rekey_in_process(store: &StateStore, bssid: [u8; 6]) -> bool {
+    FOUR_WAY_RETX.get().is_some_and(|m| {
+        m.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|((store_id, _), pending)| {
+                *store_id == store.controller_id()
+                    && matches!(&pending.payload, RetxPayload::Group(g) if g.bssid == bssid)
+            })
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_group_m1_to_sta(
+    store: &StateStore,
+    client_s: &str,
+    bssid: [u8; 6],
+    bssid_s: &str,
+    tk_v: &serde_json::Value,
+    gtk: [u8; 16],
+    igtk: [u8; 16],
+    ipn: [u8; 6],
+    key_index: u8,
+    now: u64,
+) -> bool {
+    if tk_v.get("kck_verified").and_then(serde_json::Value::as_bool) != Some(true)
+        || tk_v.get("pending_m4").and_then(serde_json::Value::as_bool) == Some(true)
+    {
+        return false;
+    }
+    if !tk_v
+        .get("aa")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|aa| aa.eq_ignore_ascii_case(bssid_s))
+    {
+        return false;
+    }
+    let Some(client_mac) = crate::splitmac::parse_mac(client_s) else {
+        return false;
+    };
+    let Some(kck) = tk_v.get("kck").and_then(serde_json::Value::as_str).and_then(parse_hex16)
+    else {
+        return false;
+    };
+    let Some(kek) = tk_v.get("kek").and_then(serde_json::Value::as_str).and_then(parse_hex16)
+    else {
+        return false;
+    };
+    let descriptor_ver = tk_v
+        .get("ver")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(2) as u8;
+    let mic_kind = tk_v
+        .get("mic")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("hmac-sha1")
+        .to_string();
+    let pmf = tk_v.get("pmf").and_then(serde_json::Value::as_bool).unwrap_or(false);
+    let rc = next_eapol_tx_replay(store, client_s, now);
+    let retx = GroupKeyRetx {
+        client: client_mac,
+        bssid,
+        kck,
+        kek,
+        gtk,
+        igtk: pmf.then_some(igtk),
+        ipn,
+        key_index,
+        descriptor_ver,
+        mic_kind,
+        replay_counter: rc,
+    };
+    let Ok(eth) = build_eapol_group_m1(&retx, rc) else {
+        return false;
+    };
+    crate::dataplane::send_raw_client_frame(eapol_eth_to_80211(&eth));
+    schedule_group_key_retx(store, client_mac, retx, now);
+    true
+}
+
 /// Rotate the BSS GTK/IGTK and start a Group Key Handshake with every
 /// authorized controller-handshake STA on that BSSID (802.11-2020 §12.7.7).
-fn start_group_key_rekey(
+/// Returns None when a rotation is already in progress for this BSSID.
+fn rotate_group_keys_and_notify(
     store: &StateStore,
     bssid: [u8; 6],
     bssid_s: &str,
     now: u64,
-) -> usize {
+) -> Option<usize> {
+    if group_key_rekey_in_process(store, bssid) {
+        return None;
+    }
     let gtk_key = StateKey::UserField {
         client: format!("gtk:{bssid_s}"),
         field: "gtk".into(),
@@ -6514,74 +6606,83 @@ fn start_group_key_rekey(
             "igtk": igtk_hex,
             "ipn": ipn_hex,
             "key_index": key_index,
+            "rotated_at_ms": now,
         }),
         None,
     );
 
     let mut count = 0usize;
-    for update in store.client_snapshot(now) {
+    for update in store.client_field_snapshot("tk", now) {
         let StateKey::UserField { client, field } = &update.key else {
             continue;
         };
         if field != "tk" {
             continue;
         }
-        let v = &update.value;
-        if v.get("kck_verified").and_then(serde_json::Value::as_bool) != Some(true)
-            || v.get("pending_m4").and_then(serde_json::Value::as_bool) == Some(true)
-        {
-            continue;
-        }
-        if !v
-            .get("aa")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|aa| aa.eq_ignore_ascii_case(bssid_s))
-        {
-            continue;
-        }
-        let Some(client_mac) = crate::splitmac::parse_mac(client) else {
-            continue;
-        };
-        let Some(kck) = v.get("kck").and_then(serde_json::Value::as_str).and_then(parse_hex16)
-        else {
-            continue;
-        };
-        let Some(kek) = v.get("kek").and_then(serde_json::Value::as_str).and_then(parse_hex16)
-        else {
-            continue;
-        };
-        let descriptor_ver = v
-            .get("ver")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(2) as u8;
-        let mic_kind = v
-            .get("mic")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("hmac-sha1")
-            .to_string();
-        let pmf = v.get("pmf").and_then(serde_json::Value::as_bool).unwrap_or(false);
-        let rc = next_eapol_tx_replay(store, client, now);
-        let retx = GroupKeyRetx {
-            client: client_mac,
+        if send_group_m1_to_sta(
+            store,
+            client,
             bssid,
-            kck,
-            kek,
+            bssid_s,
+            &update.value,
             gtk,
-            igtk: pmf.then_some(igtk),
+            igtk,
             ipn,
             key_index,
-            descriptor_ver,
-            mic_kind,
-            replay_counter: rc,
-        };
-        let Ok(eth) = build_eapol_group_m1(&retx, rc) else {
+            now,
+        ) {
+            count += 1;
+        }
+    }
+    Some(count)
+}
+
+/// Periodic GTK/IGTK rotation (802.11-2020 §12.7.7,
+/// dot11RSNAConfigGroupRekeyTime). Rotates BSS GTK records whose 600 s
+/// interval elapsed and returns the next scheduled deadline.
+fn group_key_rotation_sweep(store: &StateStore, now: u64) -> Option<u64> {
+    let mut due: Vec<([u8; 6], String)> = Vec::new();
+    let mut next_deadline: Option<u64> = None;
+    for update in store.client_field_snapshot("gtk", now) {
+        let StateKey::UserField { client, .. } = &update.key else {
             continue;
         };
-        crate::dataplane::send_raw_client_frame(eapol_eth_to_80211(&eth));
-        schedule_group_key_retx(store, client_mac, retx, now);
-        count += 1;
+        let Some(bssid_s) = client.strip_prefix("gtk:") else {
+            continue;
+        };
+        let Some(bssid) = crate::splitmac::parse_mac(bssid_s) else {
+            continue;
+        };
+        let rotated_at = update
+            .value
+            .get("rotated_at_ms")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let due_at = if rotated_at == 0 {
+            now
+        } else {
+            rotated_at.saturating_add(GROUP_KEY_REKEY_INTERVAL_MS)
+        };
+        if now >= due_at {
+            due.push((bssid, bssid_s.to_string()));
+        } else if next_deadline.is_none_or(|cur| due_at < cur) {
+            next_deadline = Some(due_at);
+        }
     }
-    count
+    for (bssid, bssid_s) in due {
+        if rotate_group_keys_and_notify(store, bssid, &bssid_s, now).is_some() {
+            let next = now.saturating_add(GROUP_KEY_REKEY_INTERVAL_MS);
+            if next_deadline.is_none_or(|cur| next < cur) {
+                next_deadline = Some(next);
+            }
+        }
+    }
+    next_deadline
+}
+
+#[cfg(test)]
+fn group_key_rotation_tick(store: &StateStore, now: u64) -> Option<u64> {
+    group_key_rotation_sweep(store, now)
 }
 
 fn parse_pmk_hex(hex: &str) -> Option<[u8; 32]> {
@@ -6692,22 +6793,20 @@ pub fn handle_eapol(
         && !mic_is_zero
         && ek.nonce.iter().all(|&b| b == 0);
 
-    if is_group_request || is_pairwise_request {
+    if is_group_request {
+        // Client Group Key Requests are advisory; the controller rotates on
+        // its fixed periodic schedule rather than letting one STA trigger a
+        // BSS-wide rekey (and an 80k-STA M1 fanout).
+        return Ok(report(true, "group key rekey deferred to periodic timer"));
+    }
+    if is_pairwise_request {
         let client = mac_str(src);
         let bssid = mac_str(dst);
-        let label = if is_group_request { "group request" } else { "ptk request" };
         if let Err(e) = validate_eapol_request(store, &client, &bssid, &ek, now) {
-            return Ok(report(false, &format!("{label} {e}")));
+            return Ok(report(false, &format!("ptk request {e}")));
         }
         if error_bit {
-            return Ok(report(true, &format!("{label} error noted")));
-        }
-        if is_group_request {
-            let count = start_group_key_rekey(store, *dst, &bssid, now);
-            if count == 0 {
-                return Ok(report(false, "group request no active clients"));
-            }
-            return Ok(report(true, "group key rekey initiated"));
+            return Ok(report(true, "ptk request error noted"));
         }
         // Pairwise Request (802.11-2020 §12.7.7.1/§12.7.10.2): replace the
         // PTKSA with a fresh 4-way handshake while preserving the PMK.
@@ -7228,7 +7327,13 @@ pub fn handle_eapol(
                 let ph: String = crate::dp_protocol::hex_encode(&ipn);
                 store.set_local(
                     gtk_key,
-                    serde_json::json!({ "gtk": gh, "igtk": ih, "ipn": ph, "key_index": 0 }),
+                    serde_json::json!({
+                        "gtk": gh,
+                        "igtk": ih,
+                        "ipn": ph,
+                        "key_index": 0,
+                        "rotated_at_ms": now,
+                    }),
                     None,
                 );
                 (gh, 0, ih, ph)
@@ -8590,7 +8695,7 @@ mod enterprise_eap_tests {
     }
 
     #[test]
-    fn group_key_rekey_rotates_gtk_delivers_to_all_and_completes_m2() {
+    fn group_key_request_is_refused_and_periodic_timer_rotates_gtk() {
         let store = keyed_group_store("group-key-test-a");
         let client2 = [0x02u8, 0, 0, 0, 0, 0x12];
         let (kck1, kek1, _) = complete_keyed_handshake(&store, CLIENT, true);
@@ -8603,16 +8708,32 @@ mod enterprise_eap_tests {
         let old = store.get(&gtk_key, now).unwrap();
         assert_eq!(old["key_index"], 0);
         let old_gtk = old["gtk"].as_str().unwrap().to_string();
+        let rotated_at = old["rotated_at_ms"].as_u64().expect("M3 records GTK creation time");
+        let due = rotated_at.saturating_add(GROUP_KEY_REKEY_INTERVAL_MS);
         let _ = crate::dataplane::take_test_raw_frames();
 
+        // A client Group Key Request is refused; only the periodic timer rotates.
         let req = group_request_frame(&kck1, CLIENT, BSSID, 1);
         let r = handle_eapol(&store, "ap2", &CLIENT, &BSSID, &req, Some("phy0-ap0")).unwrap();
         assert_eq!(r["ok"], true, "{r}");
-        assert_eq!(r["detail"], "group key rekey initiated", "{r}");
+        assert_eq!(r["detail"], "group key rekey deferred to periodic timer", "{r}");
+        assert!(crate::dataplane::take_test_raw_frames().is_empty());
+        let unchanged = store.get(&gtk_key, now).unwrap();
+        assert_eq!(unchanged["gtk"], old_gtk);
+        assert_eq!(unchanged["key_index"], 0);
+
+        // Not due before the 600 s interval.
+        group_key_rotation_tick(&store, due.saturating_sub(1));
+        assert!(crate::dataplane::take_test_raw_frames().is_empty());
+        assert_eq!(store.get(&gtk_key, now).unwrap()["key_index"], 0);
+
+        // At the interval the BSS GTK rotates and Group M1 goes to all STAs.
+        let next = group_key_rotation_tick(&store, due);
+        assert!(next.is_some());
         let frames = crate::dataplane::take_test_raw_frames();
         assert_eq!(frames.len(), 2, "group M1 delivered to both authorized STAs");
 
-        let new = store.get(&gtk_key, now).unwrap();
+        let new = store.get(&gtk_key, due).unwrap();
         assert_eq!(new["key_index"], 1);
         assert_ne!(new["gtk"], old_gtk, "GTK rotated");
         let new_gtk: [u8; 16] = crate::dp_protocol::hex_decode(new["gtk"].as_str().unwrap())
@@ -8662,8 +8783,13 @@ mod enterprise_eap_tests {
 
         let (rc1, deadline, attempts) = group_key_retx_snapshot(&store, CLIENT).unwrap();
         assert_eq!(attempts, 1);
-        assert!(deadline >= now.saturating_add(GROUP_KEY_TIMEOUT_FIRST_MS));
-        assert!(deadline <= crate::now_ms().saturating_add(GROUP_KEY_TIMEOUT_FIRST_MS));
+        assert_eq!(deadline, due.saturating_add(GROUP_KEY_TIMEOUT_FIRST_MS));
+
+        // A second timer tick while retransmission is in progress does not
+        // rotate again or emit another fanout.
+        group_key_rotation_tick(&store, due.saturating_add(GROUP_KEY_REKEY_INTERVAL_MS));
+        assert!(crate::dataplane::take_test_raw_frames().is_empty());
+        assert_eq!(store.get(&gtk_key, due).unwrap()["key_index"], 1);
 
         // Wrong replay counter and wrong MIC leave the pending rekey intact.
         let bad_rc = group_m2_frame(&kck1, CLIENT, BSSID, rc1 + 1);
@@ -8696,19 +8822,20 @@ mod enterprise_eap_tests {
             client: format!("gtk:{}", mac_str(BSSID)),
             field: "gtk".into(),
         };
-        assert_eq!(store.get(&gtk_key, now).unwrap()["key_index"], 0);
+        let initial = store.get(&gtk_key, now).unwrap();
+        assert_eq!(initial["key_index"], 0);
+        let due = initial["rotated_at_ms"].as_u64().unwrap()
+            .saturating_add(GROUP_KEY_REKEY_INTERVAL_MS);
 
-        let mut bad = group_request_frame(&kck, client, BSSID, 1);
-        bad[81] ^= 1;
-        let r = handle_eapol(&store, "ap2", &client, &BSSID, &bad, Some("phy0-ap0")).unwrap();
-        assert_eq!(r["ok"], false, "{r}");
-        assert_eq!(r["detail"], "group request mic mismatch", "{r}");
-        assert_eq!(store.get(&gtk_key, now).unwrap()["key_index"], 0);
-        assert!(crate::dataplane::take_test_raw_frames().is_empty());
-
-        let req = group_request_frame(&kck, client, BSSID, 2);
+        // Client request does not rotate; the periodic timer does.
+        let req = group_request_frame(&kck, client, BSSID, 1);
         let r = handle_eapol(&store, "ap2", &client, &BSSID, &req, Some("phy0-ap0")).unwrap();
         assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(r["detail"], "group key rekey deferred to periodic timer", "{r}");
+        assert!(crate::dataplane::take_test_raw_frames().is_empty());
+        assert_eq!(store.get(&gtk_key, now).unwrap()["key_index"], 0);
+
+        group_key_rotation_tick(&store, due);
         let frames = crate::dataplane::take_test_raw_frames();
         assert_eq!(frames.len(), 1);
         let first = EapolKey::parse(&frames[0][32..]).unwrap();
@@ -8720,10 +8847,6 @@ mod enterprise_eap_tests {
             "no IGTK KDE when PMF was not negotiated"
         );
         assert!(parse_gtk_kde(&plain).is_some());
-        let replay = handle_eapol(&store, "ap2", &client, &BSSID, &req, Some("phy0-ap0")).unwrap();
-        assert_eq!(replay["ok"], false, "{replay}");
-        assert_eq!(replay["detail"], "group request replayed counter", "{replay}");
-        assert!(crate::dataplane::take_test_raw_frames().is_empty());
         let (snap_rc, deadline, attempts) = group_key_retx_snapshot(&store, client).unwrap();
         assert_eq!(snap_rc, first_rc);
         assert_eq!(attempts, 1);

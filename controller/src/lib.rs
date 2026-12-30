@@ -913,7 +913,7 @@ const TTL_REFRESH_SLACK_MS: u64 = 60_000;
 fn snapshot_client_field(field: &str) -> bool {
     matches!(
         field,
-        "tk" | "open_bss" | "vlan" | "raw_chunk_size" | "client_role" | "ap"
+        "tk" | "open_bss" | "gtk" | "vlan" | "raw_chunk_size" | "client_role" | "ap"
             | "ipv4" | "ipv6" | "owner" | "band"
     )
 }
