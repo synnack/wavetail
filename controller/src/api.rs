@@ -23,7 +23,7 @@ const DEFAULT_TTL_MS: u64 = 3_600_000;
 /// starts the 4-way handshake; the new PTK is installed around M4. Older TKs
 /// are stale session state and must not block a fresh handshake.
 const FRESH_TK_MS: u64 = 10_000;
-const DEFAULT_KEY_EXPIRES_S: u64 = 43200;
+const DEFAULT_KEY_EXPIRES_S: u64 = crate::FT_KEY_LIFETIME_S as u64;
 /// Dashboard time-series window: default 1 h, clamped to 24 h.
 const DEFAULT_DASHBOARD_MINUTES: u64 = 60;
 const MAX_DASHBOARD_MINUTES: u64 = 1440;
@@ -1285,7 +1285,7 @@ fn handle_agent_auth_raw(
                         "iface": iface.to_string(),
                         "at_ms": now,
                     }),
-                    Some(now + crate::DAY_MS),
+                    Some(now + crate::FT_KEY_LIFETIME_MS),
                 );
                 store.set_local(
                     StateKey::Pmk {
@@ -1293,7 +1293,7 @@ fn handle_agent_auth_raw(
                         pmkid: profile.ssid.clone(),
                     },
                     serde_json::json!({"pmk": xxkey_hex, "msk": "", "pmkid": ""}),
-                    Some(now + crate::DAY_MS),
+                    Some(now + crate::FT_KEY_LIFETIME_MS),
                 );
                 crate::okc::on_pmk_available(store, &mac_s, now);
                 if profile.controller_handshake && profile.ft {
@@ -2108,7 +2108,7 @@ fn handle_agent_xxkey(store: &StateStore, req: impl std::borrow::Borrow<XxKeyRep
                 "iface": req.iface,
                 "at_ms": now,
             }),
-            Some(now + crate::DAY_MS),
+            Some(now + crate::FT_KEY_LIFETIME_MS),
         );
         if is_sae || is_owe {
             // SAE PMK / OWE PMK (group 19) is the XXKey itself; store it
@@ -2120,7 +2120,7 @@ fn handle_agent_xxkey(store: &StateStore, req: impl std::borrow::Borrow<XxKeyRep
                     pmkid: profile.ssid.clone(),
                 },
                 serde_json::json!({"pmk": xxkey_hex, "msk": "", "pmkid": ""}),
-                Some(now + crate::DAY_MS),
+                Some(now + crate::FT_KEY_LIFETIME_MS),
             );
             crate::okc::on_pmk_available(store, &mac_s, now);
         }

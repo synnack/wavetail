@@ -660,6 +660,12 @@ pub const CLIENT_STALE_MS: u64 = 15 * 60 * 1000;
 pub const HOUR_MS: u64 = 60 * 60 * 1000;
 pub const DAY_MS: u64 = 24 * 3600 * 1000;
 
+/// Unified lifetime of the FT/OKC PMKSA hierarchy (802.11-2020
+/// §12.7.1.6.1: MPMK/PMK-R0/PMK-R1/PTK share one lifetime; hostapd
+/// PMKSA expiry, M3 TIE[`KeyLifetime`], and controller state must agree).
+pub const FT_KEY_LIFETIME_S: u32 = 43_200;
+pub const FT_KEY_LIFETIME_MS: u64 = 43_200 * 1000;
+
 /// Two days in milliseconds. Lifetime of derived key material that is
 /// expensive to recompute (PTKs kept for roaming clients).
 pub const TWO_DAY_MS: u64 = 48 * 3600 * 1000;

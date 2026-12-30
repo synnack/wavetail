@@ -16,8 +16,8 @@
 use crate::{StateKey, StateStore};
 
 const PMKSA_PREFIX: &str = "pmksa:";
-const PMKSA_TTL_MS: u64 = crate::DAY_MS;
-const PMKSA_EXPIRES_S: u32 = 43200;
+const PMKSA_TTL_MS: u64 = crate::FT_KEY_LIFETIME_MS;
+const PMKSA_EXPIRES_S: u32 = crate::FT_KEY_LIFETIME_S;
 
 #[must_use] pub fn hex_decode(s: &str) -> Option<Vec<u8>> {
     let s = s.trim();
@@ -1192,6 +1192,8 @@ mod tests {
         );
         assert_eq!(entries[0]["pmkid"], hex_encode(&want));
         assert_eq!(entries[0]["pmk"], hex_encode(&xxkey));
+        assert_eq!(entries[0]["expires_s"], crate::FT_KEY_LIFETIME_S);
+        assert_eq!(PMKSA_TTL_MS, crate::FT_KEY_LIFETIME_MS);
     }
 
 }

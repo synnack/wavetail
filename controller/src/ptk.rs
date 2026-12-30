@@ -6662,7 +6662,7 @@ pub fn handle_eapol(
                     None,
                 ));
                 extra.extend_from_slice(&crate::ft_keys::tie(1, 20_000));
-                extra.extend_from_slice(&crate::ft_keys::tie(2, 10_000));
+                extra.extend_from_slice(&crate::ft_keys::tie(2, crate::FT_KEY_LIFETIME_S));
             }
             let m3 = build_eapol_m3_mic(
                 src, &bssid_mac(&bssid), &anonce, &kck, &kek, &rsn_ie, &gtk, kid, &extra, rc,
@@ -8097,6 +8097,9 @@ mod ft_controller_tests {
         assert_eq!(&ftie[92..95], &[3, 12, b'w']);
         let tie = crate::ft_keys::tie(1, 20_000);
         assert_eq!(tie, vec![56, 5, 1, 0x20, 0x4e, 0, 0]);
+        let key_lifetime = crate::ft_keys::tie(2, crate::FT_KEY_LIFETIME_S);
+        assert_eq!(key_lifetime[..3], [56, 5, 2]);
+        assert_eq!(&key_lifetime[3..7], &crate::FT_KEY_LIFETIME_S.to_le_bytes());
     }
 
     #[test]

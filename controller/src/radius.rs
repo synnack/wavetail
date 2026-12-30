@@ -1456,7 +1456,7 @@ fn capture_pmk_from_msk_owned(
     let eap_expires = Some(accept_now + crate::DAY_MS);
     // Key by (client, ssid): the PMK is scoped to the SSID it authenticated against.
     // Same SSID on different APs → same PMK, different PMKID (derived per-AP).
-    let pmk_expires = Some(accept_now + crate::DAY_MS);
+    let pmk_expires = Some(accept_now + crate::FT_KEY_LIFETIME_MS);
     let record = crate::PmkRecord { pmk, msk, pmkid };
     if let Some(b) = batch {
         b.set_eap_auth_at(client_key, accept_now, eap_expires);
