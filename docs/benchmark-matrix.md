@@ -1,6 +1,6 @@
 # Benchmark matrix — 4 STAs, all tunnel modes, IPsec off/on
 
-Platform: AP-1 (WED=N) ↔ controller-A only (single-controller datapath).
+Platform: u6plus-1 (WED=N) ↔ controller-A only (single-controller datapath).
 Wifi: 2G = HE40, 5G = HE80, DTIM 5, min_rate 24.
 Method: 4 client STAs simultaneously (client-A 2g/5g, client-B 2g/5g), iperf3 `-t 10 -O 2 -P 4` per radio,
 UP = client→server, DOWN = client←server (`-R`). Rates in **Mbit/s** (iperf3 `[SUM]`).
