@@ -206,7 +206,7 @@ fn client_ipv4(index: usize) -> [u8; 4] {
     [10, 100, ((index >> 8) & 0xff) as u8, ((index & 0xff) % 254 + 1) as u8]
 }
 
-async fn send_assoc(store: &StateStore, index: usize) {
+fn assoc_body(index: usize) -> Vec<u8> {
     let report = ClientAssocReport {
         mac: mac_str(client_mac(index)),
         vlan: i32::from(VLAN_ID),
@@ -223,10 +223,14 @@ async fn send_assoc(store: &StateStore, index: usize) {
         akm: 0,
         psk_name: String::new(),
     };
-    let _ = route_proto_raw(store, "/v1/agent/client", &report.encode_to_vec()).await;
+    report.encode_to_vec()
 }
 
-async fn send_dhcp_complete(store: &StateStore, index: usize) {
+async fn send_assoc_body(store: &StateStore, body: &[u8]) {
+    let _ = route_proto_raw(store, "/v1/agent/client", body).await;
+}
+
+fn dhcp_complete_body(index: usize) -> Vec<u8> {
     let mac = client_mac(index);
     let xid = 0x1000_0000u32 + index as u32;
     let discover = dhcpv4_frame(1, 1, mac, xid);
@@ -298,7 +302,11 @@ async fn send_dhcp_complete(store: &StateStore, index: usize) {
     })
     .collect();
     let report = FingerprintReport { events };
-    let _ = route_proto_raw(store, "/v1/agent/fingerprint", &report.encode_to_vec()).await;
+    report.encode_to_vec()
+}
+
+async fn send_dhcp_complete_body(store: &StateStore, body: &[u8]) {
+    let _ = route_proto_raw(store, "/v1/agent/fingerprint", body).await;
 }
 
 fn env_flag(name: &str) -> bool {
@@ -309,11 +317,16 @@ fn env_usize(name: &str, default: usize) -> usize {
     std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
 }
 
-async fn full_auth_client(store: &Arc<StateStore>, index: usize) -> (Duration, Duration, Duration) {
+async fn full_auth_client(
+    store: &Arc<StateStore>,
+    index: usize,
+    assoc_bodies: &Arc<Vec<Vec<u8>>>,
+    dhcp_bodies: &Arc<Vec<Vec<u8>>>,
+) -> (Duration, Duration, Duration) {
     let client = client_mac(index);
     let t0 = Instant::now();
     if !env_flag("SCALE_SKIP_ASSOC") {
-        send_assoc(store, index).await;
+        send_assoc_body(store, &assoc_bodies[index]).await;
     }
     let t_assoc = t0.elapsed();
 
@@ -345,7 +358,7 @@ async fn full_auth_client(store: &Arc<StateStore>, index: usize) -> (Duration, D
     let t_eap = t1.elapsed();
     let t2 = Instant::now();
     if !env_flag("SCALE_SKIP_DHCP") {
-        send_dhcp_complete(store, index).await;
+        send_dhcp_complete_body(store, &dhcp_bodies[index]).await;
     }
     (t_assoc, t_eap, t2.elapsed())
 }
@@ -385,6 +398,8 @@ async fn controller_full_auth_storm_with_80k_active_clients() {
         }
     }
     crate::eap_relay::eap_relay_tests::prewarm_session_sockets(auth_clients);
+    let assoc_bodies = Arc::new((0..auth_clients).map(assoc_body).collect::<Vec<_>>());
+    let dhcp_bodies = Arc::new((0..auth_clients).map(dhcp_complete_body).collect::<Vec<_>>());
     let cpu0 = process_cpu_ns();
     let main_cpu0 = crate::eap_relay::thread_cpu_ns();
     let start = Instant::now();
@@ -405,6 +420,7 @@ async fn controller_full_auth_storm_with_80k_active_clients() {
             let hook_rounds = rounds_done.clone();
             let hook_store = store.clone();
             let hook_done = done_count.clone();
+            let hook_dhcp_bodies = dhcp_bodies.clone();
             let hook: Arc<dyn Fn([u8; 6]) + Send + Sync> = Arc::new(move |client: [u8; 6]| {
                 let index = ((client[4] as usize) << 8) | client[5] as usize;
                 let Some(rounds) = hook_rounds.get(index) else {
@@ -429,8 +445,9 @@ async fn controller_full_auth_storm_with_80k_active_clients() {
                 } else {
                     let store = hook_store.clone();
                     let done_count = hook_done.clone();
+                    let dhcp_bodies = hook_dhcp_bodies.clone();
                     tokio::spawn(async move {
-                        send_dhcp_complete(&store, index).await;
+                        send_dhcp_complete_body(&store, &dhcp_bodies[index]).await;
                         done_count.fetch_add(1, Ordering::Relaxed);
                         notify.notify_one();
                     });
@@ -454,13 +471,15 @@ async fn controller_full_auth_storm_with_80k_active_clients() {
             for i in 0..auth_clients {
                 let store = store.clone();
                 let done_count = done_count.clone();
+                let assoc_bodies = assoc_bodies.clone();
+                let dhcp_bodies = dhcp_bodies.clone();
                 tokio::spawn(async move {
                     if !skip_assoc {
-                        send_assoc(&store, i).await;
+                        send_assoc_body(&store, &assoc_bodies[i]).await;
                     }
                     if skip_eap {
                         if !skip_dhcp {
-                            send_dhcp_complete(&store, i).await;
+                            send_dhcp_complete_body(&store, &dhcp_bodies[i]).await;
                         }
                         done_count.fetch_add(1, Ordering::Relaxed);
                         notify.notify_one();
@@ -492,7 +511,11 @@ async fn controller_full_auth_storm_with_80k_active_clients() {
         let mut tasks = Vec::with_capacity(auth_clients);
         for i in 0..auth_clients {
             let store = store.clone();
-            tasks.push(tokio::spawn(async move { full_auth_client(&store, i).await }));
+            let assoc_bodies = assoc_bodies.clone();
+            let dhcp_bodies = dhcp_bodies.clone();
+            tasks.push(tokio::spawn(async move {
+                full_auth_client(&store, i, &assoc_bodies, &dhcp_bodies).await
+            }));
         }
         for task in tasks {
             let (a, e, d) = task.await.unwrap();
