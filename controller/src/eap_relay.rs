@@ -23,7 +23,7 @@ use dashmap::{DashMap, DashSet};
 use serde_json::json;
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -433,7 +433,7 @@ pub(crate) fn eap_retransmit_tick(now: u64) {
     let _ = eap_retransmit_sweep(now);
 }
 
-static RADIUS_ID: AtomicU8 = AtomicU8::new(0);
+static RADIUS_IDS: OnceLock<Mutex<HashMap<SocketAddr, u8>>> = OnceLock::new();
 const EAP_RETRANSMIT_INITIAL_MS: u64 = 1_000;
 const EAP_RETRANSMIT_MIN_MS: u64 = 200;
 const EAP_RETRANSMIT_MAX_MS: u64 = 20_000;
@@ -444,8 +444,21 @@ const EAP_RETRANSMIT_MAX_RETRIES: u8 = 4;
 const EAP_SESSION_IDLE_MS: u64 = 120_000;
 static EAP_SWEEPER_EPOCH: AtomicU64 = AtomicU64::new(0);
 
-fn next_radius_id() -> u8 {
-    RADIUS_ID.fetch_add(1, Ordering::Relaxed)
+fn radius_ids() -> &'static Mutex<HashMap<SocketAddr, u8>> {
+    RADIUS_IDS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Allocate the next RADIUS Identifier for a specific upstream server.
+/// Identifiers are independent per server and wrap naturally after 255
+/// (RFC 2865 §3: the Identifier matches responses to requests).
+fn next_radius_id(target: SocketAddr) -> u8 {
+    let mut ids = radius_ids()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let id = ids.entry(target).or_insert(0);
+    let out = *id;
+    *id = id.wrapping_add(1);
+    out
 }
 
 const RNG_BUF_LEN: usize = 4096;
@@ -457,6 +470,18 @@ const ACCT_TERMINATE_USER_REQUEST: u32 = 1;
 const ACCT_TERMINATE_IDLE_TIMEOUT: u32 = 4;
 const ACCT_INTERIM_INTERVAL_MS: u64 = 300_000;
 const ACCT_SWEEP_INTERVAL_SECS: u64 = 60;
+
+fn random_u8() -> Result<u8, String> {
+    Ok(random16()?[0])
+}
+
+fn identity_request_eap() -> [u8; 5] {
+    // RFC 3748 §5.1: EAP-Request/Identity. Use a fresh Identifier per
+    // exchange instead of a fixed constant so concurrent sessions cannot be
+    // confused with each other.
+    let id = random_u8().unwrap_or(1);
+    [1, id, 0, 5, 1]
+}
 
 fn random16() -> Result<[u8; RADIUS_AUTH_LEN], String> {
     use std::cell::RefCell;
@@ -598,6 +623,27 @@ pub(crate) fn eapol_frame(client: impl std::borrow::Borrow<[u8; 6]>, bssid: impl
     f.extend_from_slice(&(eap.len() as u16).to_be_bytes());
     f.extend_from_slice(eap);
     f
+}
+
+/// Build the EAP-Request/Identity frame for a keyed BSS. Reuse the pending
+/// identity request when an EAP session already exists (for example the
+/// EAPOL-Start responder created it), otherwise use a fresh Identifier.
+#[must_use] pub fn identity_request_frame(
+    client: impl std::borrow::Borrow<[u8; 6]>,
+    bssid: impl std::borrow::Borrow<[u8; 6]>,
+) -> Vec<u8> {
+        let client = std::borrow::Borrow::<[u8; 6]>::borrow(&client);
+        let bssid = std::borrow::Borrow::<[u8; 6]>::borrow(&bssid);
+    if let Some(sess) = sessions().get(client) {
+        if sess.bssid == *bssid
+            && sess.last_eap_request.len() == 5
+            && sess.last_eap_request[0] == 1
+            && sess.last_eap_request[4] == 1
+        {
+            return eapol_frame(client, bssid, &sess.last_eap_request);
+        }
+    }
+    eapol_frame(client, bssid, &identity_request_eap())
 }
 
 /// Per-session upstream sockets. `FreeRADIUS` keys an EAP conversation by the
@@ -2166,7 +2212,7 @@ fn prepare_eap_response(
     } else {
         reactor_slot_for(&cfg, client)
     };
-    let id = reactor_slot.map_or_else(next_radius_id, |(_, id)| id);
+    let id = reactor_slot.map_or_else(|| next_radius_id(cfg.upstream), |(_, id)| id);
     // Client retransmitting the same EAP-Response? Replay the identical
     // RADIUS request (same authenticator/id) so the server dedupes cleanly.
     let (encoded, req_auth): (Vec<u8>, [u8; 16]) = match session.as_ref() {
@@ -2716,7 +2762,7 @@ async fn handle_eap_response_inner(
 /// association and times out within seconds if no request follows.
 #[must_use] pub fn respond_start(client: &[u8; 6], bssid: &[u8; 6]) -> Option<Vec<u8>> {
     configured()?;
-    let eap: [u8; 5] = [1, 1, 0, 5, 1];
+    let eap = identity_request_eap();
     let now = crate::now_ms();
     drop_session_socket(*client);
     sessions().insert(
@@ -3248,7 +3294,7 @@ pub async fn open_acct_session(
     };
     let Ok(pkt) = build_accounting_packet(
         &cfg, client, bssid, &session.ssid, &session, ACCT_STATUS_START, None, 0, 0,
-        next_radius_id(), now, delay_s,
+        next_radius_id(cfg.acct_upstream), now, delay_s,
     ) else {
         return false;
     };
@@ -3332,7 +3378,7 @@ fn open_acct_session_with_profile(
     };
     let elapsed_s = ((now.saturating_sub(session.started_ms)) / 1000) as u32;
     let wire = radius::encode_accounting_request(
-        next_radius_id(),
+        next_radius_id(cfg.acct_upstream),
         1,
         &session.session_id,
         &client_s,
@@ -3405,7 +3451,7 @@ fn open_acct_session_nowait(
     };
     let Ok(pkt) = build_accounting_packet(
         &cfg, client, bssid, &session.ssid, &session, ACCT_STATUS_START, None, 0, 0,
-        next_radius_id(), now, delay_s,
+        next_radius_id(cfg.acct_upstream), now, delay_s,
     ) else {
         return;
     };
@@ -3579,7 +3625,7 @@ pub async fn accounting_tick(store: &StateStore, now: u64) -> usize {
             (cur_in.saturating_sub(session.base_in), cur_out.saturating_sub(session.base_out));
         let Ok(pkt) = build_accounting_packet(
             &cfg, l.mac, l.bssid, &session.ssid, &session, ACCT_STATUS_INTERIM_UPDATE, None, in_o, out_o,
-            next_radius_id(), now_v, 0,
+            next_radius_id(cfg.acct_upstream), now_v, 0,
         ) else {
             continue;
         };
@@ -3630,7 +3676,7 @@ pub async fn accounting_tick(store: &StateStore, now: u64) -> usize {
         };
         let Ok(pkt) = build_accounting_packet(
             &cfg, client_mac, bssid, ssid, &session, ACCT_STATUS_STOP, Some(cause), in_o, out_o,
-            next_radius_id(), now, 0,
+            next_radius_id(cfg.acct_upstream), now, 0,
         ) else {
             continue;
         };
@@ -4089,6 +4135,7 @@ pub(crate) mod eap_relay_tests {
     #[tokio::test]
     async fn respond_start_yields_identity_request() {
         let _g = TEST_LOCK.lock().await;
+        test_reset();
         let srv = UdpSocket::bind("127.0.0.1:0").unwrap();
         install_cfg(srv.local_addr().unwrap());
         let raw = respond_start(&CLIENT, &BSSID).expect("configured relay answers Start");
@@ -4100,7 +4147,10 @@ pub(crate) mod eap_relay_tests {
         assert_eq!(raw[32], 2);
         assert_eq!(raw[33], 0);
         assert_eq!(u16::from_be_bytes([raw[34], raw[35]]), 5);
-        assert_eq!(&raw[36..41], &[1, 1, 0, 5, 1]);
+        assert_eq!(raw[36], 1, "EAP-Request");
+        assert_eq!(raw[37], test_sessions().get(&CLIENT).unwrap().expected_eap_id.unwrap());
+        assert_eq!(&raw[38..41], &[0, 5, 1], "length 5, type Identity");
+        test_reset();
     }
 
     #[test]
@@ -5388,17 +5438,19 @@ pub(crate) mod eap_relay_tests {
     #[tokio::test]
     async fn respond_start_schedules_identity_request_retransmission() {
         let _g = TEST_LOCK.lock().await;
+        test_reset();
         let srv = UdpSocket::bind("127.0.0.1:0").unwrap();
         install_cfg(srv.local_addr().unwrap());
         let _ = crate::dataplane::take_test_raw_frames();
         let raw = respond_start(&CLIENT, &BSSID).expect("identity request");
         let sess = test_sessions().get(&CLIENT).unwrap().clone();
-        assert_eq!(sess.expected_eap_id, Some(1));
+        assert_eq!(sess.expected_eap_id, Some(raw[37]));
         assert_eq!(sess.retransmit_period_ms, EAP_RETRANSMIT_INITIAL_MS);
         let at = sess.retransmit_at_ms;
         eap_retransmit_tick(at);
         let frames = crate::dataplane::take_test_raw_frames();
         assert_eq!(frames, vec![raw]);
+        test_reset();
     }
 
     #[tokio::test]
@@ -5422,6 +5474,43 @@ pub(crate) mod eap_relay_tests {
         eap_retransmit_tick(now + EAP_SESSION_IDLE_MS);
         assert!(test_sessions().get(&CLIENT).is_none(), "idle session expired");
         assert!(crate::dataplane::take_test_raw_frames().is_empty(), "no Failure for idle session");
+        test_reset();
+    }
+
+    #[test]
+    fn radius_ids_are_per_server_and_wrap() {
+        let a: SocketAddr = "127.0.0.1:41001".parse().unwrap();
+        let b: SocketAddr = "127.0.0.1:41002".parse().unwrap();
+        {
+            let mut ids = radius_ids().lock().unwrap();
+            ids.remove(&a);
+            ids.remove(&b);
+        }
+        assert_eq!(next_radius_id(a), 0);
+        assert_eq!(next_radius_id(a), 1);
+        assert_eq!(next_radius_id(b), 0, "second server has its own identifier space");
+        for _ in 0..254 {
+            let _ = next_radius_id(a);
+        }
+        assert_eq!(next_radius_id(a), 0, "8-bit identifier wraps");
+        assert_eq!(next_radius_id(b), 1, "other server unaffected");
+        {
+            let mut ids = radius_ids().lock().unwrap();
+            ids.remove(&a);
+            ids.remove(&b);
+        }
+    }
+
+    #[tokio::test]
+    async fn identity_request_reuses_pending_session_identifier() {
+        let _g = TEST_LOCK.lock().await;
+        test_reset();
+        let dead = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        install_cfg(dead);
+        let first = respond_start(&CLIENT, &BSSID).expect("identity request");
+        let second = identity_request_frame(CLIENT, BSSID);
+        assert_eq!(first, second, "association reuses the pending identity request");
+        assert_eq!(first[37], second[37]);
         test_reset();
     }
 

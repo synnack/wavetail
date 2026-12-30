@@ -4494,8 +4494,7 @@ fn handle_assoc_keyed_inner(
         // relay's Access-Accept has captured the PMK. Without a captured PMK
         // there is nothing to derive from yet.
         if let Some(p) = lookup_radius_pmk(store, client_s, ssid, now) { p } else {
-            let eap: [u8; 5] = [1, 1, 0, 5, 1]; // EAP-Request/Identity
-            return Some(crate::eap_relay::eapol_frame(client, bssid, &eap));
+            return Some(crate::eap_relay::identity_request_frame(client, bssid));
         }
     };
     let assoc_akm = store
