@@ -604,6 +604,17 @@ struct StoredValue {
     persist_dirty: bool,
 }
 
+#[derive(Default)]
+struct MutationCounts {
+    mutation: u64,
+    tk: u64,
+    crypto: u64,
+    owner: u64,
+    acl: u64,
+    client: u64,
+    config: u64,
+}
+
 #[derive(Clone, Debug)]
 struct PendingUpdate {
     key: Arc<StateKey>,
@@ -797,12 +808,14 @@ fn client_relevant_key(key: &StateKey) -> bool {
 /// sequence) and queued for the peer publisher. No consensus / no persistence.
 const PERSIST_QUEUE_SHARDS: usize = 16;
 type PersistQueue = Mutex<VecDeque<Arc<StateKey>>>;
+const PENDING_QUEUE_SHARDS: usize = 16;
+type PendingQueue = Mutex<VecDeque<PendingUpdate>>;
 
 pub struct StateStore {
     controller_id: Arc<str>,
     map: FastMap<Arc<StateKey>, StoredValue>,
     seq: AtomicU64,
-    pending: Mutex<VecDeque<PendingUpdate>>,
+    pending: [PendingQueue; PENDING_QUEUE_SHARDS],
     pending_notify: tokio::sync::Notify,
     /// Unpersisted changed keys, pushed once when a map entry transitions
     /// clean -> dirty. Values are read from `map` at flush time so a state
@@ -1175,7 +1188,7 @@ impl StateStore {
             controller_id: Arc::from(controller_id.into()),
             map: FastMap::with_hasher(FastBuild::default()),
             seq: AtomicU64::new(0),
-            pending: Mutex::new(VecDeque::new()),
+            pending: std::array::from_fn(|_| Mutex::new(VecDeque::new())),
             pending_notify: tokio::sync::Notify::new(),
             persist_queue: std::array::from_fn(|_| Mutex::new(VecDeque::new())),
             dirty: AtomicBool::new(false),
@@ -1946,7 +1959,38 @@ impl StateStore {
             expires_at_ms,
             persist_dirty: false,
         };
-        self.apply_stored_arc(key_arc, stored, expires_at_ms, queue, track)
+        let mut counts = MutationCounts::default();
+        let applied = self.apply_stored_arc(key_arc, stored, expires_at_ms, queue, track, &mut counts);
+        if applied {
+            self.apply_mutation_counts(&counts);
+        }
+        applied
+    }
+
+    fn apply_mutation_counts(&self, counts: &MutationCounts) {
+        if counts.mutation == 0 {
+            return;
+        }
+        self.dirty.store(true, Ordering::SeqCst);
+        self.mutation_seq.fetch_add(counts.mutation, Ordering::SeqCst);
+        if counts.tk != 0 {
+            self.tk_mutation_seq.fetch_add(counts.tk, Ordering::SeqCst);
+        }
+        if counts.crypto != 0 {
+            self.crypto_mutation_seq.fetch_add(counts.crypto, Ordering::SeqCst);
+        }
+        if counts.owner != 0 {
+            self.owner_mutation_seq.fetch_add(counts.owner, Ordering::SeqCst);
+        }
+        if counts.acl != 0 {
+            self.acl_mutation_seq.fetch_add(counts.acl, Ordering::SeqCst);
+        }
+        if counts.client != 0 {
+            self.client_mutation_seq.fetch_add(counts.client, Ordering::SeqCst);
+        }
+        if counts.config != 0 {
+            self.config_mutation_seq.fetch_add(counts.config, Ordering::SeqCst);
+        }
     }
 
     fn apply_stored_arc(
@@ -1956,6 +2000,7 @@ impl StateStore {
         expires_at_ms: Option<u64>,
         queue: bool,
         track: bool,
+        counts: &mut MutationCounts,
     ) -> bool {
         let key_arc = key_arc.borrow();
         let stored = stored.borrow();
@@ -1998,7 +2043,7 @@ impl StateStore {
             }
             if queue {
                 let was_empty = {
-                    let mut pending = self.pending.lock().unwrap();
+                    let mut pending = self.pending_shard(key_arc).lock().unwrap();
                     let was_empty = pending.is_empty();
                     pending.push_back(PendingUpdate {
                         key: key_arc.clone(),
@@ -2012,11 +2057,10 @@ impl StateStore {
                     self.pending_notify.notify_one();
                 }
             }
-            self.dirty.store(true, Ordering::SeqCst);
-            self.mutation_seq.fetch_add(1, Ordering::SeqCst);
+            counts.mutation += 1;
             let is_tk = matches!(key_arc.as_ref(), StateKey::UserField { field, .. } if field == "tk");
             if is_tk {
-                self.tk_mutation_seq.fetch_add(1, Ordering::SeqCst);
+                counts.tk += 1;
             }
             if is_tk
                 || matches!(key_arc.as_ref(), StateKey::UserField { field, .. }
@@ -2025,18 +2069,18 @@ impl StateStore {
                     if client.starts_with("ap:")
                         && (field == "fleet" || field == "endpoint" || field.starts_with("profile:")))
             {
-                self.crypto_mutation_seq.fetch_add(1, Ordering::SeqCst);
+                counts.crypto += 1;
             }
             if value_changed && owner_relevant_key(key_arc.as_ref()) {
-                self.owner_mutation_seq.fetch_add(1, Ordering::SeqCst);
+                counts.owner += 1;
             }
             if matches!(key_arc.as_ref(), StateKey::UserField { client, field }
                 if field == "client_role" || (client.starts_with("client-role:") && field == "config"))
             {
-                self.acl_mutation_seq.fetch_add(1, Ordering::SeqCst);
+                counts.acl += 1;
             }
             if client_relevant_key(key_arc.as_ref()) {
-                self.client_mutation_seq.fetch_add(1, Ordering::SeqCst);
+                counts.client += 1;
             }
             if let StateKey::UserField { client, field } = key_arc.as_ref() {
                 if let Some(ap) = client.strip_prefix("ap:") {
@@ -2112,7 +2156,7 @@ impl StateStore {
                             || field == "keyed_bss"
                             || field.starts_with("profile:"))))
             {
-                self.config_mutation_seq.fetch_add(1, Ordering::SeqCst);
+                counts.config += 1;
             }
         }
         should_apply
@@ -2132,6 +2176,7 @@ impl StateStore {
             seq: self.seq.fetch_add(1, Ordering::SeqCst) + 1,
         };
         let mut applied = 0usize;
+        let mut counts = MutationCounts::default();
         let mut pending_updates = Vec::with_capacity(updates.len());
         for (key_arc, value, expires_at_ms) in updates {
             let stored = StoredValue {
@@ -2141,7 +2186,7 @@ impl StateStore {
                 persist_dirty: false,
             };
             let value_arc = stored.value.clone();
-            if self.apply_stored_arc(key_arc.clone(), stored, expires_at_ms, false, true) {
+            if self.apply_stored_arc(key_arc.clone(), stored, expires_at_ms, false, true, &mut counts) {
                 applied += 1;
                 pending_updates.push(PendingUpdate {
                     key: key_arc,
@@ -2151,14 +2196,19 @@ impl StateStore {
                 });
             }
         }
+        self.apply_mutation_counts(&counts);
         if !pending_updates.is_empty() {
-            let was_empty = {
-                let mut pending = self.pending.lock().unwrap();
-                let was_empty = pending.is_empty();
-                pending.extend(pending_updates);
-                was_empty
-            };
-            if was_empty {
+            let mut notify = false;
+            for update in pending_updates {
+                let was_empty = {
+                    let mut pending = self.pending_shard(&update.key).lock().unwrap();
+                    let was_empty = pending.is_empty();
+                    pending.push_back(update);
+                    was_empty
+                };
+                notify |= was_empty;
+            }
+            if notify {
                 self.pending_notify.notify_one();
             }
         }
@@ -3006,30 +3056,44 @@ impl StateStore {
     ///
     /// Panics if an internal invariant is violated.
     pub fn drain_pending(&self, limit: usize) -> Vec<StateUpdate> {
-        let mut q = self.pending.lock().unwrap();
-        let n = q.len().min(limit);
-        q.drain(..n)
-            .map(|p| StateUpdate {
+        let mut out = Vec::new();
+        let mut remaining = limit;
+        for shard in &self.pending {
+            if remaining == 0 {
+                break;
+            }
+            let mut q = shard.lock().unwrap();
+            let n = q.len().min(remaining);
+            remaining -= n;
+            out.extend(q.drain(..n).map(|p| StateUpdate {
                 key: (*p.key).clone(),
                 value: p.value.to_json(),
                 version: p.version.clone(),
                 expires_at_ms: p.expires_at_ms,
-            })
-            .collect()
+            }));
+        }
+        out
     }
 
     /// Drain queued peer updates retaining their typed in-memory values.
     pub(crate) fn drain_pending_typed(&self, limit: usize) -> Vec<TypedStateUpdate> {
-        let mut q = self.pending.lock().unwrap();
-        let n = q.len().min(limit);
-        q.drain(..n)
-            .map(|p| TypedStateUpdate {
+        let mut out = Vec::new();
+        let mut remaining = limit;
+        for shard in &self.pending {
+            if remaining == 0 {
+                break;
+            }
+            let mut q = shard.lock().unwrap();
+            let n = q.len().min(remaining);
+            remaining -= n;
+            out.extend(q.drain(..n).map(|p| TypedStateUpdate {
                 key: (*p.key).clone(),
                 value: (*p.value).clone(),
                 version: p.version.clone(),
                 expires_at_ms: p.expires_at_ms,
-            })
-            .collect()
+            }));
+        }
+        out
     }
 
     /// Resolves when a local write queues a peer update, so peer sync can
@@ -3042,7 +3106,10 @@ impl StateStore {
     ///
     /// Panics if an internal invariant is violated.
     pub fn pending_len(&self) -> usize {
-        self.pending.lock().unwrap().len()
+        self.pending
+            .iter()
+            .map(|shard| shard.lock().unwrap().len())
+            .sum()
     }
 
     /// Queue every live record for re-transmission to the peer. Called after
@@ -3054,16 +3121,17 @@ impl StateStore {
     /// Panics if an internal invariant is violated.
     pub fn requeue_all(&self) -> usize {
         let snap = self.snapshot_typed(now_ms());
-        let mut q = self.pending.lock().unwrap();
         for u in snap {
+            let key = Arc::new(u.key);
+            let mut q = self.pending_shard(&key).lock().unwrap();
             q.push_back(PendingUpdate {
-                key: Arc::new(u.key),
+                key,
                 value: Arc::new(u.value),
                 version: u.version,
                 expires_at_ms: u.expires_at_ms,
             });
         }
-        q.len()
+        self.pending_len()
     }
 
     /// Drain up to `limit` dirty persistence entries, keeping the latest
@@ -3072,6 +3140,11 @@ impl StateStore {
     fn persist_shard(&self, key: &Arc<StateKey>) -> &PersistQueue {
         let idx = (Arc::as_ptr(key) as usize >> 4) & (PERSIST_QUEUE_SHARDS - 1);
         &self.persist_queue[idx]
+    }
+
+    fn pending_shard(&self, key: &Arc<StateKey>) -> &PendingQueue {
+        let idx = (Arc::as_ptr(key) as usize >> 4) & (PENDING_QUEUE_SHARDS - 1);
+        &self.pending[idx]
     }
 
     pub(crate) fn drain_persist_dirty(&self, limit: usize) -> Vec<TypedStateUpdate> {
@@ -3400,7 +3473,9 @@ mod state_tests {
             StateValue::Null,
             None
         ));
+        let mutation_before = s.mutation_seq();
         assert_eq!(batch.commit(), 5);
+        assert_eq!(s.mutation_seq(), mutation_before + 5);
         assert_eq!(s.pending_len(), 5);
         let pending = s.drain_pending_typed(10);
         assert_eq!(pending.len(), 5);
@@ -3493,6 +3568,23 @@ mod state_tests {
         let keys: Vec<_> = snap.iter().map(|u| &u.key).collect();
         assert!(keys.contains(&&k1));
         assert!(!keys.contains(&&k2));
+    }
+
+    #[test]
+    fn pending_queue_drains_across_all_shards() {
+        const KEYS: usize = 128;
+        let s = StateStore::new("a");
+        for i in 0..KEYS {
+            s.set_local(
+                StateKey::UserField { client: format!("q:{i:03}"), field: "f".into() },
+                json!(i),
+                None,
+            );
+        }
+        assert_eq!(s.pending_len(), KEYS);
+        let drained = s.drain_pending(KEYS * 2);
+        assert_eq!(drained.len(), KEYS);
+        assert_eq!(s.pending_len(), 0);
     }
 
     #[test]
