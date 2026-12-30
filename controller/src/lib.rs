@@ -594,6 +594,7 @@ struct StoredValue {
     value: Arc<StateValue>,
     version: Arc<Version>,
     expires_at_ms: Option<u64>,
+    persist_dirty: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -793,10 +794,10 @@ pub struct StateStore {
     seq: AtomicU64,
     pending: Mutex<VecDeque<PendingUpdate>>,
     pending_notify: tokio::sync::Notify,
-    /// Unpersisted changed keys. Values are read from `map` at flush time so
-    /// every state write does not clone a full `StoredValue` into a second
-    /// map; repeated updates coalesce by key.
-    persist_dirty: FastMap<Arc<StateKey>, ()>,
+    /// Unpersisted changed keys, pushed once when a map entry transitions
+    /// clean -> dirty. Values are read from `map` at flush time so a state
+    /// write does not clone a `StoredValue` into a second map.
+    persist_queue: Mutex<VecDeque<Arc<StateKey>>>,
     dirty: AtomicBool,
     mutation_seq: AtomicU64,
     config_mutation_seq: AtomicU64,
@@ -1147,7 +1148,7 @@ impl StateStore {
             seq: AtomicU64::new(0),
             pending: Mutex::new(VecDeque::new()),
             pending_notify: tokio::sync::Notify::new(),
-            persist_dirty: FastMap::with_hasher(FastBuild::default()),
+            persist_queue: Mutex::new(VecDeque::new()),
             dirty: AtomicBool::new(false),
             mutation_seq: AtomicU64::new(0),
             config_mutation_seq: AtomicU64::new(0),
@@ -1873,6 +1874,7 @@ impl StateStore {
             value: Arc::new(value),
             version: Arc::new(version),
             expires_at_ms,
+            persist_dirty: false,
         };
         self.apply_stored_arc(key_arc, stored, expires_at_ms, queue, track)
     }
@@ -1888,20 +1890,28 @@ impl StateStore {
         let key_arc = key_arc.borrow();
         let stored = stored.borrow();
         let mut value_changed = true;
+        let mut persist_dirty_changed = false;
         let should_apply = {
             use dashmap::mapref::entry::Entry;
             match self.map.entry(key_arc.clone()) {
                 Entry::Occupied(mut e) => {
                     if *stored.version > *e.get().version {
+                        let was_dirty = e.get().persist_dirty;
                         value_changed = e.get().value != stored.value;
-                        e.insert(stored.clone());
+                        let mut next = stored.clone();
+                        next.persist_dirty = track || was_dirty;
+                        persist_dirty_changed = track && !was_dirty;
+                        e.insert(next);
                         true
                     } else {
                         false
                     }
                 }
                 Entry::Vacant(e) => {
-                    e.insert(stored.clone());
+                    let mut next = stored.clone();
+                    next.persist_dirty = track;
+                    persist_dirty_changed = track;
+                    e.insert(next);
                     self.index_user_key(key_arc);
                     self.index_pmk_key(key_arc);
                     self.index_pmksa_key(key_arc);
@@ -1910,8 +1920,11 @@ impl StateStore {
             }
         };
         if should_apply {
-            if track {
-                self.persist_dirty.insert(key_arc.clone(), ());
+            if persist_dirty_changed {
+                self.persist_queue
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push_back(key_arc.clone());
             }
             if queue {
                 self.pending.lock().unwrap().push_back(PendingUpdate {
@@ -2050,6 +2063,7 @@ impl StateStore {
                 value: Arc::new(value),
                 version: version.clone(),
                 expires_at_ms,
+                persist_dirty: false,
             };
             let value_arc = stored.value.clone();
             if self.apply_stored_arc(key_arc.clone(), stored, expires_at_ms, false, true) {
@@ -2974,44 +2988,69 @@ impl StateStore {
     /// coalesced value per key. Returns typed updates to avoid JSON work for
     /// the entire state map on each flush interval.
     pub(crate) fn drain_persist_dirty(&self, limit: usize) -> Vec<TypedStateUpdate> {
-        if limit == 0 || self.persist_dirty.is_empty() {
+        if limit == 0 {
             return Vec::new();
         }
-        let keys: Vec<Arc<StateKey>> = self
-            .persist_dirty
-            .iter()
-            .take(limit)
-            .map(|e| e.key().clone())
-            .collect();
+        let keys: Vec<Arc<StateKey>> = {
+            let mut queue = self
+                .persist_queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let count = limit.min(queue.len());
+            queue.drain(..count).collect()
+        };
         let mut out = Vec::with_capacity(keys.len());
         for key in keys {
-            if self.persist_dirty.remove(&key).is_none() {
+            let Some(mut stored) = self.map.get_mut(&key) else {
+                continue;
+            };
+            if !stored.persist_dirty {
                 continue;
             }
-            if let Some(stored) = self.map.get(&key) {
-                out.push(TypedStateUpdate {
-                    key: (*key).clone(),
-                    value: (*stored.value).clone(),
-                    version: (*stored.version).clone(),
-                    expires_at_ms: stored.expires_at_ms,
-                });
-            }
+            stored.persist_dirty = false;
+            out.push(TypedStateUpdate {
+                key: (*key).clone(),
+                value: (*stored.value).clone(),
+                version: (*stored.version).clone(),
+                expires_at_ms: stored.expires_at_ms,
+            });
         }
         out
     }
 
     pub(crate) fn requeue_persist_dirty(&self, updates: Vec<TypedStateUpdate>) {
+        let mut queue = self
+            .persist_queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for u in updates {
-            self.persist_dirty.insert(Arc::new(u.key), ());
+            let key = Arc::new(u.key);
+            let Some(mut stored) = self.map.get_mut(&key) else {
+                continue;
+            };
+            if !stored.persist_dirty {
+                stored.persist_dirty = true;
+                queue.push_back(key);
+            }
         }
     }
 
     pub(crate) fn clear_persist_dirty(&self) {
-        self.persist_dirty.clear();
+        self.persist_queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        for mut stored in self.map.iter_mut() {
+            stored.persist_dirty = false;
+        }
     }
 
     pub fn has_persist_dirty(&self) -> bool {
-        !self.persist_dirty.is_empty()
+        !self
+            .persist_queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
     }
 
     pub fn take_dirty(&self) -> bool {
