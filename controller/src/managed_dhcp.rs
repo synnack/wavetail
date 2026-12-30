@@ -69,6 +69,7 @@ struct VlanState {
 struct PendingRelay {
     vlan: u16,
     giaddr: Ipv4Addr,
+    servers: Vec<Ipv4Addr>,
     expires_at_ms: u64,
 }
 
@@ -518,9 +519,16 @@ impl ManagedDhcp {
         if pending.expires_at_ms <= now || pending.giaddr != giaddr {
             return None;
         }
-        let msg_type = {
+        // RFC 2131 §4.1/§4.3.2 + RFC 3046 §2.1: only configured relay servers
+        // may answer, and the Server Identifier option must agree with the
+        // source address when present.
+        if !pending.servers.contains(&server_ip) {
+            return None;
+        }
+        let (msg_type, server_id) = {
             let mut off = 240usize;
             let mut t = None;
+            let mut sid = None;
             while off < payload.len() {
                 let code = payload[off];
                 if code == 255 { break; }
@@ -528,11 +536,28 @@ impl ManagedDhcp {
                 if off + 2 > payload.len() { break; }
                 let len = payload[off + 1] as usize;
                 if off + 2 + len > payload.len() { break; }
-                if code == 53 && len == 1 { t = Some(payload[off + 2]); break; }
+                if code == 53 && len == 1 {
+                    t = Some(payload[off + 2]);
+                } else if code == 54 && len == 4 {
+                    sid = Some(Ipv4Addr::new(
+                        payload[off + 2],
+                        payload[off + 3],
+                        payload[off + 4],
+                        payload[off + 5],
+                    ));
+                }
                 off += 2 + len;
             }
-            t
+            (t, sid)
         };
+        if !matches!(msg_type, Some(2 | 5 | 6)) {
+            return None;
+        }
+        if let Some(sid) = server_id {
+            if sid != server_ip || !pending.servers.contains(&sid) {
+                return None;
+            }
+        }
         if matches!(msg_type, Some(5 | 6)) {
             self.pending_relays.remove(&(xid, mac));
         }
@@ -749,7 +774,12 @@ impl ManagedDhcp {
             self.pending_relays.retain(|_, p| p.expires_at_ms > now);
             self.pending_relays.insert(
                 (req.xid, req.mac),
-                PendingRelay { vlan, giaddr, expires_at_ms: now.saturating_add(60_000) },
+                PendingRelay {
+                    vlan,
+                    giaddr,
+                    servers: cfg.dhcp_relay.clone(),
+                    expires_at_ms: now.saturating_add(60_000),
+                },
             );
             return ManagedOutcome::Relay { servers: cfg.dhcp_relay.clone(), payload };
         }
@@ -1038,6 +1068,43 @@ mod tests {
         assert_eq!(msg.msg_type, Some(5));
         assert_eq!(msg.yiaddr, [10, 0, 100, 5]);
         assert_eq!(&frame[14 + 12..14 + 16], &[10, 0, 0, 10], "reply source is DHCP server");
+
+        // Server-source and Server Identifier validation (RFC 2131 §4.3.2).
+        let disc2 = request_frame(1, mac, 0x5555, None, None, &[1, 3, 6]);
+        assert!(matches!(
+            managed.handle_request(&store, 100, &disc2, [0x02, 0, 0, 0, 0, 0xfe], 3_000),
+            ManagedOutcome::Relay { .. }
+        ));
+        let mut reply2 = vec![0u8; 250];
+        reply2[0] = 2;
+        reply2[1] = 1;
+        reply2[2] = 6;
+        reply2[4..8].copy_from_slice(&0x5555u32.to_be_bytes());
+        reply2[16..20].copy_from_slice(&[10, 0, 100, 6]);
+        reply2[24..28].copy_from_slice(&[10, 0, 100, 2]);
+        reply2[28..34].copy_from_slice(&mac);
+        reply2[236..240].copy_from_slice(&[99, 130, 83, 99]);
+        // Options: msg type ACK, server id 10.0.0.10, end.
+        reply2[240..250].copy_from_slice(&[
+            53, 1, 5,
+            54, 4, 10, 0, 0, 10,
+            255,
+        ]);
+        assert!(
+            managed.handle_relay_reply(&store, &reply2, Ipv4Addr::new(10, 0, 0, 99), 4_000).is_none(),
+            "reply from non-configured server must be dropped"
+        );
+        // Spoofed Server Identifier option disagrees with the source.
+        reply2[245] = 11;
+        assert!(
+            managed.handle_relay_reply(&store, &reply2, Ipv4Addr::new(10, 0, 0, 10), 4_000).is_none(),
+            "mismatched Server Identifier must be dropped"
+        );
+        reply2[245] = 10;
+        let ok = managed
+            .handle_relay_reply(&store, &reply2, Ipv4Addr::new(10, 0, 0, 10), 4_000)
+            .expect("configured server reply accepted");
+        assert_eq!(ok.0, 100);
     }
 
     #[test]
