@@ -342,7 +342,7 @@ echo "== Rust tests =="
 cargo test --manifest-path controller/Cargo.toml
 echo "== Crypto line-rate cycle budget (release) =="
 cargo test --release --manifest-path controller/Cargo.toml \
-  2_4ghz_line_rate -- --nocapture
+  2_6ghz_cpu_line_rate -- --nocapture
 echo "== Agent bus end-to-end storm targets (release) =="
 cargo test --release --manifest-path controller/Cargo.toml --lib \
   reauth_storm_1024_clients_6_rounds -- --nocapture

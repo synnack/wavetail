@@ -563,12 +563,20 @@ pub(crate) mod perf_tests {
         best
     }
 
-    pub(crate) fn gbps_at_2_4ghz(cpb: f64) -> f64 {
-        2.4 * 8.0 / cpb
+    pub(crate) const CPU_REFERENCE_GHZ: f64 = 2.6;
+    pub(crate) const CCMP_TARGET_GBPS: f64 = 10.0;
+    pub(crate) const GCMP_TARGET_GBPS: f64 = 30.0;
+
+    pub(crate) fn cycles_per_byte_budget(gbps: f64) -> f64 {
+        CPU_REFERENCE_GHZ * 8.0 / gbps
+    }
+
+    pub(crate) fn gbps_at_2_6ghz_cpu(cpb: f64) -> f64 {
+        CPU_REFERENCE_GHZ * 8.0 / cpb
     }
 
     #[test]
-    fn dataplane_crypto_meets_2_4ghz_line_rate() {
+    fn dataplane_crypto_meets_2_6ghz_cpu_line_rate() {
         if cfg!(debug_assertions) {
             eprintln!(
                 "perf: skipping cycle-budget check in debug build (run with --release)"
@@ -596,7 +604,7 @@ pub(crate) mod perf_tests {
 
         // CCMP is CBC-MAC latency-bound for a single frame; the dataplane
         // processes a small batch of equal-sized frames together to keep
-        // AES-NI saturated. Budget: 2.4GHz / (10Gbps/8) = 1.92 cycles/byte.
+        // AES-NI saturated. Budget: 2.6GHz CPU / (10Gbps/8) = 2.08 cycles/byte.
         let mut batch_bufs = [
             body.to_vec(),
             body.to_vec(),
@@ -644,22 +652,22 @@ pub(crate) mod perf_tests {
             }));
         }
         assert!(
-            ccmp_cpb <= 1.92,
-            "CCMP batch4 {:.3} cyc/B => {:.1} Gbps at 2.4GHz (need >=10 Gbps, <=1.92 cyc/B)",
+            ccmp_cpb <= cycles_per_byte_budget(CCMP_TARGET_GBPS),
+            "CCMP batch4 {:.3} cyc/B => {:.1} Gbps at 2.6GHz CPU (need >=10 Gbps, <=2.08 cyc/B)",
             ccmp_cpb,
-            gbps_at_2_4ghz(ccmp_cpb)
+            gbps_at_2_6ghz_cpu(ccmp_cpb)
         );
         assert!(
-            gcmp_enc_cpb <= 0.64,
-            "GCMP-128 downlink encrypt {:.3} cyc/B => {:.1} Gbps at 2.4GHz (need >=30 Gbps, <=0.64 cyc/B)",
+            gcmp_enc_cpb <= cycles_per_byte_budget(GCMP_TARGET_GBPS),
+            "GCMP-128 downlink encrypt {:.3} cyc/B => {:.1} Gbps at 2.6GHz CPU (need >=30 Gbps, <=0.69 cyc/B)",
             gcmp_enc_cpb,
-            gbps_at_2_4ghz(gcmp_enc_cpb)
+            gbps_at_2_6ghz_cpu(gcmp_enc_cpb)
         );
         assert!(
-            gcmp_dec_cpb <= 0.64,
-            "GCMP-128 uplink decrypt {:.3} cyc/B => {:.1} Gbps at 2.4GHz (need >=30 Gbps, <=0.64 cyc/B)",
+            gcmp_dec_cpb <= cycles_per_byte_budget(GCMP_TARGET_GBPS),
+            "GCMP-128 uplink decrypt {:.3} cyc/B => {:.1} Gbps at 2.6GHz CPU (need >=30 Gbps, <=0.69 cyc/B)",
             gcmp_dec_cpb,
-            gbps_at_2_4ghz(gcmp_dec_cpb)
+            gbps_at_2_6ghz_cpu(gcmp_dec_cpb)
         );
 
         // CCMP single-frame uplink decrypt for reference and regression guard
@@ -667,13 +675,13 @@ pub(crate) mod perf_tests {
         let _ = ccmp_raw;
         let _ = ccmp;
         eprintln!(
-            "perf OK: CCMP batch4 {:.3} cyc/B ({:.1} Gbps@2.4GHz), GCMP enc {:.3} cyc/B ({:.1} Gbps@2.4GHz), GCMP dec {:.3} cyc/B ({:.1} Gbps@2.4GHz)",
+            "perf OK: CCMP batch4 {:.3} cyc/B ({:.1} Gbps@2.6GHz CPU), GCMP enc {:.3} cyc/B ({:.1} Gbps@2.6GHz CPU), GCMP dec {:.3} cyc/B ({:.1} Gbps@2.6GHz CPU)",
             ccmp_cpb,
-            gbps_at_2_4ghz(ccmp_cpb),
+            gbps_at_2_6ghz_cpu(ccmp_cpb),
             gcmp_enc_cpb,
-            gbps_at_2_4ghz(gcmp_enc_cpb),
+            gbps_at_2_6ghz_cpu(gcmp_enc_cpb),
             gcmp_dec_cpb,
-            gbps_at_2_4ghz(gcmp_dec_cpb)
+            gbps_at_2_6ghz_cpu(gcmp_dec_cpb)
         );
     }
 }

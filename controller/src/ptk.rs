@@ -661,6 +661,182 @@ mod aesni {
         out
     }
 
+    /// Encrypt four CCMP payloads of arbitrary length in place, interleaving
+    /// their independent CBC-MAC and CTR chains to hide AES-NI latency.
+    /// All four AADs must be 26-byte `QoS` AADs (the downlink hot path).
+    #[target_feature(enable = "aes")]
+    pub(super) unsafe fn ccmp_encrypt_batch4_var_in_place(
+        keys: &[Key; 4],
+        nonces: &[[u8; 13]; 4],
+        aads: &[[u8; 26]; 4],
+        bufs: &mut [&mut [u8]; 4],
+    ) -> [[u8; 8]; 4] {
+        let lens = [bufs[0].len(), bufs[1].len(), bufs[2].len(), bufs[3].len()];
+        let mut cbc = [_mm_setzero_si128(); 4];
+        let mut ctr = [_mm_setzero_si128(); 4];
+        let mut s0 = [_mm_setzero_si128(); 4];
+        let inc = _mm_setr_epi16(0, 0, 0, 0, 0, 0, 0, 0x0100u16 as i16);
+        for j in 0..4 {
+            let keys_j = &keys[j].0;
+            let nonce = &nonces[j];
+            let mut b0 = [0u8; 16];
+            b0[0] = 0x59;
+            b0[1..14].copy_from_slice(nonce);
+            b0[14..16].copy_from_slice(&(lens[j] as u16).to_be_bytes());
+            let mut a0 = [0u8; 16];
+            a0[0] = 0x01;
+            a0[1..14].copy_from_slice(nonce);
+            s0[j] = enc_block!(keys_j, _mm_loadu_si128(a0.as_ptr().cast::<__m128i>()));
+            let mut c = enc_block!(keys_j, _mm_loadu_si128(b0.as_ptr().cast::<__m128i>()));
+            let b = _mm_loadu_si128(aads[j].as_ptr().cast::<__m128i>());
+            c = enc_block!(keys_j, _mm_xor_si128(c, b));
+            let mut blk = [0u8; 16];
+            blk[..10].copy_from_slice(&aads[j][16..26]);
+            let b = _mm_loadu_si128(blk.as_ptr().cast::<__m128i>());
+            c = enc_block!(keys_j, _mm_xor_si128(c, b));
+            cbc[j] = c;
+            let mut ctr_block = [0u8; 16];
+            ctr_block[0] = 0x01;
+            ctr_block[1..14].copy_from_slice(nonce);
+            ctr_block[15] = 1;
+            ctr[j] = _mm_loadu_si128(ctr_block.as_ptr().cast::<__m128i>());
+        }
+        let max_len = lens.iter().copied().max().unwrap_or(0);
+        let mut off = 0usize;
+        while off < max_len {
+            for j in 0..4 {
+                let len = lens[j];
+                if off >= len {
+                    continue;
+                }
+                let keys_j = &keys[j].0;
+                let rem = len - off;
+                let ks = enc_block!(keys_j, ctr[j]);
+                let ptr = bufs[j].as_mut_ptr();
+                if rem >= 16 {
+                    let p = _mm_loadu_si128(ptr.add(off).cast::<__m128i>());
+                    _mm_storeu_si128(ptr.add(off).cast::<__m128i>(), _mm_xor_si128(p, ks));
+                    cbc[j] = enc_block!(keys_j, _mm_xor_si128(cbc[j], p));
+                } else {
+                    let mut inblock = [0u8; 16];
+                    std::ptr::copy_nonoverlapping(ptr.add(off), inblock.as_mut_ptr(), rem);
+                    let mut kb = [0u8; 16];
+                    _mm_storeu_si128(kb.as_mut_ptr().cast::<__m128i>(), ks);
+                    let mut ct = [0u8; 16];
+                    for i in 0..rem {
+                        ct[i] = inblock[i] ^ kb[i];
+                    }
+                    std::ptr::copy_nonoverlapping(ct.as_ptr(), ptr.add(off), rem);
+                    let pb = _mm_loadu_si128(inblock.as_ptr().cast::<__m128i>());
+                    cbc[j] = enc_block!(keys_j, _mm_xor_si128(cbc[j], pb));
+                }
+                ctr[j] = _mm_add_epi16(ctr[j], inc);
+            }
+            off += 16;
+        }
+        let mut out = [[0u8; 8]; 4];
+        for j in 0..4 {
+            let mut tag = [0u8; 16];
+            _mm_storeu_si128(tag.as_mut_ptr().cast::<__m128i>(), cbc[j]);
+            let mut s0b = [0u8; 16];
+            _mm_storeu_si128(s0b.as_mut_ptr().cast::<__m128i>(), s0[j]);
+            for i in 0..8 {
+                out[j][i] = tag[i] ^ s0b[i];
+            }
+        }
+        out
+    }
+
+    /// Decrypt four CCMP payloads of arbitrary length in place (ciphertext at
+    /// `srcs[j]`, plaintext at `dsts[j]`), interleaving their independent
+    /// CBC-MAC and CTR chains to hide AES-NI latency. All four AADs must be
+    /// 26-byte `QoS` AADs (the uplink hot path).
+    #[target_feature(enable = "aes")]
+    pub(super) unsafe fn ccmp_decrypt_batch4_var_into(
+        keys: &[Key; 4],
+        nonces: &[[u8; 13]; 4],
+        aads: &[[u8; 26]; 4],
+        srcs: &[*const u8; 4],
+        lens: &[usize; 4],
+        dsts: &mut [*mut u8; 4],
+    ) -> [[u8; 8]; 4] {
+        let mut cbc = [_mm_setzero_si128(); 4];
+        let mut ctr = [_mm_setzero_si128(); 4];
+        let mut s0 = [_mm_setzero_si128(); 4];
+        let inc = _mm_setr_epi16(0, 0, 0, 0, 0, 0, 0, 0x0100u16 as i16);
+        for j in 0..4 {
+            let keys_j = &keys[j].0;
+            let nonce = &nonces[j];
+            let mut b0 = [0u8; 16];
+            b0[0] = 0x59;
+            b0[1..14].copy_from_slice(nonce);
+            b0[14..16].copy_from_slice(&(lens[j] as u16).to_be_bytes());
+            let mut a0 = [0u8; 16];
+            a0[0] = 0x01;
+            a0[1..14].copy_from_slice(nonce);
+            s0[j] = enc_block!(keys_j, _mm_loadu_si128(a0.as_ptr().cast::<__m128i>()));
+            let mut c = enc_block!(keys_j, _mm_loadu_si128(b0.as_ptr().cast::<__m128i>()));
+            let b = _mm_loadu_si128(aads[j].as_ptr().cast::<__m128i>());
+            c = enc_block!(keys_j, _mm_xor_si128(c, b));
+            let mut blk = [0u8; 16];
+            blk[..10].copy_from_slice(&aads[j][16..26]);
+            let b = _mm_loadu_si128(blk.as_ptr().cast::<__m128i>());
+            c = enc_block!(keys_j, _mm_xor_si128(c, b));
+            cbc[j] = c;
+            let mut ctr_block = [0u8; 16];
+            ctr_block[0] = 0x01;
+            ctr_block[1..14].copy_from_slice(nonce);
+            ctr_block[15] = 1;
+            ctr[j] = _mm_loadu_si128(ctr_block.as_ptr().cast::<__m128i>());
+        }
+        let max_len = lens.iter().copied().max().unwrap_or(0);
+        let mut off = 0usize;
+        while off < max_len {
+            for j in 0..4 {
+                let len = lens[j];
+                if off >= len {
+                    continue;
+                }
+                let keys_j = &keys[j].0;
+                let rem = len - off;
+                let ks = enc_block!(keys_j, ctr[j]);
+                let src = srcs[j].add(off);
+                let dst = dsts[j].add(off);
+                if rem >= 16 {
+                    let c = _mm_loadu_si128(src.cast::<__m128i>());
+                    let p = _mm_xor_si128(c, ks);
+                    _mm_storeu_si128(dst.cast::<__m128i>(), p);
+                    cbc[j] = enc_block!(keys_j, _mm_xor_si128(cbc[j], p));
+                } else {
+                    let mut inblock = [0u8; 16];
+                    std::ptr::copy_nonoverlapping(src, inblock.as_mut_ptr(), rem);
+                    let mut kb = [0u8; 16];
+                    _mm_storeu_si128(kb.as_mut_ptr().cast::<__m128i>(), ks);
+                    let mut pt = [0u8; 16];
+                    for i in 0..rem {
+                        pt[i] = inblock[i] ^ kb[i];
+                    }
+                    std::ptr::copy_nonoverlapping(pt.as_ptr(), dst, rem);
+                    let pb = _mm_loadu_si128(pt.as_ptr().cast::<__m128i>());
+                    cbc[j] = enc_block!(keys_j, _mm_xor_si128(cbc[j], pb));
+                }
+                ctr[j] = _mm_add_epi16(ctr[j], inc);
+            }
+            off += 16;
+        }
+        let mut out = [[0u8; 8]; 4];
+        for j in 0..4 {
+            let mut tag = [0u8; 16];
+            _mm_storeu_si128(tag.as_mut_ptr().cast::<__m128i>(), cbc[j]);
+            let mut s0b = [0u8; 16];
+            _mm_storeu_si128(s0b.as_mut_ptr().cast::<__m128i>(), s0[j]);
+            for i in 0..8 {
+                out[j][i] = tag[i] ^ s0b[i];
+            }
+        }
+        out
+    }
+
     #[inline]
     unsafe fn poly_reduce(v0: __m128i, v1: __m128i, v2: __m128i, v3: __m128i) -> __m128i {
         let v2 = _mm_xor_si128(
@@ -2296,6 +2472,62 @@ pub fn ccmp_decrypt_pn_into(
     Ok(p.pn)
 }
 
+/// Decrypt four protected CCMP frames with the same TK directly into their
+/// output buffers, returning the 48-bit PNs. All frames must be `QoS` frames.
+/// # Errors
+///
+/// Returns an error when any frame is malformed or any MIC fails.
+pub fn ccmp_decrypt_batch4_into(
+    tk: &[u8; 16],
+    frames: &[&[u8]; 4],
+    outs: &mut [&mut [u8]; 4],
+) -> Result<[u64; 4], &'static str> {
+    let parsed = [
+        parse_ccmp_frame(frames[0])?,
+        parse_ccmp_frame(frames[1])?,
+        parse_ccmp_frame(frames[2])?,
+        parse_ccmp_frame(frames[3])?,
+    ];
+    let mut pns = [0u64; 4];
+    for j in 0..4 {
+        if outs[j].len() < parsed[j].ct.len() {
+            return Err("short output buffer");
+        }
+        pns[j] = parsed[j].pn;
+    }
+    let all_qos = parsed.iter().all(|p| p.aad_len == 26);
+    #[cfg(target_arch = "x86_64")]
+    if all_qos && aesni_available() {
+        let key = with_aesni_key(tk, |k| *k);
+        let keys = [key; 4];
+        let mut nonces = [[0u8; 13]; 4];
+        let mut aads = [[0u8; 26]; 4];
+        let mut srcs = [std::ptr::null(); 4];
+        let mut lens = [0usize; 4];
+        let mut dsts = [std::ptr::null_mut(); 4];
+        for j in 0..4 {
+            nonces[j] = parsed[j].nonce;
+            aads[j].copy_from_slice(&parsed[j].aad[..26]);
+            srcs[j] = parsed[j].ct.as_ptr();
+            lens[j] = parsed[j].ct.len();
+            dsts[j] = outs[j].as_mut_ptr();
+        }
+        let tags = unsafe {
+            aesni::ccmp_decrypt_batch4_var_into(&keys, &nonces, &aads, &srcs, &lens, &mut dsts)
+        };
+        for j in 0..4 {
+            if tags[j] != parsed[j].mic[..8] {
+                return Err("mic mismatch");
+            }
+        }
+        return Ok(pns);
+    }
+    for j in 0..4 {
+        pns[j] = ccmp_decrypt_pn_into(tk, frames[j], outs[j])?;
+    }
+    Ok(pns)
+}
+
 /// Build a complete encrypted `QoS` data frame (downlink AP → client).
 #[must_use] pub fn build_downlink_frame(
     tk: &[u8; 16],
@@ -2392,15 +2624,6 @@ pub fn write_downlink_frame_qos_into(
     out: &mut Vec<u8>,
 ) {
     let fc: u16 = 0x4288;
-    let mut hdr = [0u8; 34];
-    hdr[0..2].copy_from_slice(&fc.to_le_bytes());
-    hdr[4..10].copy_from_slice(sta);
-    hdr[10..16].copy_from_slice(bssid);
-    hdr[16..22].copy_from_slice(src);
-    hdr[22..24].copy_from_slice(&sc.to_le_bytes());
-    hdr[24] = tid & 0x0f;
-    let be = pn.to_be_bytes();
-    hdr[26..34].copy_from_slice(&[be[7], be[6], 0, 0x20, be[5], be[4], be[3], be[2]]);
     let body_len = 6 + payload.len();
     let total = 34 + body_len + 8;
     let aad = ccmp_aad_encrypt(fc, bssid, tid, sta, src, sc);
@@ -2409,7 +2632,20 @@ pub fn write_downlink_frame_qos_into(
     out.reserve(total);
     unsafe {
         let base = out.as_mut_ptr().add(start);
-        std::ptr::copy_nonoverlapping(hdr.as_ptr(), base, 34);
+        std::ptr::copy_nonoverlapping(fc.to_le_bytes().as_ptr(), base, 2);
+        std::ptr::write_bytes(base.add(2), 0, 2);
+        std::ptr::copy_nonoverlapping(sta.as_ptr(), base.add(4), 6);
+        std::ptr::copy_nonoverlapping(bssid.as_ptr(), base.add(10), 6);
+        std::ptr::copy_nonoverlapping(src.as_ptr(), base.add(16), 6);
+        std::ptr::copy_nonoverlapping(sc.to_le_bytes().as_ptr(), base.add(22), 2);
+        *base.add(24) = tid & 0x0f;
+        *base.add(25) = 0;
+        let be = pn.to_be_bytes();
+        std::ptr::copy_nonoverlapping(
+            [be[7], be[6], 0, 0x20, be[5], be[4], be[3], be[2]].as_ptr(),
+            base.add(26),
+            8,
+        );
         std::ptr::copy_nonoverlapping(
             [0xAAu8, 0xAA, 0x03, 0x00, 0x00, 0x00].as_ptr(),
             base.add(34),
@@ -2422,6 +2658,101 @@ pub fn write_downlink_frame_qos_into(
         out.set_len(start + total);
     }
 }
+/// One downlink CCMP frame for the four-way batch encryptor.
+pub struct CcmpDownlinkBatchFrame<'a> {
+    pub tk: &'a [u8; 16],
+    pub pn: u64,
+    pub bssid: &'a [u8; 6],
+    pub sta: &'a [u8; 6],
+    pub src: [u8; 6],
+    pub sc: u16,
+    pub tid: u8,
+    pub payload: &'a [u8],
+}
+
+/// Build and encrypt four downlink CCMP `QoS` frames in parallel, appending each
+/// complete 802.11 MPDU to its corresponding output buffer. Interleaving the
+/// four independent CBC-MAC chains hides AES-NI round latency on small frames.
+pub fn write_downlink_ccmp_batch_qos_into(
+    frames: &[CcmpDownlinkBatchFrame<'_>; 4],
+    out: &mut [Vec<u8>; 4],
+) {
+    let fc: u16 = 0x4288;
+    let mut starts = [0usize; 4];
+    let mut body_lens = [0usize; 4];
+    let mut aads = [[0u8; 26]; 4];
+    let mut nonces = [[0u8; 13]; 4];
+    for j in 0..4 {
+        let f = &frames[j];
+        let body_len = 6 + f.payload.len();
+        let total = 34 + body_len + 8;
+        aads[j] = ccmp_aad_encrypt(fc, f.bssid, f.tid, f.sta, f.src, f.sc);
+        nonces[j] = ccmp_nonce(f.tid, f.bssid, f.pn);
+        let start = out[j].len();
+        out[j].reserve(total);
+        unsafe {
+            let base = out[j].as_mut_ptr().add(start);
+            std::ptr::copy_nonoverlapping(fc.to_le_bytes().as_ptr(), base, 2);
+            std::ptr::write_bytes(base.add(2), 0, 2);
+            std::ptr::copy_nonoverlapping(f.sta.as_ptr(), base.add(4), 6);
+            std::ptr::copy_nonoverlapping(f.bssid.as_ptr(), base.add(10), 6);
+            std::ptr::copy_nonoverlapping(f.src.as_ptr(), base.add(16), 6);
+            std::ptr::copy_nonoverlapping(f.sc.to_le_bytes().as_ptr(), base.add(22), 2);
+            *base.add(24) = f.tid & 0x0f;
+            *base.add(25) = 0;
+            let be = f.pn.to_be_bytes();
+            std::ptr::copy_nonoverlapping(
+                [be[7], be[6], 0, 0x20, be[5], be[4], be[3], be[2]].as_ptr(),
+                base.add(26),
+                8,
+            );
+            std::ptr::copy_nonoverlapping(
+                [0xAAu8, 0xAA, 0x03, 0x00, 0x00, 0x00].as_ptr(),
+                base.add(34),
+                6,
+            );
+            std::ptr::copy_nonoverlapping(f.payload.as_ptr(), base.add(40), f.payload.len());
+            out[j].set_len(start + 34 + body_len);
+        }
+        starts[j] = start;
+        body_lens[j] = body_len;
+    }
+    let mut mics = [[0u8; 8]; 4];
+    let mut used_aesni = false;
+    #[cfg(target_arch = "x86_64")]
+    if aesni_available() {
+        let keys = [
+            with_aesni_key(frames[0].tk, |k| *k),
+            with_aesni_key(frames[1].tk, |k| *k),
+            with_aesni_key(frames[2].tk, |k| *k),
+            with_aesni_key(frames[3].tk, |k| *k),
+        ];
+        let (o0, rest) = out.split_at_mut(1);
+        let (o1, rest) = rest.split_at_mut(1);
+        let (o2, o3) = rest.split_at_mut(1);
+        let mut bufs: [&mut [u8]; 4] = [
+            &mut o0[0][starts[0] + 34..starts[0] + 34 + body_lens[0]],
+            &mut o1[0][starts[1] + 34..starts[1] + 34 + body_lens[1]],
+            &mut o2[0][starts[2] + 34..starts[2] + 34 + body_lens[2]],
+            &mut o3[0][starts[3] + 34..starts[3] + 34 + body_lens[3]],
+        ];
+        mics = unsafe {
+            aesni::ccmp_encrypt_batch4_var_in_place(&keys, &nonces, &aads, &mut bufs)
+        };
+        used_aesni = true;
+    }
+    if !used_aesni {
+        for j in 0..4 {
+            let start = starts[j];
+            let body = &mut out[j][start + 34..start + 34 + body_lens[j]];
+            mics[j] = ccmp_encrypt_in_place(frames[j].tk, &nonces[j], &aads[j], body);
+        }
+    }
+    for j in 0..4 {
+        out[j].extend_from_slice(&mics[j]);
+    }
+}
+
 /// Build a downlink `QoS` frame carrying an A-MSDU (`QoS` Control A-MSDU Present
 /// bit set). `amsdu_plaintext` is the concatenated A-MSDU subframe stream.
 #[must_use] pub fn build_downlink_frame_amsdu_qos(
@@ -2953,15 +3284,6 @@ pub fn write_downlink_frame_gcmp_qos_into(
     out: &mut Vec<u8>,
 ) {
     let fc: u16 = 0x4288;
-    let mut hdr = [0u8; 34];
-    hdr[0..2].copy_from_slice(&fc.to_le_bytes());
-    hdr[4..10].copy_from_slice(sta);
-    hdr[10..16].copy_from_slice(bssid);
-    hdr[16..22].copy_from_slice(src);
-    hdr[22..24].copy_from_slice(&sc.to_le_bytes());
-    hdr[24] = tid & 0x0f;
-    let be = pn.to_be_bytes();
-    hdr[26..34].copy_from_slice(&[be[7], be[6], 0, 0x20, be[5], be[4], be[3], be[2]]);
     let body_len = 6 + payload.len();
     let total = 34 + body_len + 16;
     let aad = gcmp_aad_encrypt(fc, bssid, tid, sta, src, sc);
@@ -2970,7 +3292,20 @@ pub fn write_downlink_frame_gcmp_qos_into(
     out.reserve(total);
     unsafe {
         let base = out.as_mut_ptr().add(start);
-        std::ptr::copy_nonoverlapping(hdr.as_ptr(), base, 34);
+        std::ptr::copy_nonoverlapping(fc.to_le_bytes().as_ptr(), base, 2);
+        std::ptr::write_bytes(base.add(2), 0, 2);
+        std::ptr::copy_nonoverlapping(sta.as_ptr(), base.add(4), 6);
+        std::ptr::copy_nonoverlapping(bssid.as_ptr(), base.add(10), 6);
+        std::ptr::copy_nonoverlapping(src.as_ptr(), base.add(16), 6);
+        std::ptr::copy_nonoverlapping(sc.to_le_bytes().as_ptr(), base.add(22), 2);
+        *base.add(24) = tid & 0x0f;
+        *base.add(25) = 0;
+        let be = pn.to_be_bytes();
+        std::ptr::copy_nonoverlapping(
+            [be[7], be[6], 0, 0x20, be[5], be[4], be[3], be[2]].as_ptr(),
+            base.add(26),
+            8,
+        );
         std::ptr::copy_nonoverlapping(
             [0xAAu8, 0xAA, 0x03, 0x00, 0x00, 0x00].as_ptr(),
             base.add(34),
@@ -6266,6 +6601,74 @@ mod gcmp_tests {
             let mic = ccmp_encrypt_in_place(&tk, &nonce, &aad, &mut seq[j]);
             assert_eq!(batch[j], seq[j]);
             assert_eq!(mics[j], mic);
+        }
+    }
+
+    #[test]
+    fn ccmp_downlink_batch_matches_sequential() {
+        let tk = [0x11u8; 16];
+        let bssid = [0x6e, 0x63, 0xf8, 0x51, 0xd9, 0x52];
+        let sta = [0x02, 0x00, 0x00, 0x00, 0x00, 0x21];
+        let src = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
+        let payload_lens = [0usize, 1, 15, 1510];
+        let payloads: Vec<Vec<u8>> = payload_lens
+            .iter()
+            .map(|&len| (0..len).map(|i| (i * 7 + 3) as u8).collect())
+            .collect();
+        let pns = [1u64, 2, 0x1234_5678, 0x00ff_ffff_ffff];
+        let scs = [0x10u16, 0x20, 0x30, 0x40];
+        let prefixes = [[0xAAu8; 14], [0xBBu8; 14], [0xCCu8; 14], [0xDDu8; 14]];
+        let mut batch = [0usize, 1, 2, 3].map(|i| prefixes[i].to_vec());
+        let frames = [
+            CcmpDownlinkBatchFrame {
+                tk: &tk,
+                pn: pns[0],
+                bssid: &bssid,
+                sta: &sta,
+                src,
+                sc: scs[0],
+                tid: 0,
+                payload: &payloads[0],
+            },
+            CcmpDownlinkBatchFrame {
+                tk: &tk,
+                pn: pns[1],
+                bssid: &bssid,
+                sta: &sta,
+                src,
+                sc: scs[1],
+                tid: 0,
+                payload: &payloads[1],
+            },
+            CcmpDownlinkBatchFrame {
+                tk: &tk,
+                pn: pns[2],
+                bssid: &bssid,
+                sta: &sta,
+                src,
+                sc: scs[2],
+                tid: 0,
+                payload: &payloads[2],
+            },
+            CcmpDownlinkBatchFrame {
+                tk: &tk,
+                pn: pns[3],
+                bssid: &bssid,
+                sta: &sta,
+                src,
+                sc: scs[3],
+                tid: 0,
+                payload: &payloads[3],
+            },
+        ];
+        write_downlink_ccmp_batch_qos_into(&frames, &mut batch);
+        for j in 0..4 {
+            let mut seq = Vec::new();
+            write_downlink_frame_qos_into(
+                &tk, pns[j], &bssid, &sta, &src, &sta, scs[j], 0, &payloads[j], &mut seq,
+            );
+            assert_eq!(&batch[j][..14], &prefixes[j]);
+            assert_eq!(&batch[j][14..], seq.as_slice());
         }
     }
 

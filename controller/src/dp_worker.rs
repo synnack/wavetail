@@ -21,6 +21,8 @@ use std::sync::{Arc, RwLock};
 
 /// TAP read buffer. 4096 covers a full-MTU raw 802.11 chunk plus headers.
 const IO_BUF_SIZE: usize = 4096;
+/// Maximum downlink frames drained per poll event and batched together.
+const TAP_BATCH_MAX: usize = 4;
 /// Event-loop poll timeout: long enough to batch, short enough to keep
 /// per-client octet accounting flush intervals accurate.
 const TAP_POLL_TIMEOUT_MS: libc::c_int = 50;
@@ -37,6 +39,8 @@ struct Worker {
     acl_cache: crate::acl::AclCache,
     last_pn: FastMap<([u8; 6], u8, [u8; 16]), u64>,
     local_ifaces: FastMap<[u8; 6], Arc<str>>,
+    uplink_scratch: Vec<u8>,
+    uplink_batch_scratch: [Vec<u8>; TAP_BATCH_MAX],
     reasm: crate::splitmac::ChunkReassembler,
     last_expire: u64,
     tx_state: FastMap<[u8; 6], ClientTx>,
@@ -203,69 +207,255 @@ fn handle_ctrl_msg(w: &mut Worker, msg: CtrlMsg) -> bool {
     }
 }
 
-fn handle_downlink_frame(w: &mut Worker, frame: &[u8], vid: u16, now: u64) {
-    use crate::wire::{ETH_ALEN, ETH_HDR_LEN, MAC_MULTICAST_BIT};
-    if frame.len() < ETH_HDR_LEN {
-        return;
-    }
-    let default_vlan = w.shared.split_default_vlan.load(Ordering::Relaxed);
-    let mut dst = [0u8; ETH_ALEN];
-    dst.copy_from_slice(&frame[0..ETH_ALEN]);
-    let seq = w.shared.store.crypto_mutation_seq();
-    if seq != w.crypto_seq {
-        dataplane::sync_crypto_cache(&w.shared.store, &mut w.crypto_cache, now);
-        w.crypto_seq = seq;
-    }
-    let tx_fd = w.tx_fd;
-    if dst[0] & MAC_MULTICAST_BIT != 0 {
-        let shared = &w.shared;
-        let tx_state = &mut w.tx_state;
-        let acl_cache = &w.acl_cache;
-        for (client, crypto) in &w.crypto_cache {
-            if now >= crypto.expires_at_ms
-                || dataplane::effective_client_vlan(crypto.vlan, default_vlan) != vid
-            {
-                continue;
-            }
-            if !acl_cache.allows_local(client, frame, true) {
-                continue;
-            }
-            dataplane::send_downlink_single_with(
-                shared,
-                tx_state,
+fn flush_downlink_group(
+    w: &mut Worker,
+    tx_fd: RawFd,
+    group_client: &mut Option<[u8; 6]>,
+    group_crypto: &mut Option<crate::splitmac::ClientCrypto>,
+    group_frames: &mut Vec<&[u8]>,
+    now: u64,
+) {
+    if let (Some(client), Some(crypto)) = (*group_client, group_crypto.as_ref()) {
+        if group_frames.len() == 4 && crypto.kind == crate::splitmac::CryptoKind::Ccmp {
+            let eths: [&[u8]; 4] = [
+                group_frames[0],
+                group_frames[1],
+                group_frames[2],
+                group_frames[3],
+            ];
+            dataplane::send_downlink_batch4_with(
+                &w.shared,
+                &mut w.tx_state,
                 client,
                 crypto,
-                frame,
+                &eths,
                 now,
                 &mut |idx, wire| dataplane::send_wire(tx_fd, idx, wire),
             );
+        } else {
+            for eth in group_frames.iter() {
+                dataplane::send_downlink_single_with(
+                    &w.shared,
+                    &mut w.tx_state,
+                    client,
+                    crypto,
+                    eth,
+                    now,
+                    &mut |idx, wire| dataplane::send_wire(tx_fd, idx, wire),
+                );
+            }
         }
-        return;
     }
-    let Some((dst, crypto)) = dataplane::prepare_downlink_frame(
-        &w.shared,
+    group_frames.clear();
+    *group_client = None;
+    *group_crypto = None;
+}
+
+fn handle_downlink_batch(w: &mut Worker, frames: &[Vec<u8>], vids: &[u16], now: u64) {
+    use crate::wire::{ETH_ALEN, ETH_HDR_LEN, MAC_MULTICAST_BIT};
+    let default_vlan = w.shared.split_default_vlan.load(Ordering::Relaxed);
+    let tx_fd = w.tx_fd;
+    let mut group_client: Option<[u8; 6]> = None;
+    let mut group_crypto: Option<crate::splitmac::ClientCrypto> = None;
+    let mut group_frames: Vec<&[u8]> = Vec::with_capacity(4);
+    for (frame, &vid) in frames.iter().zip(vids.iter()) {
+        let frame = frame.as_slice();
+        if frame.len() < ETH_HDR_LEN {
+            continue;
+        }
+        let mut dst = [0u8; ETH_ALEN];
+        dst.copy_from_slice(&frame[0..ETH_ALEN]);
+        if dst[0] & MAC_MULTICAST_BIT != 0 {
+            flush_downlink_group(
+                w, tx_fd, &mut group_client, &mut group_crypto, &mut group_frames, now,
+            );
+            let seq = w.shared.store.crypto_mutation_seq();
+            if seq != w.crypto_seq {
+                dataplane::sync_crypto_cache(&w.shared.store, &mut w.crypto_cache, now);
+                w.crypto_seq = seq;
+            }
+            for (client, crypto) in &w.crypto_cache {
+                if now >= crypto.expires_at_ms
+                    || dataplane::effective_client_vlan(crypto.vlan, default_vlan) != vid
+                {
+                    continue;
+                }
+                if !w.acl_cache.allows_local(client, frame, true) {
+                    continue;
+                }
+                let client = *client;
+                dataplane::send_downlink_single_with(
+                    &w.shared,
+                    &mut w.tx_state,
+                    client,
+                    crypto,
+                    frame,
+                    now,
+                    &mut |idx, wire| dataplane::send_wire(tx_fd, idx, wire),
+                );
+            }
+            continue;
+        }
+        let Some((dst, crypto)) = dataplane::prepare_downlink_frame(
+            &w.shared,
+            &mut w.crypto_cache,
+            &mut w.crypto_seq,
+            frame,
+            now,
+        ) else {
+            continue;
+        };
+        if dataplane::effective_client_vlan(crypto.vlan, default_vlan) != vid {
+            continue;
+        }
+        if !w.acl_cache.allows_local(&dst, frame, true) {
+            continue;
+        }
+        let same_group = group_client == Some(dst)
+            && group_crypto.as_ref().is_some_and(|c| {
+                c.kind == crypto.kind && c.tk == crypto.tk && c.aa == crypto.aa
+            });
+        if !same_group {
+            flush_downlink_group(
+                w, tx_fd, &mut group_client, &mut group_crypto, &mut group_frames, now,
+            );
+            group_client = Some(dst);
+            group_crypto = Some(crypto);
+        }
+        group_frames.push(frame);
+        if group_frames.len() == 4 {
+            flush_downlink_group(
+                w, tx_fd, &mut group_client, &mut group_crypto, &mut group_frames, now,
+            );
+        }
+    }
+    flush_downlink_group(
+        w, tx_fd, &mut group_client, &mut group_crypto, &mut group_frames, now,
+    );
+}
+
+fn resolve_worker_ifname(w: &mut Worker, ifindex: i32) -> Option<Arc<str>> {
+    if let Some(name) = w.ifnames.get(&ifindex) {
+        return Some(name.clone());
+    }
+    let name: Arc<str> = Arc::from(dataplane::ifname_for_index(ifindex)?);
+    w.ifnames.insert(ifindex, name.clone());
+    Some(name)
+}
+
+fn process_uplink_single_worker(
+    w: &mut Worker,
+    frame: &[u8],
+    ifname: &Arc<str>,
+    now: u64,
+    eapol_pending: &mut Vec<Vec<u8>>,
+) {
+    let mut eapol = |full: &[u8]| -> Result<bool, String> {
+        if crate::eap_relay::parse_eapol_frame_from_80211(full).is_some() {
+            eapol_pending.push(full.to_vec());
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    };
+    let tap_fd = w.tap_fd;
+    let shared = &w.shared;
+    let acl_cache = &mut w.acl_cache;
+    dataplane::process_uplink_frame(
+        shared,
+        frame,
+        now,
+        &mut w.reasm,
+        &mut w.last_expire,
         &mut w.crypto_cache,
         &mut w.crypto_seq,
-        frame,
-        now,
-    ) else {
-        return;
-    };
-    if dataplane::effective_client_vlan(crypto.vlan, default_vlan) != vid {
-        return;
-    }
-    if !w.acl_cache.allows_local(&dst, frame, true) {
-        return;
-    }
-    dataplane::send_downlink_single_with(
-        &w.shared,
-        &mut w.tx_state,
-        dst,
-        &crypto,
-        frame,
-        now,
-        &mut |idx, wire| dataplane::send_wire(tx_fd, idx, wire),
+        &mut w.last_pn,
+        &mut w.local_ifaces,
+        ifname,
+        &mut w.uplink_scratch,
+        &mut eapol,
+        &mut |eth| {
+            if eth.len() >= crate::wire::ETH_HDR_LEN {
+                let mut src = [0u8; crate::wire::ETH_ALEN];
+                src.copy_from_slice(&eth[6..6 + crate::wire::ETH_ALEN]);
+                if !acl_cache.allows_local(&src, eth, false) {
+                    return;
+                }
+            }
+            let written = unsafe {
+                libc::write(
+                    tap_fd,
+                    eth.as_ptr().cast::<libc::c_void>(),
+                    eth.len(),
+                )
+            };
+            if written < 0 {
+                dataplane::log_err(
+                    shared,
+                    format_args!("tap write failed: {}", std::io::Error::last_os_error()),
+                );
+            }
+        },
     );
+}
+
+fn process_uplink_group_worker(
+    w: &mut Worker,
+    frames: &[&[u8]],
+    ifname: &Arc<str>,
+    now: u64,
+    eapol_pending: &mut Vec<Vec<u8>>,
+) {
+    if frames.len() == TAP_BATCH_MAX {
+        let batch: [&[u8]; TAP_BATCH_MAX] = [
+            frames[0],
+            frames[1],
+            frames[2],
+            frames[3],
+        ];
+        let tap_fd = w.tap_fd;
+        let shared = &w.shared;
+        let acl_cache = &mut w.acl_cache;
+        let handled = dataplane::process_uplink_batch4(
+            shared,
+            &batch,
+            now,
+            &mut w.crypto_cache,
+            &mut w.crypto_seq,
+            &mut w.last_pn,
+            &mut w.local_ifaces,
+            ifname,
+            &mut w.uplink_batch_scratch,
+            &mut |eth| {
+                if eth.len() >= crate::wire::ETH_HDR_LEN {
+                    let mut src = [0u8; crate::wire::ETH_ALEN];
+                    src.copy_from_slice(&eth[6..6 + crate::wire::ETH_ALEN]);
+                    if !acl_cache.allows_local(&src, eth, false) {
+                        return;
+                    }
+                }
+                let written = unsafe {
+                    libc::write(
+                        tap_fd,
+                        eth.as_ptr().cast::<libc::c_void>(),
+                        eth.len(),
+                    )
+                };
+                if written < 0 {
+                    dataplane::log_err(
+                        shared,
+                        format_args!("tap write failed: {}", std::io::Error::last_os_error()),
+                    );
+                }
+            },
+        );
+        if handled {
+            return;
+        }
+    }
+    for frame in frames {
+        process_uplink_single_worker(w, frame, ifname, now, eapol_pending);
+    }
 }
 
 fn pin_to_cpu(cpu: usize) {
@@ -344,6 +534,8 @@ pub fn run_from_args() -> Result<(), Box<dyn std::error::Error>> {
         acl_cache: crate::acl::AclCache::new(),
         last_pn: FastMap::default(),
         local_ifaces: FastMap::default(),
+        uplink_scratch: Vec::new(),
+        uplink_batch_scratch: std::array::from_fn(|_| Vec::new()),
         reasm: crate::splitmac::ChunkReassembler::new(),
         last_expire: 0,
         tx_state: FastMap::default(),
@@ -359,8 +551,13 @@ pub fn run_from_args() -> Result<(), Box<dyn std::error::Error>> {
     };
     send_ctrl(&mut w.ctrl, &WorkerMsg::Ready { shard })?;
 
-    let mut tap_buf = vec![0u8; IO_BUF_SIZE];
-    let mut rx_buf = vec![0u8; IO_BUF_SIZE];
+    let mut tap_bufs: [Vec<u8>; TAP_BATCH_MAX] =
+        std::array::from_fn(|_| vec![0u8; IO_BUF_SIZE]);
+    let mut tap_vids = [0u16; TAP_BATCH_MAX];
+    let mut rx_bufs: [Vec<u8>; TAP_BATCH_MAX] =
+        std::array::from_fn(|_| vec![0u8; IO_BUF_SIZE]);
+    let mut rx_lens = [0usize; TAP_BATCH_MAX];
+    let mut rx_ifindices = [0i32; TAP_BATCH_MAX];
     loop {
         let mut fds = [
             libc::pollfd { fd: w.tap_fd, events: libc::POLLIN, revents: 0 },
@@ -408,100 +605,115 @@ pub fn run_from_args() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         if fds[0].revents & libc::POLLIN != 0 {
-            let n = unsafe {
-                libc::read(
-                    w.tap_fd,
-                    tap_buf.as_mut_ptr().cast::<libc::c_void>(),
-                    tap_buf.len(),
-                )
-            };
-            if n > 0 {
+            let tap_fd = w.tap_fd;
+            let mut count = 0usize;
+            while count < TAP_BATCH_MAX {
+                let n = unsafe {
+                    libc::read(
+                        tap_fd,
+                        tap_bufs[count].as_mut_ptr().cast::<libc::c_void>(),
+                        tap_bufs[count].len(),
+                    )
+                };
+                if n <= 0 {
+                    break;
+                }
+                tap_bufs[count].truncate(n as usize);
                 let default_vlan = w.shared.split_default_vlan.load(Ordering::Relaxed);
-                let (vid, clean) = dataplane::parse_tap_vlan(&tap_buf[..n as usize], default_vlan);
+                tap_vids[count] =
+                    dataplane::strip_tap_vlan_in_place(&mut tap_bufs[count], default_vlan);
+                count += 1;
+                if count == TAP_BATCH_MAX {
+                    break;
+                }
+                let mut pfd = libc::pollfd {
+                    fd: tap_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let ready = unsafe { libc::poll(&mut pfd, 1, 0) };
+                if ready <= 0 || pfd.revents & libc::POLLIN == 0 {
+                    break;
+                }
+            }
+            if count > 0 {
                 let now = crate::now_ms_coarse();
-                handle_downlink_frame(&mut w, &clean, vid, now);
+                handle_downlink_batch(
+                    &mut w,
+                    &tap_bufs[..count],
+                    &tap_vids[..count],
+                    now,
+                );
             }
         }
         if fds[1].revents & libc::POLLIN != 0 {
-            let mut sll: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
-            let mut slen = std::mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t;
-            let n = unsafe {
-                libc::recvfrom(
-                    w.rx_fd,
-                    rx_buf.as_mut_ptr().cast::<libc::c_void>(),
-                    rx_buf.len(),
-                    0,
-                    (&raw mut sll).cast::<libc::sockaddr>(),
-                    &mut slen,
-                )
-            };
-            if n > 0 && sll.sll_pkttype != dataplane::PACKET_OUTGOING {
-                let ifindex = sll.sll_ifindex;
-                let ifname: Arc<str> = if let Some(name) = w.ifnames.get(&ifindex) {
-                    name.clone()
-                } else {
-                    match dataplane::ifname_for_index(ifindex) {
-                        Some(name) => {
-                            let name: Arc<str> = Arc::from(name);
-                            w.ifnames.insert(ifindex, name.clone());
-                            name
-                        }
-                        None => continue,
-                    }
+            let rx_fd = w.rx_fd;
+            let mut count = 0usize;
+            while count < TAP_BATCH_MAX {
+                let mut sll: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
+                let mut slen = std::mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t;
+                let n = unsafe {
+                    libc::recvfrom(
+                        rx_fd,
+                        rx_bufs[count].as_mut_ptr().cast::<libc::c_void>(),
+                        rx_bufs[count].len(),
+                        0,
+                        (&raw mut sll).cast::<libc::sockaddr>(),
+                        &mut slen,
+                    )
                 };
-                if !ifname.starts_with("gre-") {
+                if n <= 0 {
+                    break;
+                }
+                if sll.sll_pkttype == dataplane::PACKET_OUTGOING {
+                    // Drain outgoing copies without consuming a batch slot.
                     continue;
                 }
-                let frame = &rx_buf[..n as usize];
+                rx_lens[count] = n as usize;
+                rx_ifindices[count] = sll.sll_ifindex;
+                count += 1;
+                if count == TAP_BATCH_MAX {
+                    break;
+                }
+                let mut pfd = libc::pollfd {
+                    fd: rx_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let ready = unsafe { libc::poll(&mut pfd, 1, 0) };
+                if ready <= 0 || pfd.revents & libc::POLLIN == 0 {
+                    break;
+                }
+            }
+            if count > 0 {
                 let now = crate::now_ms_coarse();
                 let mut eapol_pending: Vec<Vec<u8>> = Vec::new();
-                {
-                    let mut eapol = |full: &[u8]| -> Result<bool, String> {
-                        if crate::eap_relay::parse_eapol_frame_from_80211(full).is_some() {
-                            eapol_pending.push(full.to_vec());
-                            Ok(true)
-                        } else {
-                            Ok(false)
-                        }
+                let mut start = 0usize;
+                while start < count {
+                    let ifindex = rx_ifindices[start];
+                    let mut end = start + 1;
+                    while end < count && rx_ifindices[end] == ifindex {
+                        end += 1;
+                    }
+                    let Some(ifname) = resolve_worker_ifname(&mut w, ifindex) else {
+                        start = end;
+                        continue;
                     };
-                    let tap_fd = w.tap_fd;
-                    let shared = &w.shared;
-                    let acl_cache = &mut w.acl_cache;
-                    dataplane::process_uplink_frame(
-                        shared,
-                        frame,
-                        now,
-                        &mut w.reasm,
-                        &mut w.last_expire,
-                        &mut w.crypto_cache,
-                        &mut w.crypto_seq,
-                        &mut w.last_pn,
-                        &mut w.local_ifaces,
+                    if !ifname.starts_with("gre-") {
+                        start = end;
+                        continue;
+                    }
+                    let group: Vec<&[u8]> = (start..end)
+                        .map(|i| &rx_bufs[i][..rx_lens[i]])
+                        .collect();
+                    process_uplink_group_worker(
+                        &mut w,
+                        &group,
                         &ifname,
-                        &mut eapol,
-                        &mut |eth| {
-                            if eth.len() >= crate::wire::ETH_HDR_LEN {
-                                let mut src = [0u8; crate::wire::ETH_ALEN];
-                                src.copy_from_slice(&eth[6..6 + crate::wire::ETH_ALEN]);
-                                if !acl_cache.allows_local(&src, eth, false) {
-                                    return;
-                                }
-                            }
-                            let w = unsafe {
-                                libc::write(
-                                    tap_fd,
-                                    eth.as_ptr().cast::<libc::c_void>(),
-                                    eth.len(),
-                                )
-                            };
-                            if w < 0 {
-                                dataplane::log_err(
-                                    shared,
-                                    format_args!("tap write failed: {}", std::io::Error::last_os_error()),
-                                );
-                            }
-                        },
+                        now,
+                        &mut eapol_pending,
                     );
+                    start = end;
                 }
                 for raw in eapol_pending {
                     let _ = send_ctrl(

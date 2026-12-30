@@ -765,6 +765,178 @@ pub fn decrypt_uplink_frames_with_tk(
     Ok((frames, client, tid, pn))
 }
 
+struct UplinkSingleMeta {
+    client: [u8; 6],
+    tid: u8,
+    to_ds: bool,
+    a1: [u8; 6],
+    a2: [u8; 6],
+    a3: [u8; 6],
+    ct_len: usize,
+}
+
+fn parse_uplink_single(raw: &[u8], kind: CryptoKind) -> Result<Option<UplinkSingleMeta>, String> {
+    if raw.len() < IEEE80211_HDR_LEN {
+        return Err("short 802.11 frame".into());
+    }
+    let fc = u16::from_le_bytes([raw[0], raw[1]]);
+    if (fc & IEEE80211_FC_TYPE_MASK) != IEEE80211_FC_TYPE_DATA {
+        return Err("not a data frame".into());
+    }
+    if fc & IEEE80211_FC_PROTECTED == 0 {
+        return Err("not protected".into());
+    }
+    let to_ds = fc & IEEE80211_FC_TO_DS != 0;
+    let from_ds = fc & IEEE80211_FC_FROM_DS != 0;
+    if to_ds && from_ds {
+        return Err("4-address not supported".into());
+    }
+    let qos = is_qos(fc);
+    let hdr_len = IEEE80211_HDR_LEN + if qos { IEEE80211_QOS_CTL_LEN } else { 0 };
+    if raw.len() < hdr_len {
+        return Err("short header".into());
+    }
+    let qos_ctl = if qos {
+        u16::from_le_bytes([raw[IEEE80211_HDR_LEN], raw[IEEE80211_HDR_LEN + 1]])
+    } else {
+        0
+    };
+    if qos && (qos_ctl & IEEE80211_QOS_AMSDU_PRESENT) != 0 {
+        return Ok(None);
+    }
+    let a1: [u8; 6] = raw[IEEE80211_ADDR1_OFFSET..IEEE80211_ADDR1_OFFSET + IEEE80211_ADDR_LEN]
+        .try_into()
+        .unwrap();
+    let a2: [u8; 6] = raw[IEEE80211_ADDR2_OFFSET..IEEE80211_ADDR2_OFFSET + IEEE80211_ADDR_LEN]
+        .try_into()
+        .unwrap();
+    let a3: [u8; 6] = raw[IEEE80211_ADDR3_OFFSET..IEEE80211_ADDR3_OFFSET + IEEE80211_ADDR_LEN]
+        .try_into()
+        .unwrap();
+    let client: [u8; 6] = if to_ds {
+        a2
+    } else if from_ds {
+        a1
+    } else {
+        return Err("not a DS frame".into());
+    };
+    let tid = if qos { (qos_ctl & IEEE80211_QOS_TID_MASK) as u8 } else { 0 };
+    let mic_len = match kind {
+        CryptoKind::Ccmp => CCMP_MIC_LEN,
+        CryptoKind::Gcmp => GCMP_MIC_LEN,
+        CryptoKind::Open => return Err("open kind on protected path".into()),
+    };
+    let ct_len = raw
+        .len()
+        .checked_sub(hdr_len + CCMP_HDR_LEN + mic_len)
+        .ok_or("short protected frame")?;
+    Ok(Some(UplinkSingleMeta { client, tid, to_ds, a1, a2, a3, ct_len }))
+}
+
+/// Fast single-frame protected uplink decrypt into a reusable Ethernet buffer.
+/// Returns `Ok(None)` for A-MSDU frames (caller uses the general path).
+/// # Errors
+///
+/// Returns an error when the protected frame is malformed or authentication fails.
+pub fn decrypt_uplink_single_into(
+    raw: &[u8],
+    tk: &[u8; 16],
+    kind: CryptoKind,
+    eth_out: &mut Vec<u8>,
+) -> Result<Option<([u8; 6], u8, u64)>, String> {
+    let Some(meta) = parse_uplink_single(raw, kind)? else {
+        return Ok(None);
+    };
+    eth_out.clear();
+    eth_out.resize(ETH_ALEN + meta.ct_len, 0);
+    let pn = match kind {
+        CryptoKind::Ccmp => ptk::ccmp_decrypt_pn_into(tk, raw, &mut eth_out[ETH_ALEN..]),
+        CryptoKind::Gcmp => ptk::gcmp_decrypt_pn_into(tk, raw, &mut eth_out[ETH_ALEN..]),
+        CryptoKind::Open => unreachable!(),
+    }
+    .map_err(std::string::ToString::to_string)?;
+    if eth_out.len() < ETH_ALEN + LLC_SNAP_PREFIX.len()
+        || eth_out[ETH_ALEN..ETH_ALEN + LLC_SNAP_PREFIX.len()] != LLC_SNAP_PREFIX
+    {
+        return Err("not LLC/SNAP".into());
+    }
+    if meta.to_ds {
+        eth_out[0..ETH_ALEN].copy_from_slice(&meta.a3);
+        eth_out[ETH_ALEN..2 * ETH_ALEN].copy_from_slice(&meta.a2);
+    } else {
+        eth_out[0..ETH_ALEN].copy_from_slice(&meta.a1);
+        eth_out[ETH_ALEN..2 * ETH_ALEN].copy_from_slice(&meta.a3);
+    }
+    Ok(Some((meta.client, meta.tid, pn)))
+}
+
+type UplinkBatchDecrypted = [([u8; 6], u8, u64); 4];
+
+/// Fast four-frame CCMP uplink decrypt for one client into reusable Ethernet
+/// buffers. Returns `Ok(None)` when the batch must fall back to the general
+/// single-frame path (non-CCMP, A-MSDU, or mixed clients).
+/// # Errors
+///
+/// Returns an error when a frame is malformed or authentication fails.
+pub fn decrypt_uplink_batch4_into(
+    raws: &[&[u8]; 4],
+    tk: &[u8; 16],
+    kind: CryptoKind,
+    eth_outs: &mut [Vec<u8>; 4],
+) -> Result<Option<UplinkBatchDecrypted>, String> {
+    if kind != CryptoKind::Ccmp {
+        return Ok(None);
+    }
+    let mut metas_vec = Vec::with_capacity(4);
+    for raw in raws {
+        match parse_uplink_single(raw, kind)? {
+            Some(meta) => metas_vec.push(meta),
+            None => return Ok(None),
+        }
+    }
+    let Ok(metas) = <Vec<UplinkSingleMeta> as TryInto<[UplinkSingleMeta; 4]>>::try_into(metas_vec) else {
+        unreachable!("four parsed uplink frames");
+    };
+    let client = metas[0].client;
+    if metas.iter().any(|m| m.client != client) {
+        return Ok(None);
+    }
+    for j in 0..4 {
+        eth_outs[j].clear();
+        eth_outs[j].resize(ETH_ALEN + metas[j].ct_len, 0);
+    }
+    let pns = {
+        let (o0, rest) = eth_outs.split_at_mut(1);
+        let (o1, rest) = rest.split_at_mut(1);
+        let (o2, o3) = rest.split_at_mut(1);
+        let mut outs: [&mut [u8]; 4] = [
+            &mut o0[0][ETH_ALEN..],
+            &mut o1[0][ETH_ALEN..],
+            &mut o2[0][ETH_ALEN..],
+            &mut o3[0][ETH_ALEN..],
+        ];
+        ptk::ccmp_decrypt_batch4_into(tk, raws, &mut outs)
+            .map_err(std::string::ToString::to_string)?
+    };
+    let mut out_meta = [([0u8; 6], 0u8, 0u64); 4];
+    for j in 0..4 {
+        if eth_outs[j].len() < ETH_ALEN + LLC_SNAP_PREFIX.len()
+            || eth_outs[j][ETH_ALEN..ETH_ALEN + LLC_SNAP_PREFIX.len()] != LLC_SNAP_PREFIX
+        {
+            return Err("not LLC/SNAP".into());
+        }
+        if metas[j].to_ds {
+            eth_outs[j][0..ETH_ALEN].copy_from_slice(&metas[j].a3);
+            eth_outs[j][ETH_ALEN..2 * ETH_ALEN].copy_from_slice(&metas[j].a2);
+        } else {
+            eth_outs[j][0..ETH_ALEN].copy_from_slice(&metas[j].a1);
+            eth_outs[j][ETH_ALEN..2 * ETH_ALEN].copy_from_slice(&metas[j].a3);
+        }
+        out_meta[j] = (metas[j].client, metas[j].tid, pns[j]);
+    }
+    Ok(Some(out_meta))
+}
+
 /// Decrypt an uplink raw 802.11 frame into one or more Ethernet frames.
 /// Returns (`ethernet_frames`, `client_mac`, tid, pn, `tk_hex`).
 /// # Errors
@@ -982,6 +1154,86 @@ pub fn append_downlink_for_crypto_into(
             Ok(())
         }
     }
+}
+
+/// Append four downlink MPDUs for one client to their output buffers.
+/// CCMP uses the four-way batch encryptor to hide AES-NI CBC-MAC latency.
+/// # Errors
+///
+/// Returns an error when any frame is too short or encryption fails.
+/// # Panics
+///
+/// Panics if an internal invariant is violated.
+pub fn append_downlink_batch_for_crypto_into(
+    crypto: &ClientCrypto,
+    client: &[u8; 6],
+    eths: &[&[u8]; 4],
+    pns: &[u64; 4],
+    scs: &[u16; 4],
+    tid: u8,
+    out: &mut [Vec<u8>; 4],
+) -> Result<(), String> {
+    for eth in eths {
+        if eth.len() < ETH_HDR_LEN {
+            return Err("short ethernet frame".into());
+        }
+    }
+    if crypto.kind != CryptoKind::Ccmp {
+        for j in 0..4 {
+            append_downlink_for_crypto_into(
+                crypto, client, eths[j], pns[j], scs[j], tid, &mut out[j],
+            )?;
+        }
+        return Ok(());
+    }
+    let src0: [u8; 6] = eths[0][ETH_ALEN..2 * ETH_ALEN].try_into().unwrap();
+    let src1: [u8; 6] = eths[1][ETH_ALEN..2 * ETH_ALEN].try_into().unwrap();
+    let src2: [u8; 6] = eths[2][ETH_ALEN..2 * ETH_ALEN].try_into().unwrap();
+    let src3: [u8; 6] = eths[3][ETH_ALEN..2 * ETH_ALEN].try_into().unwrap();
+    let frames = [
+        ptk::CcmpDownlinkBatchFrame {
+            tk: &crypto.tk,
+            pn: pns[0],
+            bssid: &crypto.aa,
+            sta: client,
+            src: src0,
+            sc: scs[0],
+            tid,
+            payload: &eths[0][ETH_ETHERTYPE_OFFSET..],
+        },
+        ptk::CcmpDownlinkBatchFrame {
+            tk: &crypto.tk,
+            pn: pns[1],
+            bssid: &crypto.aa,
+            sta: client,
+            src: src1,
+            sc: scs[1],
+            tid,
+            payload: &eths[1][ETH_ETHERTYPE_OFFSET..],
+        },
+        ptk::CcmpDownlinkBatchFrame {
+            tk: &crypto.tk,
+            pn: pns[2],
+            bssid: &crypto.aa,
+            sta: client,
+            src: src2,
+            sc: scs[2],
+            tid,
+            payload: &eths[2][ETH_ETHERTYPE_OFFSET..],
+        },
+        ptk::CcmpDownlinkBatchFrame {
+            tk: &crypto.tk,
+            pn: pns[3],
+            bssid: &crypto.aa,
+            sta: client,
+            src: src3,
+            sc: scs[3],
+            tid,
+            payload: &eths[3][ETH_ETHERTYPE_OFFSET..],
+        },
+    ];
+    ptk::write_downlink_ccmp_batch_qos_into(&frames, out);
+    Ok(())
 }
 
 /// Hot-path A-MSDU encrypt using the per-client crypto cache entry.
@@ -1209,6 +1461,61 @@ mod tests {
         assert_eq!(&eth[6..12], &client);
         assert_eq!(&eth[12..14], &[0x08, 0x00]);
         assert_eq!(&eth[14..], b"hello-uplink");
+    }
+
+    #[test]
+    fn decrypt_uplink_batch4_matches_single() {
+        let tk = [0x12u8; 16];
+        let client = [0x02, 0x00, 0x00, 0x00, 0x00, 0x11];
+        let bssid = [0x6e, 0x63, 0xf8, 0x51, 0xd9, 0x52];
+        let src = [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x01];
+        let payload_lens = [0usize, 1, 15, 1510];
+        let mut raws: Vec<Vec<u8>> = Vec::new();
+        for (j, &len) in payload_lens.iter().enumerate() {
+            let mut payload = vec![0x08, 0x00];
+            payload.extend((0..len).map(|i| (i * 5 + j) as u8));
+            raws.push(ptk::build_downlink_frame_qos(
+                &tk,
+                j as u64 + 1,
+                &bssid,
+                &client,
+                &src,
+                &client,
+                0x10,
+                0,
+                &payload,
+            ));
+        }
+        let raw_refs: [&[u8]; 4] = [&raws[0], &raws[1], &raws[2], &raws[3]];
+        let mut batch_outs = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        let results = decrypt_uplink_batch4_into(
+            &raw_refs,
+            &tk,
+            CryptoKind::Ccmp,
+            &mut batch_outs,
+        )
+        .unwrap()
+        .unwrap();
+        for j in 0..4 {
+            let mut single = Vec::new();
+            let (client_s, tid_s, pn_s) =
+                decrypt_uplink_single_into(raw_refs[j], &tk, CryptoKind::Ccmp, &mut single)
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(batch_outs[j], single);
+            assert_eq!(results[j], (client_s, tid_s, pn_s));
+        }
+        let mut bad = raws[2].clone();
+        bad[40] ^= 0x80;
+        let bad_refs: [&[u8]; 4] = [&raws[0], &raws[1], &bad, &raws[3]];
+        let mut bad_outs = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        assert!(decrypt_uplink_batch4_into(
+            &bad_refs,
+            &tk,
+            CryptoKind::Ccmp,
+            &mut bad_outs,
+        )
+        .is_err());
     }
 
     #[test]
