@@ -2058,105 +2058,175 @@ impl StateStore {
                 }
             }
             counts.mutation += 1;
-            let is_tk = matches!(key_arc.as_ref(), StateKey::UserField { field, .. } if field == "tk");
-            if is_tk {
-                counts.tk += 1;
-            }
-            if is_tk
-                || matches!(key_arc.as_ref(), StateKey::UserField { field, .. }
-                    if field == "open_bss" || field == "vlan" || field == "raw_chunk_size")
-                || matches!(key_arc.as_ref(), StateKey::UserField { client, field }
-                    if client.starts_with("ap:")
-                        && (field == "fleet" || field == "endpoint" || field.starts_with("profile:")))
-            {
-                counts.crypto += 1;
-            }
-            if value_changed && owner_relevant_key(key_arc.as_ref()) {
-                counts.owner += 1;
-            }
-            if matches!(key_arc.as_ref(), StateKey::UserField { client, field }
-                if field == "client_role" || (client.starts_with("client-role:") && field == "config"))
-            {
-                counts.acl += 1;
-            }
-            if client_relevant_key(key_arc.as_ref()) {
-                counts.client += 1;
-            }
-            if let StateKey::UserField { client, field } = key_arc.as_ref() {
-                if let Some(ap) = client.strip_prefix("ap:") {
-                    let bucket = if field.starts_with("pmksa:") {
-                        &self.ap_pmksa_entries
-                    } else {
-                        &self.ap_config_entries
-                    };
-                    bucket
-                        .entry(ap.to_string())
-                        .or_default()
-                        .insert(field.clone(), stored.clone());
-                    if field.starts_with("profile:") {
-                        let aliases = self.ap_profile_by_iface.entry(ap.to_string()).or_default();
-                        if let Some(v) = stored.value.get_str("ifname") {
-                            aliases.insert(v.to_string(), field.clone());
-                        }
-                        if let Some(v) = stored.value.get_str("ifaces") {
-                            aliases.insert(v.to_string(), field.clone());
-                        }
+            match key_arc.as_ref() {
+                StateKey::UserField { client, field } => {
+                    let is_ap = client.strip_prefix("ap:");
+                    let is_mac = is_client_mac(client);
+                    let field_str = field.as_str();
+                    let field_is_tk = field_str == "tk";
+                    if field_is_tk {
+                        counts.tk += 1;
                     }
-                    if let Some(rest) = field.strip_prefix("pmksa:") {
-                        if rest.len() > 17 && rest.as_bytes()[17] == b':' {
-                            let mut entry = self
-                                .pmksa_by_client
-                                .entry(rest[..17].to_string())
-                                .or_default();
-                            if !entry.iter().any(|k| k.as_ref() == key_arc.as_ref()) {
-                                entry.push(key_arc.clone());
+                    if field_is_tk
+                        || matches!(field_str, "open_bss" | "vlan" | "raw_chunk_size")
+                        || (is_ap.is_some()
+                            && (field_str == "fleet"
+                                || field_str == "endpoint"
+                                || field.starts_with("profile:")))
+                    {
+                        counts.crypto += 1;
+                    }
+                    let owner_key = field_str == "owner"
+                        || field_str == "ap"
+                        || (is_ap.is_some()
+                            && (field_str == "pair" || field.starts_with("bfd:")))
+                        || (client == "ha" && field_str == "controllers")
+                        || (client.starts_with("controller:") && field_str == "uplink");
+                    if value_changed && owner_key {
+                        counts.owner += 1;
+                    }
+                    if field_str == "client_role"
+                        || (client.starts_with("client-role:") && field_str == "config")
+                    {
+                        counts.acl += 1;
+                    }
+                    let client_relevant = if client == "ha" || client == "ra" || client.starts_with("controller:") {
+                        true
+                    } else if is_ap.is_some() {
+                        matches!(field_str, "endpoint" | "fleet" | "pair" | "bss_map")
+                            || field.starts_with("profile:")
+                            || field.starts_with("bfd:")
+                            || field.starts_with("ft_peer:")
+                            || field.starts_with("pmksa:")
+                    } else {
+                        is_mac
+                            && matches!(
+                                field_str,
+                                "ipv4" | "ipv6" | "ap" | "iface" | "owner" | "owner_epoch" | "vlan" | "band" | "ssid" | "first_ipv4" | "first_ipv6" | "last_seen" | "tk" | "ft_xxkey" | "assoc_ft" | "assoc_akm"
+                                    | "assoc_at" | "assoc_clock" | "authorized_at_ms" | "pending_auth"
+                                    | "dhcpv4_xid" | "dhcpv4_start" | "dhcpv4_offer" | "dhcpv4_ack" | "dhcpv4_nak" | "dhcpv4_requests"
+                                    | "dhcpv6_xid" | "dhcpv6_start" | "dhcpv6_adv" | "dhcpv6_reply" | "dhcpv6_nolease" | "dhcpv6_requests"
+                                    | "rs" | "ra" | "rs_count" | "local_rs"
+                                    | "eap_start_at" | "eap_auth_at" | "auth_method" | "auth_at_ms" | "auth_failures"
+                                    | "first_arp_at" | "first_nd_at"
+                                    | "last_disconnect" | "disconnect_count" | "fast_reconnects"
+                                    | "session_reset" | "client_role"
+                                    | "oui_vendor" | "mac_randomized" | "dhcp_fingerprint" | "dhcpv6_fingerprint" | "mdns_fingerprint"
+                            )
+                    };
+                    if client_relevant {
+                        counts.client += 1;
+                    }
+                    if let Some(ap) = is_ap {
+                        let bucket = if field.starts_with("pmksa:") {
+                            &self.ap_pmksa_entries
+                        } else {
+                            &self.ap_config_entries
+                        };
+                        bucket
+                            .entry(ap.to_string())
+                            .or_default()
+                            .insert(field.clone(), stored.clone());
+                        if field.starts_with("profile:") {
+                            let aliases = self.ap_profile_by_iface.entry(ap.to_string()).or_default();
+                            if let Some(v) = stored.value.get_str("ifname") {
+                                aliases.insert(v.to_string(), field.clone());
+                            }
+                            if let Some(v) = stored.value.get_str("ifaces") {
+                                aliases.insert(v.to_string(), field.clone());
                             }
                         }
-                    }
-                } else if client.starts_with("dhcp4:") {
-                    self.dhcp_entries.insert(key_arc.as_ref().clone(), stored.clone());
-                } else if client.starts_with("floorplan:") {
-                    self.floorplan_entries.insert(key_arc.as_ref().clone(), stored.clone());
-                } else if !client.starts_with("eapol:") && !is_client_mac(client) {
-                    self.control_entries
-                        .entry(client.clone())
-                        .or_default()
-                        .insert(field.clone(), stored.clone());
-                }
-                if snapshot_client_field(field) {
-                    if let Some(mut set) = self.field_keys.get_mut(field) {
-                        set.insert(client.clone(), ());
-                    } else {
-                        self.field_keys
-                            .entry(field.clone())
+                        if let Some(rest) = field.strip_prefix("pmksa:") {
+                            if rest.len() > 17 && rest.as_bytes()[17] == b':' {
+                                let mut entry = self
+                                    .pmksa_by_client
+                                    .entry(rest[..17].to_string())
+                                    .or_default();
+                                if !entry.iter().any(|k| k.as_ref() == key_arc.as_ref()) {
+                                    entry.push(key_arc.clone());
+                                }
+                            }
+                        }
+                    } else if client.starts_with("dhcp4:") {
+                        self.dhcp_entries.insert(key_arc.as_ref().clone(), stored.clone());
+                    } else if client.starts_with("floorplan:") {
+                        self.floorplan_entries.insert(key_arc.as_ref().clone(), stored.clone());
+                    } else if !client.starts_with("eapol:") && !is_mac {
+                        self.control_entries
+                            .entry(client.clone())
                             .or_default()
-                            .insert(client.clone(), ());
+                            .insert(field.clone(), stored.clone());
+                    }
+                    if snapshot_client_field(field) {
+                        if let Some(mut set) = self.field_keys.get_mut(field_str) {
+                            set.insert(client.clone(), ());
+                        } else {
+                            self.field_keys
+                                .entry(field.clone())
+                                .or_default()
+                                .insert(client.clone(), ());
+                        }
+                    }
+                    if track {
+                        if matches!(field_str, "tk" | "open_bss" | "vlan" | "raw_chunk_size") {
+                            if let Ok(mut set) = self.crypto_dirty.lock() {
+                                if !set.contains(client) {
+                                    set.insert(client.clone());
+                                }
+                            }
+                        }
+                        if field_str == "client_role" {
+                            if let Ok(mut set) = self.acl_dirty.lock() {
+                                if !set.contains(client) {
+                                    set.insert(client.clone());
+                                }
+                            }
+                        }
+                        if client.starts_with("client-role:") && field_str == "config" {
+                            self.acl_roles_dirty.store(true, Ordering::SeqCst);
+                        }
+                        if matches!(field_str, "ipv4" | "ipv6" | "ap" | "owner" | "vlan" | "band") {
+                            if let Ok(mut set) = self.proxy_dirty.lock() {
+                                if !set.contains(client) {
+                                    set.insert(client.clone());
+                                }
+                            }
+                        }
+                        if client == "ra" {
+                            if let Ok(mut set) = self.proxy_ra_dirty.lock() {
+                                if !set.contains(key_arc.as_ref()) {
+                                    set.insert(key_arc.as_ref().clone());
+                                }
+                            }
+                        }
+                        if (is_ap.is_some()
+                            && (field_str == "pair"
+                                || field_str == "fleet"
+                                || field.starts_with("bfd:")))
+                            || (client == "ha" && field_str == "controllers")
+                            || (client.starts_with("controller:")
+                                && (field_str == "uplink"
+                                    || field_str == "local_ip"
+                                    || field_str.starts_with("local_endpoint:")))
+                        {
+                            self.proxy_full_dirty.store(true, Ordering::SeqCst);
+                        }
+                    }
+                    if client.starts_with("floorplan:")
+                        || (is_ap.is_some()
+                            && (matches!(field_str, "fleet" | "bss_map" | "bss" | "keyed_bss")
+                                || field.starts_with("profile:")))
+                    {
+                        counts.config += 1;
                     }
                 }
-                if track {
-                    self.note_key_change(key_arc.as_ref());
+                StateKey::Pmk { client, pmkid } => {
+                    // Hold the per-client index shard across both inserts so
+                    // pmk_keys_for_client sees a consistent key set.
+                    let mut ids = self.pmk_ids_by_client.entry(client.clone()).or_default();
+                    ids.insert(pmkid.clone());
+                    self.pmk_entries.insert(key_arc.clone(), stored.clone());
                 }
-            }
-            if let StateKey::Pmk { client, pmkid } = key_arc.as_ref() {
-                // Hold the per-client index shard across both inserts so
-                // pmk_keys_for_client sees a consistent key set.
-                let mut ids = self.pmk_ids_by_client.entry(client.clone()).or_default();
-                ids.insert(pmkid.clone());
-                self.pmk_entries.insert(key_arc.clone(), stored.clone());
-            }
-            // Publish topology changes only after all map/index updates are
-            // visible, so a cache rebuild cannot capture old indexed state
-            // under the new sequence.
-            if matches!(key_arc.as_ref(), StateKey::UserField { client, field }
-                if client.starts_with("floorplan:")
-                    || (client.starts_with("ap:")
-                        && (field == "fleet"
-                            || field == "bss_map"
-                            || field == "bss"
-                            || field == "keyed_bss"
-                            || field.starts_with("profile:"))))
-            {
-                counts.config += 1;
             }
         }
         should_apply
