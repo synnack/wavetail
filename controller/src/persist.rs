@@ -362,6 +362,25 @@ mod roundtrip_tests {
         assert!(store.has_persist_dirty());
     }
 
+    #[test]
+    fn dirty_queue_drains_keys_across_all_shards() {
+        const KEYS: usize = 128;
+        let store = StateStore::new("persist-shards");
+        for i in 0..KEYS {
+            store.set_local(
+                StateKey::UserField {
+                    client: format!("ps:{i:03}"),
+                    field: "ap".into(),
+                },
+                serde_json::json!(i),
+                None,
+            );
+        }
+        let drained = store.drain_persist_dirty(KEYS * 2);
+        assert_eq!(drained.len(), KEYS);
+        assert!(!store.has_persist_dirty());
+    }
+
     #[tokio::test]
     async fn flush_state_only_sends_dirty_keys() {
         let store = std::sync::Arc::new(StateStore::new("persist-dirty"));

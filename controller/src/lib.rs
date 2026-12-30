@@ -592,7 +592,7 @@ impl StateValue {
 #[derive(Clone, Debug)]
 struct StoredValue {
     value: Arc<StateValue>,
-    version: Arc<Version>,
+    version: Version,
     expires_at_ms: Option<u64>,
     persist_dirty: bool,
 }
@@ -601,7 +601,7 @@ struct StoredValue {
 struct PendingUpdate {
     key: Arc<StateKey>,
     value: Arc<StateValue>,
-    version: Arc<Version>,
+    version: Version,
     expires_at_ms: Option<u64>,
 }
 
@@ -788,6 +788,9 @@ fn client_relevant_key(key: &StateKey) -> bool {
 
 /// In-memory live state. Updates are LWW per key (timestamp, controller id,
 /// sequence) and queued for the peer publisher. No consensus / no persistence.
+const PERSIST_QUEUE_SHARDS: usize = 16;
+type PersistQueue = Mutex<VecDeque<Arc<StateKey>>>;
+
 pub struct StateStore {
     controller_id: Arc<str>,
     map: FastMap<Arc<StateKey>, StoredValue>,
@@ -797,7 +800,7 @@ pub struct StateStore {
     /// Unpersisted changed keys, pushed once when a map entry transitions
     /// clean -> dirty. Values are read from `map` at flush time so a state
     /// write does not clone a `StoredValue` into a second map.
-    persist_queue: Mutex<VecDeque<Arc<StateKey>>>,
+    persist_queue: [PersistQueue; PERSIST_QUEUE_SHARDS],
     dirty: AtomicBool,
     mutation_seq: AtomicU64,
     config_mutation_seq: AtomicU64,
@@ -1148,7 +1151,7 @@ impl StateStore {
             seq: AtomicU64::new(0),
             pending: Mutex::new(VecDeque::new()),
             pending_notify: tokio::sync::Notify::new(),
-            persist_queue: Mutex::new(VecDeque::new()),
+            persist_queue: std::array::from_fn(|_| Mutex::new(VecDeque::new())),
             dirty: AtomicBool::new(false),
             mutation_seq: AtomicU64::new(0),
             config_mutation_seq: AtomicU64::new(0),
@@ -1880,7 +1883,7 @@ impl StateStore {
     ) -> bool {
         let stored = StoredValue {
             value: Arc::new(value),
-            version: Arc::new(version),
+            version,
             expires_at_ms,
             persist_dirty: false,
         };
@@ -1903,7 +1906,7 @@ impl StateStore {
             use dashmap::mapref::entry::Entry;
             match self.map.entry(key_arc.clone()) {
                 Entry::Occupied(mut e) => {
-                    if *stored.version > *e.get().version {
+                    if stored.version > e.get().version {
                         let was_dirty = e.get().persist_dirty;
                         value_changed = e.get().value != stored.value;
                         let mut next = stored.clone();
@@ -1929,19 +1932,26 @@ impl StateStore {
         };
         if should_apply {
             if persist_dirty_changed {
-                self.persist_queue
+                self.persist_shard(key_arc)
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .push_back(key_arc.clone());
             }
             if queue {
-                self.pending.lock().unwrap().push_back(PendingUpdate {
-                    key: key_arc.clone(),
-                    value: stored.value.clone(),
-                    version: stored.version.clone(),
-                    expires_at_ms,
-                });
-                self.pending_notify.notify_one();
+                let was_empty = {
+                    let mut pending = self.pending.lock().unwrap();
+                    let was_empty = pending.is_empty();
+                    pending.push_back(PendingUpdate {
+                        key: key_arc.clone(),
+                        value: stored.value.clone(),
+                        version: stored.version.clone(),
+                        expires_at_ms,
+                    });
+                    was_empty
+                };
+                if was_empty {
+                    self.pending_notify.notify_one();
+                }
             }
             self.dirty.store(true, Ordering::SeqCst);
             self.mutation_seq.fetch_add(1, Ordering::SeqCst);
@@ -2057,11 +2067,11 @@ impl StateStore {
             return 0;
         }
         // StateBatch coalesces duplicate keys when staging updates.
-        let version = Arc::new(Version {
+        let version = Version {
             timestamp_ms: now_ms(),
             controller_id: self.controller_id.clone(),
             seq: self.seq.fetch_add(1, Ordering::SeqCst) + 1,
-        });
+        };
         let mut applied = 0usize;
         let mut pending_updates = Vec::with_capacity(updates.len());
         for (key_arc, value, expires_at_ms) in updates {
@@ -2083,8 +2093,15 @@ impl StateStore {
             }
         }
         if !pending_updates.is_empty() {
-            self.pending.lock().unwrap().extend(pending_updates);
-            self.pending_notify.notify_one();
+            let was_empty = {
+                let mut pending = self.pending.lock().unwrap();
+                let was_empty = pending.is_empty();
+                pending.extend(pending_updates);
+                was_empty
+            };
+            if was_empty {
+                self.pending_notify.notify_one();
+            }
         }
         applied
     }
@@ -2253,7 +2270,7 @@ impl StateStore {
                 out.push(StateUpdate {
                     key,
                     value: entry.value.to_json(),
-                    version: entry.version.as_ref().clone(),
+                    version: entry.version.clone(),
                     expires_at_ms: entry.expires_at_ms,
                 });
             }
@@ -2362,7 +2379,7 @@ impl StateStore {
         Some(StateUpdate {
             key: key.clone(),
             value: entry.value.to_json(),
-            version: entry.version.as_ref().clone(),
+            version: entry.version.clone(),
             expires_at_ms: entry.expires_at_ms,
         })
     }
@@ -2620,7 +2637,7 @@ impl StateStore {
                 out.push(StateUpdate {
                     key,
                     value: entry.value.to_json(),
-                    version: entry.version.as_ref().clone(),
+                    version: entry.version.clone(),
                     expires_at_ms: entry.expires_at_ms,
                 });
             }
@@ -2644,7 +2661,7 @@ impl StateStore {
             out.push(StateUpdate {
                 key: entry.key().as_ref().clone(),
                 value: entry.value.to_json(),
-                version: entry.version.as_ref().clone(),
+                version: entry.version.clone(),
                 expires_at_ms: entry.expires_at_ms,
             });
         }
@@ -2661,7 +2678,7 @@ impl StateStore {
             out.push(StateUpdate {
                 key: entry.key().clone(),
                 value: entry.value.to_json(),
-                version: entry.version.as_ref().clone(),
+                version: entry.version.clone(),
                 expires_at_ms: entry.expires_at_ms,
             });
         }
@@ -2678,7 +2695,7 @@ impl StateStore {
             out.push(StateUpdate {
                 key: entry.key().clone(),
                 value: entry.value.to_json(),
-                version: entry.version.as_ref().clone(),
+                version: entry.version.clone(),
                 expires_at_ms: entry.expires_at_ms,
             });
         }
@@ -2691,7 +2708,7 @@ impl StateStore {
             .map
             .iter()
             .filter(|e| e.expires_at_ms.is_some_and(|x| x <= at_ms))
-            .map(|e| (e.key().as_ref().clone(), e.version.as_ref().clone()))
+            .map(|e| (e.key().as_ref().clone(), e.version.clone()))
             .collect();
         let mut removed = 0usize;
         for (k, version) in &keys {
@@ -2702,7 +2719,7 @@ impl StateStore {
             // Only remove the exact expired version; a concurrent refresh
             // must survive. Holding the map shard guard across index updates
             // serializes against apply_update's map.insert.
-            if entry.get().version.as_ref() != version {
+            if entry.get().version != *version {
                 continue;
             }
             self.remove_key_indexes(k);
@@ -2888,7 +2905,7 @@ impl StateStore {
                     }
                     StateKey::Pmk { .. } => None,
                 };
-                selected.map(|k| (k, e.version.as_ref().clone()))
+                selected.map(|k| (k, e.version.clone()))
             })
             .collect();
         let mut removed = 0usize;
@@ -2897,7 +2914,7 @@ impl StateStore {
                 dashmap::Entry::Occupied(e) => e,
                 dashmap::Entry::Vacant(_) => continue,
             };
-            if entry.get().version.as_ref() != version {
+            if entry.get().version != *version {
                 continue;
             }
             self.remove_key_indexes(k);
@@ -2936,7 +2953,7 @@ impl StateStore {
             .map(|p| StateUpdate {
                 key: (*p.key).clone(),
                 value: p.value.to_json(),
-                version: (*p.version).clone(),
+                version: p.version.clone(),
                 expires_at_ms: p.expires_at_ms,
             })
             .collect()
@@ -2950,7 +2967,7 @@ impl StateStore {
             .map(|p| TypedStateUpdate {
                 key: (*p.key).clone(),
                 value: (*p.value).clone(),
-                version: (*p.version).clone(),
+                version: p.version.clone(),
                 expires_at_ms: p.expires_at_ms,
             })
             .collect()
@@ -2983,7 +3000,7 @@ impl StateStore {
             q.push_back(PendingUpdate {
                 key: Arc::new(u.key),
                 value: Arc::new(u.value),
-                version: Arc::new(u.version),
+                version: u.version,
                 expires_at_ms: u.expires_at_ms,
             });
         }
@@ -2993,18 +3010,28 @@ impl StateStore {
     /// Drain up to `limit` dirty persistence entries, keeping the latest
     /// coalesced value per key. Returns typed updates to avoid JSON work for
     /// the entire state map on each flush interval.
+    fn persist_shard(&self, key: &Arc<StateKey>) -> &PersistQueue {
+        let idx = (Arc::as_ptr(key) as usize >> 4) & (PERSIST_QUEUE_SHARDS - 1);
+        &self.persist_queue[idx]
+    }
+
     pub(crate) fn drain_persist_dirty(&self, limit: usize) -> Vec<TypedStateUpdate> {
         if limit == 0 {
             return Vec::new();
         }
-        let keys: Vec<Arc<StateKey>> = {
-            let mut queue = self
-                .persist_queue
+        let mut keys: Vec<Arc<StateKey>> = Vec::new();
+        let mut remaining = limit;
+        for shard in &self.persist_queue {
+            if remaining == 0 {
+                break;
+            }
+            let mut queue = shard
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let count = limit.min(queue.len());
-            queue.drain(..count).collect()
-        };
+            let count = remaining.min(queue.len());
+            keys.extend(queue.drain(..count));
+            remaining -= count;
+        }
         let mut out = Vec::with_capacity(keys.len());
         for key in keys {
             let Some(mut stored) = self.map.get_mut(&key) else {
@@ -3017,7 +3044,7 @@ impl StateStore {
             out.push(TypedStateUpdate {
                 key: (*key).clone(),
                 value: (*stored.value).clone(),
-                version: (*stored.version).clone(),
+                version: stored.version.clone(),
                 expires_at_ms: stored.expires_at_ms,
             });
         }
@@ -3025,38 +3052,47 @@ impl StateStore {
     }
 
     pub(crate) fn requeue_persist_dirty(&self, updates: Vec<TypedStateUpdate>) {
-        let mut queue = self
-            .persist_queue
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for u in updates {
             let key = Arc::new(u.key);
-            let Some(mut stored) = self.map.get_mut(&key) else {
-                continue;
+            let needs_push = {
+                let Some(mut stored) = self.map.get_mut(&key) else {
+                    continue;
+                };
+                if stored.persist_dirty {
+                    false
+                } else {
+                    stored.persist_dirty = true;
+                    true
+                }
             };
-            if !stored.persist_dirty {
-                stored.persist_dirty = true;
-                queue.push_back(key);
+            if needs_push {
+                self.persist_shard(&key)
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push_back(key);
             }
         }
     }
 
     pub(crate) fn clear_persist_dirty(&self) {
-        self.persist_queue
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
+        for shard in &self.persist_queue {
+            shard
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+        }
         for mut stored in self.map.iter_mut() {
             stored.persist_dirty = false;
         }
     }
 
     pub fn has_persist_dirty(&self) -> bool {
-        !self
-            .persist_queue
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_empty()
+        self.persist_queue.iter().any(|shard| {
+            !shard
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty()
+        })
     }
 
     pub fn take_dirty(&self) -> bool {
@@ -3079,7 +3115,7 @@ impl StateStore {
             .map(|e| StateUpdate {
                 key: e.key().as_ref().clone(),
                 value: e.value.to_json(),
-                version: e.version.as_ref().clone(),
+                version: e.version.clone(),
                 expires_at_ms: e.expires_at_ms,
             })
             .collect()
@@ -3093,7 +3129,7 @@ impl StateStore {
             .map(|e| TypedStateUpdate {
                 key: e.key().as_ref().clone(),
                 value: e.value.as_ref().clone(),
-                version: e.version.as_ref().clone(),
+                version: e.version.clone(),
                 expires_at_ms: e.expires_at_ms,
             })
             .collect()
