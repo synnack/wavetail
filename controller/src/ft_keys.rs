@@ -87,9 +87,9 @@ pub const AKM_FT_SAE_EXT_KEY: u8 = 25;
     )
 }
 
-/// Hostapd/wpa_supplicant `wpa_key_mgmt_sha256()` compatibility choice for
+/// `hostapd`/`wpa_supplicant` `wpa_key_mgmt_sha256()` compatibility choice for
 /// PMKID hashing. 802.11-2020 §12.7.1.6.3 specifies HMAC-SHA-256 for FT-PSK
-/// (`00-0F-AC:4`) as well as FT-EAP, but hostapd and wpa_supplicant omit
+/// (`00-0F-AC:4`) as well as FT-EAP, but `hostapd` and `wpa_supplicant` omit
 /// `WPA_KEY_MGMT_FT_PSK` from `wpa_key_mgmt_sha256()` and therefore derive
 /// FT-PSK outer PMKIDs with HMAC-SHA-1. This is an intentional compatibility
 /// deviation: changing it here alone would make controller-pushed FT-PSK

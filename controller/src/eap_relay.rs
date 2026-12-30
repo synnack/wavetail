@@ -2769,8 +2769,8 @@ fn acct_key(client: &str) -> StateKey {
 }
 
 /// Reuse an unacknowledged Start session record so retries keep the same
-/// Acct-Session-Id (RFC 2866 §3/§5.1) and only update Acct-Delay-Time and the
-/// Request Authenticator. A closed record (with terminate_cause) starts a new
+/// `Acct-Session-Id` (RFC 2866 §3/§5.1) and only update `Acct-Delay-Time` and the
+/// Request Authenticator. A closed record (with `terminate_cause`) starts a new
 /// session instead.
 fn pending_acct_session(
     value: Option<&serde_json::Value>,
@@ -3044,25 +3044,22 @@ pub async fn open_acct_session(
     let default_ssid = crate::ptk::find_ap_profile(store, ap_cn, Some(&iface), now)
         .map(|(s, _, _)| s)
         .unwrap_or_default();
-    let (session, delay_s) = match pending_acct_session(now_v.as_ref(), *bssid, &default_ssid) {
-        Some(s) => {
-            let delay = ((now.saturating_sub(s.started_ms)) / 1000) as u32;
-            (s, delay)
-        }
-        None => {
-            let (cur_in, cur_out) = crate::dataplane::octets_for(client);
-            (
-                AcctSession {
-                    session_id: format!("{now:016x}"),
-                    bssid: *bssid,
-                    ssid: default_ssid,
-                    started_ms: now,
-                    base_in: cur_in,
-                    base_out: cur_out,
-                },
-                0,
-            )
-        }
+    let (session, delay_s) = if let Some(s) = pending_acct_session(now_v.as_ref(), *bssid, &default_ssid) {
+        let delay = ((now.saturating_sub(s.started_ms)) / 1000) as u32;
+        (s, delay)
+    } else {
+        let (cur_in, cur_out) = crate::dataplane::octets_for(client);
+        (
+            AcctSession {
+                session_id: format!("{now:016x}"),
+                bssid: *bssid,
+                ssid: default_ssid,
+                started_ms: now,
+                base_in: cur_in,
+                base_out: cur_out,
+            },
+            0,
+        )
     };
     let Ok(pkt) = build_accounting_packet(
         &cfg, client, bssid, &session.ssid, &session, ACCT_STATUS_START, None, 0, 0,
@@ -3122,25 +3119,22 @@ fn open_acct_session_with_profile(
     {
         return;
     }
-    let (session, delay_s) = match pending_acct_session(now_v.as_ref(), *bssid, ssid) {
-        Some(s) => {
-            let delay = ((now.saturating_sub(s.started_ms)) / 1000) as u32;
-            (s, delay)
-        }
-        None => {
-            let (cur_in, cur_out) = crate::dataplane::octets_for(client);
-            (
-                AcctSession {
-                    session_id: format!("{now:016x}"),
-                    bssid: *bssid,
-                    ssid: ssid.to_string(),
-                    started_ms: now,
-                    base_in: cur_in,
-                    base_out: cur_out,
-                },
-                0,
-            )
-        }
+    let (session, delay_s) = if let Some(s) = pending_acct_session(now_v.as_ref(), *bssid, ssid) {
+        let delay = ((now.saturating_sub(s.started_ms)) / 1000) as u32;
+        (s, delay)
+    } else {
+        let (cur_in, cur_out) = crate::dataplane::octets_for(client);
+        (
+            AcctSession {
+                session_id: format!("{now:016x}"),
+                bssid: *bssid,
+                ssid: ssid.to_string(),
+                started_ms: now,
+                base_in: cur_in,
+                base_out: cur_out,
+            },
+            0,
+        )
     };
     #[cfg(test)]
     let wire_t0 = thread_cpu_ns();
@@ -3207,25 +3201,22 @@ fn open_acct_session_nowait(
     {
         return;
     }
-    let (session, delay_s) = match pending_acct_session(now_v.as_ref(), *bssid, ssid) {
-        Some(s) => {
-            let delay = ((now.saturating_sub(s.started_ms)) / 1000) as u32;
-            (s, delay)
-        }
-        None => {
-            let (cur_in, cur_out) = crate::dataplane::octets_for(client);
-            (
-                AcctSession {
-                    session_id: format!("{now:016x}"),
-                    bssid: *bssid,
-                    ssid: ssid.to_string(),
-                    started_ms: now,
-                    base_in: cur_in,
-                    base_out: cur_out,
-                },
-                0,
-            )
-        }
+    let (session, delay_s) = if let Some(s) = pending_acct_session(now_v.as_ref(), *bssid, ssid) {
+        let delay = ((now.saturating_sub(s.started_ms)) / 1000) as u32;
+        (s, delay)
+    } else {
+        let (cur_in, cur_out) = crate::dataplane::octets_for(client);
+        (
+            AcctSession {
+                session_id: format!("{now:016x}"),
+                bssid: *bssid,
+                ssid: ssid.to_string(),
+                started_ms: now,
+                base_in: cur_in,
+                base_out: cur_out,
+            },
+            0,
+        )
     };
     let Ok(pkt) = build_accounting_packet(
         &cfg, client, bssid, &session.ssid, &session, ACCT_STATUS_START, None, 0, 0,
@@ -5020,9 +5011,10 @@ pub(crate) mod eap_relay_tests {
             Some(0)
         );
         assert!(
-            second.get(ATTR_ACCT_DELAY_TIME)
-                .map(|v| u32::from_be_bytes([v[0], v[1], v[2], v[3]]))
-                .unwrap_or(0) >= 1,
+            second
+                .get(ATTR_ACCT_DELAY_TIME)
+                .map_or(0, |v| u32::from_be_bytes([v[0], v[1], v[2], v[3]]))
+                >= 1,
             "retry must update Acct-Delay-Time"
         );
         assert_ne!(first.id, second.id);
