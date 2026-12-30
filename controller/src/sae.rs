@@ -21,12 +21,16 @@ const SAE_GROUP_P256: u16 = 19;
 const WLAN_STATUS_SUCCESS: u16 = 0;
 const WLAN_STATUS_UNSPECIFIED_FAILURE: u16 = 1;
 const WLAN_STATUS_CHALLENGE_FAILURE: u16 = 15;
+const WLAN_STATUS_ANTI_CLOGGING_TOKEN_REQUIRED: u16 = 76;
 const WLAN_STATUS_UNSUPPORTED_FINITE_CYCLIC_GROUP: u16 = 77;
 const WLAN_STATUS_SAE_HASH_TO_ELEMENT: u16 = 126;
 const WLAN_AUTH_SAE: u16 = 3;
 const IEEE80211_EID_EXTENSION: u8 = 255;
 const IEEE80211_EID_EXT_REJECTED_GROUPS: u8 = 92;
+const IEEE80211_EID_EXT_ANTI_CLOGGING_TOKEN: u8 = 93;
 const SAE_H2E_SALT_LEN: usize = 32;
+const SAE_ANTI_CLOGGING_THRESHOLD: usize = 64;
+const SAE_ANTI_CLOGGING_TOKEN_LEN: usize = 32;
 const IEEE80211_AUTH_FRAME_LEN: usize = 30;
 const IEEE80211_FC_TYPE_MASK: u16 = 0x000c;
 const IEEE80211_FC_TYPE_AUTH: u16 = 11;
@@ -521,6 +525,52 @@ fn sessions() -> &'static Mutex<HashMap<SessionKey, SaeSession>> {
     SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+static ANTI_CLOGGING_SECRET: Mutex<[u8; 32]> = Mutex::new([0u8; 32]);
+
+/// Maintain the stateless anti-clogging secret: generate a fresh random
+/// secret when Open reaches the threshold, and clear it when Open drops below
+/// so the next threshold crossing rotates the key (802.11-2020 §12.4.6).
+fn anti_clogging_secret(open: usize) -> Option<[u8; 32]> {
+    let mut secret = ANTI_CLOGGING_SECRET.lock().ok()?;
+    if open >= SAE_ANTI_CLOGGING_THRESHOLD {
+        if secret.iter().all(|&b| b == 0) {
+            use ring::rand::SecureRandom;
+            ring::rand::SystemRandom::new().fill(&mut secret[..]).ok()?;
+        }
+        Some(*secret)
+    } else {
+        secret.fill(0);
+        None
+    }
+}
+
+fn anti_clogging_token(secret: &[u8; 32], client: [u8; 6]) -> [u8; SAE_ANTI_CLOGGING_TOKEN_LEN] {
+    hmac_sha256(secret, &[&client])
+}
+
+fn anti_clogging_token_response(
+    client: [u8; 6],
+    bssid: [u8; 6],
+    h2e: bool,
+    token: &[u8; SAE_ANTI_CLOGGING_TOKEN_LEN],
+) -> Vec<u8> {
+    let mut body = Vec::with_capacity(2 + 3 + SAE_ANTI_CLOGGING_TOKEN_LEN);
+    body.extend_from_slice(&SAE_GROUP_P256.to_le_bytes());
+    if h2e {
+        body.push(IEEE80211_EID_EXTENSION);
+        body.push((1 + SAE_ANTI_CLOGGING_TOKEN_LEN) as u8);
+        body.push(IEEE80211_EID_EXT_ANTI_CLOGGING_TOKEN);
+    }
+    body.extend_from_slice(token);
+    build_auth_frame(
+        client,
+        bssid,
+        1,
+        WLAN_STATUS_ANTI_CLOGGING_TOKEN_REQUIRED,
+        &body,
+    )
+}
+
 fn prune_sessions(map: &mut HashMap<SessionKey, SaeSession>, now: u64) {
     map.retain(|_, s| now.saturating_sub(s.last_ms) < SAE_SESSION_TTL_MS);
     if map.len() >= SAE_MAX_SESSIONS {
@@ -576,8 +626,9 @@ fn failure_frame(client: impl std::borrow::Borrow<[u8; 6]>, bssid: impl std::bor
 /// Parse the optional elements trailing an H2E SAE Commit body (802.11-2020
 /// §12.4.7.4, Table 9-41). Returns the Rejected Groups element payload in the
 /// exact wire order, which is retained for the KDF salt (§12.4.5.4).
-fn parse_h2e_commit_elements(mut elems: &[u8]) -> Result<Vec<u8>, String> {
+fn parse_h2e_commit_elements(mut elems: &[u8]) -> Result<(Vec<u8>, Option<Vec<u8>>), String> {
     let mut rejected = Vec::new();
+    let mut token = None;
     let mut seen_rejected = false;
     while !elems.is_empty() {
         if elems.len() < 2 {
@@ -599,11 +650,16 @@ fn parse_h2e_commit_elements(mut elems: &[u8]) -> Result<Vec<u8>, String> {
                 }
                 seen_rejected = true;
                 rejected.extend_from_slice(&body[1..]);
+            } else if body[0] == IEEE80211_EID_EXT_ANTI_CLOGGING_TOKEN {
+                if token.is_some() || body.len() < 2 {
+                    return Err("SAE: malformed Anti-Clogging Token element".into());
+                }
+                token = Some(body[1..].to_vec());
             }
         }
         elems = &elems[2 + len..];
     }
-    Ok(rejected)
+    Ok((rejected, token))
 }
 
 /// Derive SAE KCK/PMK from the shared secret K = scalar-op(rand, elem-op(
@@ -740,22 +796,14 @@ pub fn handle_auth_frame(
         if variable.len() < SAE_COMMIT_LEN {
             return Ok(SaeAuthReply { client, bssid, response_frame: failure_frame(client, bssid, tx), matched: None });
         }
-        let peer_scalar = big_from_32(&variable[2..34]);
-        let Some(peer_elem) = point_from_bytes(&variable[34..98]) else {
-            return Ok(SaeAuthReply { client, bssid, response_frame: failure_frame(client, bssid, tx), matched: None });
-        };
-        let n = n();
-        if peer_scalar <= BigUint::one() || &peer_scalar >= n {
-            return Ok(SaeAuthReply { client, bssid, response_frame: failure_frame(client, bssid, tx), matched: None });
-        }
         let h2e = match status {
             WLAN_STATUS_SUCCESS => false,
             WLAN_STATUS_SAE_HASH_TO_ELEMENT => true,
             _ => return Ok(SaeAuthReply { client, bssid, response_frame: failure_frame(client, bssid, tx), matched: None }),
         };
-        let peer_rejected_groups = if h2e {
+        let (peer_rejected_groups, peer_token, scalar_offset) = if h2e {
             match parse_h2e_commit_elements(&variable[SAE_COMMIT_LEN..]) {
-                Ok(groups) => groups,
+                Ok((groups, token)) => (groups, token, 2usize),
                 Err(_) => {
                     return Ok(SaeAuthReply {
                         client,
@@ -766,8 +814,23 @@ pub fn handle_auth_frame(
                 }
             }
         } else {
-            Vec::new()
+            let extra = variable.len() - SAE_COMMIT_LEN;
+            if extra == 0 {
+                (Vec::new(), None, 2usize)
+            } else {
+                // Hunt-and-peck places the Anti-Clogging Token field after
+                // the group and before scalar/element (802.11-2020 §12.4.7.4).
+                (Vec::new(), Some(variable[2..2 + extra].to_vec()), 2 + extra)
+            }
         };
+        let peer_scalar = big_from_32(&variable[scalar_offset..scalar_offset + 32]);
+        let Some(peer_elem) = point_from_bytes(&variable[scalar_offset + 32..scalar_offset + 96]) else {
+            return Ok(SaeAuthReply { client, bssid, response_frame: failure_frame(client, bssid, tx), matched: None });
+        };
+        let n = n();
+        if peer_scalar <= BigUint::one() || &peer_scalar >= n {
+            return Ok(SaeAuthReply { client, bssid, response_frame: failure_frame(client, bssid, tx), matched: None });
+        }
         // 802.11-2020 §12.4.5.4: every group listed as rejected must be one
         // this STA would reject. Group 19 is the only supported group here.
         if peer_rejected_groups.chunks_exact(2).any(|g| {
@@ -793,6 +856,42 @@ pub fn handle_auth_frame(
                         response_frame: existing.last_commit_resp.clone(),
                         matched: None,
                     });
+                }
+            }
+            // Anti-clogging (802.11-2020 §12.4.6): once Open reaches the
+            // threshold, new protocol instances must prove a stateless token
+            // bound to their MAC before doing PWE/SSU work.
+            let existing_active = map
+                .get(&sk)
+                .is_some_and(|s| !s.accepted && s.ap_cn == ap_cn && s.iface == iface);
+            let open = map.values().filter(|s| !s.accepted).count();
+            if let Some(secret) = anti_clogging_secret(open) {
+                if !existing_active {
+                    let expected = anti_clogging_token(&secret, client);
+                    match peer_token.as_deref() {
+                        None => {
+                            return Ok(SaeAuthReply {
+                                client,
+                                bssid,
+                                response_frame: anti_clogging_token_response(
+                                    client, bssid, h2e, &expected,
+                                ),
+                                matched: None,
+                            });
+                        }
+                        Some(tok) => {
+                            if tok.len() != SAE_ANTI_CLOGGING_TOKEN_LEN
+                                || !crate::wire::constant_time_eq(&expected, tok)
+                            {
+                                return Ok(SaeAuthReply {
+                                    client,
+                                    bssid,
+                                    response_frame: Vec::new(),
+                                    matched: None,
+                                });
+                            }
+                        }
+                    }
                 }
             }
             let failed = map.get(&sk).map(|s| s.failed.clone()).unwrap_or_default();
@@ -946,6 +1045,9 @@ pub(crate) fn clear_sessions() {
     if let Ok(mut m) = sessions().lock() {
         m.clear();
     }
+    if let Ok(mut secret) = ANTI_CLOGGING_SECRET.lock() {
+        secret.fill(0);
+    }
 }
 
 #[cfg(test)]
@@ -1033,6 +1135,35 @@ impl TestSaeClient {
             var.push((1 + self.rejected_groups.len()) as u8);
             var.push(IEEE80211_EID_EXT_REJECTED_GROUPS);
             var.extend_from_slice(&self.rejected_groups);
+        }
+        build_auth_request(
+            self.sta,
+            self.ap,
+            1,
+            if self.h2e { WLAN_STATUS_SAE_HASH_TO_ELEMENT } else { WLAN_STATUS_SUCCESS },
+            &var,
+        )
+    }
+    pub(crate) fn commit_frame_with_token(&self, token: &[u8]) -> Vec<u8> {
+        let mut var = Vec::new();
+        var.extend_from_slice(&SAE_GROUP_P256.to_le_bytes());
+        if self.h2e {
+            var.extend_from_slice(&big_to_32(&self.scalar));
+            var.extend_from_slice(&point_to_bytes(&self.elem));
+            if !self.rejected_groups.is_empty() {
+                var.push(IEEE80211_EID_EXTENSION);
+                var.push((1 + self.rejected_groups.len()) as u8);
+                var.push(IEEE80211_EID_EXT_REJECTED_GROUPS);
+                var.extend_from_slice(&self.rejected_groups);
+            }
+            var.push(IEEE80211_EID_EXTENSION);
+            var.push((1 + token.len()) as u8);
+            var.push(IEEE80211_EID_EXT_ANTI_CLOGGING_TOKEN);
+            var.extend_from_slice(token);
+        } else {
+            var.extend_from_slice(token);
+            var.extend_from_slice(&big_to_32(&self.scalar));
+            var.extend_from_slice(&point_to_bytes(&self.elem));
         }
         build_auth_request(
             self.sta,
@@ -1293,6 +1424,115 @@ mod tests {
         let m = r2.matched.expect("matched named");
         assert_eq!(m.psk.as_ref().unwrap().name, "named");
         let _ = other;
+    }
+
+    #[test]
+    fn controller_sae_anti_clogging_token_roundtrip_and_invalid_discard() {
+        let _guard = SAE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        clear_sessions();
+        let store = ppsk_store();
+        let ap = [0x02u8, 0, 0, 0, 0, 0x22];
+        let now = crate::now_ms();
+        {
+            let mut map = sessions().lock().unwrap();
+            for i in 0..SAE_ANTI_CLOGGING_THRESHOLD {
+                let mut c = [0x02u8, 0x11, 0, 0, (i >> 8) as u8, i as u8];
+                c[4] = 0x22;
+                let sk = (c, ap);
+                map.insert(sk, SaeSession {
+                    ap_cn: "ap1".into(),
+                    iface: "phy0-ap0".into(),
+                    failed: HashSet::new(),
+                    candidate: None,
+                    peer_scalar: BigUint::one(),
+                    peer_elem: Point { x: BigUint::one(), y: BigUint::one() },
+                    own_scalar: BigUint::one(),
+                    own_elem: Point { x: BigUint::one(), y: BigUint::one() },
+                    kck: [0u8; 32],
+                    pmk: [0u8; 32],
+                    send_confirm: 0,
+                    last_peer_commit: Vec::new(),
+                    last_commit_resp: Vec::new(),
+                    accepted: false,
+                    last_confirm_resp: None,
+                    last_ms: now,
+                });
+            }
+        }
+        // H2E: token requested in Anti-Clogging Token Container element.
+        let sta = [0x02u8, 0, 0, 0, 0, 0x77];
+        let mut c = TestSaeClient::new(ap, sta, "ppsk-ssid", b"named-pass", true);
+        let r = handle_auth_frame(&store, "ap1", "phy0-ap0", &c.commit_frame()).unwrap();
+        assert_eq!(r.response_frame[26..28], [1, 0]);
+        assert_eq!(r.response_frame[28..30], [76, 0], "ANTI_CLOGGING_TOKEN_REQUIRED");
+        let body = &r.response_frame[30..];
+        assert_eq!(&body[..2], &SAE_GROUP_P256.to_le_bytes());
+        assert_eq!(&body[2..5], &[255, 33, 93]);
+        let token = &body[5..37];
+        // Invalid token is silently discarded (no response frame).
+        let r_bad = handle_auth_frame(
+            &store,
+            "ap1",
+            "phy0-ap0",
+            &c.commit_frame_with_token(&[0u8; 32]),
+        )
+        .unwrap();
+        assert!(r_bad.response_frame.is_empty());
+        // Correct token is accepted and handshake completes.
+        let r2 = handle_auth_frame(&store, "ap1", "phy0-ap0", &c.commit_frame_with_token(token)).unwrap();
+        assert_eq!(r2.response_frame[28..30], [126, 0]);
+        c.absorb_server_commit(&r2.response_frame).unwrap();
+        let r3 = handle_auth_frame(&store, "ap1", "phy0-ap0", &c.confirm_frame(1)).unwrap();
+        assert!(c.verify_server_confirm(&r3.response_frame, 1));
+        assert!(r3.matched.is_some());
+    }
+
+    #[test]
+    fn controller_sae_anti_clogging_hunt_token_outside_element() {
+        let _guard = SAE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        clear_sessions();
+        let store = ppsk_store();
+        let ap = [0x02u8, 0, 0, 0, 0, 0x22];
+        let now = crate::now_ms();
+        {
+            let mut map = sessions().lock().unwrap();
+            for i in 0..SAE_ANTI_CLOGGING_THRESHOLD {
+                let mut c = [0x02u8, 0x11, 0, 0, 0x33, i as u8];
+                c[4] = 0x33;
+                let sk = (c, ap);
+                map.insert(sk, SaeSession {
+                    ap_cn: "ap1".into(),
+                    iface: "phy0-ap0".into(),
+                    failed: HashSet::new(),
+                    candidate: None,
+                    peer_scalar: BigUint::one(),
+                    peer_elem: Point { x: BigUint::one(), y: BigUint::one() },
+                    own_scalar: BigUint::one(),
+                    own_elem: Point { x: BigUint::one(), y: BigUint::one() },
+                    kck: [0u8; 32],
+                    pmk: [0u8; 32],
+                    send_confirm: 0,
+                    last_peer_commit: Vec::new(),
+                    last_commit_resp: Vec::new(),
+                    accepted: false,
+                    last_confirm_resp: None,
+                    last_ms: now,
+                });
+            }
+        }
+        let sta = [0x02u8, 0, 0, 0, 0, 0x78];
+        let mut c = TestSaeClient::new(ap, sta, "ppsk-ssid", b"named-pass", false);
+        let r = handle_auth_frame(&store, "ap1", "phy0-ap0", &c.commit_frame()).unwrap();
+        assert_eq!(r.response_frame[28..30], [76, 0]);
+        let body = &r.response_frame[30..];
+        assert_eq!(&body[..2], &SAE_GROUP_P256.to_le_bytes());
+        assert_eq!(body.len(), 2 + 32, "hunt token is outside an element");
+        let token = &body[2..34];
+        let r2 = handle_auth_frame(&store, "ap1", "phy0-ap0", &c.commit_frame_with_token(token)).unwrap();
+        assert_eq!(r2.response_frame[28..30], [0, 0], "hunt commit status SUCCESS");
+        c.absorb_server_commit(&r2.response_frame).unwrap();
+        let r3 = handle_auth_frame(&store, "ap1", "phy0-ap0", &c.confirm_frame(1)).unwrap();
+        assert!(c.verify_server_confirm(&r3.response_frame, 1));
     }
 
     #[test]
