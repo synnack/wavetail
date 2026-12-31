@@ -84,8 +84,24 @@ for phy in /sys/class/ieee80211/phy*; do
       esac
     done
   fi
-  ifaces_json=""
-  if [ -n "$radio_section" ]; then
+  [ -z "$radio_section" ] && radio_section="radio${p#phy}"
+  # A single wiphy can back multiple radio sections (multi-radio boards such as
+  # ath12k WiFi 7). Emit every wifi-device section sharing this phy's path so
+  # the controller can bind 2g/5g/6g independently.
+  sections="$radio_section"
+  match_path=$(uci -q get wireless.$radio_section.path 2>/dev/null)
+  if [ -n "$match_path" ]; then
+    for wsec in $(uci -q show wireless 2>/dev/null | grep "=wifi-device" | cut -d= -f1 | cut -d. -f2); do
+      wpath=$(uci -q get wireless.$wsec.path 2>/dev/null)
+      [ "$wpath" = "$match_path" ] || continue
+      case " $sections " in
+        *" $wsec "*) ;;
+        *) sections="$sections $wsec" ;;
+      esac
+    done
+  fi
+  for radio_section in $sections; do
+    ifaces_json=""
     for sec in $(uci -q show wireless 2>/dev/null | grep "=wifi-iface" | cut -d= -f1 | cut -d. -f2); do
       sec_device=$(uci -q get wireless.$sec.device 2>/dev/null)
       [ "$sec_device" = "$radio_section" ] || continue
@@ -95,14 +111,12 @@ for phy in /sys/class/ieee80211/phy*; do
       iface_entry="{\"iface\":\"$sec\",\"ssid\":\"$ssid\",\"encryption\":\"$enc\",\"disabled\":\"$disabled\"}"
       if [ -z "$ifaces_json" ]; then ifaces_json="$iface_entry"; else ifaces_json="$ifaces_json,$iface_entry"; fi
     done
-  fi
-  [ -z "$radio_section" ] && radio_section="radio${p#phy}"
-  # Radio down (no channel)? Fall back to the uci band hint.
-  if [ -z "$radioband" ] && [ -n "$radio_section" ]; then
-    radioband=$(uci -q get wireless.$radio_section.band 2>/dev/null)
-  fi
-  entry="{\"phy\":\"$p\",\"driver\":\"$driver\",\"device\":\"$devid\",\"uci_section\":\"$radio_section\",\"band\":\"$radioband\",\"channel_mhz\":\"$band\",\"width_mhz\":\"$width_mhz\",\"ifaces\":[$ifaces_json]}"
-  if [ -z "$RADIOS" ]; then RADIOS="$entry"; else RADIOS="$RADIOS,$entry"; fi
+    # Radio down (no channel)? Fall back to the uci band hint.
+    sec_band=$(uci -q get wireless.$radio_section.band 2>/dev/null)
+    [ -n "$sec_band" ] || sec_band="$radioband"
+    entry="{\"phy\":\"$p\",\"driver\":\"$driver\",\"device\":\"$devid\",\"uci_section\":\"$radio_section\",\"band\":\"$sec_band\",\"channel_mhz\":\"$band\",\"width_mhz\":\"$width_mhz\",\"ifaces\":[$ifaces_json]}"
+    if [ -z "$RADIOS" ]; then RADIOS="$entry"; else RADIOS="$RADIOS,$entry"; fi
+  done
 done
 printf "{\"model\":\"%s\",\"board\":\"%s\",\"target\":\"%s\",\"arch\":\"%s\",\"mem_kb\":%s,\"radios\":[%s],\"floor\":null,\"position\":null,\"floorplan_assigned\":false}" \
   "$(echo "$BOARD" | grep -o "\"model\": *\"[^\"]*\"" | cut -d"\"" -f4)" \
