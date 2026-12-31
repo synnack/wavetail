@@ -1515,6 +1515,29 @@ async function renderSta(mac) {
   } catch(e) { $('sta-summary').replaceChildren(mk('span', { class: 'bad' }, e.message)); }
 }
 
+async function loadFloorClients() {
+  const sel = $('fp-locate-client');
+  if (!sel) return;
+  try {
+    const d = await api('/v1/ui/overview');
+    const users = d.users || [];
+    const prev = sel.value || activeSta || '';
+    sel.replaceChildren();
+    if (!users.length) {
+      sel.appendChild(mk('option', { value: '' }, '(no active clients)'));
+      return;
+    }
+    for (const u of users) {
+      const label = [u.mac, u.user || '', u.ssid || '', u.ap || ''].filter(Boolean).join(' · ');
+      sel.appendChild(mk('option', { value: u.mac }, label));
+    }
+    if (prev && users.some(u => u.mac === prev)) sel.value = prev;
+    else sel.value = users[0].mac;
+  } catch (e) {
+    sel.replaceChildren(mk('option', { value: '' }, '(clients unavailable)'));
+  }
+}
+
 function renderFloorList() {
   if (floors.length) {
     $('floors-list').replaceChildren(...floors.map(f =>
@@ -1540,6 +1563,7 @@ async function loadFloorData() {
     } catch(e) { /* non-fatal: floorplan-driven areas still work */ }
     renderAreaControls();
     renderFloorList();
+    loadFloorClients();
     const groupSel = $('fp-plan-group');
     if (groupSel) {
       const prevG = groupSel.value;
@@ -3344,26 +3368,31 @@ async function unblacklistMac(mac) {
     if (activeSta && activeSta.toLowerCase() === String(mac).toLowerCase()) await renderSta(activeSta);
   } catch(e) { status(e.message, 'bad'); }
 }
-async function locateSta() {
-  if (!activeSta) return;
+let locatePollTimer = null;
+async function locateSta(mac) {
+  const target = mac || activeSta || ($('fp-locate-client') ? $('fp-locate-client').value : '');
+  if (!target) { status('select a client to locate', 'bad'); return; }
+  activeSta = target;
+  if (locatePollTimer) { clearTimeout(locatePollTimer); locatePollTimer = null; }
   locateFix = null;
   locateBearings = [];
   locateFocusFloor = null;
   updateLocateNote();
   try {
-    await api('/v1/ui/locate/' + encodeURIComponent(activeSta), {method:'POST', body:'{}'});
-    status('locating ' + activeSta + ' — beacon-table request sent, waiting for reports…');
-    locateStaPoll();
+    await api('/v1/ui/locate/' + encodeURIComponent(target), {method:'POST', body:'{}'});
+    status('locating ' + target + ' — beacon-table request sent, waiting for reports…');
+    locateStaPoll(target);
   } catch(e) { status(e.message,'bad'); }
 }
-async function locateStaPoll() {
-  if (!activeSta) return;
+async function locateStaPoll(mac) {
+  const target = mac || activeSta;
+  if (!target) return;
   try {
-    const r = await api('/v1/ui/locate/' + encodeURIComponent(activeSta));
+    const r = await api('/v1/ui/locate/' + encodeURIComponent(target));
     locateBearings = Array.isArray(r.bearing_vectors) ? r.bearing_vectors : [];
     if (r.fix && r.fix.floor) {
       const region = r.fix.region ? r.fix.region.map(poly => poly.map(p => [p[0] * 1000, p[1] * 1000])) : null;
-      locateFix = { mac: activeSta, floor: r.fix.floor, x: r.fix.x * 1000, y: r.fix.y * 1000, radius_mm: r.fix.radius_m * 1000, coarse: !!r.coarse, region, wall_aware: !!r.fix.wall_aware };
+      locateFix = { mac: target, floor: r.fix.floor, x: r.fix.x * 1000, y: r.fix.y * 1000, radius_mm: r.fix.radius_m * 1000, coarse: !!r.coarse, region, wall_aware: !!r.fix.wall_aware };
       locateFocusFloor = r.fix.floor;
       updateLocateNote();
       const coarseNote = r.coarse ? ' (serving AP location; client has no 11k beacon report)' : '';
@@ -3374,8 +3403,8 @@ async function locateStaPoll() {
       else if (!$('tab-floorplan').classList.contains('hidden')) { currentFloor = r.fix.floor; selectFloor(r.fix.floor); }
       else goto('/floorplan/' + encodeURIComponent(r.fix.floor));
     } else {
-      status('locating… ' + (r.observed || 0) + ' beacon, ' + (r.ranges || 0) + ' range, ' + (r.bearings || 0) + ' bearing observations — waiting for AP report');
-      setTimeout(locateStaPoll, 3000);
+      status('locating ' + target + '… ' + (r.observed || 0) + ' beacon, ' + (r.ranges || 0) + ' range, ' + (r.bearings || 0) + ' bearing observations — waiting for AP report');
+      locatePollTimer = setTimeout(() => locateStaPoll(target), 3000);
     }
   } catch(e) { /* keep the previous state; button can be pressed again */ }
 }
@@ -3391,6 +3420,12 @@ document.addEventListener('click', ev => {
     case 'show-overview': goto('/overview'); break;
     case 'sta-back': goto('/clients'); break;
     case 'locate-sta': locateSta(); break;
+    case 'locate-floor-client': {
+      const sel = $('fp-locate-client');
+      if (sel && sel.value) locateSta(sel.value);
+      else status('select a client to locate', 'bad');
+      break;
+    }
     case 'kick-sta': kickSta(); break;
     case 'reauth-sta': reauthSta(); break;
     case 'toggle-blacklist-sta': toggleBlacklistSta(); break;

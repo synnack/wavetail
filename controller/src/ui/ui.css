@@ -139,6 +139,9 @@ pre { white-space:pre-wrap; word-break:break-word; background:#f8fafc; padding:8
 .fp-step-panel .fp-section h3:not(:first-child) { margin-top:12px; }
 .fp-inspectors { display:grid; grid-template-columns:1fr; gap:8px; margin-top:10px; }
 .fp-inspector { margin-bottom:0; }
+.fp-locate-box { padding-bottom:10px; margin-bottom:10px; border-bottom:1px solid var(--line); }
+.fp-locate-box h3 { font-size:13px; margin:0 0 6px; color:#102a43; }
+.fp-locate-box .row { align-items:center; flex-wrap:wrap; }
 .fp-coverage { margin-top:10px; border-top:1px solid var(--line); padding-top:8px; }
 .fp-coverage > summary { cursor:pointer; color:var(--accent); font-weight:600; }
 .fp-coverage[open] > summary { margin-bottom:8px; }

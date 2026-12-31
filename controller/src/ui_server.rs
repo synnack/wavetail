@@ -251,7 +251,9 @@ fn is_basic_ops_ui_path(method: &str, path_only: &str) -> bool {
     }
     let decoded = crate::ui::percent_decode_public(path_only);
     let segs: Vec<&str> = decoded.trim_matches('/').split('/').collect();
-    matches!(segs.as_slice(), ["v1", "ui", "sta", _, "kick" | "reauth"])
+    matches!(segs.as_slice(),
+        ["v1", "ui", "sta", _, "kick" | "reauth"] |
+        ["v1", "ui", "locate", _])
 }
 
 fn role_allows_ui_mutation(role: Role, method: &str, path_only: &str) -> bool {
@@ -1015,6 +1017,8 @@ mod tests {
         assert!(allow_oidc_login_attempt(&mut attempts, "127.0.0.1", 61_001));
         assert!(is_basic_ops_ui_path("POST", "/v1/ui/sta/02:00:00:00:00:01/kick"));
         assert!(is_basic_ops_ui_path("POST", "/v1/ui/sta/02%3A00%3A00%3A00%3A00%3A01/reauth"));
+        assert!(is_basic_ops_ui_path("POST", "/v1/ui/locate/02:00:00:00:00:01"));
+        assert!(is_basic_ops_ui_path("POST", "/v1/ui/locate/02%3A00%3A00%3A00%3A00%3A01"));
         assert!(!is_basic_ops_ui_path("POST", "/v1/ui/sta/02:00:00:00:00:01/blacklist"));
         assert!(!is_basic_ops_ui_path("POST", "/v1/ui/config/commit"));
         assert!(!role_allows_ui_mutation(Role::RedactedViewer, "POST", "/v1/ui/sta/aa/kick"));
