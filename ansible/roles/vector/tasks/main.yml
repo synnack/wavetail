@@ -69,7 +69,9 @@
           grpc:
             address: 127.0.0.1:4317
           http:
-            address: 0.0.0.0:4318
+            # Dual-stack: [::] accepts IPv6 and (v6only=0) IPv4. The APs push
+            # telemetry to the controllers' global IPv6 addresses.
+            address: "[::]:4318"
             tls:
               enabled: true
               crt_file: /etc/vector/tls/controller.crt
