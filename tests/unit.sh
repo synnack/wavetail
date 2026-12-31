@@ -97,6 +97,16 @@ trap 'rm -f "$lb_tmp" "$arp_tmp" "$bp_tmp" "$bo_tmp" "$ro_tmp" "$br_tmp"' EXIT
 cc $cflags -Iap/agent/src -o "$br_tmp" ap/agent/tests/bearing_obs_test.c -lm
 "$br_tmp"
 rm -f "$br_tmp"
+echo "== Agent active sounding helpers =="
+if [ -n "$sdkhost" ]; then
+  snd_tmp="/tmp/opencode/wavetail-sounding-test.$$"
+  trap 'rm -f "$lb_tmp" "$arp_tmp" "$bp_tmp" "$bo_tmp" "$snd_tmp"' EXIT
+  cc $cflags -Iap/agent/src -I"$sdkhost/include" -o "$snd_tmp" \
+    ap/agent/tests/sounding_test.c ap/agent/src/sounding.c \
+    "$sdkhost/lib/libjson-c.a" "$sdkhost/lib/libubox.a" -ldl -lpthread -lm
+  "$snd_tmp"
+  rm -f "$snd_tmp"
+fi
 echo "== Agent profile option helpers =="
 po_tmp="/tmp/opencode/wavetail-profile-opts-test.$$"
 trap 'rm -f "$lb_tmp" "$arp_tmp" "$bp_tmp" "$bo_tmp" "$po_tmp" "$lr_tmp"' EXIT

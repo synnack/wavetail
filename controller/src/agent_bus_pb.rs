@@ -745,6 +745,27 @@ pub struct DesiredBoolEntry {
     pub value: bool,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
+pub struct DesiredSounding {
+    #[prost(string, tag = "1")]
+    pub ifname: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub local_bssid: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub peer_bssid: ::prost::alloc::string::String,
+    #[prost(string, tag = "4")]
+    pub ssid: ::prost::alloc::string::String,
+    #[prost(string, tag = "5")]
+    pub key: ::prost::alloc::string::String,
+    #[prost(uint32, tag = "6")]
+    pub frequency_mhz: u32,
+    #[prost(string, tag = "7")]
+    pub sta_mac: ::prost::alloc::string::String,
+    #[prost(string, tag = "8")]
+    pub target_sta_mac: ::prost::alloc::string::String,
+    #[prost(string, tag = "9")]
+    pub band: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct DesiredState {
     #[prost(bool, optional, tag = "1")]
     pub ap_ipsec: ::core::option::Option<bool>,
@@ -788,4 +809,6 @@ pub struct DesiredState {
     pub authorize: ::prost::alloc::vec::Vec<AuthorizeAction>,
     #[prost(message, repeated, tag = "22")]
     pub pmksa: ::prost::alloc::vec::Vec<PmksaInfo>,
+    #[prost(message, repeated, tag = "23")]
+    pub sounding: ::prost::alloc::vec::Vec<DesiredSounding>,
 }

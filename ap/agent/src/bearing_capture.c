@@ -194,10 +194,31 @@ static bool find_ath12k_phy(const char *iface, const char *mac,
 		snprintf(phy_path, phy_len, "%s", phy);
 		char st[768];
 		snprintf(st, sizeof(st), "%s/stations/%s/cfr_capture", netdev, mac);
-		if (access(st, F_OK) == 0)
+		if (access(st, F_OK) == 0) {
 			snprintf(station_path, station_len, "%s", st);
-		else
+		} else {
+			/* The target may be the peer of a managed STA vif on the
+			 * same phy (active sounding / associated AP). Search every
+			 * netdev on this phy for its station entry. */
 			station_path[0] = '\0';
+			DIR *nd = opendir(phy);
+			if (nd) {
+				struct dirent *ne;
+				while ((ne = readdir(nd)) != NULL) {
+					if (strncmp(ne->d_name, "netdev:", 7) != 0)
+						continue;
+					snprintf(st, sizeof(st),
+						 "%s/%s/stations/%s/cfr_capture",
+						 phy, ne->d_name, mac);
+					if (access(st, F_OK) == 0) {
+						snprintf(station_path, station_len,
+							 "%s", st);
+						break;
+					}
+				}
+				closedir(nd);
+			}
+		}
 		found = true;
 	}
 	closedir(root);
@@ -398,11 +419,13 @@ enum {
 };
 
 #define MT76_CSI_MAX_TONES 512
-#define MT76_CSI_MAX_RECS (BEARING_CAPTURE_MAX_TARGETS * 2)
+#define MT76_CSI_MAX_TARGET_RECS 8
+#define MT76_CSI_MAX_RECS (BEARING_CAPTURE_MAX_TARGETS * MT76_CSI_MAX_TARGET_RECS)
 
 /* MediaTek connac2 CSI control configuration types and values. The
  * firmware only emits CSI reports when a frame-type filter and event
- * output are configured in addition to the station MAC filter. */
+ * output are configured; connac3 additionally accepts per-station MAC
+ * filters. */
 #define MT76_CSI_CFG_FRAME_TYPE 3
 #define MT76_CSI_CFG_STA_FILTER 8
 #define MT76_CSI_CFG_OUTPUT_EVENT 9
@@ -428,6 +451,9 @@ struct mt76_csi_rec {
 struct mt76_dump_ctx {
 	struct unl *unl;
 	const struct mt76_csi_layout *layout;
+	uint8_t (*targets)[6];
+	int ntargets;
+	uint8_t target_counts[BEARING_CAPTURE_MAX_TARGETS];
 	struct mt76_csi_rec recs[MT76_CSI_MAX_RECS];
 	int n;
 };
@@ -622,8 +648,8 @@ static int mt76_dump_cb(struct nl_msg *msg, void *arg)
 	struct nlattr *data_attr = tb[ctx->layout->attr_data];
 	if (!data_attr || ctx->n >= MT76_CSI_MAX_RECS)
 		return NL_SKIP;
-	struct mt76_csi_rec *rec = &ctx->recs[ctx->n];
-	memset(rec, 0, sizeof(*rec));
+	uint32_t data_num = 0, ts = 0, chain_info = 0;
+	uint16_t tx_idx = 0, rx_idx = 0;
 	struct nlattr *cur;
 	int rem;
 	struct nlattr *ta_attr = NULL, *i_attr = NULL, *q_attr = NULL;
@@ -638,7 +664,7 @@ static int mt76_dump_cb(struct nl_msg *msg, void *arg)
 				uint32_t dn = nla_get_u32(cur);
 				if (dn == 0 || dn > MT76_CSI_MAX_TONES)
 					return NL_SKIP;
-				rec->data_num = (uint16_t)dn;
+				data_num = dn;
 			}
 			break;
 		case MTK_CSI_DATA_I:
@@ -649,34 +675,64 @@ static int mt76_dump_cb(struct nl_msg *msg, void *arg)
 			break;
 		case MTK_CSI_DATA_TS:
 			if (nla_len(cur) >= 4)
-				rec->ts = nla_get_u32(cur);
+				ts = nla_get_u32(cur);
 			break;
 		case MTK_CSI_DATA_TX_ANT:
 			if (nla_len(cur) >= 2)
-				rec->tx_idx = nla_get_u16(cur);
+				tx_idx = nla_get_u16(cur);
 			break;
 		case MTK_CSI_DATA_RX_ANT:
 			if (nla_len(cur) >= 2)
-				rec->rx_idx = nla_get_u16(cur);
+				rx_idx = nla_get_u16(cur);
 			break;
 		case MTK_CSI_DATA_CHAIN_INFO:
 			if (nla_len(cur) >= 4)
-				rec->chain_info = nla_get_u32(cur);
+				chain_info = nla_get_u32(cur);
 			break;
 		default:
 			break;
 		}
 	}
-	if (!ta_attr || !i_attr || !q_attr || rec->data_num == 0 ||
-	    rec->data_num > MT76_CSI_MAX_TONES)
+	if (!ta_attr || !i_attr || !q_attr || data_num == 0 ||
+	    data_num > MT76_CSI_MAX_TONES)
 		return NL_SKIP;
+	uint8_t ta[6];
 	int idx = 0;
 	nla_for_each_nested(cur, ta_attr, rem) {
 		if (idx < 6 && nla_len(cur) >= 1)
-			rec->ta[idx++] = nla_get_u8(cur);
+			ta[idx++] = nla_get_u8(cur);
 	}
 	if (idx != 6)
 		return NL_SKIP;
+	int target_idx = -1;
+	if (ctx->ntargets > 0) {
+		for (int i = 0; i < ctx->ntargets; i++) {
+			if (memcmp(ta, ctx->targets[i], 6) == 0) {
+				target_idx = i;
+				break;
+			}
+		}
+		if (target_idx < 0 ||
+		    ctx->target_counts[target_idx] >= MT76_CSI_MAX_TARGET_RECS)
+			return NL_SKIP;
+	} else {
+		/* Idle sweep: keep records fair across transmitters so one
+		 * chatty peer cannot fill the bounded capture buffer. */
+		int same_ta = 0;
+		for (int i = 0; i < ctx->n; i++)
+			if (memcmp(ctx->recs[i].ta, ta, 6) == 0)
+				same_ta++;
+		if (same_ta >= MT76_CSI_MAX_TARGET_RECS)
+			return NL_SKIP;
+	}
+	struct mt76_csi_rec *rec = &ctx->recs[ctx->n];
+	memset(rec, 0, sizeof(*rec));
+	rec->data_num = (uint16_t)data_num;
+	rec->ts = ts;
+	rec->tx_idx = tx_idx;
+	rec->rx_idx = rx_idx;
+	rec->chain_info = chain_info;
+	memcpy(rec->ta, ta, 6);
 	idx = 0;
 	nla_for_each_nested(cur, i_attr, rem) {
 		if (idx < rec->data_num && nla_len(cur) >= 2)
@@ -691,6 +747,8 @@ static int mt76_dump_cb(struct nl_msg *msg, void *arg)
 	}
 	if (idx != rec->data_num)
 		return NL_SKIP;
+	if (target_idx >= 0)
+		ctx->target_counts[target_idx]++;
 	ctx->n++;
 	return NL_SKIP;
 }
@@ -791,42 +849,49 @@ static int capture_mt76_csi_multi(const char *iface, const char *bssid,
 	bool sta_added[BEARING_CAPTURE_MAX_TARGETS] = {false};
 	bool active_added = false, started = false;
 	int ret = 0;
-	for (int i = 0; i < ntargets; i++) {
+	if (!layout.connac3) {
+		/* Connac2: configure the frame-type filter and event output,
+		 * then start. Firmware only emits CSI_REPORT events for real
+		 * over-the-air QoS Data frames; target filtering is done from
+		 * the dumped records so no firmware MAC filter is required. */
 		ret = mt76_set_csi(&unl, ifindex, &layout, 2,
-				   MT76_CSI_CFG_STA_FILTER, 1, 1,
-				   targets[i], layout.connac3 ? 0 : 1000);
-		if (ret)
-			break;
-		sta_added[i] = true;
-	}
-	bool filters_ok = ntargets == 0 ||
-		(ret == 0 && sta_added[ntargets - 1]);
-	if (filters_ok && !layout.connac3) {
-		ret = mt76_set_csi(&unl, ifindex, &layout, 2,
-				   MT76_CSI_CFG_FRAME_TYPE, 0,
-				   frame_type, NULL, 0);
+				   MT76_CSI_CFG_FRAME_TYPE, 0, frame_type,
+				   NULL, 0);
 		if (ret == 0)
 			ret = mt76_set_csi(&unl, ifindex, &layout, 2,
 					   MT76_CSI_CFG_OUTPUT_EVENT, 1, 0,
 					   NULL, 0);
-	}
-	if (filters_ok && layout.connac3) {
-		/* Connac3 uses the active-report type-9 command; the connac2
-		 * frame-type filter value is not exposed there. */
-		const uint8_t *first = ntargets > 0 ? targets[0] : NULL;
-		ret = mt76_set_csi(&unl, ifindex, &layout, 2, 9, 0, 1,
-				   first, 0);
-		if (ret == 0) {
-			active_added = true;
-			ret = mt76_set_csi(&unl, ifindex, &layout, 2, 9,
-					   (12u << 2) | 2u, 1000, NULL, 0);
-		}
-	}
-	if (filters_ok && (!layout.connac3 || active_added) && ret == 0) {
-		ret = mt76_set_csi(&unl, ifindex, &layout, 1, 0, 0, 0,
-				   NULL, 0);
+		if (ret == 0)
+			ret = mt76_set_csi(&unl, ifindex, &layout, 1, 0, 0, 0,
+					   NULL, 0);
 		if (ret == 0)
 			started = true;
+	} else {
+		for (int i = 0; i < ntargets; i++) {
+			ret = mt76_set_csi(&unl, ifindex, &layout, 2,
+					   MT76_CSI_CFG_STA_FILTER, 1, 1,
+					   targets[i], 0);
+			if (ret)
+				break;
+			sta_added[i] = true;
+		}
+		bool filters_ok = ntargets == 0 ||
+			(ret == 0 && sta_added[ntargets - 1]);
+		if (filters_ok) {
+			const uint8_t *first = ntargets > 0 ? targets[0] : NULL;
+			ret = mt76_set_csi(&unl, ifindex, &layout, 2, 9, 0, 1,
+					   first, 0);
+			if (ret == 0) {
+				active_added = true;
+				ret = mt76_set_csi(&unl, ifindex, &layout, 2, 9,
+						   (12u << 2) | 2u, 1000, NULL, 0);
+			}
+			if (ret == 0 && active_added)
+				ret = mt76_set_csi(&unl, ifindex, &layout, 1, 0, 0, 0,
+						   NULL, 0);
+			if (ret == 0)
+				started = true;
+		}
 	}
 	int result_count = 0;
 	if (started) {
@@ -834,6 +899,8 @@ static int capture_mt76_csi_multi(const char *iface, const char *bssid,
 		if (ctx) {
 			ctx->unl = &unl;
 			ctx->layout = &layout;
+			ctx->targets = ntargets > 0 ? targets : NULL;
+			ctx->ntargets = ntargets;
 			uint64_t deadline = monotonic_ms() + timeout_ms;
 			while (monotonic_ms() < deadline && ctx->n < MT76_CSI_MAX_RECS) {
 				struct nl_msg *msg = unl_genl_msg(&unl, NL80211_CMD_VENDOR, true);
@@ -914,8 +981,8 @@ static int capture_mt76_csi_multi(const char *iface, const char *bssid,
 			free(ctx);
 		}
 	}
-	/* Remove the station filters before stopping: mode 0 clears the
-	 * driver's filter list, so a later delete would return -ENOENT. */
+	/* Remove any connac3 station filters before stopping: mode 0 clears
+	 * the driver's filter list, so a later delete would return -ENOENT. */
 	int err = 0;
 	for (int i = 0; i < ntargets; i++) {
 		if (!sta_added[i])

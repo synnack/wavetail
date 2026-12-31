@@ -65,6 +65,7 @@ pub mod radius;
 pub mod remote;
 pub mod rf;
 pub mod splitmac;
+pub mod sounding;
 pub mod syslog;
 pub mod transport;
 pub mod telemetry;

@@ -2406,21 +2406,81 @@ fn mt76_csi_patch_and_agent_sequence_are_present() {
     assert!(cfr.contains("if (len < sizeof(h) + 4u)"),
         "CFR parser must reject records shorter than header+end magic");
     let agent = include_str!("../../ap/agent/src/bearing_capture.c");
+    let header = include_str!("../../ap/agent/src/bearing_capture.h");
+    assert!(header.contains("BEARING_FRAME_TYPE_QOS_DATA 34u"),
+        "QoS Data frame-type filter value missing");
     for marker in [
         "MT76_CSI_CFG_STA_FILTER",
         "MT76_CSI_CFG_FRAME_TYPE",
         "MT76_CSI_CFG_OUTPUT_EVENT",
-        "MT76_CSI_FRAME_TYPE_QOS_DATA 34",
         "mt76_collect_pairs",
-        "Remove the station filter before stopping",
+        "Remove any connac3 station filters",
+        "MT76_CSI_MAX_TARGET_RECS",
+        "ctx->target_counts",
     ] {
         assert!(agent.contains(marker), "agent mt76 CSI capture missing: {marker}");
     }
+    let connac2 = agent.find("if (!layout.connac3)").expect("connac2 CSI setup");
     let frame = agent.find("MT76_CSI_CFG_FRAME_TYPE, 0,").expect("frame-type setup");
     let event = agent.find("MT76_CSI_CFG_OUTPUT_EVENT, 1, 0,").expect("event output setup");
     let start = agent.find("&layout, 1, 0, 0, 0,").expect("CSI start");
-    assert!(frame < event && event < start,
+    let sta_filter = agent.find("MT76_CSI_CFG_STA_FILTER, 1, 1,").expect("connac3 station filter");
+    assert!(connac2 < frame && frame < event && event < start,
         "agent must configure frame-type filter and event output before starting CSI");
+    assert!(start < sta_filter,
+        "connac2 must not program a station MAC filter before starting CSI");
+}
+
+#[test]
+fn active_ap_sounding_is_wired() {
+    let proto = include_str!("../../proto/agent_bus.proto");
+    for marker in [
+        "message DesiredSounding",
+        "repeated DesiredSounding sounding = 23",
+    ] {
+        assert!(proto.contains(marker), "sounding proto missing: {marker}");
+    }
+    let options = include_str!("../../proto/agent_bus.options");
+    assert!(options.contains("wavetail.DesiredState.sounding max_count:16"));
+    let api = include_str!("../../controller/src/api.rs");
+    for marker in [
+        "crate::sounding::ap_sounding_links",
+        "\"sounding\": sounding",
+        "crate::agent_bus_pb::DesiredSounding",
+    ] {
+        assert!(api.contains(marker), "controller sounding wiring missing: {marker}");
+    }
+    let ui = include_str!("../../controller/src/ui.rs");
+    assert!(ui.contains("crate::sounding::verify_representative_bssids"),
+        "floor verify must target the active-sounding BSSID");
+    let agent = include_str!("../../ap/agent/src/agent.c");
+    for marker in [
+        "#include \"sounding.h\"",
+        "sounding_apply(root)",
+        "sounding_init()",
+        "m->sounding_count",
+        "!strcmp(key, \"sounding\")",
+        "macs, nmacs, BEARING_FRAME_TYPE_QOS_DATA)",
+    ] {
+        assert!(agent.contains(marker), "agent sounding wiring missing: {marker}");
+    }
+    assert!(!agent.contains("multi_band ? BEARING_FRAME_TYPE_BEACON"),
+        "wildcard verify must capture QoS Data sounding frames");
+    let sounding = include_str!("../../ap/agent/src/sounding.c");
+    for marker in [
+        "SOUNDING_PROBE_ETHERTYPE",
+        "sounding_build_wpa_config",
+        "sounding_build_probe_frame",
+        "wpa_supplicant",
+        "SOCK_RAW | SOCK_CLOEXEC | SOCK_NONBLOCK",
+        "PACKET_IGNORE_OUTGOING",
+        "sounding_apply",
+        "sounding_is_sta_mac",
+    ] {
+        assert!(sounding.contains(marker), "agent sounding implementation missing: {marker}");
+    }
+    assert!(include_str!("../../ap/build-package.sh").contains("sounding.c"));
+    assert!(include_str!("../../ap/agent/Makefile").contains("sounding.c"));
 }
 
 #[test]

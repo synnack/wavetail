@@ -183,3 +183,13 @@ wavetail.DesiredState.blacklist max_count:512
 wavetail.DesiredState.client_actions max_count:1024
 wavetail.DesiredState.authorize max_count:4096
 wavetail.DesiredState.pmksa max_count:4096
+
+wavetail.DesiredState.sounding max_count:16
+wavetail.DesiredSounding.ifname max_size:32
+wavetail.DesiredSounding.local_bssid max_size:18
+wavetail.DesiredSounding.peer_bssid max_size:18
+wavetail.DesiredSounding.ssid max_size:64
+wavetail.DesiredSounding.key max_size:128
+wavetail.DesiredSounding.sta_mac max_size:18
+wavetail.DesiredSounding.target_sta_mac max_size:18
+wavetail.DesiredSounding.band max_size:8

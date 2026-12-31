@@ -34,6 +34,7 @@ define Build/Compile
 		$(PKG_BUILD_DIR)/bfd_pkt.c \
 		$(PKG_BUILD_DIR)/probe_pkt.c $(PKG_BUILD_DIR)/ops_probe.c \
 		$(PKG_BUILD_DIR)/bearing_capture.c \
+		$(PKG_BUILD_DIR)/sounding.c \
 		$(PKG_BUILD_DIR)/agent_bus.pb.c $(PKG_BUILD_DIR)/pb_common.c \
 		$(PKG_BUILD_DIR)/pb_decode.c $(PKG_BUILD_DIR)/pb_encode.c \
 		-lubus -lubox -lblobmsg_json -lssl -lcrypto -ljson-c -lnl-tiny -lm

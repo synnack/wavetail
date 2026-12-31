@@ -1142,37 +1142,17 @@ async fn route_ui_mode(
                 return err_resp("404 Not Found", "unknown floor");
             }
             let placements = ap_placements_snapshot(store, now);
-            let all_bss = crate::neighbor::all_ap_bss(store, now);
             // One representative BSSID per AP radio (op-class/channel), not
-            // every BSS on the radio.
-            let mut radios: std::collections::HashMap<(String, u32, u32), String> =
-                std::collections::HashMap::new();
-            for (ap, bsses) in &all_bss {
-                if !placements.get(ap).is_some_and(|(fl, _)| fl == floor) {
-                    continue;
-                }
-                for b in bsses {
-                    if b.bssid.is_empty() || b.channel == 0 || b.op_class == 0 {
-                        continue;
-                    }
-                    let key = (ap.clone(), b.op_class, b.channel);
-                    let bssid = b.bssid.to_ascii_lowercase();
-                    radios.entry(key)
-                        .and_modify(|cur| {
-                            if bssid < *cur {
-                                *cur = bssid.clone();
-                            }
-                        })
-                        .or_insert(bssid);
-                }
-            }
+            // every BSS on the radio. Prefer the active-sounding BSSID so
+            // every target actually transmits QoS Data frames.
+            let radios = crate::sounding::verify_representative_bssids(store, floor, now);
             let mut aps = Vec::new();
             for (ap, (fl, _)) in &placements {
                 if fl != *floor {
                     continue;
                 }
                 let mut targets: Vec<String> = Vec::new();
-                for ((obs_ap, op, ch), _) in &radios {
+                for (obs_ap, op, ch) in radios.keys() {
                     if obs_ap != ap {
                         continue;
                     }

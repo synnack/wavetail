@@ -55,6 +55,7 @@
 #include "range_obs.h"
 #include "bearing_obs.h"
 #include "bearing_capture.h"
+#include "sounding.h"
 #include "profile_opts.h"
 #include "steer.h"
 #include "iface_cache.h"
@@ -506,6 +507,8 @@ static void assoc_schedule_post(const char *ifname, const char *mac)
 	char extra[2];
 	char cmac[18];
 	if (!ifname || !mac || !*ifname || !*mac)
+		return;
+	if (sounding_is_sta_mac(mac))
 		return;
 	/* Validate/canonicalize the ubus-supplied MAC before buffering it. */
 	if (sscanf(mac, "%2x:%2x:%2x:%2x:%2x:%2x%1s",
@@ -3283,6 +3286,8 @@ static void fetch_pmksa_cb(void *vctx, bool ok, const char *status,
  * even when desired-state preprovisioning has not arrived yet. */
 static void fetch_pmksa_on_demand(const char *ifname, const char *mac)
 {
+	if (sounding_is_sta_mac(mac))
+		return;
 	if (!g_cfg.controller_count || !ifname_is_pmksa(ifname) || !mac)
 		return;
 	unsigned int m[6];
@@ -3486,6 +3491,8 @@ static void report_sta_pmk(const char *iface, const char *mac)
 
 static void post_disconnect(const char *ifname, const char *mac, unsigned reason)
 {
+	if (sounding_is_sta_mac(mac))
+		return;
 	unsigned int m[6];
 	char extra[2];
 	if (!ifname || !safe_ft_token(ifname) || !mac || !*mac)
@@ -3518,6 +3525,8 @@ static void post_assoc(const char *ifname, const char *mac, bool authorized,
 		       bool force, bool new_assoc, bool ft, unsigned akm, uint64_t event_ms)
 {
 	if (!ifname || !mac || !*mac)
+		return;
+	if (sounding_is_sta_mac(mac))
 		return;
 	/* Copy caller strings: ubus callbacks may pass pointers into a libubus
 	 * message buffer, which nested ubus_invoke() calls in sta_key_info()
@@ -6273,6 +6282,7 @@ static uint64_t desired_profile_hash(const char *body)
 		    !strcmp(key, "blacklist") || !strcmp(key, "client_actions") ||
 		    !strcmp(key, "neighbors") || !strcmp(key, "btm") ||
 		    !strcmp(key, "loc_req") || !strcmp(key, "controller_uplinks") ||
+		    !strcmp(key, "sounding") ||
 		    !strcmp(key, "probe_vlans") || !strcmp(key, "probe_domain") ||
 		    !strcmp(key, "beacon_snr_dbm") ||
 		    !strcmp(key, "beacon_interval_s") ||
@@ -6812,12 +6822,13 @@ static void run_loc_req(json_object *root)
 				for (int r = 0; r < nresp &&
 				     nmacs < BEARING_CAPTURE_MAX_TARGETS; r++)
 					macs[nmacs++] = responders[r];
+				/* mt76 firmware reliably reports CSI for QoS Data; active
+				 * sounding frames are QoS Data even for wildcard multi-band
+				 * floor verification. */
 				if (bearing_capture_multi_request(
 					    g_ifaces[i].name, g_ifaces[i].bssid,
 					    g_ifaces[i].op_class, g_ifaces[i].channel,
-					    macs, nmacs,
-					    multi_band ? BEARING_FRAME_TYPE_BEACON :
-							 BEARING_FRAME_TYPE_QOS_DATA))
+					    macs, nmacs, BEARING_FRAME_TYPE_QOS_DATA))
 					any_ok = true;
 			} else if (bearing_capture_request(
 					   cmac, g_ifaces[i].name,
@@ -7872,6 +7883,23 @@ static json_object *desired_pb_to_json(const wavetail_DesiredState *m)
 		json_object_object_add(root, "loc_req", e);
 	}
 	arr = json_object_new_array();
+	for (pb_size_t i = 0; i < m->sounding_count; i++) {
+		const wavetail_DesiredSounding *snd = &m->sounding[i];
+		json_object *e = json_object_new_object();
+		pb_obj_add_str(e, "ifname", snd->ifname, true);
+		pb_obj_add_str(e, "local_bssid", snd->local_bssid, true);
+		pb_obj_add_str(e, "peer_bssid", snd->peer_bssid, true);
+		pb_obj_add_str(e, "ssid", snd->ssid, true);
+		pb_obj_add_str(e, "key", snd->key, true);
+		json_object_object_add(e, "frequency_mhz",
+			json_object_new_int64((int64_t)snd->frequency_mhz));
+		pb_obj_add_str(e, "sta_mac", snd->sta_mac, true);
+		pb_obj_add_str(e, "target_sta_mac", snd->target_sta_mac, true);
+		pb_obj_add_str(e, "band", snd->band, true);
+		json_object_array_add(arr, e);
+	}
+	json_object_object_add(root, "sounding", arr);
+	arr = json_object_new_array();
 	for (pb_size_t i = 0; i < m->blacklist_count; i++) {
 		json_object *e = json_object_new_object();
 		pb_obj_add_str(e, "mac", m->blacklist[i].mac, true);
@@ -7989,6 +8017,7 @@ static void poll_desired(void)
 				apply_controller_uplinks(root);
 				apply_desired_beacon_policy(root);
 				apply_desired_neighbors(root);
+				sounding_apply(root);
 				apply_desired_ops(root);
 				apply_desired_mdns_policy(root);
 				apply_desired_acl_nft(root);
@@ -8010,6 +8039,7 @@ static void poll_desired(void)
 		apply_controller_uplinks(root);
 		apply_desired_beacon_policy(root);
 		apply_desired_neighbors(root);
+		sounding_apply(root);
 		apply_desired_ops(root);
 		apply_desired_mdns_policy(root);
 		apply_desired_acl_nft(root);
@@ -8083,6 +8113,7 @@ static void poll_desired(void)
 		} else if (!have_vlans) {
 			/* No VLANs to apply: keep tunnels/BSSes as-is. */
 			g_bss_map_ready = true;
+			sounding_apply(root);
 			json_object_put(root);
 			return;
 		}
@@ -8127,6 +8158,7 @@ static void poll_desired(void)
 		run_blacklist(root);
 		ensure_policy_ifaces();
 		apply_desired_neighbors(root);
+		sounding_apply(root);
 		json_object_put(root);
 		if (rc == 0 && tunnel_ok && g_bss_map_ready) {
 			g_last_profile_hash = hash;
@@ -8514,6 +8546,7 @@ static void bfd_shutdown_exec(struct uloop_timeout *t)
 		bfd_send_admin_down(&g_bfd[i]);
 	l2tun_peers_admin_down();
 	pthread_mutex_unlock(&g_bfd_lock);
+	sounding_shutdown();
 	uloop_end();
 }
 
@@ -8737,6 +8770,7 @@ int main(int argc, char **argv)
 
 	bfd_init();
 	bearing_capture_init(bearing_report_cb);
+	sounding_init();
 	static struct uloop_timeout bearing_bg_timer;
 	bearing_bg_timer.cb = bearing_bg_tick;
 	uloop_timeout_set(&bearing_bg_timer, 1000);

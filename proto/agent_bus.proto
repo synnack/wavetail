@@ -478,6 +478,18 @@ message DesiredBoolEntry {
   bool value = 2;
 }
 
+message DesiredSounding {
+  string ifname = 1;
+  string local_bssid = 2;
+  string peer_bssid = 3;
+  string ssid = 4;
+  string key = 5;
+  uint32 frequency_mhz = 6;
+  string sta_mac = 7;
+  string target_sta_mac = 8;
+  string band = 9;
+}
+
 message DesiredState {
   optional bool ap_ipsec = 1;
   optional bool ap_wireguard = 2;
@@ -501,4 +513,5 @@ message DesiredState {
   repeated DesiredClientAction client_actions = 20;
   repeated AuthorizeAction authorize = 21;
   repeated PmksaInfo pmksa = 22;
+  repeated DesiredSounding sounding = 23;
 }

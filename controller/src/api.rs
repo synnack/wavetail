@@ -1658,6 +1658,20 @@ fn desired_value_to_pb(v: &serde_json::Value) -> crate::agent_bus_pb::DesiredSta
                 expires_s: o.get("expires_s").and_then(serde_json::Value::as_u64).unwrap_or(DEFAULT_KEY_EXPIRES_S) as u32,
             })
         }).collect()).unwrap_or_default(),
+        sounding: arr("sounding").map(|a| a.iter().filter_map(|e| {
+            let o = e.as_object()?;
+            Some(crate::agent_bus_pb::DesiredSounding {
+                ifname: o.get("ifname").and_then(|y| y.as_str()).unwrap_or("").to_string(),
+                local_bssid: o.get("local_bssid").and_then(|y| y.as_str()).unwrap_or("").to_string(),
+                peer_bssid: o.get("peer_bssid").and_then(|y| y.as_str()).unwrap_or("").to_string(),
+                ssid: o.get("ssid").and_then(|y| y.as_str()).unwrap_or("").to_string(),
+                key: o.get("key").and_then(|y| y.as_str()).unwrap_or("").to_string(),
+                frequency_mhz: o.get("frequency_mhz").and_then(serde_json::Value::as_u64).unwrap_or(0) as u32,
+                sta_mac: o.get("sta_mac").and_then(|y| y.as_str()).unwrap_or("").to_string(),
+                target_sta_mac: o.get("target_sta_mac").and_then(|y| y.as_str()).unwrap_or("").to_string(),
+                band: o.get("band").and_then(|y| y.as_str()).unwrap_or("").to_string(),
+            })
+        }).collect()).unwrap_or_default(),
     };
     let _ = &mut out;
     out
@@ -3328,6 +3342,20 @@ fn build_desired_state(store: &StateStore, cn: &str) -> Vec<u8> {
             .and_then(serde_json::Value::as_bool).unwrap_or(false);
         let mdns_devices = ap_fleet.get("mdns_devices").cloned()
             .unwrap_or_else(|| serde_json::json!([]));
+        let sounding: Vec<serde_json::Value> = crate::sounding::ap_sounding_links(store, cn, at)
+            .into_iter()
+            .map(|l| serde_json::json!({
+                "ifname": l.ifname,
+                "local_bssid": l.local_bssid,
+                "peer_bssid": l.peer_bssid,
+                "ssid": l.ssid,
+                "key": l.key,
+                "frequency_mhz": l.frequency_mhz,
+                "sta_mac": l.sta_mac,
+                "target_sta_mac": l.target_sta_mac,
+                "band": l.band,
+            }))
+            .collect();
         
         serde_json::to_vec(&serde_json::json!({
                 "ap": cn,
@@ -3370,6 +3398,7 @@ fn build_desired_state(store: &StateStore, cn: &str) -> Vec<u8> {
                 // Pending locate request (mac+seq), null when none
                 "loc_req": loc_req,
                 "controller_uplinks": controller_uplinks,
+                "sounding": sounding,
             }))
             .unwrap_or_default()
 }
@@ -6821,6 +6850,51 @@ ap "a1" {
             assert!(p.get(field).is_none(), "desired profile must not carry {field}: {p}");
         }
         assert_eq!(p["controller_handshake"], true);
+    }
+
+    #[tokio::test]
+    async fn desired_state_includes_active_sounding_cycle() {
+        let store = StateStore::new("ctl");
+        for (ap, iface, bssid) in [
+            ("ap1", "w5a", "02:00:00:00:00:01"),
+            ("ap2", "w5b", "02:00:00:00:00:02"),
+        ] {
+            store.set_local(
+                StateKey::UserField { client: format!("ap:{ap}"), field: format!("profile:{iface}") },
+                serde_json::json!({
+                    "ifaces": iface, "ifname": iface, "ssid": "lab",
+                    "encryption": "wpa2-psk", "key": "secret-key"
+                }),
+                None,
+            );
+            crate::neighbor::set_ap_bss(&store, ap, &[crate::neighbor::BssEntry {
+                iface: iface.into(),
+                bssid: bssid.into(),
+                ssid: "lab".into(),
+                op_class: 115,
+                channel: 36,
+                ftm_responder: false,
+            }]);
+            store.set_local(
+                StateKey::UserField { client: format!("ap:{ap}"), field: "fleet".into() },
+                serde_json::json!({"floor": "0", "position": "1000,1000"}),
+                None,
+            );
+        }
+        let resp = route(&store, "GET", "/v1/agent/desired", b"", false, Some("ap1"), None).await;
+        let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let desired: serde_json::Value = serde_json::from_slice(&resp[split + 4..]).unwrap();
+        let sounding = desired["sounding"].as_array().expect("sounding array");
+        assert_eq!(sounding.len(), 1, "one sounding radio for ap1: {sounding:?}");
+        assert_eq!(sounding[0]["ifname"], "w5a");
+        assert_eq!(sounding[0]["local_bssid"], "02:00:00:00:00:01");
+        assert_eq!(sounding[0]["peer_bssid"], "02:00:00:00:00:02");
+        assert_eq!(sounding[0]["ssid"], "lab");
+        assert_eq!(sounding[0]["key"], "secret-key");
+        assert_eq!(sounding[0]["frequency_mhz"], 5180);
+        assert_eq!(sounding[0]["band"], "5g");
+        assert_eq!(sounding[0]["target_sta_mac"],
+            crate::sounding::sounding_sta_mac("ap2", "ap1", 115, 36));
     }
 }
 
