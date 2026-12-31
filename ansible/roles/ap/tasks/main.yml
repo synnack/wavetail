@@ -113,7 +113,7 @@
 - name: Install AP tunnel-setup runtime script
   ansible.builtin.script: "{{ playbook_dir }}/../ap/out/install-tunnel-setup.sh"
 
-- name: Install AP PKI material and telemetry config
+- name: Install AP PKI material
   ansible.builtin.raw: |
     set -e
     mkdir -p /etc/wavetail/pki
@@ -124,12 +124,32 @@
     chmod 600 /etc/wavetail/pki/ap.key
     printf '%s' '{{ ap_ca_b64.content | b64decode }}' > /etc/wavetail/pki/ca.crt
     chmod 644 /etc/wavetail/pki/ca.crt
-    printf '%s' '{{ lookup('file', playbook_dir + '/../ap/telemetry/files/etc/wavetail/telemetry.conf') }}' > /etc/wavetail/telemetry.conf
-    chmod 644 /etc/wavetail/telemetry.conf
-    chown root:root /etc/wavetail/telemetry.conf
     printf '%s' '{{ lookup('template', 'agent.conf.j2') }}' > /etc/wavetail/agent.conf
     chmod 644 /etc/wavetail/agent.conf
     chown root:root /etc/wavetail/agent.conf
+    # The agent owns /etc/wavetail/telemetry.conf (endpoints follow the
+    # assigned controllers); provisioning must not write it. The collector is
+    # only restarted here on first provisioning — afterwards the agent
+    # restarts it when the endpoint set changes.
+    if [ ! -f /etc/wavetail/telemetry.conf ] && [ -x /usr/sbin/wavetail-telemetry ]; then
+      cat > /etc/wavetail/telemetry.conf <<'EOC'
+      # wavetail-telemetry configuration (TOML)
+      # Endpoints are managed by wavetail-agent (the assigned controllers);
+      # the port (4318) and /v1/metrics, /v1/logs paths are fixed in the
+      # collector. Persistent mTLS.
+      endpoints = []
+      cert = "/etc/wavetail/pki/ap.crt"
+      key = "/etc/wavetail/pki/ap.key"
+      ca = "/etc/wavetail/pki/ca.crt"
+      interval_ms = 30000
+      aggregate = true
+      aggregate_samples = 10
+      report_events = true
+      event_interval_ms = 0
+    EOC
+      chmod 644 /etc/wavetail/telemetry.conf
+      chown root:root /etc/wavetail/telemetry.conf
+    fi
     if [ -x /etc/init.d/wavetail-telemetry ]; then
       uci set wavetail-telemetry.main.enabled=1
       uci commit wavetail-telemetry
