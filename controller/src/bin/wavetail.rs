@@ -109,14 +109,15 @@ fn split_args(line: &str) -> Vec<String> {
     out
 }
 
-const ROOTS: &[&str] = &["site", "syslog", "ui-user", "api-key", "ssid-profile", "radio-profile", "vlan", "ap-group", "ap", "blacklist", "client-role", "area", "mdns-device"];
+const ROOTS: &[&str] = &["site", "syslog", "ui-user", "api-key", "ssid-profile", "radio-profile", "radius-profile", "vlan", "ap-group", "ap", "blacklist", "client-role", "area", "mdns-device"];
 const SITE_PROPS: &[&str] = &["name", "country", "probe-domain", "name-server"];
 const SSID_PROPS: &[&str] = &[
     "ssid", "encryption", "tunnel-mode", "dtim-period", "key",
-    "radius-server", "radius-secret", "vlan", "dynamic-vlan", "ft", "okc", "client-isolation",
+    "radius-server", "radius-secret", "radius-profile", "vlan", "dynamic-vlan", "ft", "okc", "client-isolation",
     "private-psk",
 ];
 const PRIVATE_PSK_PROPS: &[&str] = &["mac", "key", "vlan", "client-role"];
+const RADIUS_PROFILE_PROPS: &[&str] = &["server", "port", "secret", "transport"];
 const RADIO_PROFILE_PROPS: &[&str] = &[
     "htmode", "txpower", "channel", "min-rate", "basic-rate", "channel-width",
     "ofdma", "mu-mimo", "airtime-fairness", "beacon-interval", "dtim-period",
@@ -314,6 +315,7 @@ fn props_for_root(root: &str) -> &'static [&'static str] {
         "api-key" => API_KEY_PROPS,
         "ssid-profile" => SSID_PROPS,
         "radio-profile" => RADIO_PROFILE_PROPS,
+        "radius-profile" => RADIUS_PROFILE_PROPS,
         "vlan" => VLAN_PROPS,
         "ap-group" => GROUP_PROPS,
         "ap" => AP_PROPS,
@@ -1012,6 +1014,7 @@ fn option_description(tokens: &[&str], opt: &str) -> &'static str {
             "api-keys" | "api-key" => "Bearer API keys",
             "vlans" | "vlan" => "VLANs, controller ports and routed interfaces",
             "radio-profiles" | "radio-profile" => "Radio profiles",
+            "radius-profiles" | "radius-profile" => "Shared RADIUS upstream profiles",
             "ssid-profiles" | "ssid-profile" => "SSID profiles",
             "ap-groups" | "ap-group" => "AP groups",
             "ap" => "Access points",
@@ -1093,6 +1096,10 @@ fn option_description(tokens: &[&str], opt: &str) -> &'static str {
             "dtim-period" => "DTIM period (default 5)",
             "key" => "Pre-shared key",
             "radius-server" | "radius-secret" => "RADIUS server/secret for enterprise SSID",
+            "radius-profile" => "Shared RADIUS upstream profile reference",
+            "server" => "RADIUS server address",
+            "secret" => "RADIUS shared secret",
+            "transport" => "RADIUS transport (udp or radsec)",
             "vlan" => "Default VLAN name (or numeric VLAN id)",
             "dynamic-vlan" => "Honor RADIUS Tunnel-Private-Group-ID",
             "ft" | "ieee80211r" => "Enable 802.11r fast BSS transition (FT-EAP/FT-PSK/FT-SAE)",

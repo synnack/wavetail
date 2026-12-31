@@ -24,6 +24,10 @@ use dashmap::{DashMap, DashSet};
 use serde_json::json;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio_rustls::rustls::pki_types::ServerName;
+use tokio_rustls::{TlsConnector, client::TlsStream};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -35,6 +39,8 @@ use std::time::Duration;
 pub struct EapRelayConfig {
     pub nas_identifier: String,
     pub timeout: Duration,
+    /// mTLS client config for RadSec upstreams (controller certificate).
+    pub tls: Option<Arc<tokio_rustls::rustls::ClientConfig>>,
 }
 
 #[derive(Clone)]
@@ -42,6 +48,8 @@ struct RadiusTarget {
     upstream: SocketAddr,
     acct_upstream: SocketAddr,
     secret: Arc<Vec<u8>>,
+    radsec: bool,
+    tls_name: String,
 }
 
 #[cfg(test)]
@@ -57,43 +65,61 @@ pub fn test_set_target(
         upstream,
         acct_upstream,
         secret: Arc::new(secret.to_vec()),
+        radsec: false,
+        tls_name: String::new(),
     });
 }
 
 /// Resolve the RADIUS upstream for an SSID from the profile's configured
-/// `radius-server` and `radius-secret`. Bare addresses use the standard
-/// RADIUS ports 1812 (auth) and 1813 (accounting); an explicit `host:port`
-/// uses `port` and `port + 1`.
-fn parse_radius_server(server: &str) -> Result<(SocketAddr, SocketAddr), String> {
+/// `radius-server` / `radius-secret` and optional `radius_port` /
+/// `radius_transport` (or resolved from its `radius-profile`). UDP defaults to
+/// 1812 auth / 1813 accounting; RadSec defaults to TLS/TCP 2083 and uses the
+/// same endpoint for auth and accounting.
+fn parse_radius_server(
+    server: &str,
+    explicit_port: Option<u16>,
+    transport: &str,
+) -> Result<(SocketAddr, SocketAddr, bool, String), String> {
     let s = server.trim();
     if s.is_empty() {
         return Err("empty radius-server".into());
     }
-    let s = s
-        .strip_prefix("udp://")
-        .or_else(|| s.strip_prefix("radius://"))
-        .unwrap_or(s);
+    let (s, scheme_radsec) = if let Some(rest) = s.strip_prefix("radsec://") {
+        (rest, true)
+    } else if let Some(rest) = s.strip_prefix("tls://") {
+        (rest, true)
+    } else if let Some(rest) = s.strip_prefix("udp://") {
+        (rest, false)
+    } else if let Some(rest) = s.strip_prefix("radius://") {
+        (rest, false)
+    } else {
+        (s, false)
+    };
+    let radsec = scheme_radsec || transport.eq_ignore_ascii_case("radsec");
+    let default_port = if radsec { 2083 } else { 1812 };
     let (host, port) = if let Ok(sa) = s.parse::<SocketAddr>() {
-        (sa.ip().to_string(), sa.port())
+        (sa.ip().to_string(), explicit_port.unwrap_or(sa.port()))
     } else if let Ok(ip) = s.parse::<IpAddr>() {
-        (ip.to_string(), 1812)
+        (ip.to_string(), explicit_port.unwrap_or(default_port))
     } else if let Some(rest) = s.strip_prefix('[') {
         let (h, p) = rest
             .split_once(']')
             .ok_or_else(|| format!("invalid radius-server '{server}'"))?;
-        let port = if let Some(p) = p.strip_prefix(':') {
+        let port = if let Some(port) = explicit_port {
+            port
+        } else if let Some(p) = p.strip_prefix(':') {
             p.parse::<u16>().map_err(|_| format!("invalid radius-server port '{server}'"))?
         } else {
-            1812
+            default_port
         };
         (h.to_string(), port)
     } else if let Some((h, p)) = s.rsplit_once(':') {
         match (h.contains(':'), p.parse::<u16>()) {
-            (false, Ok(port)) => (h.to_string(), port),
-            _ => (s.to_string(), 1812),
+            (false, Ok(port)) => (h.to_string(), explicit_port.unwrap_or(port)),
+            _ => (s.to_string(), explicit_port.unwrap_or(default_port)),
         }
     } else {
-        (s.to_string(), 1812)
+        (s.to_string(), explicit_port.unwrap_or(default_port))
     };
     let ip = if let Ok(ip) = host.parse::<IpAddr>() {
         ip
@@ -105,8 +131,17 @@ fn parse_radius_server(server: &str) -> Result<(SocketAddr, SocketAddr), String>
             .ok_or_else(|| format!("resolve radius-server '{server}': no addresses"))?
             .ip()
     };
-    let acct_port = port.checked_add(1).unwrap_or(port);
-    Ok((SocketAddr::new(ip, port), SocketAddr::new(ip, acct_port)))
+    let acct_port = if radsec {
+        port
+    } else {
+        port.checked_add(1).unwrap_or(port)
+    };
+    Ok((
+        SocketAddr::new(ip, port),
+        SocketAddr::new(ip, acct_port),
+        radsec,
+        host,
+    ))
 }
 
 fn resolve_radius_target(
@@ -118,11 +153,17 @@ fn resolve_radius_target(
     if let Some(profile) = crate::ft::profile_for(store, ap_cn, iface, at) {
         let server = profile.radius_server.trim();
         if !server.is_empty() && !profile.radius_secret.is_empty() {
-            if let Ok((upstream, acct_upstream)) = parse_radius_server(server) {
+            if let Ok((upstream, acct_upstream, radsec, tls_name)) = parse_radius_server(
+                server,
+                profile.radius_port,
+                &profile.radius_transport,
+            ) {
                 return Some(RadiusTarget {
                     upstream,
                     acct_upstream,
                     secret: Arc::new(profile.radius_secret.as_bytes().to_vec()),
+                    radsec,
+                    tls_name,
                 });
             }
         }
@@ -283,6 +324,7 @@ pub fn test_init_timeout(upstream: std::net::SocketAddr, timeout: std::time::Dur
     init(EapRelayConfig {
         nas_identifier: "test-nas".into(),
         timeout,
+        tls: None,
     });
 }
 
@@ -297,6 +339,7 @@ pub fn test_init_target(
     init(EapRelayConfig {
         nas_identifier: "test-nas".into(),
         timeout,
+        tls: None,
     });
 }
 
@@ -2015,6 +2058,93 @@ fn session_socket_arc(target: &RadiusTarget, client: impl std::borrow::Borrow<[u
         .clone())
 }
 
+fn tls_server_name(host: &str) -> Result<ServerName<'static>, String> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(ServerName::IpAddress(ip.into()));
+    }
+    ServerName::try_from(host.to_string())
+        .map_err(|e| format!("invalid RadSec server name '{host}': {e}"))
+}
+
+async fn radsec_connect(
+    cfg: &EapRelayConfig,
+    target: &RadiusTarget,
+) -> Result<TlsStream<TcpStream>, String> {
+    let Some(tls) = cfg.tls.clone() else {
+        return Err("RadSec client TLS config missing".into());
+    };
+    let connector = TlsConnector::from(tls);
+    let server_name = tls_server_name(&target.tls_name)?;
+    let tcp = tokio::time::timeout(cfg.timeout, TcpStream::connect(target.upstream))
+        .await
+        .map_err(|_| format!("radsec connect timeout (peer {})", target.upstream))?
+        .map_err(|e| format!("radsec connect {}: {e}", target.upstream))?;
+    tokio::time::timeout(cfg.timeout, connector.connect(server_name, tcp))
+        .await
+        .map_err(|_| format!("radsec TLS timeout (peer {})", target.upstream))?
+        .map_err(|e| format!("radsec TLS {}: {e}", target.upstream))
+}
+
+async fn radsec_exchange_once(
+    cfg: &EapRelayConfig,
+    target: &RadiusTarget,
+    request: &[u8],
+) -> Result<Vec<u8>, String> {
+    if request.len() < 4 {
+        return Err("short RADIUS request".into());
+    }
+    let mut tls = radsec_connect(cfg, target).await?;
+    tokio::time::timeout(cfg.timeout, async {
+        tls.write_all(request).await?;
+        tls.flush().await?;
+        let mut hdr = [0u8; 4];
+        tls.read_exact(&mut hdr).await?;
+        let len = u16::from_be_bytes([hdr[2], hdr[3]]) as usize;
+        if !(crate::radius::RADIUS_HEADER_LEN..=4096).contains(&len) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("invalid RadSec RADIUS length {len}"),
+            ));
+        }
+        let mut pkt = vec![0u8; len];
+        pkt[..4].copy_from_slice(&hdr);
+        tls.read_exact(&mut pkt[4..]).await?;
+        Ok::<Vec<u8>, std::io::Error>(pkt)
+    })
+    .await
+    .map_err(|_| format!("radsec timeout (peer {})", target.upstream))?
+    .map_err(|e| format!("radsec exchange {}: {e}", target.upstream))
+}
+
+async fn radius_exchange_radsec(
+    cfg: &EapRelayConfig,
+    target: &RadiusTarget,
+    request: &[u8],
+) -> Result<Vec<u8>, String> {
+    let want_id = *request.get(1).ok_or("empty request")?;
+    let mut last_err = String::new();
+    for attempt in 0..=EAP_UPSTREAM_RETRIES {
+        match radsec_exchange_once(cfg, target, request).await {
+            Ok(resp) => {
+                if resp.len() > 1 && resp[0] >= ACCESS_ACCEPT && resp[1] == want_id {
+                    return Ok(resp);
+                }
+                last_err = format!(
+                    "unexpected RadSec reply id {}",
+                    resp.get(1).copied().unwrap_or(0)
+                );
+            }
+            Err(e) => {
+                last_err = e;
+                if attempt == EAP_UPSTREAM_RETRIES {
+                    break;
+                }
+            }
+        }
+    }
+    Err(last_err)
+}
+
 async fn radius_exchange(
     cfg: &EapRelayConfig,
     target: &RadiusTarget,
@@ -2024,6 +2154,9 @@ async fn radius_exchange(
     // Match the response to THIS request: RADIUS responses echo the request
     // id. The session socket can carry stale datagrams from earlier rounds
     // (or retransmit duplicates) — skip until the id matches.
+    if target.radsec {
+        return radius_exchange_radsec(cfg, target, request).await;
+    }
     let want_id = *request.get(1).ok_or("empty request")?;
     // RFC 2865 §2.4: a RADIUS client MUST retransmit; a storm of 1024
     // simultaneous bursts WILL lose datagrams somewhere (kernel socket
@@ -2359,7 +2492,7 @@ fn prepare_eap_response(
         sess.retransmit_at_ms = 0;
         sess.last_ms = now;
     }
-    let reactor_slot = if is_replay {
+    let reactor_slot = if is_replay || target.radsec {
         None
     } else {
         reactor_slot_for(target.upstream, client)
@@ -3319,10 +3452,13 @@ fn build_accounting_packet(
 
 async fn radius_exchange_acct(
     cfg: &EapRelayConfig,
-    target: &RadiusTarget,
+    radius_target: &RadiusTarget,
     request: &[u8],
 ) -> Result<Vec<u8>, String> {
-    let target = target.acct_upstream;
+    if radius_target.radsec {
+        return radsec_exchange_once(cfg, radius_target, request).await;
+    }
+    let target = radius_target.acct_upstream;
     let bind: SocketAddr = if target.is_ipv6() {
         "[::]:0".parse().unwrap()
     } else {
@@ -3509,13 +3645,13 @@ fn spawn_accounting_session(
         let _permit = permit;
         #[cfg(test)]
         let t0 = thread_cpu_ns();
-        open_acct_session_with_profile(&store, &ap_cn, &iface, client, bssid, now, &ssid);
+        open_acct_session_with_profile(&store, &ap_cn, &iface, client, bssid, now, &ssid).await;
         #[cfg(test)]
         ACCT_TASK_NS.fetch_add(thread_cpu_ns().saturating_sub(t0), std::sync::atomic::Ordering::Relaxed);
     });
 }
 
-fn open_acct_session_with_profile(
+async fn open_acct_session_with_profile(
     store: &StateStore,
     ap_cn: &str,
     iface: &str,
@@ -3579,7 +3715,18 @@ fn open_acct_session_with_profile(
         delay_s,
         &target.secret,
     );
-    let sent = send_acct_encoded_nowait(&target, &wire);
+    let sent = if target.radsec {
+        match build_accounting_packet(
+            &cfg, &target.secret, client, bssid, &session.ssid, &session,
+            ACCT_STATUS_START, None, 0, 0,
+            next_radius_id(target.acct_upstream), now, delay_s,
+        ) {
+            Ok(pkt) => send_acct(&cfg, &target, &pkt).await,
+            Err(_) => false,
+        }
+    } else {
+        send_acct_encoded_nowait(&target, &wire)
+    };
     if !sent {
         store_pending_acct(store, &client_s, ap_cn, bssid, &session, now);
         return;
@@ -3656,6 +3803,9 @@ fn send_acct_nowait(target: &RadiusTarget, pkt: &Packet) -> bool {
 }
 
 fn send_acct_encoded_nowait(target: &RadiusTarget, encoded: &[u8]) -> bool {
+    if target.radsec {
+        return false;
+    }
     use std::cell::RefCell;
     thread_local! {
         static SOCK: RefCell<Option<(SocketAddr, std::net::UdpSocket)>> = const { RefCell::new(None) };
@@ -4168,22 +4318,124 @@ pub(crate) mod eap_relay_tests {
         assert_eq!(body, eap);
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn radsec_profile_authenticates_over_mtls() {
+        let _g = TEST_LOCK.lock().await;
+        test_reset();
+        let tmp = std::env::temp_dir().join(format!("radsec-eap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let pki = tmp.join("pki");
+        std::fs::create_dir_all(&pki).unwrap();
+        let ca_key = pki.join("ca.key");
+        let ca_crt = pki.join("ca.crt");
+        let key = pki.join("server.key");
+        let csr = pki.join("server.csr");
+        let crt = pki.join("server.crt");
+        let ext = pki.join("ext.cnf");
+        std::fs::write(&ext, "subjectAltName=DNS:localhost,IP:127.0.0.1\n").unwrap();
+        let s = |p: &std::path::Path| p.to_string_lossy().to_string();
+        for cmd in [
+            format!("openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1 -out {}", s(&ca_key)),
+            format!("openssl req -x509 -new -key {} -subj /CN=test-ca -days 30 -out {} -addext basicConstraints=critical,CA:TRUE", s(&ca_key), s(&ca_crt)),
+            format!("openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1 -out {}", s(&key)),
+            format!("openssl req -new -key {} -subj /CN=localhost -out {}", s(&key), s(&csr)),
+            format!("openssl x509 -req -in {} -CA {} -CAkey {} -set_serial 0x42 -days 30 -sha256 -extfile {} -out {}", s(&csr), s(&ca_crt), s(&ca_key), s(&ext), s(&crt)),
+        ] {
+            let mut it = cmd.split_whitespace();
+            let prog = it.next().unwrap();
+            let mut c = std::process::Command::new(prog);
+            for a in it { c.arg(a); }
+            assert!(c.status().unwrap().success(), "{cmd}");
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(
+            crate::transport::server_config(&crt, &key, &ca_crt).unwrap(),
+        );
+        let secret = b"radsec-secret".to_vec();
+        let mock_secret = secret.clone();
+        let srv = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(tcp).await.unwrap();
+            let mut hdr = [0u8; 4];
+            tls.read_exact(&mut hdr).await.unwrap();
+            let len = u16::from_be_bytes([hdr[2], hdr[3]]) as usize;
+            let mut pkt = vec![0u8; len];
+            pkt[..4].copy_from_slice(&hdr);
+            tls.read_exact(&mut pkt[4..]).await.unwrap();
+            let req = Packet::parse(&pkt).unwrap();
+            assert!(verify_message_authenticator(&req, None, &mock_secret));
+            let mut ch = Packet {
+                code: ACCESS_CHALLENGE,
+                id: req.id,
+                authenticator: [0; 16],
+                attrs: Vec::new(),
+            };
+            ch.add(ATTR_EAP_MESSAGE, vec![1, 2, 0, 5, 1]);
+            ch.add(ATTR_STATE, vec![1, 2, 3, 4]);
+            set_message_authenticator(&mut ch, Some(&req.authenticator), &mock_secret);
+            sign_response_authenticator(&mut ch, &req.authenticator, &mock_secret);
+            tls.write_all(&ch.encode()).await.unwrap();
+            tls.flush().await.unwrap();
+        });
+        let store = store();
+        store.set_local(
+            crate::StateKey::UserField { client: "ap:ap2".into(), field: "keyed_bss".into() },
+            serde_json::json!({"w2v5": crate::splitmac::mac_str(&BSSID)}),
+            None,
+        );
+        store.set_local(
+            crate::StateKey::UserField {
+                client: "ap:ap2".into(),
+                field: "profile:default_radio0".into(),
+            },
+            serde_json::json!({
+                "ifaces": "default_radio0", "ifname": "w2v5",
+                "ssid": "wavetail-eap", "encryption": "wpa2-enterprise", "key": "",
+                "radius_server": addr.to_string(),
+                "radius_secret": "radsec-secret",
+                "radius_transport": "radsec",
+            }),
+            None,
+        );
+        let tls = crate::transport::client_config(&crt, &key, &ca_crt).unwrap();
+        init(EapRelayConfig {
+            nas_identifier: "test-nas".into(),
+            timeout: Duration::from_secs(2),
+            tls: Some(tls),
+        });
+        let out = submit(&store, "ap2", "w2v5", CLIENT, BSSID, eap_identity_resp(1, "walter")).await;
+        srv.await.unwrap();
+        assert_eq!(out.len(), 1, "RadSec challenge relayed");
+        test_reset();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     #[test]
     fn parse_radius_server_uses_standard_or_explicit_ports() {
-        let (auth, acct) = parse_radius_server("10.0.0.44").unwrap();
+        let (auth, acct, radsec, _) = parse_radius_server("10.0.0.44", None, "udp").unwrap();
         assert_eq!(auth, "10.0.0.44:1812".parse::<SocketAddr>().unwrap());
         assert_eq!(acct, "10.0.0.44:1813".parse::<SocketAddr>().unwrap());
-        let (auth, acct) = parse_radius_server("127.0.0.1:18120").unwrap();
+        assert!(!radsec);
+        let (auth, acct, radsec, _) = parse_radius_server("127.0.0.1:18120", None, "udp").unwrap();
         assert_eq!(auth.port(), 18120);
         assert_eq!(acct.port(), 18121);
-        let (auth, acct) = parse_radius_server("udp://127.0.0.1:18120").unwrap();
+        assert!(!radsec);
+        let (auth, acct, radsec, _) = parse_radius_server("udp://127.0.0.1:18120", None, "udp").unwrap();
         assert_eq!(auth.port(), 18120);
         assert_eq!(acct.port(), 18121);
-        let (auth, acct) = parse_radius_server("[::1]:1812").unwrap();
+        assert!(!radsec);
+        let (auth, acct, radsec, _) = parse_radius_server("[::1]:1812", None, "udp").unwrap();
         assert!(auth.is_ipv6());
         assert_eq!(auth.port(), 1812);
         assert_eq!(acct.port(), 1813);
-        assert!(parse_radius_server("").is_err());
+        assert!(!radsec);
+        let (auth, acct, radsec, name) = parse_radius_server("localhost", None, "radsec").unwrap();
+        assert!(radsec);
+        assert_eq!(auth.port(), 2083);
+        assert_eq!(acct, auth);
+        assert_eq!(name, "localhost");
+        assert!(parse_radius_server("", None, "udp").is_err());
     }
 
     #[tokio::test]
@@ -4242,6 +4494,7 @@ pub(crate) mod eap_relay_tests {
         init(EapRelayConfig {
             nas_identifier: "test-nas".into(),
             timeout: Duration::from_millis(1000),
+            tls: None,
         });
         let out = submit(
             &store, "ap2", "w2v5", CLIENT, BSSID,
@@ -4356,6 +4609,7 @@ pub(crate) mod eap_relay_tests {
         init(EapRelayConfig {
             nas_identifier: "test-nas".into(),
             timeout: Duration::from_millis(150),
+            tls: None,
         });
         let out2 = submit(&store, "ap2", "w2v5", CLIENT, BSSID, eap_md5_resp()).await;
         assert!(out2.is_empty(), "no frames on upstream timeout: {out2:?}");
@@ -4373,6 +4627,7 @@ pub(crate) mod eap_relay_tests {
         init(EapRelayConfig {
             nas_identifier: "test-nas".into(),
             timeout: Duration::from_millis(2000),
+            tls: None,
         });
         let replay = submit(&store, "ap2", "w2v5", CLIENT, BSSID, eap_md5_resp()).await;
         assert_eq!(replay.len(), 1, "fresh challenge on retry");
@@ -4450,6 +4705,8 @@ pub(crate) mod eap_relay_tests {
             upstream,
             acct_upstream: upstream,
             secret: Arc::new(SECRET.to_vec()),
+            radsec: false,
+            tls_name: String::new(),
         };
         let target = mktarget(addr);
         // Same target: one session socket per client, reused across calls.
@@ -4556,6 +4813,7 @@ pub(crate) mod eap_relay_tests {
         let cfg = EapRelayConfig {
             nas_identifier: "test-nas".into(),
             timeout,
+            tls: None,
         };
         test_set_target(upstream, acct_upstream, SECRET);
         init(cfg.clone());

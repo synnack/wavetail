@@ -21,6 +21,7 @@ pub struct FleetConfig {
     pub ui_users: HashMap<String, UiUserConfig>,
     pub api_keys: HashMap<String, ApiKeyConfig>,
     pub radio_profiles: HashMap<String, RadioProfileConfig>,
+    pub radius_profiles: HashMap<String, RadiusProfileConfig>,
     pub ssid_profiles: HashMap<String, SsidProfileConfig>,
     pub vlans: HashMap<String, VlanConfig>,
     pub groups: HashMap<String, GroupConfig>,
@@ -163,6 +164,16 @@ pub struct RadioProfileConfig {
     pub dtim_period: Option<u32>,
 }
 
+/// Shared RADIUS upstream definition referenced by SSID profiles.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RadiusProfileConfig {
+    pub server: String,
+    pub port: Option<u16>,
+    pub secret: String,
+    /// "udp" (default) or "radsec".
+    pub transport: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct SsidProfileConfig {
     pub ssid: String,
@@ -179,6 +190,9 @@ pub struct SsidProfileConfig {
     /// enterprise SSID's EAP relay.
     pub radius_server: String,
     pub radius_secret: String,
+    pub radius_profile: Option<String>,
+    pub radius_port: Option<u16>,
+    pub radius_transport: String,
     /// Default VLAN for this SSID/profile.
     pub vlan: Option<u16>,
     /// Honor RADIUS Tunnel-Private-Group-ID (dynamic VLAN).
@@ -1182,6 +1196,7 @@ fn parse_profile_node(
     let key = node_field_string(node, &["key"]).unwrap_or_default();
     let radius_server = node_field_string(node, &["radius-server"]).unwrap_or_default();
     let radius_secret = node_field_string(node, &["radius-secret"]).unwrap_or_default();
+    let radius_profile = node_field_string(node, &["radius-profile"]);
     let vlan = match node_field_string(node, &["vlan"]) {
         None => None,
         Some(raw) => {
@@ -1219,7 +1234,8 @@ fn parse_profile_node(
         for child in children.nodes() {
             match child.name().value() {
                 "ssid" | "encryption" | "tunnel-mode" | "dtim-period" | "key"
-                | "radius-server" | "radius-secret" | "vlan" | "dynamic-vlan"
+                | "radius-server" | "radius-secret" | "radius-profile"
+                | "vlan" | "dynamic-vlan"
                 | "ft" | "ieee80211r" | "okc" | "client-isolation"
                 | "mobility-domain" => {}
                 "private-psk" => {
@@ -1256,6 +1272,9 @@ fn parse_profile_node(
             key,
             radius_server,
             radius_secret,
+            radius_profile,
+            radius_port: None,
+            radius_transport: "udp".into(),
             vlan,
             dynamic_vlan,
             ft,
@@ -1799,6 +1818,7 @@ pub fn parse_kdl(text: &str) -> Result<FleetConfig, String> {
     let mut api_keys = HashMap::new();
     let mut root_api_key_nodes = Vec::new();
     let mut radio_profiles = HashMap::new();
+    let mut radius_profiles = HashMap::new();
     let mut vlans = HashMap::new();
     let mut groups = HashMap::new();
     let mut areas: HashMap<String, AreaConfig> = HashMap::new();
@@ -1967,6 +1987,56 @@ pub fn parse_kdl(text: &str) -> Result<FleetConfig, String> {
                         } else {
                             return Err(format!("radio-profiles: unknown child '{}'", child.name().value()));
                         }
+                    }
+                }
+            }
+            "radius-profiles" => {
+                if let Some(children) = node.children() {
+                    for child in children.nodes() {
+                        if child.name().value() != "radius-profile" {
+                            return Err(format!("radius-profiles: unknown child node '{}'", child.name().value()));
+                        }
+                        let name = node_arg_string(child, 0)
+                            .ok_or("radius-profile missing name argument")?;
+                        if name.trim().is_empty() {
+                            return Err("radius-profile name must not be empty".into());
+                        }
+                        if radius_profiles.contains_key(&name) {
+                            return Err(format!("duplicate radius-profile '{name}'"));
+                        }
+                        let server = node_field_string(child, &["server"]).unwrap_or_default();
+                        let secret = node_field_string(child, &["secret"]).unwrap_or_default();
+                        let port = match node_field_u32(child, &["port"])? {
+                            None => None,
+                            Some(p) => Some(u16::try_from(p)
+                                .map_err(|_| format!("radius-profile '{name}': port {p} out of range"))?),
+                        };
+                        let transport = node_field_string(child, &["transport"])
+                            .unwrap_or_else(|| "udp".into())
+                            .to_ascii_lowercase();
+                        if transport != "udp" && transport != "radsec" {
+                            return Err(format!(
+                                "radius-profile '{name}': transport must be 'udp' or 'radsec'"
+                            ));
+                        }
+                        if let Some(children) = child.children() {
+                            for prop in children.nodes() {
+                                match prop.name().value() {
+                                    "server" | "port" | "secret" | "transport" => {}
+                                    other => return Err(format!(
+                                        "radius-profile '{name}': unknown child node '{other}'"
+                                    )),
+                                }
+                            }
+                        }
+                        if server.trim().is_empty() || secret.is_empty() {
+                            return Err(format!(
+                                "radius-profile '{name}': server and secret are required"
+                            ));
+                        }
+                        radius_profiles.insert(name, RadiusProfileConfig {
+                            server, port, secret, transport,
+                        });
                     }
                 }
             }
@@ -2215,7 +2285,7 @@ pub fn parse_kdl(text: &str) -> Result<FleetConfig, String> {
         }
         fp.validate().map_err(|e| format!("floor '{}': {e}", fp.floor))?;
     }
-    Ok(FleetConfig { sites, syslog, ui_users, api_keys, radio_profiles, ssid_profiles, vlans, groups, areas, mdns_devices, blacklist, client_roles, aps, floorplans })
+    Ok(FleetConfig { sites, syslog, ui_users, api_keys, radio_profiles, radius_profiles, ssid_profiles, vlans, groups, areas, mdns_devices, blacklist, client_roles, aps, floorplans })
 }
 
 fn push_stmt(doc: &mut KdlDocument, name: &str, value: KdlValue) {
@@ -2776,6 +2846,31 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
         doc.nodes_mut().push(rps);
     }
 
+    if !fleet.radius_profiles.is_empty() {
+        let mut rps = KdlNode::new("radius-profiles");
+        let mut names: Vec<&String> = fleet.radius_profiles.keys().collect();
+        names.sort();
+        let mut children = KdlDocument::new();
+        for name in names {
+            let rp = &fleet.radius_profiles[name];
+            let mut n = KdlNode::new("radius-profile");
+            n.push(KdlEntry::new(KdlValue::from(name.as_str())));
+            let mut pc = KdlDocument::new();
+            push_stmt_str(&mut pc, "server", &rp.server);
+            if let Some(port) = rp.port {
+                push_stmt_opt_u32(&mut pc, "port", Some(u32::from(port)));
+            }
+            push_stmt_str(&mut pc, "secret", &rp.secret);
+            if rp.transport != "udp" {
+                push_stmt_str(&mut pc, "transport", &rp.transport);
+            }
+            n.set_children(pc);
+            children.nodes_mut().push(n);
+        }
+        rps.set_children(children);
+        doc.nodes_mut().push(rps);
+    }
+
     if !fleet.ssid_profiles.is_empty() {
         let mut profiles = KdlNode::new("ssid-profiles");
         let mut names: Vec<&String> = fleet.ssid_profiles.keys().collect();
@@ -2795,7 +2890,9 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
             if !p.key.is_empty() {
                 push_stmt_str(&mut pc, "key", &p.key);
             }
-            if !p.radius_server.is_empty() {
+            if let Some(rp) = &p.radius_profile {
+                push_stmt_str(&mut pc, "radius-profile", rp);
+            } else if !p.radius_server.is_empty() {
                 push_stmt_str(&mut pc, "radius-server", &p.radius_server);
                 push_stmt_str(&mut pc, "radius-secret", &p.radius_secret);
             }
@@ -3657,9 +3754,23 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, Str
             // consumers that require the field do not skip the profile.
             let effective_key = if is_transition { "" } else { profile_cfg.key.as_str() };
             p.insert("key".into(), serde_json::json!(effective_key));
-            if !profile_cfg.radius_server.is_empty() {
-                p.insert("radius_server".into(), serde_json::json!(profile_cfg.radius_server));
-                p.insert("radius_secret".into(), serde_json::json!(profile_cfg.radius_secret));
+            let (radius_server, radius_secret, radius_port, radius_transport) =
+                if let Some(rp_name) = &profile_cfg.radius_profile {
+                    let rp = fleet.radius_profiles.get(rp_name).ok_or_else(|| format!(
+                        "ap {}: ssid-profile '{}': unknown radius-profile '{rp_name}'",
+                        resolved.name, binding.profile
+                    ))?;
+                    (rp.server.as_str(), rp.secret.as_str(), rp.port, rp.transport.as_str())
+                } else {
+                    (profile_cfg.radius_server.as_str(), profile_cfg.radius_secret.as_str(), None, "udp")
+                };
+            if !radius_server.is_empty() {
+                p.insert("radius_server".into(), serde_json::json!(radius_server));
+                p.insert("radius_secret".into(), serde_json::json!(radius_secret));
+                if let Some(port) = radius_port {
+                    p.insert("radius_port".into(), serde_json::json!(port));
+                }
+                p.insert("radius_transport".into(), serde_json::json!(radius_transport));
             }
             p.insert("country".into(), serde_json::json!(resolved.country));
             if let Some(hm) = &binding.htmode {
@@ -5219,6 +5330,76 @@ ap "ap1" {
         assert_eq!(prof["okc"], true);
         assert!(prof.get("client_isolation").is_none());
         assert!(prof.get("controller_handshake").is_none());
+    }
+
+    #[test]
+    fn radius_profile_parse_render_and_resolve_into_ssid() {
+        let kdl = r#"site "lab" {
+}
+radius-profiles {
+    radius-profile "corp-radius" {
+        server "127.0.0.1"
+        port 2083
+        secret "shared-secret"
+        transport "radsec"
+    }
+}
+ssid-profiles {
+    ssid-profile "corp" {
+        ssid "corp"
+        encryption "wpa2-enterprise"
+        radius-profile "corp-radius"
+        tunnel-mode "local-breakout"
+    }
+}
+ap-groups {
+    ap-group "default" {
+        country "NL"
+        radio "2g" {
+            ssid "corp"
+        }
+        radio "5g" {
+            ssid "corp"
+        }
+    }
+}
+ap "ap1" {
+    ap-group "default"
+}
+"#;
+        let fleet = parse_kdl(kdl).unwrap();
+        let rp = &fleet.radius_profiles["corp-radius"];
+        assert_eq!(rp.server, "127.0.0.1");
+        assert_eq!(rp.port, Some(2083));
+        assert_eq!(rp.secret, "shared-secret");
+        assert_eq!(rp.transport, "radsec");
+        assert_eq!(fleet.ssid_profiles["corp"].radius_profile.as_deref(), Some("corp-radius"));
+        let rendered = render_kdl(&fleet).unwrap();
+        assert!(rendered.contains("radius-profile") && rendered.contains("corp-radius"));
+        assert!(rendered.contains("transport") && rendered.contains("radsec"));
+        let reparsed = parse_kdl(&rendered).unwrap();
+        assert_eq!(reparsed.radius_profiles["corp-radius"].port, Some(2083));
+        assert_eq!(reparsed.radius_profiles["corp-radius"].transport, "radsec");
+
+        let store = Arc::new(StateStore::new("test"));
+        store.set_local(
+            StateKey::UserField { client: "ap:ap1".into(), field: "ap_info".into() },
+            serde_json::json!({"radios":[
+                {"phy":"phy0","band":"2g"},
+                {"phy":"phy1","band":"5g"}
+            ]}),
+            None,
+        );
+        apply_fleet(&fleet, &store).unwrap();
+        let profiles = store.ap_user_fields("ap1", "profile:", crate::now_ms());
+        let prof = profiles
+            .iter()
+            .find_map(|(_, v)| (v.get("ssid").and_then(|s| s.as_str()) == Some("corp")).then_some(v))
+            .expect("applied corp profile");
+        assert_eq!(prof["radius_server"], "127.0.0.1");
+        assert_eq!(prof["radius_secret"], "shared-secret");
+        assert_eq!(prof["radius_port"], 2083);
+        assert_eq!(prof["radius_transport"], "radsec");
     }
 
     #[test]

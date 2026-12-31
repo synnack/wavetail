@@ -618,6 +618,13 @@ pub fn validate_fleet(fleet: &FleetConfig) -> Result<(), String> {
                 ppsk_vlan = true;
             }
         }
+        if let Some(rp_name) = &profile.radius_profile {
+            if !fleet.radius_profiles.contains_key(rp_name) {
+                return Err(format!(
+                    "ssid-profile '{name}': unknown radius-profile '{rp_name}'"
+                ));
+            }
+        }
         if profile.dynamic_vlan || ppsk_vlan {
             let is_enterprise = crate::encryption::is_enterprise(&profile.encryption);
             let is_psk_sae = crate::encryption::is_psk(&profile.encryption)
@@ -627,12 +634,19 @@ pub fn validate_fleet(fleet: &FleetConfig) -> Result<(), String> {
                     "ssid-profile '{name}': dynamic-vlan requires an enterprise, wpa2-psk or wpa3-sae encryption mode"
                 ));
             }
-            if profile.dynamic_vlan
-                && is_enterprise
-                && (profile.radius_server.trim().is_empty() || profile.radius_secret.is_empty())
-            {
+            let radius_ok = if let Some(rp_name) = &profile.radius_profile {
+                if !fleet.radius_profiles.contains_key(rp_name) {
+                    return Err(format!(
+                        "ssid-profile '{name}': unknown radius-profile '{rp_name}'"
+                    ));
+                }
+                true
+            } else {
+                !profile.radius_server.trim().is_empty() && !profile.radius_secret.is_empty()
+            };
+            if profile.dynamic_vlan && is_enterprise && !radius_ok {
                 return Err(format!(
-                    "ssid-profile '{name}': dynamic-vlan requires radius-server and radius-secret"
+                    "ssid-profile '{name}': dynamic-vlan requires radius-server/radius-secret or radius-profile"
                 ));
             }
             if profile.dynamic_vlan && profile.vlan.is_none() {
@@ -982,7 +996,8 @@ fn coerce_kdl_value(prop: &str, raw: &str) -> Result<KdlValue, String> {
     let value = parse_kdl_value(raw);
     let string_props = [
         "name", "site", "country", "ssid", "encryption", "tunnel-mode", "htmode", "key",
-        "radius-server", "radius-secret", "floor", "position", "subnet", "controller-port",
+        "radius-server", "radius-secret", "radius-profile", "server", "secret", "transport",
+        "floor", "position", "subnet", "controller-port",
         "name-server", "subnet-ipv4", "subnet-ipv6", "dhcp-relay",
         "antenna-profile",
         "password-hash", "key-hash", "role", "host", "ca", "cert", "key", "facility",
@@ -4192,6 +4207,52 @@ ap "ap1" {{
         assert!(parse_fleet_text(&base("name-server \"10.0.0.53\"", "dhcp-relay \"bad\"", "subnet-ipv4 \"10.0.100.0/24\"", "")).unwrap_err().contains("invalid dhcp-relay"));
         assert!(parse_fleet_text(&base("name-server \"10.0.0.53\"", "dhcp-relay \"10.0.0.10\"", "", "subnet-ipv6 \"2001:db8:100::/64\"")).unwrap_err().contains("dhcp-relay requires subnet-ipv4"));
         assert!(parse_fleet_text(&base("name-server \"10.0.0.53\"\n    name-server \"2001:db8::53\"", "dhcp-relay \"10.0.0.10\"\n            ipv6-only-preferred 1800", "subnet-ipv4 \"10.0.100.0/24\"", "subnet-ipv6 \"2001:db8:100::/64\"")).unwrap_err().contains("managed DHCP only"));
+    }
+
+    #[test]
+    fn validation_requires_radius_profile_reference_to_exist() {
+        let base = |rp: &str| format!(r#"site "lab" {{
+}}
+vlans {{
+    vlan vlan100 {{
+        vlan-id 100
+        tunnel-mode "vxlan"
+        vni 5000
+    }}
+}}
+radius-profiles {{
+    radius-profile "corp" {{
+        server "127.0.0.1"
+        port 2083
+        secret "s"
+        transport "radsec"
+    }}
+}}
+ssid-profiles {{
+    ssid-profile "dyn" {{
+        ssid "dyn"
+        encryption "wpa2-enterprise"
+        key "k"
+        radius-profile "{rp}"
+        vlan 100
+        dynamic-vlan enable
+    }}
+}}
+ap-groups {{
+    ap-group "default" {{
+        country "NL"
+        radio "5g" {{
+            ssid "dyn"
+        }}
+    }}
+}}
+ap "test-ap" {{
+    ap-group "default"
+}}
+"#);
+        parse_fleet_text(&base("corp")).unwrap();
+        let err = parse_fleet_text(&base("missing")).unwrap_err();
+        assert!(err.contains("unknown radius-profile 'missing'"), "{err}");
     }
 
     #[test]

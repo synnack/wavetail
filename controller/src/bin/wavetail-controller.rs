@@ -350,9 +350,11 @@ async fn async_main(
     // Controller-handshake enterprise BSSes: the controller is the NAS.
     // Each SSID profile's radius-server/radius-secret selects the upstream
     // RADIUS server the relay contacts for that BSS.
+    let relay_tls = transport::client_config(&cfg.cert, &cfg.key, &cfg.ca)?;
     let relay_cfg = wavetail_core::eap_relay::EapRelayConfig {
         nas_identifier: format!("wavetail-{}", cfg.controller_id),
         timeout: std::time::Duration::from_millis(cfg.radius_timeout_ms.unwrap_or(5000)),
+        tls: Some(relay_tls),
     };
     wavetail_core::eap_relay::init_with_workers(relay_cfg, reactor_workers);
     wavetail_core::eap_relay::warm_up();
