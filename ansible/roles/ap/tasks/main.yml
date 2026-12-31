@@ -202,6 +202,11 @@
   ansible.builtin.raw: |
     if [ -f /etc/modules.d/ath12k-qca ]; then
       sed -i 's/\bcrypto_mode=[0-9]*/crypto_mode=0/g' /etc/modules.d/ath12k-qca
+      if grep -q 'cfr_enable_bmap=' /etc/modules.d/ath12k-qca; then
+        sed -i 's/\bcfr_enable_bmap=[^ ]*/cfr_enable_bmap=7/g' /etc/modules.d/ath12k-qca
+      else
+        sed -i '/^ath12k /s/$/ cfr_enable_bmap=7/' /etc/modules.d/ath12k-qca
+      fi
     fi
     if [ -f "/lib/modules/$(uname -r)/ghash-ce.ko" ]; then
       echo ghash-ce > /etc/modules.d/90-crypto-ghash-ce

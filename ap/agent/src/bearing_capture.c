@@ -50,6 +50,10 @@
 #define BEARING_MT76_TIMEOUT_MS 1800
 #define BEARING_MT76_REQ_TIMEOUT_MS 500
 #define BEARING_CFR_BUF_CAP (96u * 1024u)
+/* ath12k debugfs station cfr_capture: enable bw period method (method 1 =
+ * NULL frame with phase). Single-shot uses period 0 at 20 MHz. */
+#define BEARING_CFR_STATION_ARM "1 0 0 1\n"
+#define BEARING_CFR_STATION_DISARM "0\n"
 
 struct bearing_req {
 	char mac[18];
@@ -154,12 +158,13 @@ static bool dir_has_file(const char *dir, const char *name)
 	return access(path, F_OK) == 0;
 }
 
-/* Locate the ath12k CFR stream + per-station capture knob for iface/mac. */
-static bool find_ath12k_cfr(const char *iface, const char *mac,
-			    char *stream_path, size_t stream_len,
-			    char *enable_path, size_t enable_len,
-			    char *station_path, size_t station_len,
-			    char *unassoc_path, size_t unassoc_len)
+/* Locate the mac80211 debugfs phy that owns `iface`, plus the per-station
+ * CFR capture knob when the station is associated. The ath12k_hw* pdevs are
+ * symlinks shared by all radios on the same wiphy; the caller probes each
+ * pdev because cfr_capture write validation identifies the owning radio. */
+static bool find_ath12k_phy(const char *iface, const char *mac,
+			    char *phy_path, size_t phy_len,
+			    char *station_path, size_t station_len)
 {
 	DIR *root = opendir(BEARING_DEBUGFS_ROOT);
 	if (!root)
@@ -175,86 +180,61 @@ static bool find_ath12k_cfr(const char *iface, const char *mac,
 		snprintf(netdev, sizeof(netdev), "%s/netdev:%s", phy, iface);
 		if (access(netdev, F_OK) != 0)
 			continue; /* interface belongs to a different phy */
+		snprintf(phy_path, phy_len, "%s", phy);
 		char st[768];
 		snprintf(st, sizeof(st), "%s/stations/%s/cfr_capture", netdev, mac);
-		DIR *pd = opendir(phy);
-		if (!pd)
-			continue;
-		struct dirent *pe;
-		while (!found && (pe = readdir(pd)) != NULL) {
-			if (strncmp(pe->d_name, "ath12k", 6) != 0)
-				continue;
-			char pdev[640];
-			snprintf(pdev, sizeof(pdev), "%s/%s", phy, pe->d_name);
-			if (!dir_has_file(pdev, "cfr_capture0"))
-				continue;
-			snprintf(stream_path, stream_len, "%s/cfr_capture0", pdev);
-			snprintf(enable_path, enable_len, "%s/enable_cfr", pdev);
-			if (access(st, F_OK) == 0)
-				snprintf(station_path, station_len, "%s", st);
-			else
-				station_path[0] = '\0';
-			char ua[768];
-			snprintf(ua, sizeof(ua), "%s/cfr_unassoc", pdev);
-			if (access(ua, F_OK) == 0)
-				snprintf(unassoc_path, unassoc_len, "%s", ua);
-			else
-				unassoc_path[0] = '\0';
-			if (station_path[0] || unassoc_path[0])
-				found = true;
-		}
-		closedir(pd);
+		if (access(st, F_OK) == 0)
+			snprintf(station_path, station_len, "%s", st);
+		else
+			station_path[0] = '\0';
+		found = true;
 	}
 	closedir(root);
 	return found;
 }
 
-static void write_text(const char *path, const char *text)
+static bool write_text(const char *path, const char *text)
 {
 	if (!path || !*path || !text)
-		return;
+		return false;
 	int fd = open(path, O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
 	if (fd < 0)
-		return;
+		return false;
 	size_t len = strlen(text);
 	size_t off = 0;
 	while (off < len) {
 		ssize_t n = write(fd, text + off, len - off);
+		if (n < 0 && errno == EINTR)
+			continue;
 		if (n <= 0)
 			break;
 		off += (size_t)n;
 	}
 	close(fd);
+	return off == len;
 }
 
-static bool capture_ath12k_cfr(const char *iface, const char *mac,
-			       struct bearing_capture_result *out)
+static bool capture_ath12k_cfr_pdev(const char *stream, const char *enable,
+				    const char *station, const char *unassoc,
+				    const char *canon, const uint8_t target[6],
+				    uint64_t timeout_ms,
+				    struct bearing_capture_result *out)
 {
-	char canon[18];
-	uint8_t target[6];
-	if (!canonical_mac(mac, canon, target))
-		return false;
-	char stream[1024] = "", enable[1024] = "", station[768] = "", unassoc[1024] = "";
-	if (!find_ath12k_cfr(iface, canon, stream, sizeof(stream),
-			     enable, sizeof(enable), station, sizeof(station),
-			     unassoc, sizeof(unassoc)))
-		return false;
-	bool enabled = false, station_set = false, unassoc_set = false;
+	bool station_set = false, unassoc_set = false;
 	int fd = -1;
 	bool got = false;
-	if (enable[0]) {
-		write_text(enable, "1\n");
-		enabled = true;
-	}
-	if (station[0]) {
-		/* enable=1, bw=20MHz, single-shot, QoS-NULL ACK method */
-		write_text(station, "1 0 0 0\n");
+	if (!write_text(enable, "1\n"))
+		return false;
+	if (station && *station) {
 		station_set = true;
-	} else if (unassoc[0]) {
+		if (!write_text(station, BEARING_CFR_STATION_ARM))
+			goto out;
+	} else if (unassoc && *unassoc) {
+		unassoc_set = true;
 		char cmd[64];
 		snprintf(cmd, sizeof(cmd), "%s 1 0\n", canon);
-		write_text(unassoc, cmd);
-		unassoc_set = true;
+		if (!write_text(unassoc, cmd))
+			goto out;
 	} else {
 		goto out;
 	}
@@ -263,7 +243,7 @@ static bool capture_ath12k_cfr(const char *iface, const char *mac,
 		goto out;
 	static uint8_t buf[BEARING_CFR_BUF_CAP];
 	size_t blen = 0;
-	uint64_t deadline = monotonic_ms() + BEARING_CFR_TIMEOUT_MS;
+	uint64_t deadline = monotonic_ms() + timeout_ms;
 	while (!got) {
 		uint64_t now = monotonic_ms();
 		if (now >= deadline)
@@ -292,17 +272,61 @@ static bool capture_ath12k_cfr(const char *iface, const char *mac,
 out:
 	if (fd >= 0)
 		close(fd);
-	if (station_set)
-		write_text(station, "0\n");
+	if (station_set && !write_text(station, BEARING_CFR_STATION_DISARM))
+		fprintf(stderr, "bearing: CFR station cleanup failed\n");
 	if (unassoc_set) {
 		char cmd[64];
 		snprintf(cmd, sizeof(cmd), "%s 0\n", canon);
-		write_text(unassoc, cmd);
+		if (!write_text(unassoc, cmd))
+			fprintf(stderr, "bearing: CFR unassoc cleanup failed\n");
 	}
-	if (enabled)
-		write_text(enable, "0\n");
+	if (!write_text(enable, "0\n"))
+		fprintf(stderr, "bearing: CFR enable cleanup failed\n");
 	if (got)
 		snprintf(out->method, sizeof(out->method), "cfr");
+	return got;
+}
+
+static bool capture_ath12k_cfr(const char *iface, const char *mac,
+			       struct bearing_capture_result *out)
+{
+	char canon[18];
+	uint8_t target[6];
+	if (!canonical_mac(mac, canon, target))
+		return false;
+	char phy[320] = "", station[768] = "";
+	if (!find_ath12k_phy(iface, canon, phy, sizeof(phy),
+			     station, sizeof(station)))
+		return false;
+	DIR *pd = opendir(phy);
+	if (!pd)
+		return false;
+	bool got = false;
+	struct dirent *pe;
+	while (!got && (pe = readdir(pd)) != NULL) {
+		if (strncmp(pe->d_name, "ath12k", 6) != 0)
+			continue;
+		char pdev[640];
+		snprintf(pdev, sizeof(pdev), "%s/%s", phy, pe->d_name);
+		if (!dir_has_file(pdev, "cfr_capture0"))
+			continue;
+		char stream[768], enable[768], unassoc[768];
+		snprintf(stream, sizeof(stream), "%s/cfr_capture0", pdev);
+		snprintf(enable, sizeof(enable), "%s/enable_cfr", pdev);
+		snprintf(unassoc, sizeof(unassoc), "%s/cfr_unassoc", pdev);
+		if (access(enable, F_OK) != 0)
+			continue;
+		if (station[0]) {
+			got = capture_ath12k_cfr_pdev(
+				stream, enable, station, NULL, canon, target,
+				BEARING_CFR_TIMEOUT_MS, out);
+		} else if (access(unassoc, F_OK) == 0) {
+			got = capture_ath12k_cfr_pdev(
+				stream, enable, NULL, unassoc, canon, target,
+				BEARING_CFR_TIMEOUT_MS / 3, out);
+		}
+	}
+	closedir(pd);
 	return got;
 }
 

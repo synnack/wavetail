@@ -2093,6 +2093,8 @@ fn ath12k_uses_hw_crypto_with_per_bss_override_and_ghash_ce() {
     let ap = include_str!("../../ansible/roles/ap/tasks/main.yml");
     assert!(ap.contains("crypto_mode=0"),
             "ath12k must boot with hardware WLAN crypto; raw BSSes opt out per-BSS");
+    assert!(ap.contains("cfr_enable_bmap=7"),
+            "ath12k must enable CFR for all radio chipsets so bearing capture works");
     assert!(ap.contains("90-crypto-ghash-ce") && ap.contains("ghash-ce.ko"),
             "ARMv8 GHASH CE must be loaded for IPsec ESP GCM");
     let patch = include_str!("../../ap/ath12k/0004-wavetail-perbss-crypto.patch");
@@ -2101,6 +2103,17 @@ fn ath12k_uses_hw_crypto_with_per_bss_override_and_ghash_ce() {
             "raw split-MAC BSSes must disable hardware crypto per BSS");
     assert!(patch.contains("set_bit(ATH12K_GROUP_FLAG_RAW_MODE, &ag->flags)"),
             "hardware crypto mode must keep RAW_MODE set for wavetail raw split-MAC");
+}
+
+#[test]
+fn ath12k_bearing_capture_probes_pdevs_and_requests_phase() {
+    let src = include_str!("../../ap/agent/src/bearing_capture.c");
+    assert!(src.contains("capture_ath12k_cfr_pdev"),
+            "ath12k CFR capture must probe per-pdev");
+    assert!(src.contains("while (!got && (pe = readdir(pd)) != NULL)"),
+            "ath12k CFR capture must iterate the wiphy pdevs to find the owning radio");
+    assert!(src.contains("BEARING_CFR_STATION_ARM \"1 0 0 1\\n\""),
+            "ath12k CFR capture must use NULL frame with phase (method 1)");
 }
 
 #[test]
