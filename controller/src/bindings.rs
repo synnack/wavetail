@@ -563,8 +563,9 @@ fn agent_applies_multi_profile_bss_and_raw_bssids() {
     assert!(src.contains("uci set wireless.%s.device='%s'"), "BSS radio device not set");
     assert!(src.contains("uci set wireless.%s.ifname='%s'"), "stable ifname not set");
     assert!(
-        src.contains(r"uci -q set wireless.$sec.disabled=1"),
-        "stale wifi-iface sections must be disabled"
+        src.contains(r#"grep -qx "$sec" /etc/wavetail/bss.sections || { uci -q delete wireless.$sec; }"#)
+            || src.contains(r#"grep -qx \"$sec\" /etc/wavetail/bss.sections || { uci -q delete wireless.$sec; }"#),
+        "stale wifi-iface sections must be deleted, not disabled"
     );
     assert!(
         src.contains("/sys/module/mt76/parameters/wavetail_raw_bssids"),
@@ -1179,13 +1180,15 @@ fn evpn_ownership_and_syslog_services_are_wired() {
     assert!(frr.contains("peer {{ hostvars[ap].ansible_host }}"), "FRR BFD peer template missing AP loop");
     assert!(frr.contains("advertise-all-vni"), "FRR EVPN advertise-all-vni missing");
     assert!(frr.contains("ns.peer_ip"), "FRR BGP peer must use resolved inventory IPv4, not DNS hostname");
-    let vxlan = include_str!("../../ansible/roles/evpn/templates/wavetail-vxlan.service.j2");
-    assert!(vxlan.contains("bridge fdb del 00:00:00:00:00:00"),
-            "VXLAN service must prune stale static FDB entries (self-IP loop guard)");
-    assert!(vxlan.contains("grep \"^00:00:00:00:00:00 dst \"")
-            && vxlan.contains("cut -d\" \" -f3")
-            && vxlan.contains("case \"$ip\" in"),
-            "VXLAN FDB pruning must select only all-zero static dst entries");
+    let evpn_tasks = include_str!("../../ansible/roles/evpn/tasks/main.yml");
+    assert!(!evpn_tasks.contains("wavetail-vxlan.service.j2"),
+            "controller owns br100/vxlan100; ansible must not install a unit configuring them");
+    assert!(!evpn_tasks.contains("ip link add br100")
+            && !evpn_tasks.contains("ip addr replace"),
+            "ansible must not configure br100");
+    let tunnel = include_str!("../src/tunnel_state.rs");
+    assert!(tunnel.contains("ip link add br100 type bridge"), "controller must own br100");
+    assert!(tunnel.contains("vxlan100"), "controller must own vxlan100");
     let tasks = include_str!("../../ansible/roles/wavetail/tasks/main.yml");
     assert!(tasks.contains("wavetail-syslog"), "syslog service deployment missing");
     assert!(tasks.contains("syslog.toml.j2"), "syslog config template missing");
