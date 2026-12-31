@@ -71,7 +71,7 @@ Validated hardware in our lab:
 - Control plane optimized for re-authentication storms: at least 20,000
   re-authentications per second with an 80,000-client base load, per
   controller.
-- Controller-as-NAS EAP relay in front of the local FreeRADIUS EAP engine:
+- Controller-as-NAS EAP relay to the RADIUS server configured per SSID (`radius-server` / `radius-secret`):
   EAP-TLS/TTLS/PEAP over the agent/raw path, Message-Authenticator handling,
   MS-MPPE key extraction, PMK/PMKID capture and RADIUS accounting.
 - EVPN/FRR Type-2 MAC/IP binding registry with BFD, VXLAN/GRE overlays and
@@ -232,7 +232,7 @@ Not claimed: 802.11ai/FILS, 802.11s mesh, 802.11be/MLO.
 | Standard | Implemented scope |
 |---|---|
 | OpenID Connect Core 1.0, OpenID Connect Discovery 1.0, OAuth 2.0 (RFC 6749), JWS/JWK/JWA/JWT (RFC 7515/7517/7518/7519), PKCE (RFC 7636) | Authorization-code login with state/nonce binding and PKCE S256, discovery issuer validation, JWKS RSA/ECDSA signature verification, `iss`/`aud`/`azp`/`exp`/`iat`/`nbf`/`nonce`/`at_hash` validation, userinfo `sub` binding and configurable role claim; local break-glass accounts remain available. |
-| RADIUS (RFC 2865/2866/2868/3579), EAP (RFC 3748) | Controller-as-NAS EAP relay to loopback FreeRADIUS, Message-Authenticator handling, EAP-Message, MS-MPPE key handling and RFC 2868 `Tunnel-Private-Group-ID` dynamic VLAN assignment. |
+| RADIUS (RFC 2865/2866/2868/3579), EAP (RFC 3748) | Controller-as-NAS EAP relay to the per-SSID RADIUS server, Message-Authenticator handling, EAP-Message, MS-MPPE key handling and RFC 2868 `Tunnel-Private-Group-ID` dynamic VLAN assignment. |
 | DHCPv4 (RFC 2131/2132/2563/3046/8925) | Managed DHCPv4 server, relay with option 82, and IPv6-only-preferred option 108. |
 | DHCPv6 (RFC 8415) | Relay with Interface-ID option 18. |
 | IPv6 ND/SLAAC/RDNSS (RFC 4861/4862/6106) | Routed-interface IPv6 gateway, router advertisements with RDNSS, and proxy ND/RA relay. |

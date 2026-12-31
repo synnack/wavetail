@@ -91,6 +91,8 @@ pub(crate) struct ProfileInfo {
     pub tunnel_mode: String,
     pub encryption: String,
     pub key: String,
+    pub radius_server: String,
+    pub radius_secret: String,
     pub ft: bool,
     pub okc: bool,
     pub controller_handshake: bool,
@@ -138,6 +140,16 @@ fn profile_from_value(v: &serde_json::Value) -> Option<ProfileInfo> {
             .to_string(),
         key: v
             .get("key")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string(),
+        radius_server: v
+            .get("radius_server")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string(),
+        radius_secret: v
+            .get("radius_secret")
             .and_then(|x| x.as_str())
             .unwrap_or("")
             .to_string(),

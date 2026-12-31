@@ -391,13 +391,7 @@ async fn controller_full_auth_storm_body() {
             eap_rounds,
             0,
         );
-    crate::eap_relay::init(crate::eap_relay::EapRelayConfig {
-        upstream: mock_addr,
-        acct_upstream: mock_addr,
-        secret: Arc::new(RELAY_SECRET.to_vec()),
-        nas_identifier: "test-nas".into(),
-        timeout: Duration::from_secs(10),
-    });
+    crate::eap_relay::test_init_target(mock_addr, mock_addr, RELAY_SECRET, Duration::from_secs(10));
 
     fn process_cpu_ns() -> u64 {
         let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };

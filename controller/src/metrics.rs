@@ -13,7 +13,7 @@ static RADIUS_ACCESS_REJECTS: AtomicU64 = AtomicU64::new(0);
 static RADIUS_ACCESS_CHALLENGES: AtomicU64 = AtomicU64::new(0);
 static RADIUS_ACCOUNTING_REQUESTS: AtomicU64 = AtomicU64::new(0);
 static RADIUS_BAD_AUTH: AtomicU64 = AtomicU64::new(0);
-static RADIUS_UPSTREAM_ERRORS: AtomicU64 = AtomicU64::new(0);
+static RADIUS_SERVER_ERRORS: AtomicU64 = AtomicU64::new(0);
 static PROXY_ARP_REPLIES: AtomicU64 = AtomicU64::new(0);
 static PROXY_ND_REPLIES: AtomicU64 = AtomicU64::new(0);
 static PROXY_DHCPV4_RELAYED: AtomicU64 = AtomicU64::new(0);
@@ -30,7 +30,7 @@ pub fn radius_access_reject() { RADIUS_ACCESS_REJECTS.fetch_add(1, Ordering::Rel
 pub fn radius_access_challenge() { RADIUS_ACCESS_CHALLENGES.fetch_add(1, Ordering::Relaxed); }
 pub fn radius_accounting_request() { RADIUS_ACCOUNTING_REQUESTS.fetch_add(1, Ordering::Relaxed); }
 pub fn radius_bad_auth() { RADIUS_BAD_AUTH.fetch_add(1, Ordering::Relaxed); }
-pub fn radius_upstream_error() { RADIUS_UPSTREAM_ERRORS.fetch_add(1, Ordering::Relaxed); }
+pub fn radius_server_error() { RADIUS_SERVER_ERRORS.fetch_add(1, Ordering::Relaxed); }
 pub fn proxy_arp_reply() { PROXY_ARP_REPLIES.fetch_add(1, Ordering::Relaxed); }
 pub fn proxy_nd_reply() { PROXY_ND_REPLIES.fetch_add(1, Ordering::Relaxed); }
 pub fn proxy_dhcpv4_relayed() { PROXY_DHCPV4_RELAYED.fetch_add(1, Ordering::Relaxed); }
@@ -334,7 +334,7 @@ pub fn prometheus(store: &StateStore) -> String {
     metric(&mut out, "wavetail_radius_access_challenges_total", &[], RADIUS_ACCESS_CHALLENGES.load(Ordering::Relaxed) as f64);
     metric(&mut out, "wavetail_radius_accounting_requests_total", &[], RADIUS_ACCOUNTING_REQUESTS.load(Ordering::Relaxed) as f64);
     metric(&mut out, "wavetail_radius_bad_authenticator_total", &[], RADIUS_BAD_AUTH.load(Ordering::Relaxed) as f64);
-    metric(&mut out, "wavetail_radius_upstream_errors_total", &[], RADIUS_UPSTREAM_ERRORS.load(Ordering::Relaxed) as f64);
+    metric(&mut out, "wavetail_radius_server_errors_total", &[], RADIUS_SERVER_ERRORS.load(Ordering::Relaxed) as f64);
     metric(&mut out, "wavetail_radius_sessions", &[], clients_with_radius as f64);
     metric(&mut out, "wavetail_radius_session_input_octets", &[], radius_input_octets as f64);
     metric(&mut out, "wavetail_radius_session_output_octets", &[], radius_output_octets as f64);

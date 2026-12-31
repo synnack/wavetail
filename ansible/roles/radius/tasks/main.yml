@@ -8,14 +8,14 @@
     update_cache: true
     cache_valid_time: 3600
 
-- name: Bind FreeRADIUS listeners to loopback behind the controller proxy
+- name: Bind FreeRADIUS listeners to loopback for the controller EAP relay
   ansible.builtin.replace:
     path: /etc/freeradius/3.0/sites-enabled/default
     regexp: '(?m)^(\s*ipaddr\s*=\s*)\*'
     replace: '\g<1>127.0.0.1'
   notify: Restart freeradius
 
-- name: Set FreeRADIUS client shared secret for controller proxy
+- name: Set FreeRADIUS client shared secret for the controller EAP relay
   ansible.builtin.replace:
     path: /etc/freeradius/3.0/clients.conf
     regexp: '(?m)^(\s*secret\s*=\s*)testing123\s*$'

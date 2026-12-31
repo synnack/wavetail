@@ -5,10 +5,6 @@ all:
   vars:
     # Three-octet prefix for the controller/AP overlay data network.
     wavetail_tunnel_prefix: "192.0.2.100"
-    # Upstream RADIUS secret between the controller EAP relay and local
-    # FreeRADIUS. If the deployment predates the wifictl -> wavetail rename,
-    # the existing value is preserved from controller.toml automatically.
-    # radius_upstream_secret: "wavetail-upstream-secret"
     # Optional CPU split. Default reserves 25% of cores (min 1) for the
     # control plane and gives the rest to dataplane shard workers.
     # control_plane_cores: 8

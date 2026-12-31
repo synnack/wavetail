@@ -5108,15 +5108,12 @@ mod eap_relay_tests {
         let _g = crate::eap_relay::TEST_LOCK.lock().await;
         let secret = b"testing123".to_vec();
         let mock = spawn_mock_radius(&secret);
-        let cfg = crate::eap_relay::EapRelayConfig {
-            upstream: mock.auth_addr,
-            acct_upstream: mock.acct_addr,
-            secret: Arc::new(secret.clone()),
-            nas_identifier: "wavetail-test".into(),
-            timeout: std::time::Duration::from_millis(1500),
-        };
-        // Process-global config: this is the only test that installs it.
-        crate::eap_relay::init(cfg);
+        crate::eap_relay::test_init_target(
+            mock.auth_addr,
+            mock.acct_addr,
+            &secret,
+            std::time::Duration::from_millis(1500),
+        );
 
         let store = Arc::new(StateStore::new("e2e-keyed"));
         let cn = "ap2";
@@ -8663,14 +8660,12 @@ mod socket_lifecycle_tests2 {
         let _g = crate::eap_relay::TEST_LOCK.lock().await;
         let secret = b"testing123".to_vec();
         let mock = crate::ptk::eap_relay_tests::spawn_mock_radius(&secret);
-        let cfg = crate::eap_relay::EapRelayConfig {
-            upstream: mock.auth_addr,
-            acct_upstream: mock.acct_addr,
-            secret: std::sync::Arc::new(secret.clone()),
-            nas_identifier: "wavetail-test".into(),
-            timeout: std::time::Duration::from_millis(1500),
-        };
-        crate::eap_relay::init(cfg);
+        crate::eap_relay::test_init_target(
+            mock.auth_addr,
+            mock.acct_addr,
+            &secret,
+            std::time::Duration::from_millis(1500),
+        );
         let store = crate::StateStore::new("relay-mock");
         let client = [0x02u8, 0, 0, 0, 0, 7];
         let bssid = [0x02u8, 0, 0, 0, 0, 2];

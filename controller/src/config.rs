@@ -627,6 +627,14 @@ pub fn validate_fleet(fleet: &FleetConfig) -> Result<(), String> {
                     "ssid-profile '{name}': dynamic-vlan requires an enterprise, wpa2-psk or wpa3-sae encryption mode"
                 ));
             }
+            if profile.dynamic_vlan
+                && is_enterprise
+                && (profile.radius_server.trim().is_empty() || profile.radius_secret.is_empty())
+            {
+                return Err(format!(
+                    "ssid-profile '{name}': dynamic-vlan requires radius-server and radius-secret"
+                ));
+            }
             if profile.dynamic_vlan && profile.vlan.is_none() {
                 return Err(format!(
                     "ssid-profile '{name}': dynamic-vlan requires a static fallback vlan"
@@ -968,7 +976,7 @@ fn coerce_kdl_value(prop: &str, raw: &str) -> Result<KdlValue, String> {
     let value = parse_kdl_value(raw);
     let string_props = [
         "name", "site", "country", "ssid", "encryption", "tunnel-mode", "htmode", "key",
-        "floor", "position", "subnet", "controller-port",
+        "radius-server", "radius-secret", "floor", "position", "subnet", "controller-port",
         "name-server", "subnet-ipv4", "subnet-ipv6", "dhcp-relay",
         "antenna-profile",
         "password-hash", "key-hash", "role", "host", "ca", "cert", "key", "facility",
@@ -3577,7 +3585,7 @@ fn run_git(dir: &Path, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
-const REDACTED_CONFIG_FIELDS: &[&str] = &["key", "key-hash", "password-hash"];
+const REDACTED_CONFIG_FIELDS: &[&str] = &["key", "key-hash", "radius-secret", "password-hash"];
 
 #[derive(Clone, Debug)]
 enum RedactTokenKind {
@@ -4123,7 +4131,7 @@ ap "ap1" {{
 
     #[test]
     fn validation_enforces_dynamic_vlan_policy() {
-        let base = |enc: &str, vlan: &str, extra_vlan: &str| {
+        let base = |enc: &str, radius: &str, vlan: &str, extra_vlan: &str| {
             format!(r#"site "lab" {{
 }}
 vlans {{
@@ -4139,6 +4147,7 @@ ssid-profiles {{
         ssid "dyn"
         encryption "{enc}"
         key "k"
+        {radius}
         {vlan}
         dynamic-vlan enable
     }}
@@ -4156,19 +4165,23 @@ ap "test-ap" {{
 }}
 "#)
         };
-        let ok = base("wpa2-enterprise", "vlan 100", "");
+        let radius = "radius-server \"10.0.0.44\"\n        radius-secret \"s\"";
+        let ok = base("wpa2-enterprise", radius, "vlan 100", "");
         parse_fleet_text(&ok).unwrap();
         // PSK dynamic-vlan is allowed (no RADIUS requirement for PSK/SAE);
         // only non-enterprise/non-psk/sae modes are rejected.
-        parse_fleet_text(&base("wpa2-psk", "vlan 100", "")).unwrap();
-        parse_fleet_text(&base("wpa3-sae", "vlan 100", "")).unwrap();
+        parse_fleet_text(&base("wpa2-psk", radius, "vlan 100", "")).unwrap();
+        parse_fleet_text(&base("wpa3-sae", radius, "vlan 100", "")).unwrap();
         // Unknown cipher sets are rejected outright before the dynamic-vlan
         // policy check runs.
-        let other = base("wpa1", "vlan 100", "");
+        let other = base("wpa1", radius, "vlan 100", "");
         let err = parse_fleet_text(&other).unwrap_err();
         assert!(err.contains("unknown encryption"), "{err}");
+        // Enterprise dynamic-vlan still requires RADIUS server/secret.
+        let noradius = base("wpa2-enterprise", "", "vlan 100", "");
+        assert!(parse_fleet_text(&noradius).unwrap_err().contains("radius-server"));
         // Missing static fallback vlan.
-        let novlan = base("wpa2-enterprise", "", "");
+        let novlan = base("wpa2-enterprise", radius, "", "");
         assert!(parse_fleet_text(&novlan).unwrap_err().contains("fallback vlan"));
         let fleet = parse_fleet_text(&ok).unwrap();
         assert_eq!(
@@ -4799,9 +4812,9 @@ mod redact_tests {
 
     #[test]
     fn text_preserving_redaction_handles_all_kdl_value_forms() {
-        let text = "// keep this comment\napi-keys {\n    api-key \"mcp\" {\n        key plain-secret-token\n        key-hash pbkdf2-sha256$100000$aa$bb\n        role \"redacted-viewer\"\n    }\n}\nssid-profiles {\n    ssid-profile \"p\" {\n        ssid \"lab\"\n        key \"wifi-secret\"\n    }\n}\n/* block comment */\n\"key\" \"quoted-node-secret\"; password-hash \"esc\\\"secret\"\n";
+        let text = "// keep this comment\napi-keys {\n    api-key \"mcp\" {\n        key plain-secret-token\n        key-hash pbkdf2-sha256$100000$aa$bb\n        role \"redacted-viewer\"\n    }\n}\nssid-profiles {\n    ssid-profile \"p\" {\n        ssid \"lab\"\n        key \"wifi-secret\"\n        radius-secret #\"raw-secret\"#\n    }\n}\n/* block comment */\n\"key\" \"quoted-node-secret\"; password-hash \"esc\\\"secret\"\n";
         let redacted = redact_config_text(text);
-        for secret in ["plain-secret-token", "pbkdf2-sha256", "wifi-secret", "quoted-node-secret", "esc\\\"secret"] {
+        for secret in ["plain-secret-token", "pbkdf2-sha256", "wifi-secret", "raw-secret", "quoted-node-secret", "esc\\\"secret"] {
             assert!(!redacted.contains(secret), "{secret} leaked in {redacted}");
         }
         assert!(redacted.contains("// keep this comment"), "{redacted}");
@@ -4817,6 +4830,7 @@ mod redact_tests {
         assert!(redacted_comments.contains("/* key \"***\" */"), "{redacted_comments}");
         assert_eq!(redact_config_text("key \"secret\" {"), "// configuration unavailable\n");
         assert!(redacted.contains("key \"***\""), "{redacted}");
+        assert!(redacted.contains("radius-secret \"***\""), "{redacted}");
         assert!(redacted.contains("password-hash \"***\""), "{redacted}");
         assert!(redacted.parse::<KdlDocument>().is_ok(), "{redacted}");
 

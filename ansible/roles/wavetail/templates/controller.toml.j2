@@ -31,8 +31,4 @@ dataplane_shards = {{ wavetail_dataplane_shards }}
 {% endif %}
 expire_interval_s = 30
 binding_max_age_s = 1800
-radius_acct_upstream = "[::1]:18201"
-radius_upstream = "[::1]:18200"
-{% set upstream_secret = radius_upstream_secret | default('', true) or (deployed_radius_upstream_secret | default('', true)) or 'wavetail-upstream-secret' %}
-radius_upstream_secret = "{{ upstream_secret }}"
 radius_timeout_ms = 5000

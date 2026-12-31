@@ -914,13 +914,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
         setup_eap_store(&store);
         let addr = start_bus_server(store.clone(), &certs).await;
         let (mock, mock_addr) = crate::eap_relay::eap_relay_tests::spawn_mock_radius();
-        crate::eap_relay::init(crate::eap_relay::EapRelayConfig {
-            upstream: mock_addr,
-            acct_upstream: mock_addr,
-            secret: Arc::new(b"relay-test-secret".to_vec()),
-            nas_identifier: "test-nas".into(),
-            timeout: std::time::Duration::from_secs(5),
-        });
+        crate::eap_relay::test_init_target(mock_addr, mock_addr, b"relay-test-secret", std::time::Duration::from_secs(5));
         let client = [0x02u8, 0xaa, 0xbb, 0, 0, 1];
         let bssid = [0x02u8, 0xaa, 0xbb, 0, 0, 0x10];
         let ident = eap_body(client, bssid, &[2, 1, 0, 11, 1, b'w', b'a', b'l', b't', b'e', b'r']);
@@ -1013,13 +1007,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
         let addr = start_bus_server(store.clone(), &certs).await;
         let (mock, mock_addr, _peak, stop) =
             crate::eap_relay::eap_relay_tests::spawn_concurrent_radius(CLIENTS, ROUNDS, 500);
-        crate::eap_relay::init(crate::eap_relay::EapRelayConfig {
-            upstream: mock_addr,
-            acct_upstream: mock_addr,
-            secret: Arc::new(b"relay-test-secret".to_vec()),
-            nas_identifier: "test-nas".into(),
-            timeout: std::time::Duration::from_secs(10),
-        });
+        crate::eap_relay::test_init_target(mock_addr, mock_addr, b"relay-test-secret", std::time::Duration::from_secs(10));
         let (status, stdout, stderr) = run_harness_storm(&harness, addr.port(), &certs,
                                                          CLIENTS, ROUNDS, 10_000).await;
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1074,13 +1062,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
         let addr = start_bus_server(store.clone(), &certs).await;
         let (mock, mock_addr, _peak, stop) =
             crate::eap_relay::eap_relay_tests::spawn_concurrent_radius(CLIENTS, ROUNDS, 500);
-        crate::eap_relay::init(crate::eap_relay::EapRelayConfig {
-            upstream: mock_addr,
-            acct_upstream: mock_addr,
-            secret: Arc::new(b"relay-test-secret".to_vec()),
-            nas_identifier: "test-nas".into(),
-            timeout: std::time::Duration::from_secs(10),
-        });
+        crate::eap_relay::test_init_target(mock_addr, mock_addr, b"relay-test-secret", std::time::Duration::from_secs(10));
         let (status, stdout, stderr) = run_harness_storm(&harness, addr.port(), &certs,
                                                          CLIENTS, ROUNDS, 15_000).await;
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1831,13 +1813,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
         let addr = start_bus_server(store.clone(), &certs).await;
         let stop = Arc::new(AtomicBool::new(false));
         let (mock, mock_addr) = spawn_method_radius(&certs, method, stop.clone());
-        crate::eap_relay::init(crate::eap_relay::EapRelayConfig {
-            upstream: mock_addr,
-            acct_upstream: mock_addr,
-            secret: Arc::new(METHOD_SECRET.to_vec()),
-            nas_identifier: "test-nas".into(),
-            timeout: std::time::Duration::from_secs(10),
-        });
+        crate::eap_relay::test_init_target(mock_addr, mock_addr, METHOD_SECRET, std::time::Duration::from_secs(10));
         let mut h = StdioHarness::spawn(&harness, addr.port(), &certs);
         let (success, m1) = drive_eap_method(&mut h, &certs, method);
         drop(h);
@@ -2681,13 +2657,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
         let addr1 = start_bus_server(store1.clone(), &certs).await;
         let (mock, mock_addr, _peak, stop) =
             crate::eap_relay::eap_relay_tests::spawn_concurrent_radius(CLIENTS * 2, ROUNDS, 500);
-        crate::eap_relay::init(crate::eap_relay::EapRelayConfig {
-            upstream: mock_addr,
-            acct_upstream: mock_addr,
-            secret: Arc::new(b"relay-test-secret".to_vec()),
-            nas_identifier: "test-nas".into(),
-            timeout: std::time::Duration::from_secs(10),
-        });
+        crate::eap_relay::test_init_target(mock_addr, mock_addr, b"relay-test-secret", std::time::Duration::from_secs(10));
         let h0 = run_harness_storm_tag(&harness, addr0.port(), &certs, CLIENTS, ROUNDS, 15_000, 0);
         let h1 = run_harness_storm_tag(&harness, addr1.port(), &certs, CLIENTS, ROUNDS, 15_000, 1);
         let ((st0, out0, err0), (st1, out1, err1)) = tokio::join!(h0, h1);
@@ -2806,13 +2776,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
         let stop = Arc::new(AtomicBool::new(false));
         let (mock, mock_addr) =
             spawn_method_radius_multi(&certs, method, clients, stop.clone());
-        crate::eap_relay::init(crate::eap_relay::EapRelayConfig {
-            upstream: mock_addr,
-            acct_upstream: mock_addr,
-            secret: Arc::new(METHOD_SECRET.to_vec()),
-            nas_identifier: "test-nas".into(),
-            timeout: std::time::Duration::from_secs(10),
-        });
+        crate::eap_relay::test_init_target(mock_addr, mock_addr, METHOD_SECRET, std::time::Duration::from_secs(10));
         let mut tasks = Vec::new();
         for tag in 1..=clients as u8 {
             let harness = harness.clone();

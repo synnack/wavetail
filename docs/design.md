@@ -482,7 +482,7 @@ EVPN/VXLAN data plane, no custom graphing library.
 **Roles:** the **controller** is the control plane/key coordinator and owns
 profiles, policy, current key state, AP key distribution, and peer anti-entropy.
 **FreeRADIUS is a reused EAP/RADIUS engine**, not the controller. The
-controller terminates EAP toward the local loopback FreeRADIUS engine and caches
+controller terminates EAP toward the RADIUS server configured on the SSID profile and caches
 the resulting PMK/FT keys; do not assume FreeRADIUS is the authoritative
 controller or that it pushes keys to APs by itself.
 
@@ -492,7 +492,7 @@ controller or that it pushes keys to APs by itself.
   (`ft_psk_generate_local` for FT-PSK). PMKSA caching/FT-SAE/FT-PSK keys stay
   local to the AP/client; no per-client controller key sync and no RADIUS.
   Test SAE/FT combinations on each driver.
-- **Enterprise (802.1X) FT/OKC:** controller key service + local FreeRADIUS
+- **Enterprise (802.1X) FT/OKC:** controller key service + configured RADIUS server
   EAP engine. `controller_handshake` is derived internally: true for every
   `gre-raw-crypted` (split-MAC) profile and for enterprise profiles on all
   tunnel modes, false for AP-handshake PSK/SAE/OWE profiles. The controller is
@@ -582,10 +582,11 @@ controller or that it pushes keys to APs by itself.
 ### 5.4 EAP relay and accounting
 
 - Enterprise profiles use controller-handshake: the controller is the NAS and
-  terminates EAP toward the local loopback FreeRADIUS EAP engine. APs do not
-  speak RADIUS; EAP/EAPOL frames reach the controller over the raw split-MAC
-  path (`gre-raw-crypted`) or the mTLS agent bus (`/v1/agent/eap`). FreeRADIUS
-  remains the EAP engine and may proxy to upstream IdPs as configured.
+  terminates EAP toward the RADIUS server configured on the SSID profile
+  (`radius-server` / `radius-secret`). APs do not speak RADIUS; EAP/EAPOL
+  frames reach the controller over the raw split-MAC path (`gre-raw-crypted`)
+  or the mTLS agent bus (`/v1/agent/eap`). The configured RADIUS server may be
+  FreeRADIUS or any compatible upstream IdP/proxy.
 - Accounting is **zero-billing presence tracking** (who is on which AP/IP), not
   billing. The controller opens/updates/closes RADIUS accounting sessions with
   FreeRADIUS; `rlm_detail`/spool -> Vector VRL parse -> ClickHouse.

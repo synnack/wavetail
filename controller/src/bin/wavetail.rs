@@ -113,7 +113,7 @@ const ROOTS: &[&str] = &["site", "syslog", "ui-user", "api-key", "ssid-profile",
 const SITE_PROPS: &[&str] = &["name", "country", "probe-domain", "name-server"];
 const SSID_PROPS: &[&str] = &[
     "ssid", "encryption", "tunnel-mode", "dtim-period", "key",
-    "vlan", "dynamic-vlan", "ft", "okc", "client-isolation",
+    "radius-server", "radius-secret", "vlan", "dynamic-vlan", "ft", "okc", "client-isolation",
     "private-psk",
 ];
 const PRIVATE_PSK_PROPS: &[&str] = &["mac", "key", "vlan", "client-role"];
@@ -1092,6 +1092,7 @@ fn option_description(tokens: &[&str], opt: &str) -> &'static str {
             "tunnel-mode" => "Tunnel mode (local-breakout, vxlan, gre-raw-crypted, gre-decrypted, ipsec)",
             "dtim-period" => "DTIM period (default 5)",
             "key" => "Pre-shared key",
+            "radius-server" | "radius-secret" => "RADIUS server/secret for enterprise SSID",
             "vlan" => "Default VLAN name (or numeric VLAN id)",
             "dynamic-vlan" => "Honor RADIUS Tunnel-Private-Group-ID",
             "ft" | "ieee80211r" => "Enable 802.11r fast BSS transition (FT-EAP/FT-PSK/FT-SAE)",

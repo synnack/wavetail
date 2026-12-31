@@ -175,6 +175,10 @@ pub struct SsidProfileConfig {
     pub tunnel_mode: String,
     pub dtim_period: Option<u32>,
     pub key: String,
+    /// RADIUS server (and shared secret) the controller uses as NAS for this
+    /// enterprise SSID's EAP relay.
+    pub radius_server: String,
+    pub radius_secret: String,
     /// Default VLAN for this SSID/profile.
     pub vlan: Option<u16>,
     /// Honor RADIUS Tunnel-Private-Group-ID (dynamic VLAN).
@@ -1174,6 +1178,8 @@ fn parse_profile_node(
     );
     let dtim_period = node_field_u32(node, &["dtim-period"])?;
     let key = node_field_string(node, &["key"]).unwrap_or_default();
+    let radius_server = node_field_string(node, &["radius-server"]).unwrap_or_default();
+    let radius_secret = node_field_string(node, &["radius-secret"]).unwrap_or_default();
     let vlan = match node_field_string(node, &["vlan"]) {
         None => None,
         Some(raw) => {
@@ -1211,7 +1217,7 @@ fn parse_profile_node(
         for child in children.nodes() {
             match child.name().value() {
                 "ssid" | "encryption" | "tunnel-mode" | "dtim-period" | "key"
-                | "vlan" | "dynamic-vlan"
+                | "radius-server" | "radius-secret" | "vlan" | "dynamic-vlan"
                 | "ft" | "ieee80211r" | "okc" | "client-isolation"
                 | "mobility-domain" => {}
                 "private-psk" => {
@@ -1246,6 +1252,8 @@ fn parse_profile_node(
             tunnel_mode,
             dtim_period,
             key,
+            radius_server,
+            radius_secret,
             vlan,
             dynamic_vlan,
             ft,
@@ -2732,6 +2740,10 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
             if !p.key.is_empty() {
                 push_stmt_str(&mut pc, "key", &p.key);
             }
+            if !p.radius_server.is_empty() {
+                push_stmt_str(&mut pc, "radius-server", &p.radius_server);
+                push_stmt_str(&mut pc, "radius-secret", &p.radius_secret);
+            }
             if let Some(vid) = p.vlan {
                 if let Some(name) = fleet
                     .vlans
@@ -3567,6 +3579,10 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, Str
             // consumers that require the field do not skip the profile.
             let effective_key = if is_transition { "" } else { profile_cfg.key.as_str() };
             p.insert("key".into(), serde_json::json!(effective_key));
+            if !profile_cfg.radius_server.is_empty() {
+                p.insert("radius_server".into(), serde_json::json!(profile_cfg.radius_server));
+                p.insert("radius_secret".into(), serde_json::json!(profile_cfg.radius_secret));
+            }
             p.insert("country".into(), serde_json::json!(resolved.country));
             if let Some(hm) = &binding.htmode {
                 p.insert("htmode".into(), serde_json::json!(hm));
@@ -3858,6 +3874,8 @@ ssid-profiles {
         ssid "gre-5g"
         encryption "wpa2-enterprise"
         key "public-psk"
+        radius-server "10.0.0.44"
+        radius-secret "wavetail-ap-secret"
         vlan 102
         tunnel-mode gre-raw-crypted
         dynamic-vlan enable
@@ -4901,6 +4919,8 @@ ssid-profiles {
         ssid "dyn"
         encryption "wpa2-enterprise"
         key "k"
+        radius-server "10.0.0.44"
+        radius-secret "s"
         vlan 102
         dynamic-vlan enable
     }
@@ -4964,6 +4984,8 @@ ssid-profiles {
         ssid "dyn"
         encryption "wpa2-enterprise"
         key "k"
+        radius-server "10.0.0.44"
+        radius-secret "s"
         vlan 5
         dynamic-vlan enable
     }
@@ -5017,6 +5039,8 @@ ssid-profiles {
         ssid "dyn"
         encryption "wpa2-enterprise"
         key "k"
+        radius-server "10.0.0.44"
+        radius-secret "s"
         vlan 102
         dynamic-vlan enable
     }
@@ -5117,6 +5141,64 @@ ap "ap1" {
         assert_eq!(prof["okc"], true);
         assert!(prof.get("client_isolation").is_none());
         assert!(prof.get("controller_handshake").is_none());
+    }
+
+    #[test]
+    fn radius_server_and_secret_parse_render_and_apply() {
+        let kdl = r#"site "lab" {
+}
+ssid-profiles {
+    ssid-profile "corp" {
+        ssid "corp"
+        encryption "wpa2-enterprise"
+        radius-server "radius.example.com"
+        radius-secret "s3cret"
+        tunnel-mode "local-breakout"
+    }
+}
+ap-groups {
+    ap-group "default" {
+        country "NL"
+        radio "2g" {
+            ssid "corp"
+        }
+        radio "5g" {
+            ssid "corp"
+        }
+    }
+}
+ap "ap1" {
+    ap-group "default"
+}
+"#;
+        let fleet = parse_kdl(kdl).unwrap();
+        let p = &fleet.ssid_profiles["corp"];
+        assert_eq!(p.radius_server, "radius.example.com");
+        assert_eq!(p.radius_secret, "s3cret");
+        let rendered = render_kdl(&fleet).unwrap();
+        assert!(rendered.contains("radius-server") && rendered.contains("radius.example.com"));
+        assert!(rendered.contains("radius-secret") && rendered.contains("s3cret"));
+        let reparsed = parse_kdl(&rendered).unwrap();
+        assert_eq!(reparsed.ssid_profiles["corp"].radius_server, "radius.example.com");
+        assert_eq!(reparsed.ssid_profiles["corp"].radius_secret, "s3cret");
+
+        let store = Arc::new(StateStore::new("test"));
+        store.set_local(
+            StateKey::UserField { client: "ap:ap1".into(), field: "ap_info".into() },
+            serde_json::json!({"radios":[
+                {"phy":"phy0","band":"2g"},
+                {"phy":"phy1","band":"5g"}
+            ]}),
+            None,
+        );
+        apply_fleet(&fleet, &store).unwrap();
+        let profiles = store.ap_user_fields("ap1", "profile:", crate::now_ms());
+        let prof = profiles
+            .iter()
+            .find_map(|(_, v)| (v.get("ssid").and_then(|s| s.as_str()) == Some("corp")).then_some(v))
+            .expect("applied corp profile");
+        assert_eq!(prof["radius_server"], "radius.example.com");
+        assert_eq!(prof["radius_secret"], "s3cret");
     }
 
     #[test]

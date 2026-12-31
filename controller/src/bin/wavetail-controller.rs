@@ -28,9 +28,6 @@ struct Config {
     /// channel with push). Distinct from `api_listen` so agents can adopt the
     /// bus per-AP while HTTP keeps serving the rest of the fleet.
     bus_listen: Option<String>,
-    radius_upstream: Option<String>,
-    radius_acct_upstream: Option<String>,
-    radius_upstream_secret: Option<String>,
     radius_timeout_ms: Option<u64>,
     git_dir: Option<PathBuf>,
     git_mode: Option<String>,
@@ -350,31 +347,16 @@ async fn async_main(
         });
     }
 
-    if let (Some(upstream), Some(upstream_secret)) = (
-        cfg.radius_upstream.clone(),
-        cfg.radius_upstream_secret.clone(),
-    ) {
-        let acct_upstream = cfg
-            .radius_acct_upstream
-            .clone()
-            .unwrap_or_else(|| {
-                let mut addr: SocketAddr = upstream.parse().unwrap_or_else(|_| "127.0.0.1:1812".parse().unwrap());
-                addr.set_port(addr.port().saturating_add(1));
-                addr.to_string()
-            });
-        // Controller-handshake enterprise BSSes: the controller is the NAS
-        // and terminates EAP toward the local FreeRADIUS EAP engine.
-        let relay_cfg = wavetail_core::eap_relay::EapRelayConfig {
-            upstream: upstream.parse()?,
-            acct_upstream: acct_upstream.parse()?,
-            secret: Arc::new(upstream_secret.into_bytes()),
-            nas_identifier: format!("wavetail-{}", cfg.controller_id),
-            timeout: std::time::Duration::from_millis(cfg.radius_timeout_ms.unwrap_or(5000)),
-        };
-        wavetail_core::eap_relay::init_with_workers(relay_cfg, reactor_workers);
-        wavetail_core::eap_relay::warm_up();
-        wavetail_core::eap_relay::spawn_accounting(store.clone());
-    }
+    // Controller-handshake enterprise BSSes: the controller is the NAS.
+    // Each SSID profile's radius-server/radius-secret selects the upstream
+    // RADIUS server the relay contacts for that BSS.
+    let relay_cfg = wavetail_core::eap_relay::EapRelayConfig {
+        nas_identifier: format!("wavetail-{}", cfg.controller_id),
+        timeout: std::time::Duration::from_millis(cfg.radius_timeout_ms.unwrap_or(5000)),
+    };
+    wavetail_core::eap_relay::init_with_workers(relay_cfg, reactor_workers);
+    wavetail_core::eap_relay::warm_up();
+    wavetail_core::eap_relay::spawn_accounting(store.clone());
 
     if let Some(url) = cfg.clickhouse_url.clone() {
         match wavetail_core::persist::load_state(&url, &store).await {

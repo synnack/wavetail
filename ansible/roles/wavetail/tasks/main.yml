@@ -171,21 +171,6 @@
     group: root
     mode: "0755"
 
-- name: Read deployed upstream RADIUS secret so the rename does not rotate it
-  # The upstream secret must keep matching the local FreeRADIUS client secret.
-  # An inventory override still wins when set explicitly.
-  ansible.builtin.shell: |
-    set -eu
-    f=/etc/wavetail/controller.toml
-    [ -f "$f" ] || exit 0
-    sed -n 's/^radius_upstream_secret *= *"\([^"]*\)".*/upstream \1/p' "$f"
-  register: deployed_radius_secrets
-  changed_when: false
-
-- name: Set deployed RADIUS secret as template fallback
-  ansible.builtin.set_fact:
-    deployed_radius_upstream_secret: "{{ (deployed_radius_secrets.stdout_lines | default([], true)) | select('match', '^upstream ') | first | default('', true) | regex_replace('^upstream ', '') }}"
-
 - name: Write controller config
   ansible.builtin.template:
     src: controller.toml.j2

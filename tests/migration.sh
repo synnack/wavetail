@@ -147,15 +147,4 @@ if grep -nE 'echo [^>]*> /sys/module/mt[0-9a-z]*/parameters/wavetail_' ap/tunnel
 fi
 sh -n ap/tunnel-setup.sh || fail "tunnel-setup.sh syntax error"
 
-# ---------------------------------------------------------------------------
-# Deployed RADIUS secret extraction (wavetail role, rename survival)
-# ---------------------------------------------------------------------------
-R=$(mktemp -d /tmp/opencode/wavetail-migrate-radius.XXXXXX)
-cat > "$R/controller.toml" <<'EOF'
-radius_upstream_secret = "wifictl-upstream-secret"
-EOF
-out=$(sed -n 's/^radius_upstream_secret *= *"\([^"]*\)".*/upstream \1/p' "$R/controller.toml")
-echo "$out" | grep -qx "upstream wifictl-upstream-secret" || fail "deployed upstream secret not extracted"
-rm -rf "$R"
-
 echo "migration tests: all passed"
