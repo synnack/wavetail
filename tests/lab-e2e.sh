@@ -96,11 +96,6 @@ for _ in $(seq 1 15); do
 done
 [ "$acct_ok" -eq 1 ] && pass "FreeRADIUS detail parsed by Vector into ClickHouse accounting" || fail "structured RADIUS accounting not ingested"
 
-# RADIUS Disconnect (hostapd DAS) reachable; unknown MAC returns NAK/503
-das="$(run "$CTL0" '/usr/local/bin/wavetailctl disconnect 192.0.2.101 02:00:00:00:00:99 3799 wavetail-ap-secret || true' || true)"
-expect_contains "hostapd RADIUS DAS responds" "$das" '"result":"Disconnect-NAK"'
-expect_contains "DAS error cause session-not-found" "$das" '"error_cause":503'
-
 # RADIUS accounting presence recorded in live state and synced to peer
 run "$CTL0" 'printf "User-Name = wavetail-test\nAcct-Status-Type = Start\nAcct-Session-Id = e2e-presence\nCalling-Station-Id = aa:bb:cc:dd:ee:ff\nFramed-IP-Address = 192.0.2.121\n" | radclient -x 192.0.2.10:1813 acct wavetail-ap-secret >/dev/null 2>&1'
 sleep 2

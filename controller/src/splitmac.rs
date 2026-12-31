@@ -374,7 +374,8 @@ pub fn client_is_splitmac(store: &StateStore, client: &str, at_ms: u64) -> bool 
         return true;
     };
     match store.ap_profile_by_iface(&ap, &iface, at_ms) {
-        Some(value) => value.get("splitmac").and_then(serde_json::Value::as_bool).unwrap_or(false),
+        Some(value) => value.get("tunnel_mode").and_then(serde_json::Value::as_str)
+            == Some("gre-raw-crypted"),
         None => true,
     }
 }

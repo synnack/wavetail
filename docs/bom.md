@@ -75,7 +75,7 @@ Sizing rules:
 
 ## PKI, identity, and upstream services
 
-- **OpenSSL** for the CA and certificates (AP, controller, RadSec, tunnel).
+- **OpenSSL** for the CA and certificates (AP, controller, tunnel).
   Distribute certificates over a secure channel during provisioning/Ansible
   over SSH. **No step-ca, no ACME.**
 - OIDC IdP for the web UI (existing IdP, or Kanidm/Keycloak/Authentik on
@@ -107,7 +107,7 @@ Sizing rules:
 - ClickHouse single node + Vector **on controllers only** (OTLP/log/accounting
   ingest); Grafana optional. Scale/retention: 400 dual-radio APs, 100 clients/
   radio, raw 11k 15 min prod/7 days dev, quality rollups 30 days.
-- FreeRADIUS with RadSec; FRR for EVPN/BFD; strongSwan or WireGuard. IPsec
+- FreeRADIUS EAP engine; FRR for EVPN/BFD; strongSwan or WireGuard. IPsec
   ~600 Mbps per reference Wi-Fi 6 AP / ~1 GbE practical per triple-band AP (radio sum ~1,050 =
   150 + 450 per higher band); 1 GbE sufficient; old MIPS APs exempt.
 - VPP optional for data-plane offload (1-2 extra vCPU, small memory budget);
@@ -120,6 +120,6 @@ Sizing rules:
 - Linux/systemd/Ansible and lightweight ClickHouse/Rust controller operations.
 - OpenWrt image building, hostapd/mac80211/ath10k/mt76 troubleshooting.
 - 802.11 RF/site survey, roaming, 11k/v/r, regulatory/DFS.
-- RADIUS/EAP/RadSec and identity integration.
+- RADIUS/EAP and identity integration.
 - EVPN/BGP/VXLAN/IPsec, BFD/failover, and optional VPP troubleshooting.
 - Security/key handling and incident/DR testing.

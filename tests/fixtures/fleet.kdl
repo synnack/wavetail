@@ -100,8 +100,6 @@ ssid-profiles {
         vlan 5
         tunnel-mode local-breakout
         dtim-period 5
-        radius-server "10.0.0.44"
-        radius-secret "wavetail-ap-secret"
     }
     ssid-profile "dev-eap-gre-2g" {
         ssid "wavetail-eap-gre-2g"
@@ -109,8 +107,6 @@ ssid-profiles {
         vlan 102
         tunnel-mode gre-raw-crypted
         dtim-period 5
-        radius-server "10.0.0.44"
-        radius-secret "wavetail-ap-secret"
     }
     ssid-profile "dev-eap2-local-2g" {
         ssid "wavetail-eap2-local-2g"
@@ -118,8 +114,6 @@ ssid-profiles {
         vlan 5
         tunnel-mode local-breakout
         dtim-period 5
-        radius-server "10.0.0.44"
-        radius-secret "wavetail-ap-secret"
     }
     ssid-profile "dev-eap2-gre-2g" {
         ssid "wavetail-eap2-gre-2g"
@@ -127,8 +121,6 @@ ssid-profiles {
         vlan 102
         tunnel-mode gre-raw-crypted
         dtim-period 5
-        radius-server "10.0.0.44"
-        radius-secret "wavetail-ap-secret"
     }
 
     ssid-profile "dev-local-5g" {
@@ -169,8 +161,6 @@ ssid-profiles {
         vlan 5
         tunnel-mode local-breakout
         dtim-period 5
-        radius-server "10.0.0.44"
-        radius-secret "wavetail-ap-secret"
     }
     ssid-profile "dev-eap-gre-5g" {
         ssid "wavetail-eap-gre-5g"
@@ -178,8 +168,6 @@ ssid-profiles {
         vlan 102
         tunnel-mode gre-raw-crypted
         dtim-period 5
-        radius-server "10.0.0.44"
-        radius-secret "wavetail-ap-secret"
     }
     ssid-profile "dev-eap2-local-5g" {
         ssid "wavetail-eap2-local-5g"
@@ -187,8 +175,6 @@ ssid-profiles {
         vlan 5
         tunnel-mode local-breakout
         dtim-period 5
-        radius-server "10.0.0.44"
-        radius-secret "wavetail-ap-secret"
     }
     ssid-profile "dev-eap2-gre-5g" {
         ssid "wavetail-eap2-gre-5g"
@@ -196,8 +182,6 @@ ssid-profiles {
         vlan 102
         tunnel-mode gre-raw-crypted
         dtim-period 5
-        radius-server "10.0.0.44"
-        radius-secret "wavetail-ap-secret"
     }
 
     ssid-profile "lab-psk-2g" {

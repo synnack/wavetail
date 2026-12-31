@@ -16,13 +16,12 @@ struct CliConfig {
     cert: PathBuf,
     key: PathBuf,
     ca: PathBuf,
-    radius_ap_secret: Option<String>,
 }
 
 const COMMANDS: &[&str] = &[
     "show", "configure", "set", "delete", "load", "commit", "confirm", "rollback", "discard", "git",
     "reload", "health", "snapshot", "get-field", "set-field", "get-pmk", "expire",
-    "disconnect", "client-address-add", "kick", "reauth", "help", "exit",
+    "client-address-add", "kick", "reauth", "help", "exit",
 ];
 
 fn usage() -> ! {
@@ -58,7 +57,6 @@ fn usage() -> ! {
            set-field <client> <field> <json-value> [<ttl-ms>]\n\
            get-pmk <client>                get current PMK for client\n\
            expire                          run TTL and stale-client expiry sweep\n\
-           disconnect <ap-ip> <client-mac> [<port>] [<secret>]\n\
            client-address-add <ap-ip> <client-mac> <client-ip>\n\
            kick <mac>                      disconnect a client from all APs\n\
            reauth <mac>                    force a client to reauthenticate"
@@ -114,8 +112,8 @@ fn split_args(line: &str) -> Vec<String> {
 const ROOTS: &[&str] = &["site", "syslog", "ui-user", "api-key", "ssid-profile", "radio-profile", "vlan", "ap-group", "ap", "blacklist", "client-role", "area", "mdns-device"];
 const SITE_PROPS: &[&str] = &["name", "country", "probe-domain", "name-server"];
 const SSID_PROPS: &[&str] = &[
-    "ssid", "encryption", "tunnel-mode", "dtim-period", "key", "radius-server",
-    "radius-secret", "vlan", "dynamic-vlan", "ft", "okc", "client-isolation",
+    "ssid", "encryption", "tunnel-mode", "dtim-period", "key",
+    "vlan", "dynamic-vlan", "ft", "okc", "client-isolation",
     "private-psk",
 ];
 const PRIVATE_PSK_PROPS: &[&str] = &["mac", "key", "vlan", "client-role"];
@@ -791,7 +789,6 @@ fn placeholder_options(tokens: &[&str]) -> Vec<(&'static str, &'static str)> {
         ["set-field"] => vec![("<client>", "Client MAC address"), ("<field>", "State field name"), ("<json-value>", "JSON value")],
         ["set-field", _] => vec![("<field>", "State field name"), ("<json-value>", "JSON value")],
         ["set-field", _, _] => vec![("<json-value>", "JSON value")],
-        ["disconnect"] => vec![("<ap-ip>", "AP IP address"), ("<client-mac>", "Client MAC address"), ("[<port>]", "RADIUS port (default 3799)"), ("[<secret>]", "RADIUS shared secret")],
         ["client-address-add"] => vec![("<ap-ip>", "AP IP address"), ("<client-mac>", "Client MAC address"), ("<client-ip>", "Client IPv4/IPv6 address")],
         ["load", "override" | "merge"] => vec![("<file>", "Configuration file path")],
         ["rollback"] => vec![("[<n>]", "Number of commits to roll back (default 1)")],
@@ -940,7 +937,6 @@ fn command_usage(cmd: &str) -> &'static str {
         "set-field" => "set-field <client> <field> <json-value> [<ttl-ms>]",
         "get-pmk" => "get-pmk <client>",
         "expire" => "expire",
-        "disconnect" => "disconnect <ap-ip> <client-mac> [<port>] [<secret>]",
         "client-address-add" => "client-address-add <ap-ip> <client-mac> <client-ip>",
         "kick" => "kick <mac>",
         "reauth" => "reauth <mac>",
@@ -969,7 +965,6 @@ fn command_description(cmd: &str) -> &'static str {
         "set-field" => "Set a state field for a client (optional TTL)",
         "get-pmk" => "Read the current PMK for a client",
         "expire" => "Run TTL and stale-client expiry sweep now",
-        "disconnect" => "Send a RADIUS Disconnect-Request for a client",
         "client-address-add" => "Add a client MAC/IPv4/IPv6 address mapping",
         "kick" => "Disconnect a client from all APs",
         "reauth" => "Force a client to reauthenticate",
@@ -1097,7 +1092,6 @@ fn option_description(tokens: &[&str], opt: &str) -> &'static str {
             "tunnel-mode" => "Tunnel mode (local-breakout, vxlan, gre-raw-crypted, gre-decrypted, ipsec)",
             "dtim-period" => "DTIM period (default 5)",
             "key" => "Pre-shared key",
-            "radius-server" | "radius-secret" => "RADIUS server/secret for enterprise SSID",
             "vlan" => "Default VLAN name (or numeric VLAN id)",
             "dynamic-vlan" => "Honor RADIUS Tunnel-Private-Group-ID",
             "ft" | "ieee80211r" => "Enable 802.11r fast BSS transition (FT-EAP/FT-PSK/FT-SAE)",
@@ -2442,69 +2436,6 @@ async fn api_json(
     Ok(serde_json::from_str(&text)?)
 }
 
-fn random_radius_id() -> Result<u8, Box<dyn Error>> {
-    use ring::rand::SecureRandom;
-    let mut id = [0u8; 1];
-    ring::rand::SystemRandom::new()
-        .fill(&mut id)
-        .map_err(|_| "RNG failure")?;
-    Ok(id[0])
-}
-
-/// Send a Disconnect-Request and retransmit the identical packet (same
-/// Identifier, Request Authenticator and source port) until a matching reply
-/// or the overall timeout expires (RFC 5176 §3.2).
-async fn send_das_request(
-    addr: std::net::SocketAddr,
-    req: &wavetail_core::radius::Packet,
-    secret: &[u8],
-    timeout: std::time::Duration,
-    retry: std::time::Duration,
-) -> Result<wavetail_core::radius::Packet, Box<dyn Error>> {
-    let bind: std::net::SocketAddr = if addr.is_ipv6() {
-        "[::]:0".parse()?
-    } else {
-        "0.0.0.0:0".parse()?
-    };
-    let sock = tokio::net::UdpSocket::bind(bind).await?;
-    sock.connect(addr).await?;
-    let encoded = req.encode();
-    let deadline = tokio::time::Instant::now() + timeout;
-    let mut next_retry = tokio::time::Instant::now();
-    let mut buf = vec![0u8; 4096];
-    loop {
-        let now = tokio::time::Instant::now();
-        if now >= deadline {
-            return Err("DAS timeout".into());
-        }
-        if now >= next_retry {
-            sock.send(&encoded).await?;
-            next_retry = tokio::time::Instant::now() + retry;
-        }
-        let wait = next_retry
-            .min(deadline)
-            .saturating_duration_since(tokio::time::Instant::now());
-        match tokio::time::timeout(wait, sock.recv(&mut buf)).await {
-            Ok(Ok(n)) => {
-                let resp = wavetail_core::radius::Packet::parse(&buf[..n])?;
-                if resp.id != req.id {
-                    continue;
-                }
-                if !wavetail_core::radius::verify_response_authenticator(
-                    &resp,
-                    &req.authenticator,
-                    secret,
-                ) {
-                    return Err("bad DAS response authenticator".into());
-                }
-                return Ok(resp);
-            }
-            Ok(Err(e)) => return Err(e.into()),
-            Err(_) => {}
-        }
-    }
-}
-
 struct CommandOutput {
     text: String,
     config_kdl: bool,
@@ -3307,50 +3238,6 @@ async fn execute_main(cfg: &CliConfig, args: &[String]) -> Result<CommandOutput,
         "reload" => {
             let v = api_json(cfg, "POST", "/v1/admin/reload", None).await?;
             Ok(CommandOutput::plain(format!("{}\n", serde_json::to_string_pretty(&v)?)))
-        }
-        "disconnect" => {
-            let ap_ip = rest.first().ok_or("missing ap-ip")?;
-            let mac = rest.get(1).ok_or("missing client-mac")?;
-            let port: u16 = rest.get(2).map(|s| s.parse()).transpose()?.unwrap_or(3799);
-            let secret = rest.get(3).cloned().or(cfg.radius_ap_secret.clone()).ok_or("missing shared secret")?;
-            let addr = tokio::net::lookup_host((ap_ip.as_str(), port))
-                .await?
-                .next()
-                .ok_or("could not resolve AP address")?;
-            let mut req = wavetail_core::radius::Packet {
-                code: wavetail_core::radius::DISCONNECT_REQUEST,
-                id: random_radius_id()?,
-                authenticator: [0; 16],
-                attrs: Vec::new(),
-            };
-            req.add(wavetail_core::radius::ATTR_CALLING_STATION_ID, mac.clone().into_bytes());
-            wavetail_core::radius::sign_request_authenticator(&mut req, secret.as_bytes());
-            let resp = send_das_request(
-                addr,
-                &req,
-                secret.as_bytes(),
-                std::time::Duration::from_secs(5),
-                std::time::Duration::from_secs(1),
-            )
-            .await?;
-            let result = match resp.code {
-                wavetail_core::radius::DISCONNECT_ACK => "Disconnect-ACK",
-                wavetail_core::radius::DISCONNECT_NAK => "Disconnect-NAK",
-                wavetail_core::radius::COA_ACK => "CoA-ACK",
-                wavetail_core::radius::COA_NAK => "CoA-NAK",
-                _ => "Unknown",
-            };
-            let error_cause = resp
-                .get(wavetail_core::radius::ATTR_ERROR_CAUSE)
-                .and_then(|v| if v.len() >= 4 { Some(u32::from_be_bytes([v[0], v[1], v[2], v[3]])) } else { None })
-                .unwrap_or(0);
-            if resp.code != wavetail_core::radius::DISCONNECT_ACK {
-                return Err("disconnect not acknowledged".into());
-            }
-            Ok(CommandOutput::plain(format!(
-                "{}\n",
-                serde_json::json!({"code": resp.code, "result": result, "error_cause": error_cause})
-            )))
         }
         "client-address-add" => {
             let ap_ip = rest.first().ok_or("missing ap-ip")?;
@@ -4821,64 +4708,6 @@ ap "ap1" {
         assert_eq!(ed.text(), "one two ");
     }
 
-    #[tokio::test]
-    async fn disconnect_retransmits_identical_request_until_ack() {
-        const SECRET: &[u8] = b"das-test-secret";
-        let srv = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let addr = srv.local_addr().unwrap();
-        let task = tokio::spawn(async move {
-            let mut buf = [0u8; 4096];
-            let (n1, src1) = srv.recv_from(&mut buf).await.unwrap();
-            let first = buf[..n1].to_vec();
-            let req = wavetail_core::radius::Packet::parse(&first).unwrap();
-            // An unrelated identifier must be ignored without restarting or
-            // corrupting the retransmitted request.
-            let unrelated = wavetail_core::radius::Packet {
-                code: wavetail_core::radius::DISCONNECT_ACK,
-                id: req.id.wrapping_add(1),
-                authenticator: [0; 16],
-                attrs: Vec::new(),
-            };
-            srv.send_to(&unrelated.encode(), src1).await.unwrap();
-            let (n2, src2) = srv.recv_from(&mut buf).await.unwrap();
-            assert_eq!(src1, src2, "retransmission uses same source port");
-            assert_eq!(&buf[..n2], &first[..], "retransmission is byte-identical");
-            let mut resp = wavetail_core::radius::Packet {
-                code: wavetail_core::radius::DISCONNECT_ACK,
-                id: req.id,
-                authenticator: [0; 16],
-                attrs: Vec::new(),
-            };
-            wavetail_core::radius::sign_response_authenticator(
-                &mut resp,
-                &req.authenticator,
-                SECRET,
-            );
-            srv.send_to(&resp.encode(), src2).await.unwrap();
-        });
-        let mut req = wavetail_core::radius::Packet {
-            code: wavetail_core::radius::DISCONNECT_REQUEST,
-            id: random_radius_id().unwrap(),
-            authenticator: [0; 16],
-            attrs: Vec::new(),
-        };
-        req.add(
-            wavetail_core::radius::ATTR_CALLING_STATION_ID,
-            b"02:00:00:00:00:01".to_vec(),
-        );
-        wavetail_core::radius::sign_request_authenticator(&mut req, SECRET);
-        let resp = send_das_request(
-            addr,
-            &req,
-            SECRET,
-            std::time::Duration::from_secs(2),
-            std::time::Duration::from_millis(20),
-        )
-        .await
-        .unwrap();
-        assert_eq!(resp.code, wavetail_core::radius::DISCONNECT_ACK);
-        task.await.unwrap();
-    }
 }
 
 #[cfg(test)]

@@ -19,7 +19,7 @@ const PORT: u16 = 51820;
 static CREDENTIALS: Mutex<()> = Mutex::new(());
 
 /// IKE identity of this controller: the CN of its certificate. APs pin it
-/// as the remote ID for controller-keyed transport SAs.
+/// as the remote ID for controller transport SAs.
 fn controller_cert_cn_from_pem(pem: &[u8]) -> Result<String, String> {
     let mut reader = std::io::Cursor::new(pem);
     let certs = rustls_pemfile::certs(&mut reader)

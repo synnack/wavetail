@@ -354,15 +354,6 @@ message DesiredProfile {
   string encryption = 6;
   string key = 7;
   string country = 8;
-  string auth_server = 9;
-  string auth_port = 10;
-  string auth_secret = 11;
-  string acct_server = 12;
-  string acct_port = 13;
-  string acct_secret = 14;
-  string dae_client = 15;
-  string dae_port = 16;
-  string dae_secret = 17;
   reserved 18, 19;
   string tunnel_mode = 20;
   optional int32 vlan = 21;
@@ -373,7 +364,6 @@ message DesiredProfile {
   optional bool ft = 26;
   optional bool okc = 27;
   optional bool hidden_ssid = 28;
-  optional bool splitmac = 29;
   string owe_transition_ifname = 30;
   string mobility_domain = 31;
   string r0kh_id = 32;

@@ -553,24 +553,6 @@ pub struct DesiredProfile {
     pub key: ::prost::alloc::string::String,
     #[prost(string, tag = "8")]
     pub country: ::prost::alloc::string::String,
-    #[prost(string, tag = "9")]
-    pub auth_server: ::prost::alloc::string::String,
-    #[prost(string, tag = "10")]
-    pub auth_port: ::prost::alloc::string::String,
-    #[prost(string, tag = "11")]
-    pub auth_secret: ::prost::alloc::string::String,
-    #[prost(string, tag = "12")]
-    pub acct_server: ::prost::alloc::string::String,
-    #[prost(string, tag = "13")]
-    pub acct_port: ::prost::alloc::string::String,
-    #[prost(string, tag = "14")]
-    pub acct_secret: ::prost::alloc::string::String,
-    #[prost(string, tag = "15")]
-    pub dae_client: ::prost::alloc::string::String,
-    #[prost(string, tag = "16")]
-    pub dae_port: ::prost::alloc::string::String,
-    #[prost(string, tag = "17")]
-    pub dae_secret: ::prost::alloc::string::String,
     #[prost(string, tag = "20")]
     pub tunnel_mode: ::prost::alloc::string::String,
     #[prost(int32, optional, tag = "21")]
@@ -589,8 +571,6 @@ pub struct DesiredProfile {
     pub okc: ::core::option::Option<bool>,
     #[prost(bool, optional, tag = "28")]
     pub hidden_ssid: ::core::option::Option<bool>,
-    #[prost(bool, optional, tag = "29")]
-    pub splitmac: ::core::option::Option<bool>,
     #[prost(string, tag = "30")]
     pub owe_transition_ifname: ::prost::alloc::string::String,
     #[prost(string, tag = "31")]

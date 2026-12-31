@@ -276,11 +276,8 @@ static bool snoop_mac_is_associated(const char *mac)
 	return false;
 }
 /* wavetail controller-handshake BSSes: MAC -> BSS netdev, rebuilt on each
- * desired-state apply, used by the authorize path below. The AP holds no
- * group keys: under RSNA the client protects its group-addressed uplink
- * with its PTK (RA = BSSID), so group frames arrive via the station WCID
- * and the AP never sees a GTK-encrypted frame. */
-static struct { char mac[18]; char ifname[32]; } g_keyed_map[64];
+ * desired-state apply, used by the authorize path below. */
+static struct { char mac[18]; char ifname[32]; bool splitmac; } g_keyed_map[64];
 static int g_keyed_n;
 static bool g_bss_map_ready;
 
@@ -290,6 +287,16 @@ static bool ifname_is_keyed(const char *ifname)
 		return false;
 	for (int j = 0; j < g_keyed_n; j++)
 		if (!strcmp(g_keyed_map[j].ifname, ifname))
+			return true;
+	return false;
+}
+
+static bool ifname_is_splitmac(const char *ifname)
+{
+	if (!ifname)
+		return false;
+	for (int j = 0; j < g_keyed_n; j++)
+		if (g_keyed_map[j].splitmac && !strcmp(g_keyed_map[j].ifname, ifname))
 			return true;
 	return false;
 }
@@ -469,7 +476,7 @@ static void assoc_post_cb(struct uloop_timeout *timer)
 				tk_reported = true;
 			}
 			/* A queued new_assoc report can be processed after the
-			 * controller-handshake handshake already authorized the
+			 * controller-handshake already authorized the
 			 * station (slow controller / many pending events).
 			 * Report the real port-authorized state so the
 			 * controller keeps the live PTK instead of invalidating
@@ -1197,7 +1204,7 @@ static int notify_cb(struct ubus_context *ctx, struct ubus_object *obj,
 		}
 		if (ifname && (!strcmp(method, "probe") || !strcmp(method, "auth") ||
 			       !strcmp(method, "assoc")) &&
-		    !ifname_is_keyed(ifname)) {
+		    !ifname_is_splitmac(ifname)) {
 			eapol_activate_iface(ifname);
 		} else if (ifname && (!strcmp(method, "disassoc") ||
 				      !strcmp(method, "deauth") ||
@@ -4261,6 +4268,7 @@ static void populate_keyed_map_from_runtime(void)
 			 sizeof(g_keyed_map[g_keyed_n].mac), mac);
 		copy_str(g_keyed_map[g_keyed_n].ifname,
 			 sizeof(g_keyed_map[g_keyed_n].ifname), ifname);
+		g_keyed_map[g_keyed_n].splitmac = splitmac != 0;
 		g_keyed_n++;
 	}
 	fclose(f);
@@ -4689,14 +4697,16 @@ static void eapol_report_80211(const unsigned char *f, int len, const char *ifac
 	 * profiles need per-SSID PMK selection on the controller). */
 	char bss_iface[IFNAMSIZ];
 	const unsigned char *bssid = (fc & 0x0100) ? addr1 : addr2;
-	/* Controller-handshake BSSes are handled entirely in the controller:
-	 * M1 is generated there and M2 arrives over the raw uplink path, so
-	 * don't report the same EAPOL-Key frames again from the monitor. */
+	/* Split-MAC controller-handshake BSSes are handled entirely in the
+	 * controller: M1 is generated there and M2 arrives over the raw uplink
+	 * path, so don't report the same EAPOL-Key frames again from the
+	 * monitor. */
 	{
 		char bstr[18];
 		mac_to_str(bssid, bstr);
 		for (int j = 0; j < g_keyed_n; j++) {
-			if (!strcasecmp(g_keyed_map[j].mac, bstr))
+			if (g_keyed_map[j].splitmac &&
+			    !strcasecmp(g_keyed_map[j].mac, bstr))
 				return;
 		}
 	}
@@ -4946,10 +4956,10 @@ static void eapol_append_splitmac_ifaces(char *list, size_t len)
 		if (sscanf(line, "%15s %*d %*s %*s %d", ifname, &splitmac) != 2)
 			continue;
 		if (!splitmac || !ifname[0]) continue;
-		/* Controller-handshake BSSes handle EAPOL entirely in the
-		 * controller; binding an air monitor for them only churns
+		/* Split-MAC controller-handshake BSSes handle EAPOL entirely in
+		 * the controller; binding an air monitor for them only churns
 		 * monitor interfaces on the shared phy. */
-		if (ifname_is_keyed(ifname)) continue;
+		if (ifname_is_splitmac(ifname)) continue;
 		if (eapol_list_has_iface(list, ifname)) continue;
 		size_t cur = strlen(list);
 		if (cur + 1 + strlen(ifname) >= len) continue;
@@ -5236,8 +5246,7 @@ static bool wait_bss_ifaces_present(char gre_ifnames[64][32], int ngre,
  * starting each vdev, so per-BSS HW-crypto disable flags for raw BSSes are
  * only applied if the list is already populated before vdev start. The
  * post-reconf write refreshes the lists with the final MACs. */
-static bool write_bss_params_if_present(char gre_ifnames[64][32], int ngre,
-					char keyed_ifnames[64][32], int nkeyed)
+static bool write_bss_params_if_present(char gre_ifnames[64][32], int ngre)
 {
 	if (ngre <= 0)
 		return false;
@@ -5251,19 +5260,10 @@ static bool write_bss_params_if_present(char gre_ifnames[64][32], int ngre,
 			strncat(raw, ",", sizeof(raw) - strlen(raw) - 1);
 		strncat(raw, mac, sizeof(raw) - strlen(raw) - 1);
 	}
-	for (int j = 0; j < nkeyed; j++) {
-		char mac[32];
-		if (read_iface_mac(keyed_ifnames[j], mac, sizeof(mac)) != 0)
-			return false;
-		if (!strstr(raw, mac)) {
-			if (raw[0])
-				strncat(raw, ",", sizeof(raw) - strlen(raw) - 1);
-			strncat(raw, mac, sizeof(raw) - strlen(raw) - 1);
-		}
-		if (keyed[0])
-			strncat(keyed, ",", sizeof(keyed) - strlen(keyed) - 1);
-		strncat(keyed, mac, sizeof(keyed) - strlen(keyed) - 1);
-	}
+	/* Split-MAC (gre-raw-crypted) BSSes are exactly the controller-handshake
+	 * BSSes whose data crypto lives on the controller; the driver keyed list
+	 * must contain only these, never non-split-MAC controller-handshake BSSes. */
+	copy_str(keyed, sizeof(keyed), raw);
 	static const char *const raw_param_paths[] = {
 		"/sys/module/mt76/parameters/wavetail_raw_bssids",
 		"/sys/module/ath12k/parameters/wavetail_raw_bssids",
@@ -5369,13 +5369,13 @@ static bool hostapd_bssid_for(const struct hostapd_bss_map *map, int n,
 }
 
 /* Drop air monitors for ifaces that are now controller-handshake BSSes;
- * their EAPOL is handled entirely in the controller and a monitor on the
- * shared phy only churns channel contexts. */
+ * split-MAC BSSes handle EAPOL entirely in the controller, and non-split-MAC
+ * controller-handshake needs the agent EAP relay (not yet wired). */
 static void eapol_drop_keyed_monitors(void)
 {
 	for (int i = 0; i < MAX_EAPOL; i++) {
 		struct eapol_mon *m = &g_eapol[i];
-		if (!m->iface[0] || !ifname_is_keyed(m->iface))
+		if (!m->iface[0] || !ifname_is_splitmac(m->iface))
 			continue;
 		eapol_close_monitor(i);
 	}
@@ -5459,9 +5459,10 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 			copy_str(gre_ifnames[ngre], sizeof(gre_ifnames[ngre]), ifname);
 			ngre++;
 		}
-		/* Controller-handshake BSSes always ride the raw split-MAC path
-		 * (keyed ⊆ raw); they are tracked separately so the agent can
-		 * authorize stations on the controller's behalf. */
+		/* Controller-handshake BSSes are tracked so the agent can authorize
+		 * stations on the controller's behalf; split-MAC is derived from
+		 * tunnel_mode and only those BSSes enter the driver raw/keyed
+		 * BSSID lists. */
 		if (controller_handshake && nkeyed < (int)(sizeof(keyed_ifnames) / sizeof(keyed_ifnames[0]))) {
 			copy_str(keyed_ifnames[nkeyed], sizeof(keyed_ifnames[nkeyed]), ifname);
 			nkeyed++;
@@ -5489,10 +5490,10 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 		/* Dynamic VLAN (AP-authenticated BSS): hostapd creates one AP_VLAN
 		 * interface per declared allowlist VLAN up front from vlan_file;
 		 * tunnel-setup bridges each per its VLAN's tunnel mode via the
-		 * bss.runtime entries written here. Controller-handshake BSSes carry
-		 * the VLAN in the controller dataplane instead (hostapd does not
-		 * authenticate them), so only non-keyed profiles get hostapd
-		 * dynamic_vlan. */
+		 * bss.runtime entries written here. Controller-handshake profiles
+		 * carry the VLAN policy in controller state instead (hostapd does
+		 * not run its own EAP/4WH), so only AP-handshake profiles get
+		 * hostapd dynamic_vlan. */
 		char cmd[1024];
 		fmt_buf(cmd, sizeof(cmd),
 			"for opt in dynamic_vlan vlan_file vlan_naming vlan_no_bridge "
@@ -5769,7 +5770,7 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 		}
 		(void)system(cmd);
 		/* OKC/FT PMKSA cache: non-keyed OKC uses hostapd's own PMKSA
-		 * cache, and controller-handshake FT preloads XXKey PMKSA entries via
+		 * cache, and non-split-MAC FT preloads XXKey PMKSA entries via
 		 * PMKSA_ADD (hostapd rejects PMKSA_ADD when caching is disabled). */
 		if (ft || (okc && !controller_handshake) || enc_is_owe(enc)) {
 			fmt_buf(cmd, sizeof(cmd),
@@ -5881,7 +5882,7 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 		     "{ ip link add br100 type bridge && ip link set br100 up; }");
 	if (!wait_bss_ifaces_present(gre_ifnames, ngre, keyed_ifnames, nkeyed, 60000))
 		fprintf(stderr, "WARN: pre-reconf BSS wait timed out; vdev crypto flags may be stale until next reconf\n");
-	(void)write_bss_params_if_present(gre_ifnames, ngre, keyed_ifnames, nkeyed);
+	(void)write_bss_params_if_present(gre_ifnames, ngre);
 	struct timespec reconf_start;
 	clock_gettime(CLOCK_REALTIME, &reconf_start);
 	if (run_command_async("uci commit wireless && ubus call network reload && ubus call network.wireless reconf", 60000) != 0) {
@@ -5996,22 +5997,14 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 			strncat(raw, mac, sizeof(raw) - strlen(raw) - 1);
 		}
 	}
-	/* Controller-handshake BSSes: their MACs are a subset of the raw list
-	 * (the agent enforces keyed ⊆ raw) and feed both the mt76 keyed
-	 * param and the static MAC→ifname map used by the authorize path. */
-	char keyed[2048] = "";
+	/* The driver keyed list is the split-MAC set (same as raw); the static
+	 * MAC→ifname map covers every controller-handshake BSS for authorize. */
+	char keyed[2048];
+	copy_str(keyed, sizeof(keyed), raw);
 	g_keyed_n = 0;
 	for (int j = 0; j < nkeyed; j++) {
 		char mac[32];
 		if (read_iface_mac(keyed_ifnames[j], mac, sizeof(mac)) == 0) {
-			/* keyed ⊆ raw: append to the raw list if not present
-			 * (17-char MACs joined by commas: strstr == exact) */
-			if (!strstr(raw, mac)) {
-				if (raw[0]) strncat(raw, ",", sizeof(raw) - strlen(raw) - 1);
-				strncat(raw, mac, sizeof(raw) - strlen(raw) - 1);
-			}
-			if (keyed[0]) strncat(keyed, ",", sizeof(keyed) - strlen(keyed) - 1);
-			strncat(keyed, mac, sizeof(keyed) - strlen(keyed) - 1);
 			/* Validate syntax before the MAC reaches a command line
 			 * (defense in depth: read_iface_mac output is kernel-
 			 * generated, but never trust blindly). */
@@ -6026,6 +6019,18 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 				copy_str(g_keyed_map[g_keyed_n].ifname,
 					 sizeof(g_keyed_map[g_keyed_n].ifname),
 					 keyed_ifnames[j]);
+				/* Find this ifname's splitmac bit from the desired set. */
+				bool is_split = false;
+				for (size_t pi = 0; pi < n; pi++) {
+					json_object *pp = json_object_array_get_idx(profiles_arr, pi);
+					const char *pn = pp ? json_get_string(pp, "ifname") : NULL;
+					if (pn && !strcmp(pn, keyed_ifnames[j])) {
+						const char *ptm = canonical_tunnel_mode(json_get_string(pp, "tunnel_mode"));
+						is_split = ptm && !strcmp(ptm, "gre-raw-crypted");
+						break;
+					}
+				}
+				g_keyed_map[g_keyed_n].splitmac = is_split;
 				g_keyed_n++;
 			}
 		}
@@ -6187,19 +6192,12 @@ static bool profile_runtime_matches(void)
 			if (raw[0])
 				strncat(raw, ",", sizeof(raw) - strlen(raw) - 1);
 			strncat(raw, mac, sizeof(raw) - strlen(raw) - 1);
-			any = true;
-		}
-		if (ctrl_hs) {
-			if (!strstr(raw, mac)) {
-				if (raw[0])
-					strncat(raw, ",", sizeof(raw) - strlen(raw) - 1);
-				strncat(raw, mac, sizeof(raw) - strlen(raw) - 1);
-			}
 			if (keyed[0])
 				strncat(keyed, ",", sizeof(keyed) - strlen(keyed) - 1);
 			strncat(keyed, mac, sizeof(keyed) - strlen(keyed) - 1);
 			any = true;
 		}
+		(void)ctrl_hs;
 	}
 	fclose(f);
 	if (!any)

@@ -4199,7 +4199,7 @@ pub fn build_eapol_m3_mic(
     Ok(out)
 }
 
-/// Controller-keyed BSS registry for an AP: `UserField`
+/// Controller-handshake BSS registry for an AP: `UserField`
 /// `{client: "ap:<cn>", field: "keyed_bss"}` = object mapping BSS ifname →
 /// BSS MAC, posted by the agent after each desired-state apply.
 pub fn keyed_bss_registry(store: &StateStore, ap_cn: &str, at: u64) -> Vec<(String, String)> {
@@ -7034,7 +7034,7 @@ pub fn handle_eapol(
             }
         }
         // Shadow-mode BSS (hostapd is the authenticator): record the TK and
-        // expose the authorize hint as before. For controller-keyed BSSes
+        // expose the authorize hint as before. For controller-handshake BSSes
         // authorization is deferred until M4 verification (PTKINITDONE).
         let mut r = report(true, "ptk derived and tk stored");
         if !keyed {
@@ -7045,7 +7045,7 @@ pub fn handle_eapol(
                 );
             }
         }
-        // Controller-keyed BSS: we are the authenticator. With DGAF disabled
+        // Controller-handshake BSS: we are the authenticator. With DGAF disabled
         // the GTK/IGTK are random per STA for M3 only; no group key state is
         // stored or rotated.
         if keyed {

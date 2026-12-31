@@ -175,8 +175,6 @@ pub struct SsidProfileConfig {
     pub tunnel_mode: String,
     pub dtim_period: Option<u32>,
     pub key: String,
-    pub radius_server: String,
-    pub radius_secret: String,
     /// Default VLAN for this SSID/profile.
     pub vlan: Option<u16>,
     /// Honor RADIUS Tunnel-Private-Group-ID (dynamic VLAN).
@@ -1176,8 +1174,6 @@ fn parse_profile_node(
     );
     let dtim_period = node_field_u32(node, &["dtim-period"])?;
     let key = node_field_string(node, &["key"]).unwrap_or_default();
-    let radius_server = node_field_string(node, &["radius-server"]).unwrap_or_default();
-    let radius_secret = node_field_string(node, &["radius-secret"]).unwrap_or_default();
     let vlan = match node_field_string(node, &["vlan"]) {
         None => None,
         Some(raw) => {
@@ -1215,7 +1211,7 @@ fn parse_profile_node(
         for child in children.nodes() {
             match child.name().value() {
                 "ssid" | "encryption" | "tunnel-mode" | "dtim-period" | "key"
-                | "radius-server" | "radius-secret" | "vlan" | "dynamic-vlan"
+                | "vlan" | "dynamic-vlan"
                 | "ft" | "ieee80211r" | "okc" | "client-isolation"
                 | "mobility-domain" => {}
                 "private-psk" => {
@@ -1250,8 +1246,6 @@ fn parse_profile_node(
             tunnel_mode,
             dtim_period,
             key,
-            radius_server,
-            radius_secret,
             vlan,
             dynamic_vlan,
             ft,
@@ -2454,10 +2448,6 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
             if !p.key.is_empty() {
                 push_stmt_str(&mut pc, "key", &p.key);
             }
-            if !p.radius_server.is_empty() {
-                push_stmt_str(&mut pc, "radius-server", &p.radius_server);
-                push_stmt_str(&mut pc, "radius-secret", &p.radius_secret);
-            }
             if let Some(vid) = p.vlan {
                 if let Some(name) = fleet
                     .vlans
@@ -3222,7 +3212,6 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, Str
                 p.insert("vlan".into(), serde_json::json!(vid));
                 p.insert("tunnel_mode".into(), serde_json::json!(effective_mode));
                 if let Some(vni) = vc.vni { p.insert("vni".into(), serde_json::json!(vni)); }
-                p.insert("splitmac".into(), serde_json::json!(effective_mode == "gre-raw-crypted"));
             } else {
                 p.insert("tunnel_mode".into(), serde_json::json!(effective_mode));
             }
@@ -3262,9 +3251,15 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, Str
             if profile_cfg.client_isolation {
                 p.insert("client_isolation".into(), serde_json::json!(true));
             }
-            // Raw split-MAC (gre) is always controller-handshake: the controller
-            // owns EAP/4WH and the data crypto, so this is not a profile knob.
-            if effective_mode == "gre-raw-crypted" {
+            // Controller handshake is derived, never a fleet knob:
+            // - split-MAC (gre-raw-crypted) always runs the handshake on the
+            //   controller because the AP holds no data keys;
+            // - enterprise profiles need the controller as EAP NAS because
+            //   wpad-openssl cannot speak RadSec to the controller and the
+            //   legacy AP RADIUS path is gone.
+            if effective_mode == "gre-raw-crypted"
+                || crate::encryption::is_enterprise(effective_encryption)
+            {
                 p.insert("controller_handshake".into(), serde_json::json!(true));
             }
             if profile_cfg.ft && crate::encryption::supports_ft(effective_encryption) {
@@ -3288,19 +3283,6 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, Str
             // consumers that require the field do not skip the profile.
             let effective_key = if is_transition { "" } else { profile_cfg.key.as_str() };
             p.insert("key".into(), serde_json::json!(effective_key));
-            if !profile_cfg.radius_server.is_empty() {
-                p.insert("radius_server".into(), serde_json::json!(profile_cfg.radius_server));
-                p.insert("radius_secret".into(), serde_json::json!(profile_cfg.radius_secret));
-                p.insert("auth_server".into(), serde_json::json!(profile_cfg.radius_server));
-                p.insert("auth_port".into(), serde_json::json!("1812"));
-                p.insert("auth_secret".into(), serde_json::json!(profile_cfg.radius_secret));
-                p.insert("acct_server".into(), serde_json::json!(profile_cfg.radius_server));
-                p.insert("acct_port".into(), serde_json::json!("1813"));
-                p.insert("acct_secret".into(), serde_json::json!(profile_cfg.radius_secret));
-                p.insert("dae_client".into(), serde_json::json!(profile_cfg.radius_server));
-                p.insert("dae_port".into(), serde_json::json!("3799"));
-                p.insert("dae_secret".into(), serde_json::json!(profile_cfg.radius_secret));
-            }
             p.insert("country".into(), serde_json::json!(resolved.country));
             if let Some(hm) = &binding.htmode {
                 p.insert("htmode".into(), serde_json::json!(hm));
@@ -3373,8 +3355,6 @@ ssid-profiles {
         ssid "eap-ssid"
         encryption "wpa2"
         tunnel-mode "ipsec"
-        radius-server "10.0.0.99"
-        radius-secret "s3cret"
     }
 }
 
@@ -3594,8 +3574,6 @@ ssid-profiles {
         ssid "gre-5g"
         encryption "wpa2-enterprise"
         key "public-psk"
-        radius-server "10.0.0.44"
-        radius-secret "wavetail-ap-secret"
         vlan 102
         tunnel-mode gre-raw-crypted
         dynamic-vlan enable
@@ -4194,16 +4172,12 @@ ssid-profiles {
     ssid-profile "ours" {
         ssid "our-ssid"
         encryption "wpa2"
-        radius-server "10.0.0.44"
-        radius-secret "s"
         vlan 5
         mobility-domain "ab01"
     }
     ssid-profile "theirs" {
         ssid "eduroam"
         encryption "wpa2"
-        radius-server "10.0.0.45"
-        radius-secret "s2"
         mobility-domain "ab01"
     }
 }
@@ -4242,7 +4216,7 @@ ap "test-ap" {
         );
         let cfg = crate::ft::ft_peer_config(&store, "test-ap", "w5v5", crate::now_ms()).expect("FT config");
         assert_eq!(cfg["mobility_domain"], "ab01", "self MD is the configured one");
-        assert_eq!(cfg["r0kh_id"], "test-ap-w5v5");
+        assert_eq!(cfg["r0kh_id"], "wavetail-ab01", "controller-handshake enterprise uses the configured MD R0KH-ID");
         assert_eq!(cfg["ft_iface"], "br-lan");
         assert!(cfg.get("rrb_key").is_none(), "no RRB key material on AP");
         assert!(cfg.get("r0kh").is_none(), "no RRB peer list on AP");
@@ -4551,7 +4525,6 @@ ap "a1" {
         assert_eq!(gre5["ssid"], "gre-5g");
         assert_eq!(gre5["vlan"], 102);
         assert_eq!(gre5["tunnel_mode"], "gre-raw-crypted");
-        assert_eq!(gre5["splitmac"], true);
         assert_eq!(gre5["dynamic_vlan"], true);
         assert_eq!(gre5["dynamic_vlans"], serde_json::json!([5, 100, 102]));
         assert_eq!(gre5["ifname"], "w5v102");
@@ -4644,8 +4617,6 @@ ssid-profiles {
         ssid "dyn"
         encryption "wpa2-enterprise"
         key "k"
-        radius-server "10.0.0.44"
-        radius-secret "s"
         vlan 102
         dynamic-vlan enable
     }
@@ -4709,8 +4680,6 @@ ssid-profiles {
         ssid "dyn"
         encryption "wpa2-enterprise"
         key "k"
-        radius-server "10.0.0.44"
-        radius-secret "s"
         vlan 5
         dynamic-vlan enable
     }
@@ -4764,8 +4733,6 @@ ssid-profiles {
         ssid "dyn"
         encryption "wpa2-enterprise"
         key "k"
-        radius-server "10.0.0.44"
-        radius-secret "s"
         vlan 102
         dynamic-vlan enable
     }
@@ -4982,29 +4949,21 @@ ssid-profiles {
         ssid "eap2-local"
         encryption "wpa2"
         vlan 5
-        radius-server "10.0.0.44"
-        radius-secret "wavetail-ap-secret"
     }
     ssid-profile "eap3-vxlan" {
         ssid "eap3-vxlan"
         encryption "wpa3"
         vlan 100
-        radius-server "10.0.0.44"
-        radius-secret "wavetail-ap-secret"
     }
     ssid-profile "eap2-greplain" {
         ssid "eap2-greplain"
         encryption "wpa2"
         vlan 101
-        radius-server "10.0.0.44"
-        radius-secret "wavetail-ap-secret"
     }
     ssid-profile "eap3-gre" {
         ssid "eap3-gre"
         encryption "wpa3"
         vlan 102
-        radius-server "10.0.0.44"
-        radius-secret "wavetail-ap-secret"
     }
     ssid-profile "psk-2g" {
         ssid "psk-2g"
@@ -5046,11 +5005,11 @@ ap "test-ap" {
         );
         apply_fleet(&fleet, &store).unwrap();
         let now = crate::now_ms();
-        for (ifname, enc, mode, splitmac) in [
-            ("w5v5", "wpa2-enterprise", "local-breakout", false),
-            ("w5v100", "wpa3-enterprise", "vxlan", false),
-            ("w5v101", "wpa2-enterprise", "gre-decrypted", false),
-            ("w5v102", "wpa3-enterprise", "gre-raw-crypted", true),
+        for (ifname, enc, mode) in [
+            ("w5v5", "wpa2-enterprise", "local-breakout"),
+            ("w5v100", "wpa3-enterprise", "vxlan"),
+            ("w5v101", "wpa2-enterprise", "gre-decrypted"),
+            ("w5v102", "wpa3-enterprise", "gre-raw-crypted"),
         ] {
             let p = store
                 .get(
@@ -5064,12 +5023,10 @@ ap "test-ap" {
             assert_eq!(p["ifname"], ifname);
             assert_eq!(p["encryption"], enc);
             assert_eq!(p["tunnel_mode"], mode);
-            assert_eq!(p["splitmac"], splitmac);
+            assert_eq!(p["controller_handshake"], true);
             assert_eq!(p["key"], "");
-            assert_eq!(p["auth_server"], "10.0.0.44");
-            assert_eq!(p["auth_secret"], "wavetail-ap-secret");
-            assert_eq!(p["acct_server"], "10.0.0.44");
-            assert_eq!(p["dae_client"], "10.0.0.44");
+            assert!(p.get("splitmac").is_none());
+            assert!(p.get("auth_server").is_none());
         }
     }
 
@@ -5103,8 +5060,6 @@ ap "test-ap" {
             assert_eq!(p.ssid, ssid);
             assert_eq!(p.encryption, "wpa3-enterprise");
             assert_eq!(p.vlan, Some(vlan));
-            assert_eq!(p.radius_server, "10.0.0.44");
-            assert_eq!(p.radius_secret, "wavetail-ap-secret");
         }
         for (name, vlan, ssid) in [
             ("dev-eap2-local-2g", 5, "wavetail-eap2-local-2g"),
@@ -5116,8 +5071,6 @@ ap "test-ap" {
             assert_eq!(p.ssid, ssid);
             assert_eq!(p.encryption, "wpa2-enterprise");
             assert_eq!(p.vlan, Some(vlan));
-            assert_eq!(p.radius_server, "10.0.0.44");
-            assert_eq!(p.radius_secret, "wavetail-ap-secret");
         }
         assert!(!fleet.ssid_profiles.contains_key("lab-eap"));
         let default = fleet.groups.get("default").unwrap();
@@ -5186,17 +5139,7 @@ ap "test-ap" {
         assert_eq!(eap["ssid"], "wavetail-eap-local-2g");
         assert_eq!(eap["encryption"], "wpa3-enterprise");
         assert_eq!(eap["key"], "");
-        assert_eq!(eap["radius_server"], "10.0.0.44");
-        assert_eq!(eap["radius_secret"], "wavetail-ap-secret");
-        assert_eq!(eap["auth_server"], "10.0.0.44");
-        assert_eq!(eap["auth_port"], "1812");
-        assert_eq!(eap["auth_secret"], "wavetail-ap-secret");
-        assert_eq!(eap["acct_server"], "10.0.0.44");
-        assert_eq!(eap["acct_port"], "1813");
-        assert_eq!(eap["acct_secret"], "wavetail-ap-secret");
-        assert_eq!(eap["dae_client"], "10.0.0.44");
-        assert_eq!(eap["dae_port"], "3799");
-        assert_eq!(eap["dae_secret"], "wavetail-ap-secret");
+        assert_eq!(eap["controller_handshake"], true);
         assert_eq!(eap["ifname"], "w2v5_1");
         assert_eq!(eap["tunnel_mode"], "local-breakout");
         let eap_gre = store
@@ -5209,7 +5152,7 @@ ap "test-ap" {
             )
             .unwrap();
         assert_eq!(eap_gre["tunnel_mode"], "gre-raw-crypted");
-        assert_eq!(eap_gre["splitmac"], true);
+        assert_eq!(eap_gre["controller_handshake"], true);
     }
 
     #[tokio::test]
@@ -5347,15 +5290,11 @@ ssid-profiles {
         ssid "legacy-eap2"
         encryption "wpa2"
         tunnel-mode "vxlan"
-        radius-server "radius.example.com"
-        radius-secret "s"
     }
     ssid-profile "legacy-eap3" {
         ssid "legacy-eap3"
         encryption "wpa3"
         tunnel-mode "vxlan"
-        radius-server "radius.example.com"
-        radius-secret "s"
     }
     ssid-profile "legacy-sae" {
         ssid "legacy-sae"
@@ -5510,7 +5449,6 @@ ap "test-ap" {
         assert_eq!(open["transition_role"], "open");
         assert!(open.get("hidden_ssid").is_none());
         assert_eq!(open["controller_handshake"], true);
-        assert_eq!(open["splitmac"], true);
         assert!(open.get("ft").is_none());
 
         let owe = get("profile:wavetail_5g_102_owe");
@@ -5521,7 +5459,6 @@ ap "test-ap" {
         assert_eq!(owe["hidden_ssid"], true);
         assert_eq!(owe["transition_role"], "owe");
         assert_eq!(owe["controller_handshake"], true);
-        assert_eq!(owe["splitmac"], true);
         assert!(owe.get("ft").is_none());
     }
 

@@ -62,7 +62,6 @@ pub mod okc;
 pub mod ops;
 pub mod persist;
 pub mod radius;
-pub mod radius_proxy;
 pub mod remote;
 pub mod rf;
 pub mod splitmac;

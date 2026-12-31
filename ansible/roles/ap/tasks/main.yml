@@ -71,7 +71,7 @@
     changed=0
     f=/usr/share/ucode/wifi/ap.uc
     if [ -f "$f" ] && ! grep -q "wavetail_controller_handshake" "$f"; then
-      sed -i "s|'ctrl_interface', 'ap_isolate',|'ctrl_interface', 'ap_isolate', 'wavetail_controller_handshake',|" "$f"
+      sed -i "s|'ctrl_interface', 'ap_isolate',|'ctrl_interface', 'ap_isolate', 'wavetail_controller_handshake', 'wavetail_splitmac',|" "$f"
       changed=1
     fi
     if [ -f "$f" ] && ! grep -q "ft_rrb" "$f"; then
@@ -87,10 +87,11 @@
     g=/usr/share/schema/wireless.wifi-iface.json
     if [ -f "$g" ] && ! grep -q '"wavetail_controller_handshake"' "$g"; then
       sed -i '/"wpa_pairwise": { "type": "string" },/a\		"wavetail_controller_handshake": { "type": "string" },' "$g"
+      sed -i '/"wavetail_controller_handshake": { "type": "string" },/a\		"wavetail_splitmac": { "type": "string" },' "$g"
       changed=1
     fi
     if [ -f "$g" ] && ! grep -q '"owe_groups"' "$g"; then
-      sed -i '/"wavetail_controller_handshake": { "type": "string" },/a\		"owe_groups": { "type": "string" },' "$g"
+      sed -i '/"wavetail_splitmac": { "type": "string" },/a\		"owe_groups": { "type": "string" },' "$g"
       changed=1
     fi
     if [ -f "$g" ] && ! grep -q '"ft_rrb"' "$g"; then

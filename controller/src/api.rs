@@ -951,7 +951,7 @@ fn handle_agent_client(
                 );
             }
         }
-        // Controller-keyed BSS: the controller is the authenticator.
+        // Controller-handshake BSS: the controller is the authenticator.
         // Association is the trigger to start the 4-way handshake with
         // our own M1 (raw inject). Silently skipped for non-keyed BSSes.
         let mut m1_sent = false;
@@ -1151,7 +1151,7 @@ fn handle_agent_client(
         }
         // 802.11r: every association report recomputes this client's
         // floorplan neighbors and replaces the preprovisioned PMK-R1
-        // set on those APs. Controller-keyed BSSes need no neighbor keys.
+        // set on those APs. Controller-handshake BSSes need no RRB peer config.
         if let Some(iface) = req.iface.as_deref() {
             store.set_user_field_str_if_changed_refresh(&req.mac, "iface", iface, expires);
             if !blacklisted {
@@ -1416,15 +1416,6 @@ fn desired_profile_to_pb(v: &serde_json::Value) -> crate::agent_bus_pb::DesiredP
         encryption: s("encryption"),
         key: s("key"),
         country: s("country"),
-        auth_server: s("auth_server"),
-        auth_port: s("auth_port"),
-        auth_secret: s("auth_secret"),
-        acct_server: s("acct_server"),
-        acct_port: s("acct_port"),
-        acct_secret: s("acct_secret"),
-        dae_client: s("dae_client"),
-        dae_port: s("dae_port"),
-        dae_secret: s("dae_secret"),
         tunnel_mode: s("tunnel_mode"),
         vlan: oi("vlan"),
         dynamic_vlan: ob("dynamic_vlan"),
@@ -1434,7 +1425,6 @@ fn desired_profile_to_pb(v: &serde_json::Value) -> crate::agent_bus_pb::DesiredP
         ft: ob("ft"),
         okc: ob("okc"),
         hidden_ssid: ob("hidden_ssid"),
-        splitmac: ob("splitmac"),
         owe_transition_ifname: s("owe_transition_ifname"),
         mobility_domain: s("mobility_domain"),
         r0kh_id: s("r0kh_id"),
@@ -2688,8 +2678,18 @@ fn handle_agent_ap_info(store: &StateStore, value: serde_json::Value, client_cn:
         response("200 OK", &serde_json::json!({"ok": true}))
 }
 
-fn strip_controller_handshake_secrets(v: &mut serde_json::Value) {
+fn sanitize_desired_profile(v: &mut serde_json::Value) {
     let Some(obj) = v.as_object_mut() else { return };
+    // AP RADIUS is gone: never let persisted profile state leak the removed
+    // AP-facing RADIUS/DAS fields into desired state or protobuf.
+    for field in [
+        "radius_server", "radius_secret",
+        "auth_server", "auth_port", "auth_secret",
+        "acct_server", "acct_port", "acct_secret",
+        "dae_client", "dae_port", "dae_secret",
+    ] {
+        obj.remove(field);
+    }
     if !obj
         .get("controller_handshake")
         .and_then(serde_json::Value::as_bool)
@@ -2703,22 +2703,11 @@ fn strip_controller_handshake_secrets(v: &mut serde_json::Value) {
         .unwrap_or("")
         .to_string();
     if crate::encryption::is_psk(&enc) || crate::encryption::is_sae(&enc) {
-        // The controller owns all PSK/SAE key material for split-MAC BSSes;
-        // the AP agent/hostapd must never receive keys or private PSK entries.
+        // Controller-handshake PSK/SAE profiles are split-MAC: the controller
+        // owns all key material and the AP agent/hostapd must never receive
+        // keys or private PSK entries.
         obj.insert("key".into(), serde_json::json!(""));
         obj.remove("private_psks");
-    }
-    if crate::encryption::is_enterprise(&enc) {
-        // The controller is the NAS for controller-handshake enterprise BSSes,
-        // so the untrusted AP never needs any RADIUS settings.
-        for field in [
-            "radius_server", "radius_secret",
-            "auth_server", "auth_port", "auth_secret",
-            "acct_server", "acct_port", "acct_secret",
-            "dae_client", "dae_port", "dae_secret",
-        ] {
-            obj.remove(field);
-        }
     }
 }
 
@@ -2789,7 +2778,7 @@ fn build_desired_state(store: &StateStore, cn: &str) -> Vec<u8> {
                     obj.insert("ifaces".into(), serde_json::json!(iface));
                 }
                 crate::ft::apply_profile_peers(store, cn, &mut v, at);
-                strip_controller_handshake_secrets(&mut v);
+                sanitize_desired_profile(&mut v);
                 profiles.push(v);
             }
         }
@@ -3214,7 +3203,7 @@ fn build_desired_state(store: &StateStore, cn: &str) -> Vec<u8> {
                 "beacon_all_clients": beacon_all_clients,
                 "mtu": mtu,
                 "uci": extra_uci,
-                // Controller-keyed BSSes: clients whose PTK was verified
+                // Controller-handshake BSSes: clients whose PTK was verified
                 // (KCK MIC) and whose TK is live. The agent filters these
                 // to its own keyed BSSes and sets the mac80211 authorized
                 // flag via the patched hostapd's ubus method.
@@ -3553,7 +3542,7 @@ async fn route_inner(
             handle_agent_range(store, req, client_cn, false)
         }
         ("POST", "/v1/agent/tk") => {
-            // Controller-keyed FT: hostapd derived the target-BSS PTK/TK
+            // Controller-handshake FT: hostapd derived the target-BSS PTK/TK
             // during FT reassociation; the agent reports it so the controller
             // dataplane decrypts/encrypts with the per-target-BSS TK.
             let req: KeyedTkReport = match serde_json::from_slice(body) {
@@ -3584,8 +3573,8 @@ async fn route_inner(
         ("POST", "/v1/agent/xxkey") => {
             // Agent reports the SAE PMK (XXKey) from hostapd after SAE auth.
             // For controller-handshake FT-SAE this seeds the PMKSA/PMK-R0
-            // material on every keyed BSS of the SSID; for non-keyed SAE it
-            // lets the controller track the derived TK and OKC PMKSA.
+            // material on every non-split-MAC BSS of the SSID; for AP-handshake
+            // SAE it lets the controller track the derived TK and OKC PMKSA.
             let req: XxKeyReport = match serde_json::from_slice(body) {
                 Ok(r) => r,
                 Err(e) => return error_response("400 Bad Request", e.to_string()),
@@ -6121,7 +6110,7 @@ ap "a1" {
             StateKey::UserField { client: "ap:ap2".into(), field: "profile:default_radio0".into() },
             serde_json::json!({"ifaces": "default_radio0", "ifname": "phy0-ap0",
                                "ssid": "open-net", "encryption": "open", "key": "",
-                               "controller_handshake": true, "splitmac": true}),
+                               "controller_handshake": true}),
             None,
         );
         let _ = crate::dataplane::take_test_raw_frames();
@@ -6145,7 +6134,7 @@ ap "a1" {
             StateKey::UserField { client: "ap:ap2".into(), field: "profile:default_radio0".into() },
             serde_json::json!({"ifaces": "default_radio0", "ifname": "phy0-ap0",
                                "ssid": "open-net", "encryption": "wpa2-psk", "key": "k",
-                               "controller_handshake": true, "splitmac": true}),
+                               "controller_handshake": true}),
             None,
         );
         let body = br#"{"mac":"02:00:00:00:00:01","vlan":100,"band":"2g","iface":"phy0-ap0","new_assoc":true}"#;
@@ -6163,7 +6152,7 @@ ap "a1" {
             StateKey::UserField { client: "ap:ap2".into(), field: "profile:default_radio0".into() },
             serde_json::json!({"ifaces": "default_radio0", "ifname": "phy0-ap0",
                                "ssid": "owe-net", "encryption": "enhanced-open", "key": "",
-                               "controller_handshake": true, "splitmac": true}),
+                               "controller_handshake": true}),
             None,
         );
         let _ = crate::dataplane::take_test_raw_frames();
@@ -6203,7 +6192,7 @@ ap "a1" {
                                "ssid": "trans", "encryption": "open", "key": "",
                                "owe_transition_ifname": "w5v102_owe",
                                "transition_role": "open",
-                               "controller_handshake": true, "splitmac": true}),
+                               "controller_handshake": true}),
             None,
         );
         store.set_local(
@@ -6212,7 +6201,7 @@ ap "a1" {
                                "ssid": "transOWE", "encryption": "enhanced-open", "key": "",
                                "owe_transition_ifname": "w5v102",
                                "transition_role": "owe", "hidden_ssid": true,
-                               "controller_handshake": true, "splitmac": true}),
+                               "controller_handshake": true}),
             None,
         );
         let _ = crate::dataplane::take_test_raw_frames();
@@ -6497,51 +6486,37 @@ ap "a1" {
     }
 
     #[tokio::test]
-    async fn desired_state_strips_radius_secrets_for_controller_handshake_enterprise() {
+    async fn desired_state_drops_ap_radius_fields() {
         let store = StateStore::new("ctl");
-        for (ap, keyed, secret) in [
-            ("keyed-ap", true, "should-not-leak"),
-            ("ap-keyed", false, "ap-needs-this"),
-        ] {
-            store.set_local(
-                StateKey::UserField {
-                    client: format!("ap:{ap}"),
-                    field: "profile:default_radio0".into(),
-                },
-                serde_json::json!({
-                    "ifname": "w2v5", "ssid": "corp", "encryption": "wpa3-enterprise",
-                    "controller_handshake": keyed,
-                    "radius_server": "10.0.0.44", "radius_secret": secret,
-                    "auth_server": "10.0.0.44", "auth_port": "1812", "auth_secret": secret,
-                    "acct_server": "10.0.0.44", "acct_port": "1813", "acct_secret": secret,
-                    "dae_client": "10.0.0.44", "dae_port": "3799", "dae_secret": secret,
-                }),
-                None,
-            );
-        }
-        let radius_fields = [
+        store.set_local(
+            StateKey::UserField {
+                client: "ap:ap1".into(),
+                field: "profile:default_radio0".into(),
+            },
+            serde_json::json!({
+                "ifname": "w2v5", "ssid": "corp", "encryption": "wpa3-enterprise",
+                "controller_handshake": true,
+                "radius_server": "10.0.0.44", "radius_secret": "old-secret",
+                "auth_server": "10.0.0.44", "auth_port": "1812", "auth_secret": "old-secret",
+                "acct_server": "10.0.0.44", "acct_port": "1813", "acct_secret": "old-secret",
+                "dae_client": "10.0.0.44", "dae_port": "3799", "dae_secret": "old-secret",
+            }),
+            None,
+        );
+        let resp = route(&store, "GET", "/v1/agent/desired", b"", false, Some("ap1"), None).await;
+        let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&resp[split + 4..]).unwrap();
+        let p = &v["profiles"][0];
+        for field in [
             "radius_server", "radius_secret",
             "auth_server", "auth_port", "auth_secret",
             "acct_server", "acct_port", "acct_secret",
             "dae_client", "dae_port", "dae_secret",
-        ];
-        for (ap, keyed) in [("keyed-ap", true), ("ap-keyed", false)] {
-            let resp = route(&store, "GET", "/v1/agent/desired", b"", false, Some(ap), None).await;
-            let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
-            let v: serde_json::Value = serde_json::from_slice(&resp[split + 4..]).unwrap();
-            let p = &v["profiles"][0];
-            for field in radius_fields {
-                if keyed {
-                    assert!(p.get(field).is_none(), "{ap} must not carry {field}: {p}");
-                } else {
-                    assert!(p.get(field).is_some(), "{ap} needs {field}: {p}");
-                }
-            }
-            if !keyed {
-                assert_eq!(p["radius_secret"], "ap-needs-this");
-                assert_eq!(p["radius_server"], "10.0.0.44");
-            }
+            "splitmac",
+        ] {
+            assert!(p.get(field).is_none(), "desired profile must not carry {field}: {p}");
         }
+        assert_eq!(p["controller_handshake"], true);
     }
 }
 

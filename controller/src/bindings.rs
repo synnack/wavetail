@@ -551,9 +551,9 @@ fn agent_applies_multi_profile_bss_and_raw_bssids() {
     // mt76 which BSSIDs are keyless split-MAC.
     let src = include_str!("../../ap/agent/src/agent.c");
     assert!(src.contains("apply_profiles_multi"), "multi-profile apply missing");
-    assert!(src.contains("auth_server"), "multi-profile RADIUS auth_server apply missing");
-    assert!(src.contains("acct_server"), "multi-profile RADIUS acct_server apply missing");
-    assert!(src.contains("dae_client"), "multi-profile RADIUS DAS apply missing");
+    assert!(!src.contains("auth_server"), "legacy AP RADIUS auth_server config must be gone");
+    assert!(!src.contains("acct_server"), "legacy AP RADIUS acct_server config must be gone");
+    assert!(!src.contains("dae_client"), "legacy AP RADIUS DAS config must be gone");
     assert!(src.contains("/etc/wavetail/vlans.runtime"), "VLAN runtime file missing");
     assert!(src.contains("/etc/wavetail/bss.runtime"), "BSS runtime file missing");
     assert!(src.contains("/etc/wavetail/bss.sections"), "desired section list missing");
@@ -670,17 +670,31 @@ fn agent_applies_multi_profile_bss_and_raw_bssids() {
 fn controller_handshake_uci_layer_is_wired() {
     // The uci layer: desired-state `controller_handshake` -> UCI option -> mt76
     // keyed param list -> authorize channel. All pieces must stay connected.
+    let proto = include_str!("../../proto/agent_bus.proto");
+    assert!(!proto.contains("optional bool splitmac"),
+            "splitmac must be derived from tunnel_mode, not a profile/protobuf field");
+    for field in ["auth_server", "acct_server", "dae_client"] {
+        assert!(!proto.contains(&format!("string {field}")),
+                "legacy AP RADIUS field {field} must be gone from desired profile protobuf");
+    }
+    let lib = include_str!("../src/lib.rs");
+    assert!(!lib.contains("radius_proxy"), "inbound RADIUS proxy module must be gone");
     let src = include_str!("../../ap/agent/src/agent.c");
     assert!(src.contains("controller_handshake"), "desired-state controller_handshake flag not read");
     assert!(src.contains("wavetail_controller_handshake="),
             "UCI option for the patched hostapd not written");
+    assert!(src.contains("wavetail_splitmac="),
+            "UCI option for the patched hostapd split-MAC flag not written");
     let br100_early = src.find("ip link show br100").expect("early br100 ensure");
     let wifi_reconf = src.rfind("ubus call network.wireless reconf").expect("wireless reconf");
     assert!(br100_early < wifi_reconf,
             "br100 must exist before wifi apply so hostapd's 802.11r RRB socket on ft_iface=br100 can open");
     assert!(src.contains("wavetail_keyed_bssids"),
             "mt76 keyed BSSID module param not written");
-    assert!(src.contains("keyed ⊆ raw"), "keyed BSSes must ride the raw split-MAC path");
+    assert!(src.contains("wavetail_splitmac"),
+            "UCI option for the patched hostapd split-MAC flag not written");
+    assert!(src.contains("Split-MAC (gre-raw-crypted) BSSes are exactly the controller-handshake"),
+            "driver raw/keyed BSSID lists must be the derived split-MAC set");
     assert!(src.contains("run_authorize"), "authorize executor missing");
     assert!(src.contains("wavetail_authorize"),
             "ubus call for the patched hostapd authorize method missing");
@@ -697,8 +711,8 @@ fn controller_handshake_uci_layer_is_wired() {
             "run_authorize must use direct ubus_invoke, not a shell/ubus fork");
     assert!(ra_body.contains("sscanf(mac, \"%2x:%2x:%2x:%2x:%2x:%2x%1s\""),
             "run_authorize must validate the controller-supplied MAC");
-    assert!(src.contains("Controller-handshake BSSes are handled entirely in the controller"),
-            "agent monitor sniffer must skip keyed BSSes (controller handles M2 raw)");
+    assert!(src.contains("Split-MAC controller-handshake BSSes are handled entirely in the"),
+            "agent monitor sniffer must skip split-MAC controller-handshake BSSes");
     let er = src.find("static void eapol_report_80211(").expect("eapol_report_80211");
     let er_end = src[er..].find("\n}\n").map_or(src.len(), |o| er + o);
     let er_body = &src[er..er_end];
@@ -762,8 +776,9 @@ fn controller_handshake_uci_layer_is_wired() {
             patch.contains("ieee802_1x_new_station(hapd, sta);") &&
             patch.contains("wpa_auth_sta_associated(hapd->wpa_auth, sta->wpa_sm);"),
             "hostapd_new_assoc_sta must skip its own 802.1X/4WH state machine for keyed BSSes");
-    assert!(patch.contains("wavetail_kernel_added"),
-            "controller-handshake retried associations must not remove/re-add the STA");
+    assert!(patch.contains("wavetail_kernel_added") &&
+            patch.contains("hapd->conf->wavetail_splitmac"),
+            "split-MAC retried associations must not remove/re-add the STA");
     assert!(patch.contains("hostapd_new_assoc_sta(hapd, sta, !new_assoc);")
             && patch.contains("if (hapd->conf->wavetail_controller_handshake)\n+\t\thostapd_ubus_notify(hapd, \"assoc\", sta->addr);"),
             "controller-handshake assoc notification must follow hostapd_new_assoc_sta so wpa_sm/FT state is initialized");
@@ -775,7 +790,7 @@ fn controller_handshake_uci_layer_is_wired() {
     assert!(patch.contains("sta->timeout_next == STA_DISASSOC") &&
             patch.contains("eloop_register_timeout(max_inactivity, 0, ap_handle_timer,") &&
             patch.contains("max_inactivity = AP_MAX_INACTIVITY;"),
-            "hostapd must re-arm rather than disassociate inactive controller-handshake stations without spinning on zero timeout");
+            "hostapd must re-arm rather than disassociate inactive split-MAC stations without spinning on zero timeout");
     assert!(patch.contains("pos2 += 15;"),
             "hostapd wavetail_name parser must skip the '=' separator");
     assert!(patch.contains("frame_len % 2") &&
@@ -792,7 +807,7 @@ fn controller_handshake_uci_layer_is_wired() {
             src.contains("Evict the oldest entry"),
             "agent association-retry dedup table must evict old entries instead of filling permanently");
     let apply = src.find("static int apply_profiles_multi").expect("apply_profiles_multi");
-    let pre = src[apply..].find("write_bss_params_if_present(gre_ifnames, ngre, keyed_ifnames, nkeyed)")
+    let pre = src[apply..].find("write_bss_params_if_present(gre_ifnames, ngre)")
         .expect("pre-reconf raw/keyed BSSID param write");
     let reconf = src[apply..].find("run_command_async(\"uci commit wireless && ubus call network reload && ubus call network.wireless reconf\"")
         .expect("wireless apply in apply_profiles_multi");
@@ -1194,7 +1209,7 @@ fn radio_profiles_floorplan_and_admin_ui_are_wired() {
     assert!(api.contains("path.starts_with(\"/v1/ui/\")"),
             "controller must expose the authenticated UI proxy route");
     let main = include_str!("bin/wavetail-controller.rs");
-    assert!(main.contains("transport::server_config(&cfg.cert, &cfg.key, &cfg.ca)?);"),
+    assert!(main.contains("transport::api_server_config(&cfg.cert, &cfg.key, &cfg.ca)?);"),
             "controller API listener must stay strict mTLS");
     let ui_server = include_str!("../src/ui_server.rs");
     for marker in ["/v1/ui/login", "wavetail_session", "x-csrf-token", "audit", "Content-Security-Policy"] {
@@ -1517,7 +1532,8 @@ fn controller_handshake_ft_and_okc_are_wired() {
     for marker in [
         "wavetail_sta_key", "wavetail_sta_pmk", "wavetail_sta_info",
         "wavetail_pmksa_del", "wavetail_pmksa_add",
-        "Derived PMK-R1 from controller PMKSA",
+        "Derived PMK-R1 from pre-seeded PMKSA",
+        "!conf->wavetail_splitmac",
         "WPA_KEY_MGMT_FT", "wpa_auth_pmksa_remove",
         "#ifdef CONFIG_SAE", "#ifdef CONFIG_IEEE80211R_AP",
         "wpa_auth_get_pmk",
@@ -1533,11 +1549,16 @@ fn controller_handshake_ft_and_okc_are_wired() {
     assert!(!patch.contains("wavetail_ft_key"),
             "hostapd should use its own FT implementation, not a custom key hook");
     let tip_ws = include_str!("../../ap/wifi-scripts/0001-hostapd-controller-handshake-and-ft-rrb.patch");
-    assert!(tip_ws.contains("ft_rrb") && tip_ws.contains("if [ \"$ft_rrb\" -gt 0 ]"),
-            "TIP hostapd.sh must allow disabling FT RRB auto peers");
+    assert!(tip_ws.contains("ft_rrb") && tip_ws.contains("if [ \"$ft_rrb\" -gt 0 ]") &&
+            tip_ws.contains("wavetail_controller_handshake") &&
+            tip_ws.contains("wavetail_splitmac") &&
+            !tip_ws.contains("wavetail_controller_keyed"),
+            "TIP hostapd.sh must emit both mode flags and allow disabling FT RRB auto peers");
     let ucode_ws = include_str!("../../ap/wifi-scripts/0002-ucode-ap-ft-rrb.patch");
-    assert!(ucode_ws.contains("ft_rrb") && ucode_ws.contains("config.ft_rrb"),
-            "OpenWrt 25.12 ucode must allow disabling FT RRB auto peers");
+    assert!(ucode_ws.contains("ft_rrb") && ucode_ws.contains("config.ft_rrb") &&
+            ucode_ws.contains("wavetail_controller_handshake") &&
+            ucode_ws.contains("wavetail_splitmac"),
+            "OpenWrt 25.12 ucode must emit both mode flags and allow disabling FT RRB auto peers");
     let dgaf_tip = include_str!("../../ap/wifi-scripts/0003-hostapd-disable-dgaf.patch");
     assert!(dgaf_tip.contains("disable_dgaf") && dgaf_tip.contains("hs20_conn_capab"),
             "TIP hostapd.sh must emit disable_dgaf without hs20");
@@ -1693,10 +1714,6 @@ fn client_blacklist_and_kick_reauth_are_wired() {
             relay.contains("session_generation") &&
             relay.contains("control_field(\"blacklist\""),
             "in-flight EAP exchange must be cancelled by blacklist/reauth");
-    let radius_proxy = include_str!("radius_proxy.rs");
-    assert!(radius_proxy.contains("session_generation") &&
-            radius_proxy.contains("is_client_blacklisted"),
-            "RADIUS proxy must cancel in-flight auth for blacklisted/kicked clients");
     let agent = include_str!("../../ap/agent/src/agent.c");
     for m in [
         "run_blacklist", "run_client_actions", "del_client", "wavetail_pmksa_del",

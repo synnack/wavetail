@@ -75,7 +75,7 @@ Target steady-state, no VPP:
 |---|---|
 | Debian + systemd + SSH + chrony + nftables | 250-400 MiB |
 | DashMap live state/keys (in-process) | ~20-100 MiB |
-| FreeRADIUS + RadSec + PMK/FT cache | 80-150 MiB |
+| FreeRADIUS EAP engine + PMK/FT cache | 80-150 MiB |
 | ClickHouse (single node, tuned) | 800-1200 MiB |
 | Vector (OTLP/log/accounting ingest) | 120-200 MiB |
 | Control plane/API/UI glue | 100-200 MiB |
@@ -224,7 +224,7 @@ triple-band practical IPsec and MLO before fleet deployment.
 - **ath10k feature support is not uniform.** 11v/BTM is hostapd (BSS_TM_REQ;
   driver action-frame TX), not firmware-specific; 11r/FT, SAE/PMF, beacon
   reports, 11k and VXLAN/tc still need validation per driver/firmware. Test
-  WPA3, RadSec, VXLAN, IPsec, BUM drop, RA conversion, and 1500 MTU on each
+  WPA3, VXLAN, IPsec, BUM drop, RA conversion, and 1500 MTU on each
   model.
 - **Initial OpenWrt install is manual/bench work** for reference AP and old APs.
 - **Deployment:** build an OpenWrt base image with our C packages baked in via
@@ -330,12 +330,12 @@ Low-end AP-specific risks to validate early:
                      | wavetail glue/UI      |
                      | DashMap (live state/ |
                      |  keys) + ClickHouse  |
-                     | FreeRADIUS/RadSec    |
+                     | FreeRADIUS EAP       |
                      | Vector (controller)  |
                      | FRR + VPP (optional) |
                      +----------+-----------+
                                 |
-                  mTLS control / RadSec / OTLP
+                  mTLS control / OTLP
                   + encrypted VXLAN/IPsec overlay
                                 |
                  +--------------+--------------+
@@ -351,7 +351,7 @@ snooping, DHCP snooping/option 82, port security, EVPN leaf switches, or
 switch ACLs. **Do not assume L2 adjacency either:** the underlay may be routed,
 NATed, IPv4-only, IPv6-only, or dual-stack. APs initiate outbound connections to
 the controller endpoints (DNS SRV/static list; no broadcast discovery), and
-BFD/control/RadSec/OTLP/VXLAN/IPsec all run over IP. Client
+BFD/control/OTLP/VXLAN/IPsec all run over IP. Client
 segmentation/isolation is done by the AP/controller overlay (VXLAN/EVPN) and
 host firewalls, not by switches. A separate physical management network is
 optional, not required.
@@ -462,7 +462,7 @@ acceptable for the single-controller mode.
 |---|---|---|
 | AP OS / radios | OpenWrt, hostapd, wpa_supplicant, iw, ubus/uci/netifd | Minimal AP agent/collector; desired-state templates |
 | 802.11k/v/r + RNR | hostapd/ubus (rnr/rrm_nr_set), FreeRADIUS; `usteer`/`nrsyncd` only where L2 allows | Controller-computed direct-neighbor graph/RNR/11k reports, conservative BTM settings, channel plan |
-| RADIUS/EAP/RadSec | FreeRADIUS (proxy/`rlm_rest`/`rlm_detail`, RadSec) | Controller RADIUS proxy/key cache in DashMap; no SQLite/PostgreSQL |
+| RADIUS/EAP | FreeRADIUS EAP engine (`rlm_detail`/upstream proxy as configured) | Controller EAP relay/key cache in DashMap; no SQLite/PostgreSQL |
 | Keys / config state | ClickHouse `ReplacingMergeTree` (local per controller) | State/key tables, anti-entropy merge; no DB replication |
 | Accounting/telemetry/logs | Vector **on controllers only** (OTLP/file -> ClickHouse) | VRL parsing for FreeRADIUS detail/AP metrics; no Vector/Beats on APs |
 | Analytics / user state | ClickHouse single node (user/session history; latest via ReplacingMergeTree); optional Redis for live current state | TTLs, rollups, queries; Redis TTL/no-quorum HA if used |
@@ -481,9 +481,8 @@ EVPN/VXLAN data plane, no custom graphing library.
 
 **Roles:** the **controller** is the control plane/key coordinator and owns
 profiles, policy, current key state, AP key distribution, and peer anti-entropy.
-**FreeRADIUS is a reused EAP/RADIUS/RadSec engine**, not the controller. The
-controller proxies/coordinates with FreeRADIUS (e.g. RadSec/RADIUS proxy in
-front of FreeRADIUS/upstream, or a FreeRADIUS REST/event integration) and caches
+**FreeRADIUS is a reused EAP/RADIUS engine**, not the controller. The
+controller terminates EAP toward the local loopback FreeRADIUS engine and caches
 the resulting PMK/FT keys; do not assume FreeRADIUS is the authoritative
 controller or that it pushes keys to APs by itself.
 
@@ -493,17 +492,17 @@ controller or that it pushes keys to APs by itself.
   (`ft_psk_generate_local` for FT-PSK). PMKSA caching/FT-SAE/FT-PSK keys stay
   local to the AP/client; no per-client controller key sync and no RADIUS.
   Test SAE/FT combinations on each driver.
-- **Enterprise (802.1X) FT/OKC:** controller key service + FreeRADIUS/RadSec
-  EAP engine. The controller can act as a **RadSec/RADIUS proxy** in front of
-  FreeRADIUS/upstream: proxy EAP opaquely (no EAP termination), parse/rewrite the
-  outer RADIUS packet, and intercept Access-Accept attributes containing the
-  MSK/PMK keys (`MS-MPPE-Recv-Key`/`Send-Key`/EAP key attributes) and outer
-  User-Name. It must decrypt/re-encrypt MS-MPPE attributes using the respective
-  RADIUS shared secrets, validate Message-Authenticator/Response Authenticator,
-  preserve EAP/State/Proxy-State across Access-Challenge, and protect against
-  BlastRADIUS-style attacks. Inner identities in PEAP/TTLS are not visible
-  without terminating EAP; record outer identity and get inner username from
-  accounting/IdP if needed.
+- **Enterprise (802.1X) FT/OKC:** controller key service + local FreeRADIUS
+  EAP engine. `controller_handshake` is derived internally: true for every
+  `gre-raw-crypted` (split-MAC) profile and for enterprise profiles on all
+  tunnel modes, false for AP-handshake PSK/SAE/OWE profiles. The controller is
+  the NAS: it terminates EAP toward FreeRADIUS, validates Message-Authenticator
+  and Response Authenticator, preserves EAP/State across Access-Challenge, and
+  captures MSK/PMK from Access-Accept (`MS-MPPE-Recv-Key`/`Send-Key`/EAP key
+  attributes). EAP/EAPOL frames arrive over the raw split-MAC path or the mTLS
+  agent bus (`/v1/agent/eap`). PMKSA/FT pre-seeding is distributed only when
+  `splitmac` is false (`tunnel_mode != gre-raw-crypted`); split-MAC APs hold no
+  PMKs.
   The controller caches PMK/FT material in local ClickHouse key tables (on disk),
   derives/distributes per-AP PMK-R1 keys for FT-EAP, and serves cached PMK for
   OKC/PMKSA-caching on demand to the target AP (or candidate neighbors). No DB
@@ -520,7 +519,7 @@ controller or that it pushes keys to APs by itself.
 - **What syncs PMKSA:** only relevant to Enterprise 802.1X/FT-EAP. Not the
   telemetry or AP policy agent: the **controller key service** holds PMK/FT
   cache in ClickHouse key tables, delivers/derives PMKSA/FT keys to APs via its
-  mTLS control channel or RadSec, and its state merges with the peer controller
+  mTLS control channel, and its state merges with the peer controller
   via anti-entropy after first-join NTP sync. APs cache PMKSA/FT locally in
   hostapd. PSK/SAE keys are derived locally and do not need controller sync.
   There is no AP-to-AP PMKSA protocol; on missing/conflicting key, fall back to
@@ -532,7 +531,7 @@ controller or that it pushes keys to APs by itself.
   Linux/wpa_supplicant in practice; wpa_supplicant is often stubborn and may
   roam right back. Roaming remains client-controlled; measure roam gaps and
   don't promise zero-downtime roaming.
-- Key material stays on mTLS/RadSec paths and in the local ClickHouse key
+- Key material stays on mTLS/control paths and in the local ClickHouse key
   tables; never in logs/telemetry tables. **No encryption at rest and no LUKS**:
   store keys as normal ClickHouse rows/files, protected by OS permissions,
   host/VM access controls, and mTLS. Keys are current state; no need to back up
@@ -580,27 +579,24 @@ controller or that it pushes keys to APs by itself.
   two-controller mode upgrades standby first, then fails over/upgrades primary.
   Keep DB migrations backward-compatible; back up keys first.
 
-### 5.4 RADIUS proxying and accounting
+### 5.4 EAP relay and accounting
 
-- APs use RadSec (mTLS) to FreeRADIUS. FreeRADIUS must support proxying and
-  upstream RADIUS/IdP variants (including RadSec where available); it does not
-  terminate EAP in a Rust rewrite. "All should work" is handled by configuring
-  FreeRADIUS upstreams, not hard-coding one IdP.
+- Enterprise profiles use controller-handshake: the controller is the NAS and
+  terminates EAP toward the local loopback FreeRADIUS EAP engine. APs do not
+  speak RADIUS; EAP/EAPOL frames reach the controller over the raw split-MAC
+  path (`gre-raw-crypted`) or the mTLS agent bus (`/v1/agent/eap`). FreeRADIUS
+  remains the EAP engine and may proxy to upstream IdPs as configured.
 - Accounting is **zero-billing presence tracking** (who is on which AP/IP), not
-  billing. FreeRADIUS `rlm_detail`/spool -> Vector VRL parse -> ClickHouse.
+  billing. The controller opens/updates/closes RADIUS accounting sessions with
+  FreeRADIUS; `rlm_detail`/spool -> Vector VRL parse -> ClickHouse.
   Best-effort is acceptable; keep the spool bounded and dedupe where practical.
 - Schema: session start/stop/interim, AP/SSID/NAS, username (pseudonymize or
   restrict access), station MAC, framed IP, overlay/VNI, octets, session time,
   terminate cause. Daily partitions, TTL 30-90 days (configurable).
-- **RADIUS CoA/Disconnect (RFC 5176):** required for session policy changes,
-  forced reauth, and admin disconnect. The AP is the RADIUS NAS; the controller
-  sends CoA to the AP (with the AP's shared secret/RadSec) to change VLAN/role/
-  session policy or disconnect. The AP applies the dynamic VLAN to the client;
-  where VLAN→VNI mapping happens depends on tunnel mode: if the AP is the VTEP
-  it maps VLAN→VNI and adds the VXLAN VNI; if the AP is a static tunnel endpoint
-  to the controller/EVPN gateway, the controller maps VLAN/VNI to the EVPN
-  segment. Prefer controller-side VLAN→VNI mapping for old APs; validate
-  hostapd dynamic VLAN + CoA behavior on each AP.
+- **Disconnect/reauth:** admin kick, blacklist and reauth are pushed to the AP
+  agent (`/v1/agent/client_action`), which removes the station and, for
+  controller-handshake clients, the controller injects a PMF-protected
+  Deauthentication before PTKSA teardown.
 - Upstream RADIUS outage: auth fails unless a deliberate local fallback exists;
   accounting spools/retries without blocking AP operation.
 
@@ -1061,17 +1057,15 @@ seen -> auth_started -> auth_ok/auth_fail -> assoc -> connected/authorized
   IPv6 address. If traffic is local-breakout and the controller sees neither
   DHCPv6 nor ND, mark IPv6 unknown rather than guessing.
 - **Timings/event sources:** no single component has the whole timeline.
-  - AP (RADIUS NAS) knows 802.11 auth/assoc/connected/disconnected, BSSID/SSID,
-    RSSI/beacon reports, capabilities, AP-local PMKSA/FT state, and the RADIUS
-    Access-Accept/Reject result/timing + outer User-Name/EAP messages; it also
-    receives the PMK/keys in Access-Accept. Inner PEAP/TTLS username is not
-    visible without terminating EAP.
-  - Controller (RADIUS proxy) sees the forwarded Access-Request/Accept/Reject
-    timing, outer User-Name, captures PMK/FT material from MS-MPPE/key
-    attributes, sends CoA, and — in tunnel mode / EVPN gateway — sees EVPN
-    Type-2 IPv4/IPv6 bindings, DHCP snooping, and accounting. It does not know
-    802.11 auth/assoc without AP events; the AP and controller share RADIUS
-    visibility, but neither sees inner EAP identity without EAP termination.
+  - AP knows 802.11 auth/assoc/connected/disconnected, BSSID/SSID,
+    RSSI/beacon reports and capabilities; it relays EAP/EAPOL frames to the
+    controller for controller-handshake BSSes.
+  - Controller (EAP NAS) sees the EAP conversation and the RADIUS
+    Access-Request/Accept/Reject timing to FreeRADIUS, captures PMK/FT material
+    from MS-MPPE/key attributes, and — in tunnel mode / EVPN gateway — sees
+    EVPN Type-2 IPv4/IPv6 bindings, DHCP snooping, and accounting. It learns
+    802.11 auth/assoc through AP events. Inner PEAP/TTLS identity is visible
+    because the controller terminates EAP.
   - Correlate by client MAC/BSSID/session ID/timestamp; use first EVPN Type-2
     IPv4/IPv6 binding as a proxy for DHCP/SLAAC assignment where exact
     DHCP/ND timestamps are unavailable. Store UTC timestamps from AP/controller
@@ -1144,7 +1138,7 @@ seen -> auth_started -> auth_ok/auth_fail -> assoc -> connected/authorized
   certificates from an OpenSSL CA and distribute them over an already-secure
   channel (provisioning image/console/Ansible over SSH). Public controller HTTPS
   uses ACME via the Ansible `certbot` role. Support rotation/revocation and
-  one-time AP enrollment. mTLS for control, RadSec, OTLP, tunnel auth.
+  one-time AP enrollment. mTLS for control, OTLP and tunnel auth.
 - Isolate management/control and client traffic with host firewalls, mTLS, and
   the overlay; switch-based VLAN/port-security segmentation is optional, not
   required. Separate physical management links are optional.
@@ -1165,8 +1159,8 @@ roles:
   a secure channel. No step-ca.
 - `certbot`: public ACME certificates for controller HTTPS.
 - `clickhouse`: single node; schemas, TTLs, memory limits, backups.
-- `radius`: FreeRADIUS RadSec/proxy/detail; controller RADIUS proxy/key cache
-  integration.
+- `radius`: FreeRADIUS EAP engine/detail on loopback behind the controller
+  EAP relay/key cache integration.
 - `vector`: OTLP/file -> ClickHouse on controllers only; buffer limits; never
   deployed to APs.
 - `wavetail`: thin control plane/UI, ClickHouse state/key/config tables, systemd

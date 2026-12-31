@@ -16,7 +16,7 @@ For each AP model (reference AP, legacy MIPS AP (16 MB flash), legacy MIPS AP (m
 - 802.11r FT-PSK and FT-EAP; 802.11k neighbor/beacon report; 802.11v BTM.
 - WPA3-SAE/Enterprise/PMKSA caching/OKC behavior with Android, iOS, Windows,
   Linux and at least one IoT client.
-- RadSec client, OTLP/HTTP or gRPC, VXLAN, IPsec/WireGuard throughput and CPU.
+- OTLP/HTTP or gRPC, VXLAN, IPsec/WireGuard throughput and CPU.
 - `sysupgrade` behavior and recovery path (TFTP/serial/OEM web); verify whether
   any A/B rollback exists.
 - Smallest working AP agent/collector size and runtime memory on each target
@@ -65,7 +65,7 @@ Deliverable: a filled capability matrix and a decision on which APs are
   audit logging.
 - Rust controller in-memory DashMap for user/session/current keys with
   peer-publish over mTLS (no Raft/KeyDB); ClickHouse single node
-  (telemetry/logs/accounting/history), Vector, FreeRADIUS/RadSec. No
+  (telemetry/logs/accounting/history), Vector, FreeRADIUS. No
   SQLite/PostgreSQL/KeyDB replication.
 - No etcd, Keeper, Patroni, witness, or ClickHouse cluster.
 - Off-host backups and restore tests; verify the resource envelope under load.
@@ -130,7 +130,7 @@ and recovers from a deliberately bad config.
 ## Phase 3 - Telemetry, RADIUS, and keys
 
 - Curated telemetry -> OTLP -> Vector -> ClickHouse with TTL/rollups/backpressure.
-- FreeRADIUS/RadSec proxy, upstream integration, PMK/FT coordination in local
+- FreeRADIUS EAP engine, upstream integration, PMK/FT coordination in local
   DashMap with peer-publish; AP-local cache + reauth fallback for restart/failover
   (optional snapshot/export for restart continuity).
 - FreeRADIUS detail/spool -> Vector -> ClickHouse for accounting (best effort;
@@ -276,7 +276,7 @@ alternative to the Debian playbooks. Not a blocker for the current build.
 | 11k neighbor + beacon reports | required | best effort | best effort |
 | 11v BTM send/response | required | best effort | best effort |
 | WPA3 / PMKSA caching / OKC | required | test | test |
-| RadSec + accounting | required | required | required |
+| EAP relay + accounting | required | required | required |
 | OTLP telemetry overhead | required | measure | measure |
 | VXLAN + IPsec/WireGuard throughput | required | measure | measure |
 | BFD + failover | required | required | required |

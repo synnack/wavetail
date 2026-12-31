@@ -24,16 +24,12 @@ struct Config {
     state_flush_ms: Option<u64>,
     expire_interval_s: Option<u64>,
     binding_max_age_s: Option<u64>,
-    radius_listen: Option<String>,
-    radius_acct_listen: Option<String>,
-    radius_radsec_listen: Option<String>,
     /// Dedicated mTLS port for the async agent bus (framed multiplexed
     /// channel with push). Distinct from `api_listen` so agents can adopt the
     /// bus per-AP while HTTP keeps serving the rest of the fleet.
     bus_listen: Option<String>,
     radius_upstream: Option<String>,
     radius_acct_upstream: Option<String>,
-    radius_ap_secret: Option<String>,
     radius_upstream_secret: Option<String>,
     radius_timeout_ms: Option<u64>,
     git_dir: Option<PathBuf>,
@@ -354,9 +350,8 @@ async fn async_main(
         });
     }
 
-    if let (Some(upstream), Some(ap_secret), Some(upstream_secret)) = (
+    if let (Some(upstream), Some(upstream_secret)) = (
         cfg.radius_upstream.clone(),
-        cfg.radius_ap_secret.clone(),
         cfg.radius_upstream_secret.clone(),
     ) {
         let acct_upstream = cfg
@@ -367,55 +362,18 @@ async fn async_main(
                 addr.set_port(addr.port().saturating_add(1));
                 addr.to_string()
             });
-        let proxy = wavetail_core::radius_proxy::RadiusProxy {
+        // Controller-handshake enterprise BSSes: the controller is the NAS
+        // and terminates EAP toward the local FreeRADIUS EAP engine.
+        let relay_cfg = wavetail_core::eap_relay::EapRelayConfig {
             upstream: upstream.parse()?,
             acct_upstream: acct_upstream.parse()?,
-            ap_secret: Arc::new(ap_secret.into_bytes()),
-            upstream_secret: Arc::new(upstream_secret.into_bytes()),
-            store: store.clone(),
-            timeout: std::time::Duration::from_millis(cfg.radius_timeout_ms.unwrap_or(5000)),
-            pool: Arc::default(),
-        };
-        // Controller-keyed enterprise BSSes: the controller is also the NAS.
-        // Same upstream secret as the proxy's upstream hop.
-        let relay_cfg = wavetail_core::eap_relay::EapRelayConfig {
-            upstream: proxy.upstream,
-            acct_upstream: proxy.acct_upstream,
-            secret: proxy.upstream_secret.clone(),
+            secret: Arc::new(upstream_secret.into_bytes()),
             nas_identifier: format!("wavetail-{}", cfg.controller_id),
-            timeout: proxy.timeout,
+            timeout: std::time::Duration::from_millis(cfg.radius_timeout_ms.unwrap_or(5000)),
         };
         wavetail_core::eap_relay::init_with_workers(relay_cfg, reactor_workers);
         wavetail_core::eap_relay::warm_up();
         wavetail_core::eap_relay::spawn_accounting(store.clone());
-        if let Some(listen) = cfg.radius_listen.clone() {
-            let addr: SocketAddr = listen.parse()?;
-            let proxy = proxy.clone();
-            tokio::spawn(async move {
-                if let Err(e) = wavetail_core::radius_proxy::run_udp_proxy(addr, proxy).await {
-                    eprintln!("radius udp proxy error: {e}");
-                }
-            });
-        }
-        if let Some(listen) = cfg.radius_acct_listen.clone() {
-            let addr: SocketAddr = listen.parse()?;
-            let proxy = proxy.clone();
-            tokio::spawn(async move {
-                if let Err(e) = wavetail_core::radius_proxy::run_udp_proxy(addr, proxy).await {
-                    eprintln!("radius acct udp proxy error: {e}");
-                }
-            });
-        }
-        if let Some(listen) = cfg.radius_radsec_listen.clone() {
-            let addr: SocketAddr = listen.parse()?;
-            let acceptor = TlsAcceptor::from(transport::server_config(&cfg.cert, &cfg.key, &cfg.ca)?);
-            let proxy = proxy.clone();
-            tokio::spawn(async move {
-                if let Err(e) = wavetail_core::radius_proxy::run_radsec_proxy(addr, acceptor, proxy).await {
-                    eprintln!("radius radsec proxy error: {e}");
-                }
-            });
-        }
     }
 
     if let Some(url) = cfg.clickhouse_url.clone() {

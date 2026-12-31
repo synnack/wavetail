@@ -1,4 +1,4 @@
-//! Opportunistic Key Caching (OKC) for non-keyed AP-authenticated BSSes.
+//! Opportunistic Key Caching (OKC) for AP-handshake BSSes.
 //!
 //! The controller captures the EAP PMK from RADIUS Access-Accept. For
 //! enterprise profiles with OKC enabled, it derives the target-BSS PMKID and
@@ -305,11 +305,12 @@ pub(crate) fn lookup_xxkey(store: &StateStore, client_s: &str, ssid: &str, enc: 
     None
 }
 
-/// Controller-keyed FT: preload the XXKey/PMKSA into all keyed BSSes of the
-/// same SSID so a target keyed AP can run hostapd's FT auth/reassoc and derive
+/// FT PMKSA pre-seeding: preload the XXKey/PMKSA into all non-split-MAC BSSes
+/// of the same SSID so a target AP can run hostapd's FT auth/reassoc and derive
 /// PMK-R1/PTK for its own BSSID (802.11-2020 §12.7.1.6.3/§12.7.1.6.4).
-/// The controller still owns the dataplane TK
-/// (reported back by the agent via `/v1/agent/tk`).
+/// Split-MAC APs hold no PMKs and are excluded. For controller-handshake
+/// split-MAC the controller still owns the dataplane TK (reported back via
+/// `/v1/agent/tk`).
 pub fn update_ft_pmksa(store: &StateStore, client_s: &str, at: u64) -> usize {
     let mut batch = store.batch();
     let n = update_ft_pmksa_inner(store, &mut batch, client_s, at, None, None);
@@ -522,8 +523,8 @@ pub(crate) fn on_pmk_available_with_keys_staged(
         stage_clear_client(store, batch, client_s, at);
         return;
     }
-    // Controller-keyed profiles do not use OKC neighbor PMKSAs; the keyed
-    // FT path below owns the PMKSA target set and prunes stale entries.
+    // Controller-handshake profiles use the FT PMKSA target set below instead
+    // of OKC neighbor PMKSAs; it also prunes stale entries.
     let controller_handshake = match known_profile {
         Some(p) => p.controller_handshake,
         None => crate::ft::profile_for(store, ap_cn, iface, at)
@@ -650,6 +651,11 @@ fn ap_keyed_ifaces(store: &StateStore, ap_cn: &str, at: u64) -> std::collections
         if !profile_is_keyed(&v) {
             continue;
         }
+        // Split-MAC APs never receive PMKSA entries: the controller owns
+        // their crypto and they cannot query PMKs.
+        if v.get("tunnel_mode").and_then(|x| x.as_str()) == Some("gre-raw-crypted") {
+            continue;
+        }
         if let Some(ifname) = v.get("ifname").and_then(|x| x.as_str()) {
             out.insert(ifname.to_string());
         }
@@ -738,7 +744,7 @@ pub fn pmksa_for_target(
     }
     let client_mac = parse_mac(client_s)?;
     let profile = crate::ft::profile_for(store, ap_cn, iface, at)?;
-    if !encryption_is_keyed(&profile.encryption) {
+    if !encryption_is_keyed(&profile.encryption) || profile.is_splitmac() {
         return None;
     }
     let bssid = crate::ft::bssid_for(store, ap_cn, iface, at)?;
@@ -1194,6 +1200,59 @@ mod tests {
         assert_eq!(entries[0]["pmk"], hex_encode(&xxkey));
         assert_eq!(entries[0]["expires_s"], crate::FT_KEY_LIFETIME_S);
         assert_eq!(PMKSA_TTL_MS, crate::FT_KEY_LIFETIME_MS);
+    }
+
+    #[test]
+    fn splitmac_aps_receive_no_pmksa_and_are_not_queryable() {
+        let s = store();
+        let client = "02:00:00:00:00:4a";
+        for ap in ["ap1", "ap2"] {
+            s.set_local(
+                StateKey::UserField {
+                    client: format!("ap:{ap}"),
+                    field: "profile:default_radio0".into(),
+                },
+                serde_json::json!({
+                    "ifaces": "default_radio0",
+                    "ifname": "w2v5",
+                    "profile_name": "ssid",
+                    "ssid": "ssid",
+                    "encryption": "wpa2",
+                    "key": "",
+                    "ft": true,
+                    "okc": true,
+                    "controller_handshake": true,
+                    "tunnel_mode": "gre-raw-crypted",
+                }),
+                None,
+            );
+        }
+        bss(&s, "ap1", "w2v5", "02:00:00:00:0a:01");
+        bss(&s, "ap2", "w2v5", "02:00:00:00:0a:02");
+        place(&s, "ap1", 1.0, 1.0);
+        place(&s, "ap2", 2.0, 1.0);
+        let now = crate::now_ms();
+        let xxkey = [0x99u8; 32];
+        s.set_local(
+            StateKey::UserField { client: client.into(), field: "ap".into() },
+            serde_json::json!("ap1"),
+            None,
+        );
+        s.set_local(
+            StateKey::UserField { client: client.into(), field: "iface".into() },
+            serde_json::json!("w2v5"),
+            None,
+        );
+        s.set_local(
+            StateKey::UserField { client: client.into(), field: "ft_xxkey".into() },
+            serde_json::json!({"ssid": "ssid", "xxkey": hex_encode(&xxkey)}),
+            None,
+        );
+        assert_eq!(update_ft_pmksa(&s, client, now), 0,
+                   "split-MAC APs must not receive pre-seeded PMKSAs");
+        assert!(desired_pmksa(&s, "ap2", now).is_empty());
+        assert!(pmksa_for_target(&s, "ap2", "w2v5", client, now).is_none(),
+                "split-MAC APs must not query PMKs on demand");
     }
 
 }

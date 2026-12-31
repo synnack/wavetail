@@ -1188,7 +1188,7 @@ mod tests {
         store.set_local(StateKey::UserField { client: "aa:bb:cc:dd:ee:ff".into(), field: "client_role".into() }, serde_json::json!("managed"), None);
         store.set_local(StateKey::UserField { client: "aa:bb:cc:dd:ee:ff".into(), field: "ap".into() }, serde_json::json!("ap1"), None);
         store.set_local(StateKey::UserField { client: "aa:bb:cc:dd:ee:ff".into(), field: "iface".into() }, serde_json::json!("w5v102"), None);
-        store.set_local(StateKey::UserField { client: "ap:ap1".into(), field: "profile:w5v102".into() }, serde_json::json!({"ifname":"w5v102","splitmac":false,"tunnel_mode":"vxlan"}), None);
+        store.set_local(StateKey::UserField { client: "ap:ap1".into(), field: "profile:w5v102".into() }, serde_json::json!({"ifname":"w5v102","tunnel_mode":"vxlan"}), None);
         let txt = nft_ruleset(&store, crate::now_ms(), None).expect("ruleset");
         assert!(txt.contains("ip saddr @"), "{txt}");
         assert!(txt.contains("ip6 saddr @"), "{txt}");
@@ -1203,7 +1203,7 @@ mod tests {
         store.set_local(StateKey::UserField { client: "aa:bb:cc:dd:ee:ff".into(), field: "client_role".into() }, serde_json::json!("open"), None);
         store.set_local(StateKey::UserField { client: "aa:bb:cc:dd:ee:ff".into(), field: "ap".into() }, serde_json::json!("ap1"), None);
         store.set_local(StateKey::UserField { client: "aa:bb:cc:dd:ee:ff".into(), field: "iface".into() }, serde_json::json!("w5v102"), None);
-        store.set_local(StateKey::UserField { client: "ap:ap1".into(), field: "profile:w5v102".into() }, serde_json::json!({"ifname":"w5v102","splitmac":false,"tunnel_mode":"vxlan"}), None);
+        store.set_local(StateKey::UserField { client: "ap:ap1".into(), field: "profile:w5v102".into() }, serde_json::json!({"ifname":"w5v102","tunnel_mode":"vxlan"}), None);
         assert!(nft_ruleset(&store, crate::now_ms(), None).is_none());
     }
 
@@ -1241,11 +1241,11 @@ mod tests {
         store.set_local(StateKey::UserField { client: "aa:bb:cc:dd:ee:01".into(), field: "client_role".into() }, serde_json::json!("managed"), None);
         store.set_local(StateKey::UserField { client: "aa:bb:cc:dd:ee:01".into(), field: "ap".into() }, serde_json::json!("ap1"), None);
         store.set_local(StateKey::UserField { client: "aa:bb:cc:dd:ee:01".into(), field: "iface".into() }, serde_json::json!("w5v5"), None);
-        store.set_local(StateKey::UserField { client: "ap:ap1".into(), field: "profile:w5v5".into() }, serde_json::json!({"ifname":"w5v5","splitmac":false,"tunnel_mode":"local-breakout"}), None);
+        store.set_local(StateKey::UserField { client: "ap:ap1".into(), field: "profile:w5v5".into() }, serde_json::json!({"ifname":"w5v5","tunnel_mode":"local-breakout"}), None);
         store.set_local(StateKey::UserField { client: "aa:bb:cc:dd:ee:02".into(), field: "client_role".into() }, serde_json::json!("managed"), None);
         store.set_local(StateKey::UserField { client: "aa:bb:cc:dd:ee:02".into(), field: "ap".into() }, serde_json::json!("ap1"), None);
         store.set_local(StateKey::UserField { client: "aa:bb:cc:dd:ee:02".into(), field: "iface".into() }, serde_json::json!("w5v102"), None);
-        store.set_local(StateKey::UserField { client: "ap:ap1".into(), field: "profile:w5v102".into() }, serde_json::json!({"ifname":"w5v102","splitmac":false,"tunnel_mode":"vxlan"}), None);
+        store.set_local(StateKey::UserField { client: "ap:ap1".into(), field: "profile:w5v102".into() }, serde_json::json!({"ifname":"w5v102","tunnel_mode":"vxlan"}), None);
         let ap = nft_ruleset(&store, crate::now_ms(), Some("ap1")).expect("ap ruleset");
         assert!(ap.contains("aa:bb:cc:dd:ee:01"), "{ap}");
         assert!(!ap.contains("aa:bb:cc:dd:ee:02"), "{ap}");
@@ -1334,7 +1334,7 @@ mod tests {
         store.set_local(StateKey::UserField { client: "aa:bb:cc:dd:ee:ff".into(), field: "client_role".into() }, serde_json::json!("locked"), None);
         store.set_local(StateKey::UserField { client: "aa:bb:cc:dd:ee:ff".into(), field: "ap".into() }, serde_json::json!("ap1"), None);
         store.set_local(StateKey::UserField { client: "aa:bb:cc:dd:ee:ff".into(), field: "iface".into() }, serde_json::json!("w5v102"), None);
-        store.set_local(StateKey::UserField { client: "ap:ap1".into(), field: "profile:w5v102".into() }, serde_json::json!({"ifname":"w5v102","splitmac":false,"tunnel_mode":"vxlan"}), None);
+        store.set_local(StateKey::UserField { client: "ap:ap1".into(), field: "profile:w5v102".into() }, serde_json::json!({"ifname":"w5v102","tunnel_mode":"vxlan"}), None);
         let txt = nft_ruleset(&store, crate::now_ms(), None).expect("ruleset");
         assert_eq!(txt.matches("chain role_0_in").count(), 1, "{txt}");
         assert_eq!(txt.matches("chain role_0_out").count(), 1, "{txt}");
@@ -1357,7 +1357,7 @@ mod tests {
         store.set_local(StateKey::UserField { client: "aa:bb:cc:dd:ee:ff".into(), field: "client_role".into() }, serde_json::json!("managed"), None);
         store.set_local(StateKey::UserField { client: "aa:bb:cc:dd:ee:ff".into(), field: "ap".into() }, serde_json::json!("ap1"), None);
         store.set_local(StateKey::UserField { client: "aa:bb:cc:dd:ee:ff".into(), field: "iface".into() }, serde_json::json!("w5v102"), None);
-        store.set_local(StateKey::UserField { client: "ap:ap1".into(), field: "profile:w5v102".into() }, serde_json::json!({"ifname":"w5v102","splitmac":false,"tunnel_mode":"vxlan"}), None);
+        store.set_local(StateKey::UserField { client: "ap:ap1".into(), field: "profile:w5v102".into() }, serde_json::json!({"ifname":"w5v102","tunnel_mode":"vxlan"}), None);
         let txt = nft_ruleset(&store, crate::now_ms(), None).expect("ruleset");
         eprintln!("{txt}");
         assert!(txt.contains("table bridge wavetail_acl"), "{txt}");

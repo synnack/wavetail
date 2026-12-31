@@ -162,7 +162,7 @@ static int build_m3_caps(struct sim_client *c, uint64_t replay, const uint8_t *g
 	e[0] = 2; e[1] = 3;
 	put16be(e + 2, (uint16_t)(99 + kdlen - 4));
 	e[4] = 2;
-	/* M3 repeats ANonce and sets Install, including on controller-keyed BSSes. */
+	/* M3 repeats ANonce and sets Install, including on controller-handshake BSSes. */
 	uint16_t ki = 0x13c8 | c->mic;
 	put16be(e + 5, ki);
 	put16be(e + 7, 16);

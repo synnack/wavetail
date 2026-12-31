@@ -71,7 +71,7 @@ IPsec off (plain underlay); `wavetail-controller` on controller0/controller1 and
 - These l2tun rows are IPsec off (plain VXLAN/GRE). The ESP rows above show the
   IPsec cost; the fast path removes stock bridge/vxlan/gretap overhead but does
   not change ESP crypto cost.
-- `gre` split-MAC is the controller-keyed raw path (controller owns PTK/CCMP,
+- `gre` split-MAC is the raw path (controller owns PTK/CCMP,
   AP injects raw 802.11); `greplain` and `vxlan` use AP hostapd/mac80211 crypto.
 - Measured after fixing: l2tun decap splits outer UDP GRO fraglist (VXLAN) and
   segments inner TCP/GRE GSO without delivering oversized frames; controller

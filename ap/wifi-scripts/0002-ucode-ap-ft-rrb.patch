@@ -1,14 +1,49 @@
 From: wavetail <dev@wavetail.invalid>
-Subject: [PATCH] wifi-scripts: ucode: allow disabling FT RRB auto peers
+Subject: [PATCH] wifi-scripts: ucode: controller handshake options and FT RRB toggle
 
-Add an ft_rrb boolean (default true) so a controller that distributes
-PMKSA entries can run FT without synthesizing r0kh/r1kh peers or an
-ft_key.  When disabled, missing PSK/RADIUS key material no longer fails
-FT setup with FT_KEY_CANT_BE_DERIVED.
+Emit wavetail_controller_handshake and wavetail_splitmac in the generated
+hostapd config and allow disabling FT RRB auto peers with ft_rrb.
 
+diff --git a/package/network/config/wifi-scripts/files-ucode/usr/share/schema/wireless.wifi-iface.json b/package/network/config/wifi-scripts/files-ucode/usr/share/schema/wireless.wifi-iface.json
+index af21b74..78d29d0 100644
+--- a/package/network/config/wifi-scripts/files-ucode/usr/share/schema/wireless.wifi-iface.json
++++ b/package/network/config/wifi-scripts/files-ucode/usr/share/schema/wireless.wifi-iface.json
+@@ -355,6 +355,21 @@
+ 			"description": "Inter-AP communication interface for 802.11r",
+ 			"type": "string"
+ 		},
++		"ft_rrb": {
++			"description": "Whether to automatically configure FT RRB peers (r0kh/r1kh) when none are supplied.",
++			"type": "boolean",
++			"default": true
++		},
++		"wavetail_controller_handshake": {
++			"description": "Controller owns EAP and the 4-way handshake for this BSS",
++			"type": "boolean",
++			"default": false
++		},
++		"wavetail_splitmac": {
++			"description": "Controller owns data crypto for this BSS (derived from tunnel-mode gre-raw-crypted)",
++			"type": "boolean",
++			"default": false
++		},
+ 		"ft_over_ds": {
+ 			"description": "Whether to enable FT-over-DS",
+ 			"type": "boolean",
+diff --git a/package/network/config/wifi-scripts/files-ucode/usr/share/ucode/wifi/ap.uc b/package/network/config/wifi-scripts/files-ucode/usr/share/ucode/wifi/ap.uc
+index 7097684..2a24753 100644
 --- a/package/network/config/wifi-scripts/files-ucode/usr/share/ucode/wifi/ap.uc
 +++ b/package/network/config/wifi-scripts/files-ucode/usr/share/ucode/wifi/ap.uc
-@@ -386,9 +386,10 @@
+@@ -52,7 +52,7 @@ function iface_setup(config) {
+ 	append_string_vars(config, [ 'ssid2' ]);
+ 
+ 	append_vars(config, [
+-		'ctrl_interface', 'ap_isolate', 'max_num_sta', 'ap_max_inactivity', 'airtime_bss_weight',
++		'ctrl_interface', 'ap_isolate', 'wavetail_controller_handshake', 'wavetail_splitmac', 'max_num_sta', 'ap_max_inactivity', 'airtime_bss_weight',
+ 		'airtime_bss_limit', 'airtime_sta_weight', 'bss_load_update_period', 'chan_util_avg_period',
+ 		'disassoc_low_ack', 'skip_inactivity_poll', 'ignore_broadcast_ssid', 'uapsd_advertisement_enabled',
+ 		'utf8_ssid', 'multi_ap', 'multi_ap_vlanid', 'multi_ap_profile', 'tdls_prohibit', 'bridge',
+@@ -368,9 +368,10 @@ function iface_roaming(config) {
  	set_default(config, 'mobility_domain', substr(md5(config.ssid + '\n'), 0, 4));
  	set_default(config, 'ft_psk_generate_local', config.auth_type == 'psk');
  	set_default(config, 'ft_iface', config.network_ifname);
@@ -20,17 +55,3 @@ FT setup with FT_KEY_CANT_BE_DERIVED.
  			if (!config.auth_secret && !config.key)
  				netifd.setup_failed('FT_KEY_CANT_BE_DERIVED');
  
---- a/package/network/config/wifi-scripts/files-ucode/usr/share/schema/wireless.wifi-iface.json
-+++ b/package/network/config/wifi-scripts/files-ucode/usr/share/schema/wireless.wifi-iface.json
-@@ -372,6 +372,11 @@
- 			"description": "Whether to generate FT response locally for PSK networks. This avoids use of PMK-R1 push/pull from other APs with FT-PSK networks as the required information (PSK and other session data) is already locally available.",
- 			"type": "boolean"
- 		},
-+		"ft_rrb": {
-+			"description": "Whether to automatically configure FT RRB peers (r0kh/r1kh) when none are supplied.",
-+			"type": "boolean",
-+			"default": true
-+		},
- 		"ftm_responder": {
- 			"description": "Publish fine timing measurement (FTM) responder functionality",
- 			"type": "boolean"

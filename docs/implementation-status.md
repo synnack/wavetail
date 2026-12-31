@@ -37,15 +37,14 @@ Two parts:
   dataplane (split-MAC Rust path) and via generated bridge-family nftables
   rules for tunneled/local-breakout traffic, with no table installed when no
   restricted roles are active.
-- **RADIUS/RadSec proxy**: UDP 1812/1813 + RadSec 2083 in front of local
-  FreeRADIUS; shared-secret re-signing, Message-Authenticator handling,
-  User-Password re-encryption, MS-MPPE key extraction, PMK/PMKID capture.
-- **EAP relay** for controller-keyed BSSes: the controller terminates the
-  4-way handshake, drives EAP-TLS/TTLS/PEAP conversations, and injects M1/M3
-  directly. EAP/RADIUS exchanges run on the async agent bus and Tokio UDP
-  reactor with per-session sockets, per-server RADIUS identifiers, 1 s
-  doubling-backoff EAP-Request retransmission, idle-session expiry,
-  Framed-MTU negotiation and RFC 5176 DAS/CoA disconnect support.
+- **EAP relay** for controller-handshake enterprise BSSes: the controller is
+  the NAS, terminates EAP, drives EAP-TLS/TTLS/PEAP conversations toward the
+  local loopback FreeRADIUS EAP engine, captures MSK/PMK, and injects M1/M3
+  directly. EAPOL/EAP frames arrive over the raw split-MAC path
+  (`gre-raw-crypted`) or the mTLS agent bus (`/v1/agent/eap`). Exchanges run
+  on the async agent bus and Tokio UDP reactor with per-session sockets,
+  per-server RADIUS identifiers, 1 s doubling-backoff EAP-Request
+  retransmission, idle-session expiry and Framed-MTU negotiation.
 - **EVPN**: FRR 10.3, BGP EVPN between controllers, Type-2 MAC/IP route
   origination from the binding registry, ForwardVia redirects on uplink
   failure, binding expiry.
@@ -79,12 +78,14 @@ Two parts:
 
 ## Known gaps (live list — update when a gap closes)
 
-- **AP-side RadSec**: AP hostapd cannot do TLS to the controller
-  (`wpad-openssl`: "TLS not supported"); enterprise auth is UDP RADIUS
-  AP→controller. RadSec exists only controller↔FreeRADIUS.
-- **Static lab secrets** (`wavetail-ap-secret`, `wavetail-upstream-secret`,
-  test FreeRADIUS user) in Ansible templates. Per-AP secrets needed before
-  any production claim.
+- **Agent EAP/EAPOL relay for non-split-MAC controller-handshake**: the
+  controller endpoint `/v1/agent/eap` and EAP relay exist, but the production
+  agent still only reports EAPOL-Key M1/M2 (`/v1/agent/eapol`). Controller
+  handshake enterprise BSSes on local-breakout/VXLAN/plain GRE therefore need
+  the agent-side EAP/EAPOL frame relay and AP PTK install path wired.
+- **Static lab secrets** (`wavetail-upstream-secret`, test FreeRADIUS user)
+  in Ansible templates. Per-deployment secrets needed before any production
+  claim.
 - **mt76 survey counters are garbage** — `iw survey` busy/RX/TX report
   implausible constants on the reference AP; channel utilization derived
   from them is unreliable. Hostapd airtime counters work and are used

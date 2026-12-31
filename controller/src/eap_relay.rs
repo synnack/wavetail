@@ -311,7 +311,7 @@ fn generation_of(client: impl std::borrow::Borrow<[u8; 6]>) -> u64 {
     generations().get(client).map_or(0, |v| v.0)
 }
 
-/// Current reset generation for a client. Used by the RADIUS proxy to
+/// Current reset generation for a client. Used by the EAP relay to
 /// cancel an in-flight Access-Request after kick/reauth/blacklist.
 #[must_use] pub fn session_generation(client: &[u8; 6]) -> u64 {
     generation_of(client)
@@ -2522,7 +2522,7 @@ fn complete_eap_response(
             }
             let mut batch = store.batch();
             crate::users::stage_client_role(&mut batch, client_s, role_name.as_deref());
-            // Capture the MSK/PMK exactly as the AP-side proxy does.
+            // Capture the MSK/PMK from Access-Accept for controller-handshake keying.
             #[cfg(test)]
             let skip_pmk = skip_accept_step("EAP_SKIP_PMK");
             #[cfg(not(test))]

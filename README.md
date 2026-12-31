@@ -8,7 +8,7 @@
 fleet management platform built around OpenWrt, hostapd/mac80211 and a Rust
 control plane, and in raw mode, a high speed Rust data plane. It manages
 controller and AP configuration as code, provisions encrypted overlays,
-authenticates clients through RADIUS/RadSec, and provides live telemetry,
+authenticates clients through controller-handshake EAP relay to FreeRADIUS, and provides live telemetry,
 floorplan modelling and RF planning from a single web interface.
 
 The controller is designed to run on a small VM (4 GiB RAM / 40 GiB disk is the
@@ -71,10 +71,9 @@ Validated hardware in our lab:
 - Control plane optimized for re-authentication storms: at least 20,000
   re-authentications per second with an 80,000-client base load, per
   controller.
-- RADIUS/RadSec proxy in front of FreeRADIUS: UDP auth/accounting and RadSec
-  listeners, shared-secret re-signing, Message-Authenticator handling,
-  User-Password re-encryption, MS-MPPE key decryption/re-encryption, PMK/PMKID
-  capture and AP-facing key delivery.
+- Controller-as-NAS EAP relay in front of the local FreeRADIUS EAP engine:
+  EAP-TLS/TTLS/PEAP over the agent/raw path, Message-Authenticator handling,
+  MS-MPPE key extraction, PMK/PMKID capture and RADIUS accounting.
 - EVPN/FRR Type-2 MAC/IP binding registry with BFD, VXLAN/GRE overlays and
   binding expiry when an AP stops reporting.
 - Per-VLAN L3 routed interfaces (`br100.<vid>`) with IPv4 and IPv6 gateway
@@ -113,15 +112,16 @@ Validated hardware in our lab:
 ### AP agent and data plane
 
 - OpenWrt AP agent applying desired-state configuration through UCI, including
-  SSIDs, encryption, VLANs, per-radio settings and RADIUS/DAS parameters.
+  SSIDs, encryption, VLANs, per-radio settings and hostapd controller-handshake
+  options.
 - Agent-reported hardware/radio inventory, binding/neighbour reporting, BFD
   health and event reporting over mTLS.
 - Per-profile forwarding modes: local breakout, plain GRE, split-MAC GRE and
   VXLAN, including per-VLAN tunnel devices and controller/AP overlay routing.
 - Dynamic VLAN assignment from RADIUS RFC 2868 `Tunnel-Private-Group-ID`:
   enterprise-only, restricted to the declared `vlans {}` allowlist, with
-  AP-authenticated hostapd dynamic VLANs and controller-keyed per-client VLAN
-  steering in the split-MAC dataplane. Client roles are assigned dynamically
+  AP-handshake hostapd dynamic VLANs and controller-handshake per-client VLAN
+  assignment in controller state/dataplane. Client roles are assigned dynamically
   from RADIUS `Filter-Id`, assigning VLAN overrides and the compiled
   stateless, directional ACLs.
 - PPSK (Private Pre-Shared Key) with client roles: per-identity PSKs on a
@@ -130,8 +130,9 @@ Validated hardware in our lab:
   `outbound-only` or `default-deny`) plus per-rule source/destination
   prefixes, protocol and ports — compiled once and evaluated per packet in
   the data plane.
-- Controller-keyed BSS support: the controller terminates the 4-way handshake
-  and key delivery, with patched hostapd/mt76 support for keyed BSSes.
+- Controller-handshake BSS support: the controller terminates the 4-way handshake
+  for enterprise profiles on every tunnel mode and for all profiles on
+  split-MAC (`gre-raw-crypted`), with patched hostapd/mt76 support.
 - Fast roaming support with 802.11r FT/FT-EAP, OKC/PMKSA distribution to
   neighbour APs and per-client PMK-R1 coordination.
 - Client steering: 11v BSS Transition Management requests with ping-pong
@@ -232,7 +233,7 @@ operation.
 | Standard | Implemented scope |
 |---|---|
 | OpenID Connect Core 1.0, OpenID Connect Discovery 1.0, OAuth 2.0 (RFC 6749), JWS/JWK/JWA/JWT (RFC 7515/7517/7518/7519), PKCE (RFC 7636) | Authorization-code login with state/nonce binding and PKCE S256, discovery issuer validation, JWKS RSA/ECDSA signature verification, `iss`/`aud`/`azp`/`exp`/`iat`/`nbf`/`nonce`/`at_hash` validation, userinfo `sub` binding and configurable role claim; local break-glass accounts remain available. |
-| RADIUS (RFC 2865/2866/2868/3579), EAP (RFC 3748), RadSec (RFC 6614) | UDP auth/accounting and RadSec proxying, Message-Authenticator handling, EAP-Message, MS-MPPE key handling and RFC 2868 `Tunnel-Private-Group-ID` dynamic VLAN assignment. |
+| RADIUS (RFC 2865/2866/2868/3579), EAP (RFC 3748) | Controller-as-NAS EAP relay to loopback FreeRADIUS, Message-Authenticator handling, EAP-Message, MS-MPPE key handling and RFC 2868 `Tunnel-Private-Group-ID` dynamic VLAN assignment. |
 | DHCPv4 (RFC 2131/2132/2563/3046/8925) | Managed DHCPv4 server, relay with option 82, and IPv6-only-preferred option 108. |
 | DHCPv6 (RFC 8415) | Relay with Interface-ID option 18. |
 | IPv6 ND/SLAAC/RDNSS (RFC 4861/4862/6106) | Routed-interface IPv6 gateway, router advertisements with RDNSS, and proxy ND/RA relay. |
@@ -254,7 +255,7 @@ other referenced documents are also kept in `docs/spec`.
   with local breakout or encrypted overlay, simple PSK/EAP SSIDs and a compact
   monitoring UI.
 - **Multi-floor office, hotel, school or campus:** per-site regulatory settings,
-  multiple SSIDs/VLANs, EVPN/FRR overlays, RADIUS/RadSec authentication, fast
+  multiple SSIDs/VLANs, EVPN/FRR overlays, controller-handshake EAP authentication, fast
   roaming, floorplan RF planning and neighbour-aware channel/power planning.
 - **High-density deployments:** AP-group allowed-channel policies, CAC-aware
   channel selection, long-term interference history, per-client goodput and

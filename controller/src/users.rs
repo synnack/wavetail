@@ -739,8 +739,8 @@ pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
                         .get("encryption")
                         .and_then(|v| v.as_str())
                         .is_some_and(crate::encryption::is_open);
-                    let splitmac = u.value.get("splitmac").and_then(serde_json::Value::as_bool).unwrap_or(false)
-                        || u.value.get("controller_handshake").and_then(serde_json::Value::as_bool).unwrap_or(false);
+                    let splitmac = u.value.get("tunnel_mode").and_then(serde_json::Value::as_str)
+                        == Some("gre-raw-crypted");
                     if let Some(ssid) = ssid {
                         profiles.entry(ap.to_string()).or_default().push((ssid, vlan, band, open, splitmac));
                     }
@@ -1423,7 +1423,7 @@ const DEAUTH_REASON_PREV_AUTH_NOT_VALID: u16 = 2;
 const DEAUTH_REASON_STA_LEAVING: u16 = 3;
 
 /// Send a PMF-protected Deauthentication frame to a controller-handshake
-/// client before its PTKSA is cleared. The AP holds no PTK, so an AP-side
+/// client before its PTKSA is cleared. Split-MAC APs hold no PTK, so an AP-side
 /// deauth is unprotected and ignored by 802.11w clients while their PTKSA is
 /// valid (802.11-2020 §12.5.3.1/§12.5.5.1).
 fn send_protected_deauth(store: &StateStore, mac: &str, reason: u16, at_ms: u64) {
@@ -2338,7 +2338,7 @@ mod tests {
         assert!(t.contains(&"repeated_disconnects".to_string()), "{t:?}");
 
         let mac2 = "02:00:00:00:00:45";
-        put(&store, "ap:ap1", "profile:test", json!({"ssid": "test", "encryption": "psk2", "splitmac": true}));
+        put(&store, "ap:ap1", "profile:test", json!({"ssid": "test", "encryption": "psk2", "tunnel_mode": "gre-raw-crypted"}));
         put(&store, mac2, "ap", json!("ap1"));
         put(&store, mac2, "ssid", json!("test"));
         put(&store, mac2, "last_seen", json!(now));

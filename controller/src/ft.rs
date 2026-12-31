@@ -101,6 +101,15 @@ pub(crate) struct ProfileInfo {
     pub dynamic_vlan: Option<crate::fleet::DynamicVlanPolicy>,
 }
 
+impl ProfileInfo {
+    /// Split-MAC is derived from the tunnel mode, not stored as a profile
+    /// field: gre-raw-crypted hands all 802.11 crypto to the controller.
+    #[must_use]
+    pub fn is_splitmac(&self) -> bool {
+        self.tunnel_mode == "gre-raw-crypted"
+    }
+}
+
 fn profile_from_value(v: &serde_json::Value) -> Option<ProfileInfo> {
     let ssid = v.get("ssid")?.as_str()?.to_string();
     Some(ProfileInfo {
@@ -469,7 +478,8 @@ pub(crate) fn okc_targets(
             }
             let map = bss_map_for_ap(store, &peer_ap, at);
             for (peer_iface, peer_prof) in profiles_for_ap(store, &peer_ap, at) {
-                if !peer_prof.okc || peer_prof.controller_handshake || !same_profile(&profile, &peer_prof) {
+                if !peer_prof.okc || peer_prof.controller_handshake
+                    || peer_prof.is_splitmac() || !same_profile(&profile, &peer_prof) {
                     continue;
                 }
                 if peer_ap == ap_cn && peer_iface == iface {
@@ -520,7 +530,8 @@ pub(crate) fn ft_targets(
             }
             let map = bss_map_for_ap(store, &peer_ap, at);
             for (peer_iface, peer_prof) in profiles_for_ap(store, &peer_ap, at) {
-                if !peer_prof.ft || !same_profile(&profile, &peer_prof) {
+                if !peer_prof.ft || peer_prof.is_splitmac()
+                    || !same_profile(&profile, &peer_prof) {
                     continue;
                 }
                 let Some(bssid) = map.get(&peer_iface).copied() else {

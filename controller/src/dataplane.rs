@@ -1106,7 +1106,7 @@ pub(crate) fn process_uplink_frame<F: FnMut(&[u8]), E: FnMut(&[u8]) -> Result<bo
     } else {
         raw
     };
-    // Controller-keyed BSSes: only unprotected EAPoL (EAP frames and
+    // Split-MAC controller-handshake BSSes: only unprotected EAPoL (EAP frames and
     // EAPOL-Key M2) needs the relay path; protected data skips this.
     if full.len() >= 2
         && (u16::from_le_bytes([full[0], full[1]]) & splitmac::IEEE80211_FC_PROTECTED) == 0
@@ -1251,13 +1251,13 @@ pub(crate) fn process_uplink_frame<F: FnMut(&[u8]), E: FnMut(&[u8]) -> Result<bo
 }
 
 /// Spawn the split-MAC data plane threads. Idempotent at process scope.
-/// Raw `EAPoL` downlink for controller-keyed BSSes: the controller is the
+/// Raw `EAPoL` downlink for split-MAC controller-handshake BSSes: the controller is the
 /// authenticator and injects M1/M3 itself (`ptk::build_eapol_m1/m3`). Frames
 /// are flooded to every active split-MAC gre interface — the Ethernet
 /// destination is broadcast (`wrap_raw_80211`) and each AP's TX path looks the
 /// station up by RA, dropping it when unknown. Same pattern as per-client
 /// broadcast downlink replication.
-/// Start the controller-keyed `EAPoL` raw-frame TX injector. Frames are flooded
+/// Start the split-MAC controller-handshake `EAPoL` raw-frame TX injector. Frames are flooded
 /// to every active split-MAC gre-* interface; the AP TX path drops frames for
 /// unknown stations. The active-iface map is shared with the control plane.
 pub(crate) fn spawn_eapol_tx_thread(active_ifaces: Arc<RwLock<FastMap<String, i32>>>) {
@@ -1292,7 +1292,7 @@ pub(crate) fn spawn_eapol_tx_thread(active_ifaces: Arc<RwLock<FastMap<String, i3
 pub static EAPOL_TX: std::sync::OnceLock<std::sync::mpsc::Sender<Vec<u8>>> =
     std::sync::OnceLock::new();
 
-// Hand a raw 802.11 MPDU (M1/M3 for a controller-keyed BSS) to the
+// Hand a raw 802.11 MPDU (M1/M3 for a split-MAC controller-handshake BSS) to the
 // dataplane for injection. No-op until spawn() has run (and in tests).
 #[cfg(test)]
 thread_local! {
@@ -1324,7 +1324,7 @@ pub fn send_raw_client_frame(raw_80211: Vec<u8>) {
     }
 }
 
-/// Handle an unprotected `EAPoL` raw 802.11 uplink frame for a controller-keyed
+/// Handle an unprotected `EAPoL` raw 802.11 uplink frame for a split-MAC controller-handshake
 /// BSS (EAPOL-Start, EAP relay, EAPOL-Key M2; 802.11-2020 §6.3.22/§12.7.2,
 /// 802.11-2020 §9.3.2.1.4 LLC/SNAP `EtherType` 0x888e). Returns Ok(false) when the
 /// frame is not `EAPoL` (caller continues to the protected data path).
@@ -1576,7 +1576,7 @@ pub fn spawn(store: Arc<StateStore>) {
             .expect("spawn iface watcher");
     }
 
-    // Controller-keyed BSS EAPoL injection (M1/M3): own TX socket, flooded
+    // Split-MAC controller-handshake BSS EAPoL injection (M1/M3): own TX socket, flooded
     // to every active gre-* interface.
     spawn_eapol_tx_thread(shared.active_ifaces.clone());
 
@@ -1984,7 +1984,7 @@ mod tests {
                     "ssid": "s",
                     "key": "k",
                     "encryption": "psk2",
-                    "splitmac": splitmac,
+                    "tunnel_mode": if splitmac { "gre-raw-crypted" } else { "vxlan" },
                 }),
                 Some(now + 60_000),
             );

@@ -131,7 +131,7 @@ fn run_cmd(cmd: &str) -> (bool, String) {
     }
 }
 
-/// The split-MAC TAP is a single bridge port carrying all controller-keyed
+/// The split-MAC TAP is a single bridge port carrying all split-MAC
 /// clients. Client-to-client frames enter and leave that same port, so the
 /// bridge must hairpin them back out splitN.
 pub(crate) fn ensure_bridge_hairpin(ifname: &str) {

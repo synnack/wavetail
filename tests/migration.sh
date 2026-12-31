@@ -152,11 +152,9 @@ sh -n ap/tunnel-setup.sh || fail "tunnel-setup.sh syntax error"
 # ---------------------------------------------------------------------------
 R=$(mktemp -d /tmp/opencode/wavetail-migrate-radius.XXXXXX)
 cat > "$R/controller.toml" <<'EOF'
-radius_ap_secret = "wifictl-ap-secret"
 radius_upstream_secret = "wifictl-upstream-secret"
 EOF
-out=$(sed -n 's/^radius_ap_secret *= *"\([^"]*\)".*/ap \1/p; s/^radius_upstream_secret *= *"\([^"]*\)".*/upstream \1/p' "$R/controller.toml")
-echo "$out" | grep -qx "ap wifictl-ap-secret" || fail "deployed ap secret not extracted"
+out=$(sed -n 's/^radius_upstream_secret *= *"\([^"]*\)".*/upstream \1/p' "$R/controller.toml")
 echo "$out" | grep -qx "upstream wifictl-upstream-secret" || fail "deployed upstream secret not extracted"
 rm -rf "$R"
 

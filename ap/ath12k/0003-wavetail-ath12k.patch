@@ -136,7 +136,7 @@ diff --git a/drivers/net/wireless/ath/ath12k/wavetail.c b/drivers/net/wireless/a
 +module_param_string(wavetail_keyed_bssids, wavetail_keyed_bssids,
 +		    sizeof(wavetail_keyed_bssids), 0644);
 +MODULE_PARM_DESC(wavetail_keyed_bssids,
-+		 "wavetail: comma-separated controller-keyed BSSIDs (controller is the authenticator; EAPoL + group frames go up raw)");
++		 "wavetail: comma-separated split-MAC controller-handshake BSSIDs (controller owns handshake + crypto; EAPoL + group frames go up raw)");
 +
 +static int wavetail_hexval(char c)
 +{

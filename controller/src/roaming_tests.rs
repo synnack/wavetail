@@ -1109,7 +1109,7 @@ async fn on_demand_pmksa_fetch_is_target_bound_and_under_5ms() {
     assert!(t0.elapsed() < std::time::Duration::from_millis(5));
     assert!(resp["pmksa"].is_null());
 
-    // Controller-keyed FT-EAP target also gets XXKey PMKSA on demand (no
+    // Controller-handshake FT-EAP target also gets XXKey PMKSA on demand (no
     // neighbor preprovisioning needed), still <5ms.
     let store2 = StateStore::new("roam-ondemand-ft");
     set_profile(&store2, AP1, "wpa2", "", true, true, true);

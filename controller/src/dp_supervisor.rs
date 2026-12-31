@@ -585,7 +585,7 @@ pub fn spawn_with_socket(
         let _ = std::fs::remove_file(&socket_path);
         return Err("no dataplane worker process could be spawned".into());
     }
-    // Controller-keyed EAPoL raw TX injection stays in the control process.
+    // Split-MAC controller-handshake EAPoL raw TX injection stays in the control process.
     crate::dataplane::spawn_eapol_tx_thread(active_ifaces.clone());
     let children = Arc::new(Mutex::new(children));
     pin_process_threads(&layout.control_cpus);
@@ -912,7 +912,7 @@ mod tests {
                     "ssid": "s",
                     "key": "k",
                     "encryption": "psk2",
-                    "splitmac": splitmac,
+                    "tunnel_mode": if splitmac { "gre-raw-crypted" } else { "vxlan" },
                 }),
                 Some(now + 60_000),
             );
@@ -959,7 +959,7 @@ mod tests {
         );
         store.set_local(
             StateKey::UserField { client: "ap:ap1".into(), field: "profile:w2v102".into() },
-            serde_json::json!({"ifname": "w2v102", "splitmac": true}),
+            serde_json::json!({"ifname": "w2v102", "tunnel_mode": "gre-raw-crypted"}),
             Some(now + 60_000),
         );
         crate::ptk::store_tk(

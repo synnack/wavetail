@@ -3,7 +3,7 @@
 # bridge port (controller split0 TAP and AP wireless BSS port topologies).
 #
 # Two client namespaces are attached behind one bridge port, matching a
-# controller-keyed split-MAC client population on split0 or multiple clients
+# controller-handshake split-MAC client population on split0 or multiple clients
 # sharing one wireless BSS bridge port in vxlan/greplain modes. A small L2
 # relay emulates the dataplane uplink/downlink around that shared port.
 #

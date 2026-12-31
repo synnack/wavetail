@@ -16,16 +16,40 @@ Adds server-side 802.11mc FTM Range Report plumbing:
 
 ## 700-wavetail-controller-handshake.patch
 
-Per-BSS mode where the **central controller is the authenticator**: the AP
-process holds no MSK, no PMK, no PTK, no GTK.
+Two independent per-BSS booleans:
 
-## What the patch does (OpenWrt 24.10 hostapd, 2024-09-15)
+- `wavetail_controller_handshake=1`: the controller owns EAP and the 4-way
+  handshake for this BSS. hostapd skips its own EAP/4-way state machine;
+  the agent authorizes the port via `wavetail_authorize` when the controller
+  verifies the handshake.
+- `wavetail_splitmac=1`: the BSS is split-MAC (derived by the agent from
+  `tunnel_mode == "gre-raw-crypted"`). The controller owns data crypto and the
+  AP installs no pairwise keys or PMKs.
+
+`controller_handshake` is derived by the controller, not exposed in
+`fleet.kdl`:
+
+| `controller_handshake` | `splitmac` | When |
+|---|---|---|
+| false | false | non-enterprise + non-`gre-raw-crypted` (AP handshake and crypto) |
+| true | false | enterprise + non-`gre-raw-crypted` (controller handshake, AP crypto) |
+| true | true | any encryption + `gre-raw-crypted` (controller handshake and crypto) |
+
+`wpad-openssl` cannot speak RadSec to the controller, so enterprise profiles
+always use controller-handshake; the legacy AP→controller UDP RADIUS path
+has been removed.
+
+## What the patch does
 
 | Hunk | File | Effect |
 |---|---|---|
-| config | `ap_config.h` + `config_file.c` | per-BSS `wavetail_controller_handshake=1` |
-| suppress | `hostapd.c` `hostapd_notif_assoc` | `if (hapd->conf->wpa && !keyed)` — the whole wpa/EAP/4WH block is skipped; no wpa_auth state machine is created, so no EAPoL timers, no rekey, no deauth-on-timeout, no PMKSA expiry for these STAs |
-| authorize | `hostapd_ubus.c` | new `wavetail_authorize` method → `ap_sta_set_authorized(hapd, sta, 1)` (the exact call wpa_auth uses on handshake completion) |
+| config | `ap_config.h` + `config_file.c` | per-BSS `wavetail_controller_handshake` and `wavetail_splitmac` |
+| suppress | `hostapd.c` `hostapd_notif_assoc` | controller-handshake BSS skips hostapd's own 802.1X/4-way state machine |
+| authorize | `ubus.c` | `wavetail_authorize` sets the mac80211 authorized flag |
+| auth-tx | `ubus.c` | `wavetail_auth_tx` injects controller-computed SAE Authentication frames |
+| split-MAC | `ieee802_11.c`, `sta_info.c` | split-MAC BSSes install no driver keys and re-arm the inactivity timer because raw uplink frames bypass mac80211 RX |
+| FT PMKSA | `wpa_auth_ft.c` | for non-split-MAC BSSes (`!wavetail_splitmac`), derive PMK-R0/R1 from the controller-preloaded PMKSA so the target AP can run FT authentication without RRB peers; independent of who performed the 4-way handshake |
+| helpers | `ubus.c` | `wavetail_sta_key`, `wavetail_sta_pmk`, `wavetail_sta_info`, `wavetail_pmksa_add/del` |
 
 Beacons/probe/auth/assoc keep working: they are mac80211 MLME, untouched.
 PMF beacons are plaintext (protected beacons are the optional BIGTK), so
@@ -33,14 +57,14 @@ no IGTK is needed on the AP unless BIGTK is configured.
 
 ## The uci layer (agent)
 
-`apply_profiles_multi` writes `option wavetail_controller_handshake '1'` for
-profiles whose desired-state JSON carries `"controller_handshake": true`,
-collects the BSS netdev MACs after `wifi reconf`, and writes them to
+`apply_profiles_multi` writes `option wavetail_controller_handshake '1'` from
+the desired-state `controller_handshake` boolean and `option wavetail_splitmac
+'1'` when the profile's `tunnel_mode` is `gre-raw-crypted`. It collects the BSS
+netdev MACs after `wifi reconf` and writes the controller-handshake BSSIDs to
 `/sys/module/mt76/parameters/wavetail_keyed_bssids` (and into the raw-BSSID
-list, keyed ⊆ raw). The authorize command travels from the controller in
-the desired-state response (`authorize: [mac,...]`) and via
-`/v1/agent/client` and `/v1/agent/eapol` response bodies
-(`{"authorize":[{"mac":"…"}]}`); the agent maps MAC→BSS ifname and calls
+list). The authorize command travels from the controller in the desired-state
+response (`authorize: [mac,...]`) and via `/v1/agent/client` and
+`/v1/agent/eapol` response bodies; the agent maps MAC→BSS ifname and calls
 `ubus call hostapd.<ifname> wavetail_authorize`.
 
 ## Wire formats (verified against wpa_supplicant 2.11 sources)
@@ -65,23 +89,21 @@ the desired-state response (`authorize: [mac,...]`) and via
 - Patch is written against hostapd 2024-09-15 (OpenWrt 24.10/25.12) and
   needs a `make package/hostapd/{clean,compile} V=s` pass in the SDK;
   context lines may need rebasing like any OpenWrt patch.
-- **Wired end-to-end (enterprise included):**
-  1. **Keyed-BSS registry**: agent POSTs `/v1/agent/keyed`
+- **Wired end-to-end (split-MAC):**
+  1. **Controller-handshake BSS registry**: agent POSTs `/v1/agent/keyed`
      `[{"ifname","mac"}]` after each apply (writes
-     `wavetail_keyed_bssids` + enforces keyed ⊆ raw first). Controller
+     `wavetail_keyed_bssids` + enforces handshake ⊆ raw first). Controller
      stores per-AP (`ap:<cn>` / `keyed_bss`).
-  2. **M1 trigger**: `/v1/agent/client` assoc reports now carry
-     `"iface"`; a keyed BSS match makes the controller build M1
+  2. **M1 trigger**: `/v1/agent/client` assoc reports carry `"iface"`; a
+     controller-handshake BSS match makes the controller build M1
      (`handle_assoc_keyed`) and inject via the raw path.
   3. **EAP relay** (`eap_relay.rs`, controller-as-NAS): EAPoL type 0
      frames arriving on the raw uplink are routed by BSSID to the relay,
-     which terminates EAP toward FreeRADIUS (random Request
+     which terminates EAP toward loopback FreeRADIUS (random Request
      Authenticator + mandatory Message-Authenticator per RFC 3579,
      EAP-Message fragmentation, State-attribute session tracking,
      client-retransmit replay). On Access-Accept: MSK/PMK captured,
-     session opened, M1 triggered. The PMK never reaches the AP.
-     Configured automatically in the controller main when RADIUS
-     upstream is configured.
+     session opened, M1 triggered.
   4. **M3 on verified M2** with **per-STA GTK + IGTK**: a fresh random
      GTK and IGTK (BIP-CMAC-128 + IPN) are generated for each M3 and both
      KDEs are AES-Key-Wrapped in M3's Key Data (zero-padded to 8 bytes
@@ -96,12 +118,15 @@ the desired-state response (`authorize: [mac,...]`) and via
      authorized bit via the patched hostapd's ubus method — the port
      opens the moment the controller verifies the KCK MIC.
   6. **Accounting + timing telemetry** (`eap_relay::accounting_tick`):
-     the controller owns the session for keyed BSSes — Start on
-     authenticate, Interim every ≥5 min with session time and per-session
+     the controller owns the session for controller-handshake BSSes — Start
+     on authenticate, Interim every ≥5 min with session time and per-session
      octet deltas (dataplane counts plaintext uplink/downlink octets per
      client), Stop with Idle Timeout when the TK dies. Sessions mirror
      into `radius_session` state so `wavetail show users` and ClickHouse
-     see keyed sessions exactly like proxied ones.
+     see them.
+- **Non-split-MAC controller-handshake enterprise:** the controller endpoint
+  `/v1/agent/eap` and EAP relay exist, but the production agent still needs
+  the EAP/EAPOL frame relay and AP PTK install path wired.
 - **Protected deauth for PMF clients**: before clearing the PTKSA on
   kick/reauth/blacklist, the controller builds an 802.11w CCMP/GCMP
   protected Deauthentication frame with the client's TK (802.11-2020

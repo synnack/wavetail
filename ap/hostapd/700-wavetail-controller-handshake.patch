@@ -1,7 +1,8 @@
 diff --git a/hostapd/config_file.c b/hostapd/config_file.c
+index 44ff563..1a564f1 100644
 --- a/hostapd/config_file.c
 +++ b/hostapd/config_file.c
-@@ -1976,6 +1976,23 @@
+@@ -1976,6 +1976,23 @@ static int parse_sae_password(struct hostapd_bss_config *bss, const char *val)
  			goto fail;
  	}
  
@@ -25,7 +26,7 @@ diff --git a/hostapd/config_file.c b/hostapd/config_file.c
  	if (!end) {
  		pw->password = os_strdup(val);
  		if (!pw->password)
-@@ -2007,6 +2024,7 @@
+@@ -2007,6 +2024,7 @@ static int parse_sae_password(struct hostapd_bss_config *bss, const char *val)
  fail:
  	str_clear_free(pw->password);
  	os_free(pw->identifier);
@@ -33,19 +34,50 @@ diff --git a/hostapd/config_file.c b/hostapd/config_file.c
  #ifdef CONFIG_SAE_PK
  	sae_deinit_pk(pw->pk);
  #endif /* CONFIG_SAE_PK */
-@@ -2257,6 +2275,8 @@
+@@ -2257,6 +2275,10 @@ static int hostapd_config_fill(struct hostapd_config *conf,
  		bss->start_disabled = atoi(pos);
  	} else if (os_strcmp(buf, "ap_isolate") == 0) {
  		bss->isolate = atoi(pos);
 +	} else if (os_strcmp(buf, "wavetail_controller_handshake") == 0) {
 +		bss->wavetail_controller_handshake = atoi(pos);
++	} else if (os_strcmp(buf, "wavetail_splitmac") == 0) {
++		bss->wavetail_splitmac = atoi(pos);
  	} else if (os_strcmp(buf, "ap_max_inactivity") == 0) {
  		bss->ap_max_inactivity = atoi(pos);
  	} else if (os_strcmp(buf, "skip_inactivity_poll") == 0) {
+diff --git a/src/ap/ap_config.c b/src/ap/ap_config.c
+index 0fe5f96..fef42a9 100644
+--- a/src/ap/ap_config.c
++++ b/src/ap/ap_config.c
+@@ -863,6 +863,7 @@ static void hostapd_config_free_sae_passwords(struct hostapd_bss_config *conf)
+ 		pw = pw->next;
+ 		str_clear_free(tmp->password);
+ 		os_free(tmp->identifier);
++		os_free(tmp->wavetail_name);
+ #ifdef CONFIG_SAE
+ 		sae_deinit_pt(tmp->pt);
+ #endif /* CONFIG_SAE */
+@@ -1340,6 +1341,7 @@ static int hostapd_config_check_bss(struct hostapd_bss_config *bss,
+ 		return -1;
+ 
+ 	if (full_config && bss->ieee802_1x && !bss->eap_server &&
++	    !bss->wavetail_controller_handshake &&
+ 	    !bss->radius->auth_servers) {
+ 		wpa_printf(MSG_ERROR, "Invalid IEEE 802.1X configuration (no "
+ 			   "EAP authenticator configured).");
+@@ -1376,6 +1378,7 @@ static int hostapd_config_check_bss(struct hostapd_bss_config *bss,
+ 	}
+ 
+ 	if (full_config && bss->wpa &&
++	    !bss->wavetail_controller_handshake &&
+ 	    wpa_key_mgmt_wpa_psk_no_sae(bss->wpa_key_mgmt) &&
+ 	    bss->ssid.wpa_psk == NULL && bss->ssid.wpa_passphrase == NULL &&
+ 	    bss->ssid.wpa_psk_file == NULL &&
 diff --git a/src/ap/ap_config.h b/src/ap/ap_config.h
+index ddd85c6..507d9b7 100644
 --- a/src/ap/ap_config.h
 +++ b/src/ap/ap_config.h
-@@ -258,6 +258,7 @@
+@@ -258,6 +258,7 @@ struct sae_password_entry {
  	struct sae_password_entry *next;
  	char *password;
  	char *identifier;
@@ -53,7 +85,7 @@ diff --git a/src/ap/ap_config.h b/src/ap/ap_config.h
  	u8 peer_addr[ETH_ALEN];
  	int vlan_id;
  	struct sae_pt *pt;
-@@ -360,6 +361,11 @@
+@@ -360,6 +361,14 @@ struct hostapd_bss_config {
  	int num_deny_mac;
  	int wds_sta;
  	int isolate;
@@ -62,48 +94,25 @@ diff --git a/src/ap/ap_config.h b/src/ap/ap_config.h
 +	 * (802.11-2020 12.7.6; 11.3.5.3 p)). hostapd skips its own EAP/4-way
 +	 * state machine; the agent authorizes on the controller's behalf. */
 +	int wavetail_controller_handshake;
++	/* wavetail: split-MAC BSS (derived from tunnel-mode gre-raw-crypted):
++	 * the controller owns data crypto and the AP installs no keys/PMKs. */
++	int wavetail_splitmac;
  	int start_disabled;
  
  	int auth_algs; /* bitfield of allowed IEEE 802.11 authentication
-diff --git a/src/ap/ap_config.c b/src/ap/ap_config.c
---- a/src/ap/ap_config.c
-+++ b/src/ap/ap_config.c
-@@ -863,6 +863,7 @@
- 		pw = pw->next;
- 		str_clear_free(tmp->password);
- 		os_free(tmp->identifier);
-+		os_free(tmp->wavetail_name);
- #ifdef CONFIG_SAE
- 		sae_deinit_pt(tmp->pt);
- #endif /* CONFIG_SAE */
-@@ -1340,6 +1341,7 @@
- 		return -1;
- 
- 	if (full_config && bss->ieee802_1x && !bss->eap_server &&
-+	    !bss->wavetail_controller_handshake &&
- 	    !bss->radius->auth_servers) {
- 		wpa_printf(MSG_ERROR, "Invalid IEEE 802.1X configuration (no "
- 			   "EAP authenticator configured).");
-@@ -1376,6 +1378,7 @@
- 	}
- 
- 	if (full_config && bss->wpa &&
-+	    !bss->wavetail_controller_handshake &&
- 	    wpa_key_mgmt_wpa_psk_no_sae(bss->wpa_key_mgmt) &&
- 	    bss->ssid.wpa_psk == NULL && bss->ssid.wpa_passphrase == NULL &&
- 	    bss->ssid.wpa_psk_file == NULL &&
 diff --git a/src/ap/drv_callbacks.c b/src/ap/drv_callbacks.c
+index 910330e..05e24ac 100644
 --- a/src/ap/drv_callbacks.c
 +++ b/src/ap/drv_callbacks.c
-@@ -555,7 +555,15 @@
+@@ -555,7 +555,15 @@ int hostapd_notif_assoc(struct hostapd_data *hapd, const u8 *addr,
  	ap_copy_sta_supp_op_classes(sta, elems.supp_op_classes,
  				    elems.supp_op_classes_len);
  
 -	if (hapd->conf->wpa) {
-+	/* wavetail: controller-handshake BSS - the controller owns the keys and
-+	 * runs the 4-way handshake over the raw path. hostapd must not start
-+	 * its own state machine (no EAP, no M1-M4, no deauth-on-timeout,
-+	 * because none of it is ever initialized for this STA). */
++	/* wavetail: controller-handshake BSS - the controller owns EAP and the
++	 * 4-way handshake. hostapd must not start its own state machine (no
++	 * EAP, no M1-M4, no deauth-on-timeout, because none of it is ever
++	 * initialized for this STA). */
 +	if (hapd->conf->wpa &&
 +	    (!hapd->conf->wavetail_controller_handshake ||
 +	     (hapd->conf->wpa_key_mgmt & (WPA_KEY_MGMT_FT | WPA_KEY_MGMT_OWE)) ||
@@ -112,7 +121,7 @@ diff --git a/src/ap/drv_callbacks.c b/src/ap/drv_callbacks.c
  		if (ie == NULL || ielen == 0) {
  #ifdef CONFIG_WPS
  			if (hapd->conf->wps_state) {
-@@ -971,6 +979,9 @@
+@@ -971,6 +979,9 @@ skip_wpa_check:
  
  	hostapd_new_assoc_sta(hapd, sta, !new_assoc);
  
@@ -123,21 +132,22 @@ diff --git a/src/ap/drv_callbacks.c b/src/ap/drv_callbacks.c
  
  #ifdef CONFIG_P2P
 diff --git a/src/ap/hostapd.c b/src/ap/hostapd.c
+index d9c5d59..4c80acf 100644
 --- a/src/ap/hostapd.c
 +++ b/src/ap/hostapd.c
-@@ -5306,6 +5306,11 @@
+@@ -5306,6 +5306,11 @@ void hostapd_new_assoc_sta(struct hostapd_data *hapd, struct sta_info *sta,
  		accounting_sta_start(hapd, sta);
  	}
  
 +	/* wavetail: controller-handshake BSS - the controller owns EAP and the
-+	 * 4-way handshake over the raw path; hostapd must not start its own
-+	 * 802.1X / wpa_auth state machine (the agent authorizes the port on
-+	 * the controller's behalf via wavetail_authorize). */
++	 * 4-way handshake; hostapd must not start its own 802.1X / wpa_auth
++	 * state machine (the agent authorizes the port on the controller's
++	 * behalf via wavetail_authorize). */
 +	if (!hapd->conf->wavetail_controller_handshake) {
  	/* Start IEEE 802.1X authentication process for new stations */
  	ieee802_1x_new_station(hapd, sta);
  	if (reassoc) {
-@@ -5321,6 +5326,7 @@
+@@ -5321,6 +5326,7 @@ void hostapd_new_assoc_sta(struct hostapd_data *hapd, struct sta_info *sta,
  		 * based on the port authorized event. */
  		wpa_auth_sta_associated(hapd->wpa_auth, sta->wpa_sm);
  	}
@@ -145,31 +155,145 @@ diff --git a/src/ap/hostapd.c b/src/ap/hostapd.c
  
  	if (hapd->iface->drv_flags & WPA_DRIVER_FLAGS_WIRED) {
  		if (eloop_cancel_timeout(ap_handle_timer, hapd, sta) > 0) {
-diff --git a/src/ap/ubus.h b/src/ap/ubus.h
---- a/src/ap/ubus.h
-+++ b/src/ap/ubus.h
-@@ -51,6 +51,8 @@
- int hostapd_ubus_handle_event(struct hostapd_data *hapd, struct hostapd_ubus_request *req);
- void hostapd_ubus_handle_link_measurement(struct hostapd_data *hapd, const u8 *data, size_t len);
- void hostapd_ubus_notify(struct hostapd_data *hapd, const char *type, const u8 *mac);
-+void hostapd_ubus_notify_wavetail_auth(struct hostapd_data *hapd, const u8 *addr,
-+				     const u8 *frame, size_t len);
- void hostapd_ubus_notify_beacon_report(struct hostapd_data *hapd,
- 				       const u8 *addr, u8 token, u8 rep_mode,
- 				       struct rrm_measurement_beacon_report *rep,
-@@ -113,6 +115,11 @@
- {
+diff --git a/src/ap/ieee802_11.c b/src/ap/ieee802_11.c
+index fb48f23..9d0b2ec 100644
+--- a/src/ap/ieee802_11.c
++++ b/src/ap/ieee802_11.c
+@@ -60,6 +60,7 @@
+ #include "gas_query_ap.h"
+ #include "comeback_token.h"
+ #include "nan_usd_ap.h"
++#include "ubus.h"
+ #include "pasn/pasn_common.h"
+ #include "../../qcn_extns/cmn.h"
+ #include "wpa_auth_i.h"
+@@ -3703,6 +3704,7 @@ static void handle_auth(struct hostapd_data *hapd,
+ 
+ #ifdef CONFIG_SAE
+ 	if (auth_alg == WLAN_AUTH_SAE && !from_queue &&
++	    !hapd->conf->wavetail_controller_handshake &&
+ 	    (auth_transaction == 1 ||
+ 	     (auth_transaction == 2 && auth_sae_queued_addr(hapd, sa)))) {
+ 		/* Handle SAE Authentication commit message through a queue to
+@@ -3950,6 +3952,11 @@ static void handle_auth(struct hostapd_data *hapd,
+ #endif /* CONFIG_IEEE80211R_AP */
+ #ifdef CONFIG_SAE
+ 	case WLAN_AUTH_SAE:
++		if (hapd->conf->wavetail_controller_handshake) {
++			hostapd_ubus_notify_wavetail_auth(hapd, sta->addr,
++							 (const u8 *) mgmt, len);
++			return;
++		}
+ #ifdef CONFIG_MESH
+ 		if (status_code == WLAN_STATUS_SUCCESS &&
+ 		    hapd->conf->mesh & MESH_ENABLED) {
+@@ -5748,7 +5755,14 @@ static int add_associated_sta(struct hostapd_data *hapd,
+ 		   wpa_auth_sta_ft_tk_already_set(sta->wpa_sm),
+ 		   wpa_auth_sta_fils_tk_already_set(sta->wpa_sm), type);
+ 
+-	if (!ap_sta_is_mld(hapd, sta) && !sta->added_unassoc &&
++	/* wavetail: split-MAC BSSes never install pairwise keys in the driver,
++	 * so a retried association request must not remove/re-add the station
++	 * and drop an in-flight controller-injected M3. Once the STA is in the
++	 * kernel, leave it untouched and return immediately: a set-station call
++	 * can fail or reset driver state for the same association. */
++	if (!(hapd->conf->wavetail_splitmac &&
++	      sta->wavetail_kernel_added) &&
++	    !ap_sta_is_mld(hapd, sta) && !sta->added_unassoc &&
+ 	    (!(sta->flags & WLAN_STA_AUTHORIZED) ||
+ 	     (reassoc && sta->ft_over_ds && sta->auth_alg == WLAN_AUTH_FT) ||
+ 	     (!wpa_auth_sta_ft_tk_already_set(sta->wpa_sm) &&
+@@ -5765,6 +5779,12 @@ static int add_associated_sta(struct hostapd_data *hapd,
+ 		sta->ft_over_ds = 0;
+ 	}
+ 
++	if (hapd->conf->wavetail_splitmac &&
++	    sta->wavetail_kernel_added) {
++		sta->added_unassoc = 0;
++		return 0;
++	}
++
+ 	if (sta->flags & WLAN_STA_HT)
+ 		hostapd_get_ht_capab(hapd, sta->ht_capabilities, &ht_cap);
+ #ifdef CONFIG_IEEE80211AC
+@@ -5822,6 +5842,8 @@ static int add_associated_sta(struct hostapd_data *hapd,
+ 		return -1;
+ 	}
+ 
++	if (hapd->conf->wavetail_splitmac)
++		sta->wavetail_kernel_added = 1;
+ 	sta->added_unassoc = 0;
+ 
+ 	return 0;
+@@ -8185,6 +8207,8 @@ static void handle_assoc_cb(struct hostapd_data *hapd,
+ 	else
+ 		wpa_auth_sm_event(sta->wpa_sm, WPA_ASSOC);
+ 	hapd->new_assoc_sta_cb(hapd, sta, !new_assoc);
++	if (hapd->conf->wavetail_controller_handshake)
++		hostapd_ubus_notify(hapd, "assoc", sta->addr);
+ 	ieee802_1x_notify_port_enabled(sta->eapol_sm, 1);
+ 
+ #ifdef CONFIG_FILS
+diff --git a/src/ap/sta_info.c b/src/ap/sta_info.c
+index 619f2c7..255a26e 100644
+--- a/src/ap/sta_info.c
++++ b/src/ap/sta_info.c
+@@ -294,8 +294,10 @@ static void __ap_free_sta(struct hostapd_data *hapd, struct sta_info *sta)
+ 		return;
+ 	}
+ #endif /* CONFIG_IEEE80211BE */
+-	if (!sta->skip_kernel_delete)
++	if (!sta->skip_kernel_delete) {
+ 		hostapd_drv_sta_remove(hapd, sta->addr);
++		sta->wavetail_kernel_added = 0;
++	}
  }
  
-+static inline void hostapd_ubus_notify_wavetail_auth(struct hostapd_data *hapd, const u8 *addr,
-+					   const u8 *frame, size_t len)
-+{
-+}
+ 
+@@ -919,6 +921,21 @@ void ap_handle_timer(void *eloop_ctx, void *timeout_ctx)
+ 	if (sta->max_idle_period)
+ 		max_inactivity = (sta->max_idle_period * 1024 + 999) / 1000;
+ 
++	/* wavetail: raw split-MAC uplink frames bypass mac80211 RX, so the
++	 * driver's station inactivity counter never advances. The controller
++	 * owns liveness/authorization for split-MAC BSSes; keep the hostapd
++	 * station associated and just re-arm the timer. */
++	if (hapd->conf->wavetail_splitmac &&
++	    (sta->timeout_next == STA_NULLFUNC ||
++	     sta->timeout_next == STA_DISASSOC)) {
++		sta->timeout_next = STA_NULLFUNC;
++		if (max_inactivity <= 0)
++			max_inactivity = AP_MAX_INACTIVITY;
++		eloop_register_timeout(max_inactivity, 0, ap_handle_timer,
++				       hapd, sta);
++		return;
++	}
 +
- static inline void hostapd_ubus_notify_rssi(struct hostapd_data *hapd,
- 					    const char *type, const u8 *addr,
- 					    int rssi)
+ 	if ((sta->flags & WLAN_STA_ASSOC) &&
+ 	    (sta->timeout_next == STA_NULLFUNC ||
+ 	     sta->timeout_next == STA_DISASSOC)) {
+@@ -2474,6 +2491,7 @@ int ap_sta_re_add(struct hostapd_data *hapd, struct sta_info *sta, int check_aut
+ 
+ 	ap_sta_set_authorized(hapd, sta, 0);
+ 	hostapd_drv_sta_remove(hapd, sta->addr);
++	sta->wavetail_kernel_added = 0;
+ 	sta->flags &= ~(WLAN_STA_ASSOC | WLAN_STA_AUTH | WLAN_STA_AUTHORIZED);
+ 
+ 	if (hostapd_sta_add(hapd, sta->addr, 0, 0,
+diff --git a/src/ap/sta_info.h b/src/ap/sta_info.h
+index e2c86e8..96a73cc 100644
+--- a/src/ap/sta_info.h
++++ b/src/ap/sta_info.h
+@@ -169,6 +169,7 @@ struct sta_info {
+ 	unsigned int ft_over_ds:1;
+ 	unsigned int external_dh_updated:1;
+ 	unsigned int post_csa_sa_query:1;
++	unsigned int wavetail_kernel_added:1;
+ 
+ 	u16 auth_alg;
+ 
 diff --git a/src/ap/ubus.c b/src/ap/ubus.c
+index e986dcc..b9a4cce 100644
 --- a/src/ap/ubus.c
 +++ b/src/ap/ubus.c
 @@ -13,9 +13,15 @@
@@ -188,7 +312,7 @@ diff --git a/src/ap/ubus.c b/src/ap/ubus.c
  #include "ubus.h"
  #include "ap_drv_ops.h"
  #include "beacon.h"
-@@ -1670,9 +1676,403 @@
+@@ -1670,9 +1676,403 @@ hostapd_bss_get_sta_ies(struct ubus_context *ctx, struct ubus_object *obj,
  #endif
  
  
@@ -236,7 +360,7 @@ diff --git a/src/ap/ubus.c b/src/ap/ubus.c
 +	{ "frame", BLOBMSG_TYPE_STRING },
 +};
 +
-+/* Controller-keyed SAE: the controller computes the SAE Authentication
++/* Controller-handshake SAE: the controller computes the SAE Authentication
 + * response and hands the complete 802.11 Authentication frame here for
 + * transmission. hostapd keeps no SAE password or PMK on the AP. */
 +static int
@@ -592,7 +716,7 @@ diff --git a/src/ap/ubus.c b/src/ap/ubus.c
  #ifdef CONFIG_TAXONOMY
  	UBUS_METHOD("get_sta_ies", hostapd_bss_get_sta_ies, addr_policy),
  #endif
-@@ -1832,6 +2232,11 @@
+@@ -1832,6 +2232,11 @@ int hostapd_ubus_handle_event(struct hostapd_data *hapd, struct hostapd_ubus_req
  	if (ban)
  		return WLAN_STATUS_AP_UNABLE_TO_HANDLE_NEW_STA;
  
@@ -604,162 +728,58 @@ diff --git a/src/ap/ubus.c b/src/ap/ubus.c
  	if (!hapd->ubus.obj.has_subscribers)
  		return WLAN_STATUS_SUCCESS;
  
-diff --git a/src/ap/ieee802_11.c b/src/ap/ieee802_11.c
---- a/src/ap/ieee802_11.c
-+++ b/src/ap/ieee802_11.c
-@@ -60,6 +60,7 @@
- #include "gas_query_ap.h"
- #include "comeback_token.h"
- #include "nan_usd_ap.h"
-+#include "ubus.h"
- #include "pasn/pasn_common.h"
- #include "../../qcn_extns/cmn.h"
- #include "wpa_auth_i.h"
-@@ -3703,6 +3704,7 @@
- 
- #ifdef CONFIG_SAE
- 	if (auth_alg == WLAN_AUTH_SAE && !from_queue &&
-+	    !hapd->conf->wavetail_controller_handshake &&
- 	    (auth_transaction == 1 ||
- 	     (auth_transaction == 2 && auth_sae_queued_addr(hapd, sa)))) {
- 		/* Handle SAE Authentication commit message through a queue to
-@@ -3950,6 +3952,11 @@
- #endif /* CONFIG_IEEE80211R_AP */
- #ifdef CONFIG_SAE
- 	case WLAN_AUTH_SAE:
-+		if (hapd->conf->wavetail_controller_handshake) {
-+			hostapd_ubus_notify_wavetail_auth(hapd, sta->addr,
-+							 (const u8 *) mgmt, len);
-+			return;
-+		}
- #ifdef CONFIG_MESH
- 		if (status_code == WLAN_STATUS_SUCCESS &&
- 		    hapd->conf->mesh & MESH_ENABLED) {
-@@ -5748,7 +5755,15 @@
- 		   wpa_auth_sta_ft_tk_already_set(sta->wpa_sm),
- 		   wpa_auth_sta_fils_tk_already_set(sta->wpa_sm), type);
- 
--	if (!ap_sta_is_mld(hapd, sta) && !sta->added_unassoc &&
-+	/* wavetail: controller-handshake BSSes never install pairwise keys in
-+	 * the driver, so a retried association request must not remove/re-add
-+	 * the station and drop an in-flight controller-injected M3. Once the
-+	 * STA is in the kernel, leave it untouched and return immediately: a
-+	 * set-station call can fail or reset driver state for the same
-+	 * association. */
-+	if (!(hapd->conf->wavetail_controller_handshake &&
-+	      sta->wavetail_kernel_added) &&
-+	    !ap_sta_is_mld(hapd, sta) && !sta->added_unassoc &&
- 	    (!(sta->flags & WLAN_STA_AUTHORIZED) ||
- 	     (reassoc && sta->ft_over_ds && sta->auth_alg == WLAN_AUTH_FT) ||
- 	     (!wpa_auth_sta_ft_tk_already_set(sta->wpa_sm) &&
-@@ -5765,6 +5780,12 @@
- 		sta->ft_over_ds = 0;
- 	}
- 
-+	if (hapd->conf->wavetail_controller_handshake &&
-+	    sta->wavetail_kernel_added) {
-+		sta->added_unassoc = 0;
-+		return 0;
-+	}
-+
- 	if (sta->flags & WLAN_STA_HT)
- 		hostapd_get_ht_capab(hapd, sta->ht_capabilities, &ht_cap);
- #ifdef CONFIG_IEEE80211AC
-@@ -5822,6 +5843,8 @@
- 		return -1;
- 	}
- 
-+	if (hapd->conf->wavetail_controller_handshake)
-+		sta->wavetail_kernel_added = 1;
- 	sta->added_unassoc = 0;
- 
- 	return 0;
-@@ -8185,4 +8208,6 @@
- 	else
- 		wpa_auth_sm_event(sta->wpa_sm, WPA_ASSOC);
- 	hapd->new_assoc_sta_cb(hapd, sta, !new_assoc);
-+	if (hapd->conf->wavetail_controller_handshake)
-+		hostapd_ubus_notify(hapd, "assoc", sta->addr);
- 	ieee802_1x_notify_port_enabled(sta->eapol_sm, 1);
-diff --git a/src/ap/sta_info.c b/src/ap/sta_info.c
---- a/src/ap/sta_info.c
-+++ b/src/ap/sta_info.c
-@@ -294,8 +294,10 @@
- 		return;
- 	}
- #endif /* CONFIG_IEEE80211BE */
--	if (!sta->skip_kernel_delete)
-+	if (!sta->skip_kernel_delete) {
- 		hostapd_drv_sta_remove(hapd, sta->addr);
-+		sta->wavetail_kernel_added = 0;
-+	}
+diff --git a/src/ap/ubus.h b/src/ap/ubus.h
+index 3b1fddf..76035a1 100644
+--- a/src/ap/ubus.h
++++ b/src/ap/ubus.h
+@@ -51,6 +51,8 @@ void hostapd_ubus_remove_vlan(struct hostapd_data *hapd, struct hostapd_vlan *vl
+ int hostapd_ubus_handle_event(struct hostapd_data *hapd, struct hostapd_ubus_request *req);
+ void hostapd_ubus_handle_link_measurement(struct hostapd_data *hapd, const u8 *data, size_t len);
+ void hostapd_ubus_notify(struct hostapd_data *hapd, const char *type, const u8 *mac);
++void hostapd_ubus_notify_wavetail_auth(struct hostapd_data *hapd, const u8 *addr,
++				     const u8 *frame, size_t len);
+ void hostapd_ubus_notify_beacon_report(struct hostapd_data *hapd,
+ 				       const u8 *addr, u8 token, u8 rep_mode,
+ 				       struct rrm_measurement_beacon_report *rep,
+@@ -113,6 +115,11 @@ static inline void hostapd_ubus_notify(struct hostapd_data *hapd, const char *ty
+ {
  }
  
- 
-@@ -919,6 +921,21 @@
- 	if (sta->max_idle_period)
- 		max_inactivity = (sta->max_idle_period * 1024 + 999) / 1000;
- 
-+	/* wavetail: raw split-MAC uplink frames bypass mac80211 RX, so the
-+	 * driver's station inactivity counter never advances. The controller
-+	 * owns liveness/authorization for controller-handshake BSSes; keep the
-+	 * hostapd station associated and just re-arm the timer. */
-+	if (hapd->conf->wavetail_controller_handshake &&
-+	    (sta->timeout_next == STA_NULLFUNC ||
-+	     sta->timeout_next == STA_DISASSOC)) {
-+		sta->timeout_next = STA_NULLFUNC;
-+		if (max_inactivity <= 0)
-+			max_inactivity = AP_MAX_INACTIVITY;
-+		eloop_register_timeout(max_inactivity, 0, ap_handle_timer,
-+				       hapd, sta);
-+		return;
-+	}
++static inline void hostapd_ubus_notify_wavetail_auth(struct hostapd_data *hapd, const u8 *addr,
++					   const u8 *frame, size_t len)
++{
++}
 +
- 	if ((sta->flags & WLAN_STA_ASSOC) &&
- 	    (sta->timeout_next == STA_NULLFUNC ||
- 	     sta->timeout_next == STA_DISASSOC)) {
-@@ -2474,6 +2491,7 @@
- 
- 	ap_sta_set_authorized(hapd, sta, 0);
- 	hostapd_drv_sta_remove(hapd, sta->addr);
-+	sta->wavetail_kernel_added = 0;
- 	sta->flags &= ~(WLAN_STA_ASSOC | WLAN_STA_AUTH | WLAN_STA_AUTHORIZED);
- 
- 	if (hostapd_sta_add(hapd, sta->addr, 0, 0,
-diff --git a/src/ap/sta_info.h b/src/ap/sta_info.h
---- a/src/ap/sta_info.h
-+++ b/src/ap/sta_info.h
-@@ -169,6 +169,7 @@
- 	unsigned int ft_over_ds:1;
- 	unsigned int external_dh_updated:1;
- 	unsigned int post_csa_sa_query:1;
-+	unsigned int wavetail_kernel_added:1;
- 
- 	u16 auth_alg;
- 
-diff --git a/src/ap/wpa_auth_glue.c b/src/ap/wpa_auth_glue.c
---- a/src/ap/wpa_auth_glue.c
-+++ b/src/ap/wpa_auth_glue.c
-@@ -156,7 +156,7 @@
- #ifdef CONFIG_IEEE80211R_AP
- 	os_memcpy(wconf->mobility_domain, conf->mobility_domain,
- 		  MOBILITY_DOMAIN_ID_LEN);
--	if (1 || conf->r0_key_holder_bssid) {
-+	if (conf->r0_key_holder_bssid) {
- 		sprintf((char *)wconf->r0_key_holder, "%02X%02X%02X%02X%02X%02X", MAC2STR(conf->bssid));
- 		wconf->r0_key_holder_len = 12;
- 	} else if (conf->nas_identifier &&
+ static inline void hostapd_ubus_notify_rssi(struct hostapd_data *hapd,
+ 					    const char *type, const u8 *addr,
+ 					    int rssi)
+diff --git a/src/ap/wpa_auth.h b/src/ap/wpa_auth.h
+index 92964fb..4007284 100644
+--- a/src/ap/wpa_auth.h
++++ b/src/ap/wpa_auth.h
+@@ -236,6 +236,8 @@ struct wpa_auth_config {
+ #endif /* CONFIG_IEEE80211R_AP */
+ 	int disable_gtk;
+ 	int ap_mlme;
++	/* wavetail: split-MAC BSS (gre-raw-crypted): APs do not receive PMKs. */
++	int wavetail_splitmac;
+ #ifdef CONFIG_TESTING_OPTIONS
+ 	double corrupt_gtk_rekey_mic_probability;
+ 	u8 own_ie_override[MAX_OWN_IE_OVERRIDE];
 diff --git a/src/ap/wpa_auth_ft.c b/src/ap/wpa_auth_ft.c
+index 8c82da8..58dff9e 100644
 --- a/src/ap/wpa_auth_ft.c
 +++ b/src/ap/wpa_auth_ft.c
-@@ -3800,6 +3800,40 @@
+@@ -3800,6 +3800,42 @@ static int wpa_ft_process_auth_req(struct wpa_state_machine *sm,
  		goto pmk_r1_derived;
  	}
  
-+	/* wavetail controller-handshake FT: the controller preloads the XXKey as a
-+	 * PMKSA entry via PMKSA_ADD. Derive PMK-R0/R1 from that entry so a
-+	 * keyless AP can still run the FT authentication protocol. */
-+	{
++	/* wavetail FT PMKSA pre-seeding: when splitmac is false the controller
++	 * distributes the XXKey as a PMKSA entry (via PMKSA_ADD) to APs that
++	 * hold PMKs, regardless of whether the AP or controller performed the
++	 * 4-way handshake. Derive PMK-R0/R1 from that entry so the target AP
++	 * can run the FT authentication protocol without RRB peers. */
++	if (!conf->wavetail_splitmac) {
 +		struct rsn_pmksa_cache_entry *pmksa;
 +		u8 pmk_r0[PMK_LEN], pmk_r0_name[WPA_PMK_NAME_LEN];
 +
@@ -785,7 +805,7 @@ diff --git a/src/ap/wpa_auth_ft.c b/src/ap/wpa_auth_ft.c
 +			radius_cui_len = 0;
 +			session_timeout = 0;
 +			wpa_printf(MSG_DEBUG,
-+				   "FT: Derived PMK-R1 from controller PMKSA");
++				   "FT: Derived PMK-R1 from pre-seeded PMKSA");
 +			goto pmk_r1_derived;
 +		}
 +	}
@@ -793,3 +813,24 @@ diff --git a/src/ap/wpa_auth_ft.c b/src/ap/wpa_auth_ft.c
  	if (wpa_ft_pull_pmk_r1(sm, ies, ies_len, parse.rsn_pmkid) < 0) {
  		wpa_printf(MSG_DEBUG,
  			   "FT: Did not have matching PMK-R1 and either unknown or blocked R0KH-ID or NAK from R0KH");
+diff --git a/src/ap/wpa_auth_glue.c b/src/ap/wpa_auth_glue.c
+index 4bf4156..24b0a5d 100644
+--- a/src/ap/wpa_auth_glue.c
++++ b/src/ap/wpa_auth_glue.c
+@@ -156,7 +156,7 @@ static void hostapd_wpa_auth_conf(struct hostapd_iface *iface,
+ #ifdef CONFIG_IEEE80211R_AP
+ 	os_memcpy(wconf->mobility_domain, conf->mobility_domain,
+ 		  MOBILITY_DOMAIN_ID_LEN);
+-	if (1 || conf->r0_key_holder_bssid) {
++	if (conf->r0_key_holder_bssid) {
+ 		sprintf((char *)wconf->r0_key_holder, "%02X%02X%02X%02X%02X%02X", MAC2STR(conf->bssid));
+ 		wconf->r0_key_holder_len = 12;
+ 	} else if (conf->nas_identifier &&
+@@ -182,6 +182,7 @@ static void hostapd_wpa_auth_conf(struct hostapd_iface *iface,
+ #ifdef CONFIG_HS20
+ 	wconf->disable_gtk = conf->disable_dgaf;
+ #endif /* CONFIG_HS20 */
++	wconf->wavetail_splitmac = conf->wavetail_splitmac;
+ #ifdef CONFIG_TESTING_OPTIONS
+ 	wconf->corrupt_gtk_rekey_mic_probability =
+ 		iconf->corrupt_gtk_rekey_mic_probability;

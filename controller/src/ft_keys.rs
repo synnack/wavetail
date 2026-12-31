@@ -1,8 +1,9 @@
 //! IEEE 802.11r FT key hierarchy and IE helpers used by the controller.
 //!
-//! Hostapd owns FT on AP-authenticated BSSes. On controller-keyed BSSes the
-//! controller owns the EAP and 4-way handshake, so it must derive the same
-//! PMK-R0 / PMK-R1 / PTK values hostapd uses and include the FT IEs in M3.
+//! Hostapd runs FT authentication on non-split-MAC BSSes. On
+//! controller-handshake BSSes the controller owns the EAP and 4-way handshake,
+//! so it must derive the same PMK-R0 / PMK-R1 / PTK values hostapd uses and
+//! include the FT IEs in M3. Split-MAC APs hold no PMKs.
 //! The KDFs and layouts here match hostapd's `wpa_derive_pmk_r0`,
 //! `wpa_derive_pmk_r1`, `wpa_pmk_r1_to_ptk`, `wpa_write_mdie`,
 //! `wpa_write_ftie`, and `rsn_pmkid`.

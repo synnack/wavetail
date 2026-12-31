@@ -7,7 +7,6 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-pub(crate) const RADIUS_FIXED_HEADER_LEN: usize = 4;
 pub(crate) const RADIUS_HEADER_LEN: usize = 20;
 pub(crate) const RADIUS_MAX_PACKET_LEN: usize = 4096;
 pub(crate) const RADIUS_AUTHENTICATOR_LEN: usize = 16;
@@ -650,42 +649,6 @@ pub const EAP_FRAMED_MTU: u32 = 1400;
     out
 }
 
-/// Validate an EAP packet carried in one or more EAP-Message attributes
-/// (RFC 3748 §4, RFC 3579 §2.2/§3.1) without allocating a concatenated copy:
-/// Code/Length fields, exact total length, and optional expected Code.
-#[must_use]
-pub(crate) fn eap_attrs_valid(packet: &Packet, expected_code: Option<u8>) -> bool {
-    let mut first = [0u8; 4];
-    let mut have = 0usize;
-    let mut total = 0usize;
-    for a in &packet.attrs {
-        if a.typ != ATTR_EAP_MESSAGE {
-            continue;
-        }
-        if have < first.len() {
-            let take = (first.len() - have).min(a.value.len());
-            first[have..have + take].copy_from_slice(&a.value[..take]);
-            have += take;
-        }
-        total += a.value.len();
-    }
-    if total < EAP_HEADER_LEN || have < EAP_HEADER_LEN {
-        return false;
-    }
-    let len = u16::from_be_bytes([first[2], first[3]]) as usize;
-    if len != total {
-        return false;
-    }
-    if expected_code.is_some_and(|c| first[0] != c) {
-        return false;
-    }
-    match first[0] {
-        1 | 2 => len >= 5,
-        3 | 4 => len == EAP_HEADER_LEN,
-        _ => false,
-    }
-}
-
 /// Validate a standalone EAP packet (RFC 3748 §4): Code/Length and exact size.
 #[must_use]
 pub(crate) fn eap_packet_valid(eap: &[u8], expected_code: Option<u8>) -> bool {
@@ -1151,11 +1114,6 @@ fn ssid_from_called_station_str(s: &str) -> Option<&str> {
     None
 }
 
-/// Extract SSID from Called-Station-Id (format: "AA-BB-CC-DD-EE-FF:SSID")
-pub(crate) fn ssid_from_called_station(s: &str) -> Option<String> {
-    ssid_from_called_station_str(s).map(str::to_string)
-}
-
 /// Collect the three identity attributes used by accept capture in one pass.
 fn wire_attr_values(raw: &[u8]) -> (Option<&str>, Option<&str>, Option<&str>) {
     let (mut user, mut calling, mut called) = (None, None, None);
@@ -1357,31 +1315,6 @@ fn capture_pmk_from_accept_wire_inner(
         req_user, req_calling, req_called,
         pkt_user, pkt_calling, pkt_called,
         store, batch,
-    )
-}
-
-/// Capture PMK from an Access-Accept whose MS-MPPE keys were already
-/// decrypted, avoiding a second MSK extraction on the proxy hot path.
-pub(crate) fn capture_pmk_from_accept_with_msk(
-    packet: &Packet,
-    request: &Packet,
-    recv: &[u8],
-    send: &[u8],
-    store: &StateStore,
-) -> Result<Option<CapturedPmk>, String> {
-    let mut msk = Vec::with_capacity(recv.len() + send.len());
-    msk.extend_from_slice(recv);
-    msk.extend_from_slice(send);
-    capture_pmk_from_msk_owned(
-        msk,
-        request.get_str(ATTR_USER_NAME),
-        request.get_str(ATTR_CALLING_STATION_ID),
-        request.get_str(ATTR_CALLED_STATION_ID),
-        packet.get_str(ATTR_USER_NAME),
-        packet.get_str(ATTR_CALLING_STATION_ID),
-        packet.get_str(ATTR_CALLED_STATION_ID),
-        store,
-        None,
     )
 }
 
