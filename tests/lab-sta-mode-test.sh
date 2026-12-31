@@ -45,6 +45,10 @@ if [ "$1" = "link" ] && [ "$2" = "show" ] && [ "$3" = "dev" ]; then
         *) exit 1 ;;
     esac
 fi
+if [ "$1" = "-6" ] && [ "$2" = "addr" ] && [ "$3" = "show" ]; then
+    echo "2: sta-2g    inet6 fe80::ca:ff:fe00:1/64 scope link"
+    exit 0
+fi
 if [ "$1" = "-4" ] && [ "$2" = "-o" ] && [ "$3" = "addr" ] && [ "$4" = "show" ]; then
     case "$6" in
         sta-2g) echo "2: sta-2g    inet 10.255.100.210/24 brd 10.255.100.255 scope global sta-2g" ;;

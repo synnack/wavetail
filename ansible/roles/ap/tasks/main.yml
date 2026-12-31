@@ -166,7 +166,7 @@
 - name: Ensure AP VXLAN userspace and kernel packages are installed
   ansible.builtin.raw: |
     set -e
-    for p in kmod-vxlan ip-full ip-bridge kmod-nft-bridge; do
+    for p in kmod-vxlan ip-full ip-bridge kmod-nft-bridge wpa-cli; do
       apk info -e "$p" >/dev/null 2>&1 || apk add --no-cache "$p"
     done
 

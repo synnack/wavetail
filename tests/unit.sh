@@ -371,6 +371,8 @@ console.log("chart gap tests OK");
 '
 echo "== Lab STA mode event-driven helper =="
 sh tests/lab-sta-mode-test.sh
+echo "== Radio mode switching helper =="
+sh tests/radio-mode-test.sh
 echo "== Floorplan import worker tests =="
 if [ -x /opt/wavetail-floorplan-venv/bin/python ]; then
   /opt/wavetail-floorplan-venv/bin/python controller/worker/test_worker.py

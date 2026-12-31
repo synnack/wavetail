@@ -113,7 +113,20 @@ stop_dhcp() {
 case "\$event" in
   CONNECTED)
     stop_dhcp
-    odhcp6c -s /bin/true -Nnone -t 5 -e -l 7 -p "\$pid_odhcp" "\$iface" >"$tmp/wavetail-lab-$iface.odhcp6c.log" 2>&1 &
+    (
+      while :; do
+        link_info=\$(ip -6 addr show dev "\$iface" scope link 2>/dev/null)
+        case "\$link_info" in
+          *fe80::*)
+            case "\$link_info" in
+              *tentative*) ;;
+              *) break ;;
+            esac
+            ;;
+        esac
+      done
+      exec odhcp6c -s /bin/true -Nnone -t 5 -e -l 7 -p "\$pid_odhcp" "\$iface"
+    ) >"$tmp/wavetail-lab-$iface.odhcp6c.log" 2>&1 &
     echo \$! > "\$pid_odhcp"
     udhcpc -B -f -i "\$iface" -n -q -t 8 -T 2 -s "$tmp/wavetail-lab-$iface.dhcp.script" >"$tmp/wavetail-lab-$iface.dhcp.log" 2>&1 &
     echo \$! > "\$pid_dhcp"
@@ -214,9 +227,6 @@ setup_band() {
     write_wpa_conf "$conf" "$ssid" "$bssid" "$ctrl"
     write_action_script "$iface" "$action"
     write_dhcp_script "$iface" "$pref" "$dhcp_script"
-    if ! ns_exec "$ns" ip -6 addr show dev "$iface" scope link 2>/dev/null | grep -q "fe80::"; then
-        ns_exec "$ns" ip link set "$iface" down 2>/dev/null || true
-    fi
     ns_exec "$ns" ip link set "$iface" up 2>/dev/null || true
     ns_exec "$ns" wpa_supplicant -Dnl80211 -i "$iface" -c "$conf" -B -W \
         -P "$tmp/wavetail-lab-$iface.pid"
