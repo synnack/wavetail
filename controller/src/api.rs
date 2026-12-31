@@ -4144,6 +4144,20 @@ async fn route_read(
             let ranges = crate::locate::client_range_observations(store, &canonical, at);
             let bearings = crate::locate::client_bearing_observations(store, &canonical, at);
             let bearing_vectors = crate::locate::client_bearing_vectors(store, &canonical, at);
+            let serving_ap = store
+                .get(
+                    &StateKey::UserField { client: canonical.clone(), field: "ap".into() },
+                    at,
+                )
+                .and_then(|v| v.as_str().map(String::from));
+            let ap_rssi_dbm = crate::telemetry::latest_station_signal(&canonical).await;
+            let anchor_rows = crate::locate::client_anchor_rows(
+                store,
+                &canonical,
+                at,
+                serving_ap.as_deref(),
+                ap_rssi_dbm,
+            );
             let anchors = crate::locate::anchor_table(store, at);
             let fix = crate::locate::localize_with_bearings(store, &obs, &ranges, &bearings, at)
                 .or_else(|| crate::locate::laterate(&obs, &anchors));
@@ -4156,6 +4170,7 @@ async fn route_read(
                     "ranges": ranges.len(),
                     "bearings": bearings.len(),
                     "bearing_vectors": bearing_vectors,
+                    "anchor_rows": anchor_rows,
                     "fix": fix,
                     // Schematic floor plan with the position and its certainty
                     // circle drawn on top (none when unfixed / no floor model).

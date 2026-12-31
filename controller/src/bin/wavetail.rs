@@ -127,8 +127,10 @@ const ROUTED_INTERFACE_PROPS: &[&str] = &["subnet-ipv4", "subnet-ipv6", "dhcp", 
 const GROUP_PROPS: &[&str] = &["site", "country", "ap-ipsec", "ap-wireguard", "mtu", "uci", "radio"];
 const AP_PROPS: &[&str] = &[
     "site", "country", "ap-ipsec", "ap-wireguard", "mtu", "floor", "position", "height", "facing",
-    "azimuth", "elevation", "txpower", "antenna-gain", "antenna-profile", "uci", "radio", "ap-group",
+    "azimuth", "elevation", "txpower", "antenna-gain", "antenna-profile", "uci", "radio", "bearing",
+    "ap-group",
 ];
+const BEARING_PROPS: &[&str] = &["antenna-spacing-mm", "phase-offset-deg", "bearing-offset-deg"];
 const ANTENNA_PROFILES: &[&str] = &["ceiling-omni", "omni", "wall-panel", "directional"];
 const UI_USER_PROPS: &[&str] = &["password-hash", "role", "disabled", "password"];
 const API_KEY_PROPS: &[&str] = &["key", "key-generate", "role", "key-hash"];
@@ -400,6 +402,20 @@ fn resolve_path_args(args: &[String]) -> Result<Vec<String>, String> {
         } else {
             out.extend(rest[2..].iter().cloned());
         }
+    } else if root == "ap" && prop == "bearing" {
+        if let Some(band_tok) = rest.get(2) {
+            let band = unique_prefix(band_tok, BANDS)?;
+            out.push(band.to_string());
+            if let Some(child_tok) = rest.get(3) {
+                let child = unique_prefix(child_tok, BEARING_PROPS)?;
+                out.push(child.to_string());
+                out.extend(rest[4..].iter().cloned());
+            } else {
+                out.extend(rest[3..].iter().cloned());
+            }
+        } else {
+            out.extend(rest[2..].iter().cloned());
+        }
     } else if root == "vlan" && prop == "routed-interface" {
         if let Some(child_tok) = rest.get(2) {
             let child = unique_prefix(child_tok, ROUTED_INTERFACE_PROPS)?;
@@ -631,6 +647,10 @@ fn active_value_context(tokens: &[&str]) -> Option<(&'static str, String)> {
         let prop = unique_prefix(rest[4], RADIO_CHILDREN).ok()?;
         return Some((root, prop.to_string()));
     }
+    if root == "ap" && rest.len() >= 5 && rest[2] == "bearing" {
+        let prop = unique_prefix(rest[4], BEARING_PROPS).ok()?;
+        return Some((root, prop.to_string()));
+    }
     None
 }
 
@@ -740,6 +760,15 @@ fn path_completion(rest: &[&str], ctx: &CompletionContext, with_values: bool) ->
                 "radio-profile" => ctx.radio_profiles.clone(),
                 _ => Vec::new(),
             };
+        }
+        return Vec::new();
+    }
+    if root == "ap" && prop == "bearing" {
+        if rest.len() == 3 {
+            return BANDS.iter().map(|s| (*s).to_string()).collect();
+        }
+        if rest.len() == 4 {
+            return BEARING_PROPS.iter().map(|s| (*s).to_string()).collect();
         }
         return Vec::new();
     }
@@ -4056,6 +4085,21 @@ ap "ap1" {
         let v: Vec<String> = ["ap-group", "default", "country", "NL"]
             .iter().map(|s| (*s).to_string()).collect();
         assert_eq!(set_path_and_value(&v).unwrap(), ("ap-group.default.country".into(), "NL".into()));
+    }
+
+    #[test]
+    fn set_path_supports_ap_bearing_calibration() {
+        let args: Vec<String> = ["set", "ap", "ap1", "bearing", "5g", "antenna-spacing-mm", "30.0"]
+            .iter().map(|s| (*s).to_string()).collect();
+        let resolved = resolve_command_tokens(&args).unwrap();
+        assert_eq!(
+            resolved,
+            vec!["set", "ap", "ap1", "bearing", "5g", "antenna-spacing-mm", "30.0"],
+        );
+        assert_eq!(
+            set_path_and_value(&resolved[1..]).unwrap(),
+            ("ap.ap1.bearing.5g.antenna-spacing-mm".into(), "30.0".into()),
+        );
     }
 
     #[test]

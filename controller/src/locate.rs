@@ -1014,9 +1014,14 @@ pub fn client_anchor_rows(
 ) -> Vec<LocateAnchorRow> {
     let anchors = anchor_table(store, at);
     let mut bssid_to_ap = HashMap::new();
+    let mut bssid_freq_hz = HashMap::new();
     for (ap, bsses) in crate::neighbor::all_ap_bss(store, at) {
         for b in bsses {
-            bssid_to_ap.insert(b.bssid.to_ascii_lowercase(), ap.clone());
+            let key = b.bssid.to_ascii_lowercase();
+            if let Some(freq) = crate::rf::band_frequency_hz(crate::neighbor::op_class_band(b.op_class)) {
+                bssid_freq_hz.insert(key.clone(), freq);
+            }
+            bssid_to_ap.insert(key, ap.clone());
         }
     }
     let mut rows: HashMap<String, LocateAnchorRow> = HashMap::new();
@@ -1057,13 +1062,30 @@ pub fn client_anchor_rows(
         entry.bearing_sigma_deg = Some(v.sigma_deg);
         entry.bearing_method = Some(v.method);
     }
-    if let Some(rssi) = ap_rssi_dbm {
-        if let Some(serving) = serving_ap {
-            for entry in rows.values_mut() {
-                if entry.ap == serving {
-                    entry.ap_rssi_dbm = Some(rssi);
-                }
+    // Clients without FTM/11az support still yield an RSSI-derived distance
+    // estimate. Prefer the beacon-report RCPI (client-heard AP) and fall back
+    // to the serving AP's station signal (AP-heard client); label the source
+    // so the UI never presents it as a time-of-flight range.
+    for (key, entry) in &mut rows {
+        if let Some(rssi) = ap_rssi_dbm {
+            if serving_ap.is_some_and(|serving| serving == entry.ap) {
+                entry.ap_rssi_dbm = Some(rssi);
             }
+        }
+        if entry.range_m.is_some() {
+            continue;
+        }
+        let (rssi, method) = match (entry.client_rssi_dbm, entry.ap_rssi_dbm) {
+            (Some(v), _) => (v, "rssi"),
+            (None, Some(v)) => (v, "rssi-ap"),
+            _ => continue,
+        };
+        let Some((_, _, _, eirp)) = anchors.get(key) else { continue };
+        let Some(freq_hz) = bssid_freq_hz.get(key).copied() else { continue };
+        let pl_1m = 20.0 * (freq_hz / 1e6).log10() - 27.55;
+        if let Some(distance_m) = rssi_range_m(rssi, *eirp, pl_1m) {
+            entry.range_m = Some(distance_m);
+            entry.range_method = Some(method.into());
         }
     }
     let mut out: Vec<LocateAnchorRow> = rows.into_values().collect();
@@ -1538,6 +1560,44 @@ mod tests {
                 assert_eq!(row.ap_rssi_dbm, None);
             }
         }
+    }
+
+    #[test]
+    fn anchor_rows_derive_rssi_range_without_ftm() {
+        let store = three_anchor_store();
+        let now = crate::now_ms();
+        let anchors = anchor_table(&store, now);
+        let truth = (7.0, 9.0);
+        let client = "02:00:00:00:00:79";
+        record_observations(&store, client, &rcpi_observations_at(&anchors, truth.0, truth.1));
+        let rows = client_anchor_rows(&store, client, now, Some("ap1"), Some(-55.0));
+        assert_eq!(rows.len(), 3);
+        for row in &rows {
+            assert!(row.range_m.is_some(), "RCPI yields a fallback distance: {row:?}");
+            assert_eq!(row.range_method.as_deref(), Some("rssi"), "{row:?}");
+            assert!(row.bearing_rays_deg.is_empty());
+        }
+    }
+
+    #[test]
+    fn anchor_rows_derive_ap_rssi_range_when_client_report_missing() {
+        let store = three_anchor_store();
+        let now = crate::now_ms();
+        let anchors = anchor_table(&store, now);
+        let truth = (7.0, 9.0);
+        seed_bearing_calibrations(&store, 30.0, 0.0);
+        let client = "02:00:00:00:00:7a";
+        let bearings = bearing_observations_at(&anchors, truth.0, truth.1, 30.0, 0.0);
+        let ap1 = bearings.iter().find(|b| b.bssid == "02:00:00:00:00:01").unwrap();
+        record_bearing_observations(&store, client, std::slice::from_ref(ap1));
+        let rows = client_anchor_rows(&store, client, now, Some("ap1"), Some(-55.0));
+        let row = rows.iter().find(|r| r.ap == "ap1")
+            .expect("serving anchor row");
+        assert_eq!(row.ap, "ap1");
+        assert_eq!(row.client_rssi_dbm, None);
+        assert_eq!(row.ap_rssi_dbm, Some(-55.0));
+        assert!(row.range_m.is_some(), "AP RSSI yields a fallback distance: {row:?}");
+        assert_eq!(row.range_method.as_deref(), Some("rssi-ap"));
     }
 
     #[test]
