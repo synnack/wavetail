@@ -21,6 +21,14 @@
   register: ap_ca_b64
   changed_when: false
 
+- name: Set AP hostname
+  ansible.builtin.raw: |
+    uci set system.@system[0].hostname='{{ inventory_hostname }}'
+    uci set network.lan.hostname='{{ inventory_hostname }}'
+    uci commit system
+    uci commit network
+    echo '{{ inventory_hostname }}' > /proc/sys/kernel/hostname
+
 - name: Configure AP NTP
   ansible.builtin.raw: |
     uci -q get system.ntp >/dev/null 2>&1 || uci set system.ntp=timeserver
@@ -125,11 +133,13 @@
     if [ -x /etc/init.d/wavetail-telemetry ]; then
       uci set wavetail-telemetry.main.enabled=1
       uci commit wavetail-telemetry
+      /etc/init.d/wavetail-telemetry enable
       /etc/init.d/wavetail-telemetry restart
     fi
     if [ -x /etc/init.d/wavetail-agent ]; then
       uci set wavetail-agent.main.enabled=1
       uci commit wavetail-agent
+      /etc/init.d/wavetail-agent enable
       /etc/init.d/wavetail-agent restart
     fi
 
