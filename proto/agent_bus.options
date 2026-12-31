@@ -10,7 +10,7 @@ wavetail.EapolReport.src max_size:18
 wavetail.EapolReport.dst max_size:18
 wavetail.EapolReport.frame max_size:512
 wavetail.EapolReport.iface max_size:16
-wavetail.EapReport.frame max_size:1024
+wavetail.EapReport.frame max_size:2048
 wavetail.EapReport.iface max_size:16
 wavetail.ClientAssocReport.mac max_size:18
 wavetail.ClientAssocReport.band max_size:4
@@ -24,14 +24,20 @@ wavetail.BindingReport.ipv6 max_size:64
 wavetail.BindingReport.ap_ip max_size:64
 wavetail.AuthReport.mac max_size:18
 wavetail.AuthReport.iface max_size:16
-wavetail.AuthReport.frame max_size:512
+wavetail.AuthReport.frame max_size:2048
 wavetail.AuthorizeAction.mac max_size:18
 wavetail.AuthorizeAction.method max_size:16
 wavetail.EapolResponse.detail max_size:64
 wavetail.EapolResponse.authorize max_count:8
-wavetail.EapResponse.frames max_count:8 max_size:512
+wavetail.EapolResponse.frames max_count:8 max_size:512
+wavetail.EapResponse.frames max_count:8 max_size:2048
 wavetail.ClientResponse.mac max_size:18
 wavetail.ClientResponse.owner max_size:64
+wavetail.ClientResponse.frames max_count:8 max_size:512
+wavetail.InstallKeyPush.mac max_size:18
+wavetail.InstallKeyPush.iface max_size:32
+wavetail.InstallKeyPush.tk max_size:16
+wavetail.InstallKeyPush.suite max_size:8
 wavetail.BindingResponse.mac max_size:18
 wavetail.BindingResponse.ip max_size:64
 wavetail.BindingResponse.ap_ip max_size:64

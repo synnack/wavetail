@@ -99,6 +99,7 @@ message EapolResponse {
   bool ok = 1;
   string detail = 2;
   repeated AuthorizeAction authorize = 3;
+  repeated bytes frames = 4;
 }
 
 message EapResponse {
@@ -112,6 +113,14 @@ message ClientResponse {
   string owner = 3;
   uint64 owner_epoch = 4;
   bool m1_sent = 5;
+  repeated bytes frames = 6;
+}
+
+message InstallKeyPush {
+  string mac = 1;
+  string iface = 2;
+  bytes tk = 3;
+  string suite = 4;
 }
 
 message BindingResponse {

@@ -110,6 +110,13 @@ impl ProfileInfo {
     }
 }
 
+/// Controller-handshake BSSes whose AP still does 802.11 crypto need the
+/// agent to relay EAP/EAPOL frames and install the controller-derived PTK.
+#[must_use]
+pub(crate) fn is_agent_relayed(profile: &ProfileInfo) -> bool {
+    profile.controller_handshake && !profile.is_splitmac() && !profile.tunnel_mode.is_empty()
+}
+
 fn profile_from_value(v: &serde_json::Value) -> Option<ProfileInfo> {
     let ssid = v.get("ssid")?.as_str()?.to_string();
     Some(ProfileInfo {
@@ -840,6 +847,38 @@ mod tests {
         assert_eq!(names, vec!["ap1/w2v5", "ap2/w2v5", "ap3/w2v5"]);
         assert!(!names.iter().any(|n| n.contains("far")), "far AP is not a neighbor");
         assert!(!names.iter().any(|n| n.contains("otherssid")));
+    }
+
+    #[test]
+    fn agent_relay_applies_only_to_non_split_controller_handshake() {
+        let s = StateStore::new("relay-profile-test");
+        let set = |iface: &str, tunnel: &str, ctrl: bool| {
+            s.set_local(
+                StateKey::UserField {
+                    client: "ap:ap1".into(),
+                    field: format!("profile:{iface}"),
+                },
+                serde_json::json!({
+                    "ifaces": iface,
+                    "ifname": iface,
+                    "ssid": "ssid",
+                    "encryption": "wpa2",
+                    "key": "",
+                    "tunnel_mode": tunnel,
+                    "controller_handshake": ctrl,
+                }),
+                None,
+            );
+        };
+        set("local", "local-breakout", true);
+        set("vxlan", "vxlan", true);
+        set("raw", "gre-raw-crypted", true);
+        set("ap", "local-breakout", false);
+        let at = crate::now_ms();
+        assert!(is_agent_relayed(&profile_for(&s, "ap1", "local", at).unwrap()));
+        assert!(is_agent_relayed(&profile_for(&s, "ap1", "vxlan", at).unwrap()));
+        assert!(!is_agent_relayed(&profile_for(&s, "ap1", "raw", at).unwrap()));
+        assert!(!is_agent_relayed(&profile_for(&s, "ap1", "ap", at).unwrap()));
     }
 
     #[test]

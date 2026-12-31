@@ -157,6 +157,8 @@ pub struct EapolResponse {
     pub detail: ::prost::alloc::string::String,
     #[prost(message, repeated, tag = "3")]
     pub authorize: ::prost::alloc::vec::Vec<AuthorizeAction>,
+    #[prost(bytes = "vec", repeated, tag = "4")]
+    pub frames: ::prost::alloc::vec::Vec<::prost::alloc::vec::Vec<u8>>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct EapResponse {
@@ -177,6 +179,19 @@ pub struct ClientResponse {
     pub owner_epoch: u64,
     #[prost(bool, tag = "5")]
     pub m1_sent: bool,
+    #[prost(bytes = "vec", repeated, tag = "6")]
+    pub frames: ::prost::alloc::vec::Vec<::prost::alloc::vec::Vec<u8>>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct InstallKeyPush {
+    #[prost(string, tag = "1")]
+    pub mac: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub iface: ::prost::alloc::string::String,
+    #[prost(bytes = "vec", tag = "3")]
+    pub tk: ::prost::alloc::vec::Vec<u8>,
+    #[prost(string, tag = "4")]
+    pub suite: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct BindingResponse {

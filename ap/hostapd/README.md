@@ -47,6 +47,8 @@ has been removed.
 | suppress | `hostapd.c` `hostapd_notif_assoc` | controller-handshake BSS skips hostapd's own 802.1X/4-way state machine |
 | authorize | `ubus.c` | `wavetail_authorize` sets the mac80211 authorized flag |
 | auth-tx | `ubus.c` | `wavetail_auth_tx` injects controller-computed SAE Authentication frames |
+| eapol-tx | `ubus.c` | `wavetail_eapol_tx` sends a controller-built EAPOL payload through `hostapd_drv_hapd_send_eapol` on non-split-MAC controller-handshake BSSes |
+| install-key | `ubus.c` | `wavetail_install_key` installs the controller-derived pairwise TK (`hostapd_drv_set_key`, `KEY_FLAG_PAIRWISE_RX_TX`) and authorizes the station after M4 |
 | split-MAC | `ieee802_11.c`, `sta_info.c` | split-MAC BSSes install no driver keys and re-arm the inactivity timer because raw uplink frames bypass mac80211 RX |
 | FT PMKSA | `wpa_auth_ft.c` | for non-split-MAC BSSes (`!wavetail_splitmac`), derive PMK-R0/R1 from the controller-preloaded PMKSA so the target AP can run FT authentication without RRB peers; independent of who performed the 4-way handshake |
 | helpers | `ubus.c` | `wavetail_sta_key`, `wavetail_sta_pmk`, `wavetail_sta_info`, `wavetail_pmksa_add/del` |
@@ -60,12 +62,16 @@ no IGTK is needed on the AP unless BIGTK is configured.
 `apply_profiles_multi` writes `option wavetail_controller_handshake '1'` from
 the desired-state `controller_handshake` boolean and `option wavetail_splitmac
 '1'` when the profile's `tunnel_mode` is `gre-raw-crypted`. It collects the BSS
-netdev MACs after `wifi reconf` and writes the controller-handshake BSSIDs to
-`/sys/module/mt76/parameters/wavetail_keyed_bssids` (and into the raw-BSSID
-list). The authorize command travels from the controller in the desired-state
-response (`authorize: [mac,...]`) and via `/v1/agent/client` and
-`/v1/agent/eapol` response bodies; the agent maps MAC→BSS ifname and calls
-`ubus call hostapd.<ifname> wavetail_authorize`.
+netdev MACs after `wifi reconf`: the driver raw/keyed BSSID lists carry the
+split-MAC set, while the agent's local MAC→BSS map covers every
+controller-handshake BSS. For non-split-MAC controller-handshake BSSes the
+agent sniffs client EAP/EAPOL frames on a monitor interface, posts them to
+`/v1/agent/eap` or `/v1/agent/eapol`, injects controller-returned frames via
+`ubus call hostapd.<ifname> wavetail_eapol_tx`, and installs the pairwise key
+via `wavetail_install_key` after M4. Split-MAC BSSes keep the raw controller
+path. For AP-handshake shadow BSSes the authorize hint still travels in the
+desired-state response (`authorize: [mac,...]`) and `/v1/agent/eapol`; the
+agent maps MAC→BSS ifname and calls `wavetail_authorize`.
 
 ## Wire formats (verified against wpa_supplicant 2.11 sources)
 
@@ -89,7 +95,7 @@ response (`authorize: [mac,...]`) and via `/v1/agent/client` and
 - Patch is written against hostapd 2024-09-15 (OpenWrt 24.10/25.12) and
   needs a `make package/hostapd/{clean,compile} V=s` pass in the SDK;
   context lines may need rebasing like any OpenWrt patch.
-- **Wired end-to-end (split-MAC):**
+- **Wired end-to-end (controller handshake, split-MAC and non-split-MAC):**
   1. **Controller-handshake BSS registry**: agent POSTs `/v1/agent/keyed`
      `[{"ifname","mac"}]` after each apply (writes
      `wavetail_keyed_bssids` + enforces handshake ⊆ raw first). Controller
@@ -124,9 +130,12 @@ response (`authorize: [mac,...]`) and via `/v1/agent/client` and
      client), Stop with Idle Timeout when the TK dies. Sessions mirror
      into `radius_session` state so `wavetail show users` and ClickHouse
      see them.
-- **Non-split-MAC controller-handshake enterprise:** the controller endpoint
-  `/v1/agent/eap` and EAP relay exist, but the production agent still needs
-  the EAP/EAPOL frame relay and AP PTK install path wired.
+- **Non-split-MAC controller-handshake enterprise:** wired end-to-end through
+  the production agent: the monitor relays client EAP/EAPOL to the controller,
+  the controller returns EAP/EAPOL frames in the response, and the agent
+  injects them via `wavetail_eapol_tx`; M4 pushes `wavetail_install_key`,
+  which programs the PTK in the AP driver and authorizes the station. The
+  agent authorizes/installs no keys for split-MAC BSSes.
 - **Protected deauth for PMF clients**: before clearing the PTKSA on
   kick/reauth/blacklist, the controller builds an 802.11w CCMP/GCMP
   protected Deauthentication frame with the client's TK (802.11-2020

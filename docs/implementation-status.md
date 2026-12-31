@@ -39,12 +39,16 @@ Two parts:
   restricted roles are active.
 - **EAP relay** for controller-handshake enterprise BSSes: the controller is
   the NAS, terminates EAP, drives EAP-TLS/TTLS/PEAP conversations toward the
-  local loopback FreeRADIUS EAP engine, captures MSK/PMK, and injects M1/M3
-  directly. EAPOL/EAP frames arrive over the raw split-MAC path
-  (`gre-raw-crypted`) or the mTLS agent bus (`/v1/agent/eap`). Exchanges run
-  on the async agent bus and Tokio UDP reactor with per-session sockets,
-  per-server RADIUS identifiers, 1 s doubling-backoff EAP-Request
-  retransmission, idle-session expiry and Framed-MTU negotiation.
+  local loopback FreeRADIUS EAP engine, captures MSK/PMK, and builds M1/M3.
+  Split-MAC (`gre-raw-crypted`) BSSes exchange EAPOL/EAP frames over the
+  controller raw path; non-split-MAC controller-handshake BSSes use the
+  production agent relay: the agent's monitor forwards client EAP/EAPOL to
+  `/v1/agent/eap` or `/v1/agent/eapol`, injects controller-returned frames
+  through hostapd's `wavetail_eapol_tx`, and installs the controller-derived
+  pairwise key through `wavetail_install_key` after M4. Exchanges run on the
+  async agent bus and Tokio UDP reactor with per-session sockets, per-server
+  RADIUS identifiers, 1 s doubling-backoff EAP-Request retransmission,
+  idle-session expiry and Framed-MTU negotiation.
 - **EVPN**: FRR 10.3, BGP EVPN between controllers, Type-2 MAC/IP route
   origination from the binding registry, ForwardVia redirects on uplink
   failure, binding expiry.
@@ -64,11 +68,11 @@ Two parts:
   telemetry + agent, per-WLAN SSIDs across four forwarding modes, NTP,
   VXLAN/GRE tunnels, BFD to both controllers.
 - **wavetail-agent** (C, uloop, no inbound listener): desired-state apply via
-  UCI (SSIDs, encryption, VLANs, per-radio settings, RADIUS/DAS), BTM
-  steering execution with ping-pong guardrails, EVPN binding reporting,
-  BFD (decoupled from the control plane via its own thread), tunnels and
-  IPsec, EAPoL monitoring on desired-state BSS interfaces, graceful
-  shutdown with BFD AdminDown.
+  UCI (SSIDs, encryption, VLANs, per-radio settings, controller-handshake
+  options), BTM steering execution with ping-pong guardrails, EVPN binding
+  reporting, BFD (decoupled from the control plane via its own thread),
+  tunnels and IPsec, EAPoL monitoring and EAP/EAPOL relay on non-split-MAC
+  desired-state BSS interfaces, graceful shutdown with BFD AdminDown.
 - **wavetail-telemetry** (C, uloop): libnl station/survey metrics, hostapd
   ubus status/clients/events, OTLP push over mTLS with bounded queues,
   AP syslog streaming to ClickHouse.
@@ -78,11 +82,6 @@ Two parts:
 
 ## Known gaps (live list — update when a gap closes)
 
-- **Agent EAP/EAPOL relay for non-split-MAC controller-handshake**: the
-  controller endpoint `/v1/agent/eap` and EAP relay exist, but the production
-  agent still only reports EAPOL-Key M1/M2 (`/v1/agent/eapol`). Controller
-  handshake enterprise BSSes on local-breakout/VXLAN/plain GRE therefore need
-  the agent-side EAP/EAPOL frame relay and AP PTK install path wired.
 - **Static lab secrets** (`wavetail-upstream-secret`, test FreeRADIUS user)
   in Ansible templates. Per-deployment secrets needed before any production
   claim.

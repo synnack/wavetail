@@ -952,9 +952,10 @@ fn handle_agent_client(
             }
         }
         // Controller-handshake BSS: the controller is the authenticator.
-        // Association is the trigger to start the 4-way handshake with
-        // our own M1 (raw inject). Silently skipped for non-keyed BSSes.
+        // Association is the trigger to start the 4-way handshake with our
+        // own M1 (raw inject for split-MAC, agent relay otherwise).
         let mut m1_sent = false;
+        let mut response_frames: Vec<Vec<u8>> = Vec::new();
         if is_open_bss {
             // Open BSS: no 4-way handshake; hostapd authorizes the port.
         } else if blacklisted {
@@ -1086,7 +1087,11 @@ fn handle_agent_client(
                     None => crate::ptk::handle_assoc_keyed(store, cn, &client_mac, iface, now),
                 };
                 if let Some(f) = frame {
-                    crate::dataplane::send_raw_client_frame(f);
+                    if profile.as_ref().is_some_and(|p| crate::ft::is_agent_relayed(p)) {
+                        response_frames.push(f);
+                    } else {
+                        crate::dataplane::send_raw_client_frame(f);
+                    }
                     m1_sent = true;
                 }
             }
@@ -1188,12 +1193,24 @@ fn handle_agent_client(
                 owner: owner.clone().unwrap_or_default(),
                 owner_epoch,
                 m1_sent,
+                frames: response_frames,
             };
             return response_bytes("200 OK", &prost::Message::encode_to_vec(&msg));
         }
+        let frames_json: Vec<String> = response_frames
+            .iter()
+            .map(|f| crate::dp_protocol::hex_encode(f))
+            .collect();
         response(
             "200 OK",
-            &serde_json::json!({"ok": true, "mac": req.mac, "owner": owner, "owner_epoch": owner_epoch, "m1_sent": m1_sent}),
+            &serde_json::json!({
+                "ok": true,
+                "mac": req.mac,
+                "owner": owner,
+                "owner_epoch": owner_epoch,
+                "m1_sent": m1_sent,
+                "frames": frames_json,
+            }),
         )
 }
 
@@ -1207,6 +1224,18 @@ fn parse_agent_mac(s: &str) -> Option<[u8; 6]> {
         out[i] = u8::from_str_radix(part, 16).ok()?;
     }
     Some(out)
+}
+
+fn result_frames_hex(result: &serde_json::Value) -> Vec<Vec<u8>> {
+    result
+        .get("frames")
+        .and_then(serde_json::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().and_then(crate::okc::hex_decode))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn handle_agent_eapol(
@@ -1225,6 +1254,7 @@ fn handle_agent_eapol(
                     ok: true,
                     detail: String::new(),
                     authorize: Vec::new(),
+                    frames: Vec::new(),
                 };
                 return response_bytes("200 OK", &prost::Message::encode_to_vec(&msg));
             }
@@ -1256,7 +1286,12 @@ fn handle_agent_eapol(
                                 .collect()
                         })
                         .unwrap_or_default();
-                    let msg = crate::agent_bus_pb::EapolResponse { ok, detail, authorize };
+                    let msg = crate::agent_bus_pb::EapolResponse {
+                        ok,
+                        detail,
+                        authorize,
+                        frames: result_frames_hex(&result),
+                    };
                     return response_bytes("200 OK", &prost::Message::encode_to_vec(&msg));
                 }
                 response("200 OK", &result)
@@ -1272,7 +1307,7 @@ async fn handle_agent_eap_raw(
     iface: Option<&str>,
     proto: bool,
 ) -> Vec<u8> {
-        let Some((ta, ra, eap)) = crate::eap_relay::parse_eapol_from_80211(raw) else {
+        let Some((ta, ra, typ, eapol)) = crate::eap_relay::parse_eapol_frame_from_80211(raw) else {
             return error_response("400 Bad Request", "not an EAPoL frame");
         };
         if crate::users::is_client_blacklisted(store, &crate::splitmac::mac_str(&ta), now_ms()) {
@@ -1282,12 +1317,46 @@ async fn handle_agent_eap_raw(
             }
             return response_bytes("200 OK", b"{\"ok\":true,\"frames\":[]}");
         }
-        // The relay exchange is async (per-session Tokio UDP socket):
-        // awaiting yields the worker task instead of parking a thread,
-        // so a slow upstream never grows the OS thread count.
-        let out = crate::eap_relay::submit(
-            store, cn, iface.unwrap_or(""), ta, ra, eap,
-        ).await;
+        let out = match typ {
+            0 => {
+                if eapol.len() < 4 {
+                    return error_response("400 Bad Request", "short EAP packet");
+                }
+                // The relay exchange is async (per-session Tokio UDP socket):
+                // awaiting yields the worker task instead of parking a thread,
+                // so a slow upstream never grows the OS thread count.
+                crate::eap_relay::submit(
+                    store, cn, iface.unwrap_or(""), ta, ra, eapol[4..].to_vec(),
+                ).await
+            }
+            1 => {
+                let client = crate::splitmac::mac_str(&ta);
+                crate::ptk::invalidate_client_handshake(store, &client);
+                crate::users::clear_radius_vlan(store, &client);
+                crate::eap_relay::reset_session(&ta);
+                let relay = crate::ft::profile_for(store, cn, iface.unwrap_or(""), now_ms())
+                    .is_some_and(|p| crate::ft::is_agent_relayed(&p));
+                if relay {
+                    crate::eap_relay::respond_start_for(
+                        &ta,
+                        &ra,
+                        store.controller_id(),
+                        cn,
+                        iface.unwrap_or(""),
+                    )
+                    .into_iter()
+                    .collect()
+                } else {
+                    crate::eap_relay::respond_start(&ta, &ra).into_iter().collect()
+                }
+            }
+            2 => {
+                let client = crate::splitmac::mac_str(&ta);
+                crate::users::logoff_client(store, &client, now_ms());
+                Vec::new()
+            }
+            _ => return error_response("400 Bad Request", "not an EAP/EAPOL-Start frame"),
+        };
         if proto {
             let msg = crate::agent_bus_pb::EapResponse { ok: true, frames: out };
             return response_bytes("200 OK", &prost::Message::encode_to_vec(&msg));
@@ -4598,6 +4667,134 @@ mod agent_tests {
             .and_then(|v| v.as_u64())
             .expect("protobuf agent request must refresh last_contact");
         assert!(last >= before);
+    }
+
+    #[tokio::test]
+    async fn proto_client_and_eapol_return_relay_frames_and_push_key_install() {
+        use prost::Message as _;
+        let store = StateStore::new("relay-api");
+        let client = [0x02u8, 0, 0, 0, 0, 0x61];
+        let bssid = [0x02u8, 0, 0, 0, 0, 0x62];
+        let client_s = crate::splitmac::mac_str(&client);
+        let bssid_s = crate::splitmac::mac_str(&bssid);
+        store.set_local(
+            StateKey::UserField { client: "ap:ap2".into(), field: "keyed_bss".into() },
+            serde_json::json!({"phy0-ap0": bssid_s}),
+            None,
+        );
+        store.set_local(
+            StateKey::UserField {
+                client: "ap:ap2".into(),
+                field: "profile:default_radio0".into(),
+            },
+            serde_json::json!({
+                "ifaces": "default_radio0",
+                "ifname": "phy0-ap0",
+                "ssid": "wavetail-keyed",
+                "encryption": "psk2",
+                "key": "hunter2",
+                "tunnel_mode": "local-breakout",
+                "controller_handshake": true,
+            }),
+            None,
+        );
+        crate::agent_bus::clear_pending_pushes(store.controller_id(), "ap2");
+        let _ = crate::dataplane::take_test_raw_frames();
+        let assoc = crate::agent_bus_pb::ClientAssocReport {
+            mac: client_s.clone(),
+            vlan: 100,
+            band: "2g".into(),
+            ssid: "wavetail-keyed".into(),
+            iface: "phy0-ap0".into(),
+            authorized: false,
+            new_assoc: true,
+            assoc_mono_ms: 0,
+            sent_mono_ms: 0,
+            authorized_mono_ms: 0,
+            boot_id: String::new(),
+            ft: false,
+            akm: 0,
+            psk_name: String::new(),
+        }
+        .encode_to_vec();
+        let resp = route_proto(
+            &store, "POST", "/v1/agent/client", &assoc,
+            false, Some("ap2"), None, None,
+        ).await;
+        let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let msg = crate::agent_bus_pb::ClientResponse::decode(&resp[split + 4..]).unwrap();
+        assert!(msg.ok, "client route ok");
+        assert!(msg.m1_sent, "M1 generated");
+        assert_eq!(msg.frames.len(), 1, "relayed M1 returned to the agent");
+        let m1_raw = msg.frames[0].clone();
+        assert_eq!(&m1_raw[24..32], &[0xaa, 0xaa, 0x03, 0, 0, 0, 0x88, 0x8e]);
+        assert!(crate::dataplane::take_test_raw_frames().is_empty(),
+                "non-split relay must not raw-inject M1");
+        let ek = crate::ptk::EapolKey::parse(&m1_raw[32..]).unwrap();
+        let m1_rc = u64::from_be_bytes(ek.replay);
+        let pmk = crate::ptk::pmk_from_psk("hunter2", "wavetail-keyed");
+        let snonce = [7u8; 32];
+        let ptk = crate::ptk::derive_ptk(&pmk, &bssid, &client, &ek.nonce, &snonce);
+        let kck: [u8; 16] = ptk[0..16].try_into().unwrap();
+        let rsn = [
+            0x30, 0x14, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x04,
+            0x01, 0x00, 0x00, 0x0f, 0xac, 0x04,
+            0x01, 0x00, 0x00, 0x0f, 0xac, 0x02, 0x0c, 0x00,
+        ];
+        let m2 = crate::ptk::build_eapol_key(
+            0x0008 | 0x0100 | 2, 16, m1_rc, &snonce, &rsn,
+            Some(&kck), bssid, client,
+        );
+        let report = crate::agent_bus_pb::EapolReport {
+            src: client_s.clone(),
+            dst: bssid_s.clone(),
+            frame: m2[14..].to_vec(),
+            iface: "phy0-ap0".into(),
+        }
+        .encode_to_vec();
+        let resp = route_proto(
+            &store, "POST", "/v1/agent/eapol", &report,
+            false, Some("ap2"), None, None,
+        ).await;
+        let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let msg = crate::agent_bus_pb::EapolResponse::decode(&resp[split + 4..]).unwrap();
+        assert!(msg.ok, "M2 accepted");
+        assert!(msg.authorize.is_empty(), "authorize deferred to M4");
+        assert_eq!(msg.frames.len(), 1, "M3 returned to the agent");
+        assert_eq!(&msg.frames[0][24..32], &[0xaa, 0xaa, 0x03, 0, 0, 0, 0x88, 0x8e]);
+        assert!(crate::dataplane::take_test_raw_frames().is_empty(),
+                "non-split relay must not raw-inject M3");
+        let now = crate::now_ms();
+        let m3_rc = store.eapol_tx_replay(&client_s, now).unwrap();
+        let m4 = crate::ptk::build_eapol_key(
+            0x0008 | 0x0100 | 0x0200 | 2, 16, m3_rc, &[0u8; 32], &[],
+            Some(&kck), bssid, client,
+        );
+        let report4 = crate::agent_bus_pb::EapolReport {
+            src: client_s.clone(),
+            dst: bssid_s,
+            frame: m4[14..].to_vec(),
+            iface: "phy0-ap0".into(),
+        }
+        .encode_to_vec();
+        let resp = route_proto(
+            &store, "POST", "/v1/agent/eapol", &report4,
+            false, Some("ap2"), None, None,
+        ).await;
+        let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let msg = crate::agent_bus_pb::EapolResponse::decode(&resp[split + 4..]).unwrap();
+        assert!(msg.ok, "M4 accepted");
+        assert!(msg.authorize.is_empty(), "hostapd authorize is part of key install");
+        assert!(msg.frames.is_empty(), "M4 produces no wire frame");
+        let pushes = crate::agent_bus::pending_push_messages(store.controller_id(), "ap2");
+        assert_eq!(pushes.len(), 1, "M4 pushes key install: {pushes:?}");
+        assert_eq!(pushes[0].0, "/v1/agent/install_key");
+        let key = crate::agent_bus_pb::InstallKeyPush::decode(pushes[0].1.as_slice()).unwrap();
+        assert_eq!(key.mac, client_s);
+        assert_eq!(key.iface, "phy0-ap0");
+        assert_eq!(key.suite, "ccmp");
+        assert_eq!(key.tk, ptk[32..48].to_vec());
+        crate::agent_bus::clear_pending_pushes(store.controller_id(), "ap2");
     }
 
     #[tokio::test]

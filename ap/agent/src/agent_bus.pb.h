@@ -69,7 +69,7 @@ typedef struct _wavetail_EapolReport {
     char iface[16];
 } wavetail_EapolReport;
 
-typedef PB_BYTES_ARRAY_T(1024) wavetail_EapReport_frame_t;
+typedef PB_BYTES_ARRAY_T(2048) wavetail_EapReport_frame_t;
 typedef struct _wavetail_EapReport {
     wavetail_EapReport_frame_t frame;
     char iface[16];
@@ -100,7 +100,7 @@ typedef struct _wavetail_BindingReport {
     uint64_t ttl_ms;
 } wavetail_BindingReport;
 
-typedef PB_BYTES_ARRAY_T(512) wavetail_AuthReport_frame_t;
+typedef PB_BYTES_ARRAY_T(2048) wavetail_AuthReport_frame_t;
 typedef struct _wavetail_AuthReport {
     char mac[18];
     char iface[16];
@@ -112,27 +112,41 @@ typedef struct _wavetail_AuthorizeAction {
     char method[16];
 } wavetail_AuthorizeAction;
 
+typedef PB_BYTES_ARRAY_T(512) wavetail_EapolResponse_frames_t;
 typedef struct _wavetail_EapolResponse {
     bool ok;
     char detail[64];
     pb_size_t authorize_count;
     wavetail_AuthorizeAction authorize[8];
+    pb_size_t frames_count;
+    wavetail_EapolResponse_frames_t frames[8];
 } wavetail_EapolResponse;
 
-typedef PB_BYTES_ARRAY_T(512) wavetail_EapResponse_frames_t;
+typedef PB_BYTES_ARRAY_T(2048) wavetail_EapResponse_frames_t;
 typedef struct _wavetail_EapResponse {
     bool ok;
     pb_size_t frames_count;
     wavetail_EapResponse_frames_t frames[8];
 } wavetail_EapResponse;
 
+typedef PB_BYTES_ARRAY_T(512) wavetail_ClientResponse_frames_t;
 typedef struct _wavetail_ClientResponse {
     bool ok;
     char mac[18];
     char owner[64];
     uint64_t owner_epoch;
     bool m1_sent;
+    pb_size_t frames_count;
+    wavetail_ClientResponse_frames_t frames[8];
 } wavetail_ClientResponse;
+
+typedef PB_BYTES_ARRAY_T(16) wavetail_InstallKeyPush_tk_t;
+typedef struct _wavetail_InstallKeyPush {
+    char mac[18];
+    char iface[32];
+    wavetail_InstallKeyPush_tk_t tk;
+    char suite[8];
+} wavetail_InstallKeyPush;
 
 typedef struct _wavetail_BindingResponse {
     bool ok;
@@ -578,9 +592,10 @@ extern "C" {
 #define wavetail_BindingReport_init_default      {"", "", "", "", 0}
 #define wavetail_AuthReport_init_default         {"", "", {0, {0}}}
 #define wavetail_AuthorizeAction_init_default    {"", ""}
-#define wavetail_EapolResponse_init_default      {0, "", 0, {wavetail_AuthorizeAction_init_default, wavetail_AuthorizeAction_init_default, wavetail_AuthorizeAction_init_default, wavetail_AuthorizeAction_init_default, wavetail_AuthorizeAction_init_default, wavetail_AuthorizeAction_init_default, wavetail_AuthorizeAction_init_default, wavetail_AuthorizeAction_init_default}}
+#define wavetail_EapolResponse_init_default      {0, "", 0, {wavetail_AuthorizeAction_init_default, wavetail_AuthorizeAction_init_default, wavetail_AuthorizeAction_init_default, wavetail_AuthorizeAction_init_default, wavetail_AuthorizeAction_init_default, wavetail_AuthorizeAction_init_default, wavetail_AuthorizeAction_init_default, wavetail_AuthorizeAction_init_default}, 0, {{0, {0}}, {0, {0}}, {0, {0}}, {0, {0}}, {0, {0}}, {0, {0}}, {0, {0}}, {0, {0}}}}
 #define wavetail_EapResponse_init_default        {0, 0, {{0, {0}}, {0, {0}}, {0, {0}}, {0, {0}}, {0, {0}}, {0, {0}}, {0, {0}}, {0, {0}}}}
-#define wavetail_ClientResponse_init_default     {0, "", "", 0, 0}
+#define wavetail_ClientResponse_init_default     {0, "", "", 0, 0, 0, {{0, {0}}, {0, {0}}, {0, {0}}, {0, {0}}, {0, {0}}, {0, {0}}, {0, {0}}, {0, {0}}}}
+#define wavetail_InstallKeyPush_init_default     {"", "", {0, {0}}, ""}
 #define wavetail_BindingResponse_init_default    {0, 0, "", "", "", "", 0, ""}
 #define wavetail_AuthResponse_init_default       {0, {0, {0}}}
 #define wavetail_PmksaGetRequest_init_default    {"", ""}
@@ -641,9 +656,10 @@ extern "C" {
 #define wavetail_BindingReport_init_zero         {"", "", "", "", 0}
 #define wavetail_AuthReport_init_zero            {"", "", {0, {0}}}
 #define wavetail_AuthorizeAction_init_zero       {"", ""}
-#define wavetail_EapolResponse_init_zero         {0, "", 0, {wavetail_AuthorizeAction_init_zero, wavetail_AuthorizeAction_init_zero, wavetail_AuthorizeAction_init_zero, wavetail_AuthorizeAction_init_zero, wavetail_AuthorizeAction_init_zero, wavetail_AuthorizeAction_init_zero, wavetail_AuthorizeAction_init_zero, wavetail_AuthorizeAction_init_zero}}
+#define wavetail_EapolResponse_init_zero         {0, "", 0, {wavetail_AuthorizeAction_init_zero, wavetail_AuthorizeAction_init_zero, wavetail_AuthorizeAction_init_zero, wavetail_AuthorizeAction_init_zero, wavetail_AuthorizeAction_init_zero, wavetail_AuthorizeAction_init_zero, wavetail_AuthorizeAction_init_zero, wavetail_AuthorizeAction_init_zero}, 0, {{0, {0}}, {0, {0}}, {0, {0}}, {0, {0}}, {0, {0}}, {0, {0}}, {0, {0}}, {0, {0}}}}
 #define wavetail_EapResponse_init_zero           {0, 0, {{0, {0}}, {0, {0}}, {0, {0}}, {0, {0}}, {0, {0}}, {0, {0}}, {0, {0}}, {0, {0}}}}
-#define wavetail_ClientResponse_init_zero        {0, "", "", 0, 0}
+#define wavetail_ClientResponse_init_zero        {0, "", "", 0, 0, 0, {{0, {0}}, {0, {0}}, {0, {0}}, {0, {0}}, {0, {0}}, {0, {0}}, {0, {0}}, {0, {0}}}}
+#define wavetail_InstallKeyPush_init_zero        {"", "", {0, {0}}, ""}
 #define wavetail_BindingResponse_init_zero       {0, 0, "", "", "", "", 0, ""}
 #define wavetail_AuthResponse_init_zero          {0, {0, {0}}}
 #define wavetail_PmksaGetRequest_init_zero       {"", ""}
@@ -746,6 +762,7 @@ extern "C" {
 #define wavetail_EapolResponse_ok_tag            1
 #define wavetail_EapolResponse_detail_tag        2
 #define wavetail_EapolResponse_authorize_tag     3
+#define wavetail_EapolResponse_frames_tag        4
 #define wavetail_EapResponse_ok_tag              1
 #define wavetail_EapResponse_frames_tag          2
 #define wavetail_ClientResponse_ok_tag           1
@@ -753,6 +770,11 @@ extern "C" {
 #define wavetail_ClientResponse_owner_tag        3
 #define wavetail_ClientResponse_owner_epoch_tag  4
 #define wavetail_ClientResponse_m1_sent_tag      5
+#define wavetail_ClientResponse_frames_tag       6
+#define wavetail_InstallKeyPush_mac_tag          1
+#define wavetail_InstallKeyPush_iface_tag        2
+#define wavetail_InstallKeyPush_tk_tag           3
+#define wavetail_InstallKeyPush_suite_tag        4
 #define wavetail_BindingResponse_ok_tag          1
 #define wavetail_BindingResponse_programmed_tag  2
 #define wavetail_BindingResponse_mac_tag         3
@@ -1076,7 +1098,8 @@ X(a, STATIC,   SINGULAR, STRING,   method,            2)
 #define wavetail_EapolResponse_FIELDLIST(X, a) \
 X(a, STATIC,   SINGULAR, BOOL,     ok,                1) \
 X(a, STATIC,   SINGULAR, STRING,   detail,            2) \
-X(a, STATIC,   REPEATED, MESSAGE,  authorize,         3)
+X(a, STATIC,   REPEATED, MESSAGE,  authorize,         3) \
+X(a, STATIC,   REPEATED, BYTES,    frames,            4)
 #define wavetail_EapolResponse_CALLBACK NULL
 #define wavetail_EapolResponse_DEFAULT NULL
 #define wavetail_EapolResponse_authorize_MSGTYPE wavetail_AuthorizeAction
@@ -1092,9 +1115,18 @@ X(a, STATIC,   SINGULAR, BOOL,     ok,                1) \
 X(a, STATIC,   SINGULAR, STRING,   mac,               2) \
 X(a, STATIC,   SINGULAR, STRING,   owner,             3) \
 X(a, STATIC,   SINGULAR, UINT64,   owner_epoch,       4) \
-X(a, STATIC,   SINGULAR, BOOL,     m1_sent,           5)
+X(a, STATIC,   SINGULAR, BOOL,     m1_sent,           5) \
+X(a, STATIC,   REPEATED, BYTES,    frames,            6)
 #define wavetail_ClientResponse_CALLBACK NULL
 #define wavetail_ClientResponse_DEFAULT NULL
+
+#define wavetail_InstallKeyPush_FIELDLIST(X, a) \
+X(a, STATIC,   SINGULAR, STRING,   mac,               1) \
+X(a, STATIC,   SINGULAR, STRING,   iface,             2) \
+X(a, STATIC,   SINGULAR, BYTES,    tk,                3) \
+X(a, STATIC,   SINGULAR, STRING,   suite,             4)
+#define wavetail_InstallKeyPush_CALLBACK NULL
+#define wavetail_InstallKeyPush_DEFAULT NULL
 
 #define wavetail_BindingResponse_FIELDLIST(X, a) \
 X(a, STATIC,   SINGULAR, BOOL,     ok,                1) \
@@ -1535,6 +1567,7 @@ extern const pb_msgdesc_t wavetail_AuthorizeAction_msg;
 extern const pb_msgdesc_t wavetail_EapolResponse_msg;
 extern const pb_msgdesc_t wavetail_EapResponse_msg;
 extern const pb_msgdesc_t wavetail_ClientResponse_msg;
+extern const pb_msgdesc_t wavetail_InstallKeyPush_msg;
 extern const pb_msgdesc_t wavetail_BindingResponse_msg;
 extern const pb_msgdesc_t wavetail_AuthResponse_msg;
 extern const pb_msgdesc_t wavetail_PmksaGetRequest_msg;
@@ -1600,6 +1633,7 @@ extern const pb_msgdesc_t wavetail_DesiredState_msg;
 #define wavetail_EapolResponse_fields &wavetail_EapolResponse_msg
 #define wavetail_EapResponse_fields &wavetail_EapResponse_msg
 #define wavetail_ClientResponse_fields &wavetail_ClientResponse_msg
+#define wavetail_InstallKeyPush_fields &wavetail_InstallKeyPush_msg
 #define wavetail_BindingResponse_fields &wavetail_BindingResponse_msg
 #define wavetail_AuthResponse_fields &wavetail_AuthResponse_msg
 #define wavetail_PmksaGetRequest_fields &wavetail_PmksaGetRequest_msg
@@ -1657,7 +1691,7 @@ extern const pb_msgdesc_t wavetail_DesiredState_msg;
 #define wavetail_ApInfoIface_size                172
 #define wavetail_ApInfoRadio_size                2991
 #define wavetail_ApInfoReport_size               24388
-#define wavetail_AuthReport_size                 551
+#define wavetail_AuthReport_size                 2087
 #define wavetail_AuthResponse_size               517
 #define wavetail_AuthorizeAction_size            36
 #define wavetail_AuthorizePush_size              2432
@@ -1674,7 +1708,7 @@ extern const pb_msgdesc_t wavetail_DesiredState_msg;
 #define wavetail_BusPong_size                    0
 #define wavetail_ClientActionPush_size           47
 #define wavetail_ClientAssocReport_size          229
-#define wavetail_ClientResponse_size             99
+#define wavetail_ClientResponse_size             4219
 #define wavetail_DesiredBlacklist_size           19
 #define wavetail_DesiredBoolEntry_size           67
 #define wavetail_DesiredBtm_size                 2360
@@ -1690,14 +1724,15 @@ extern const pb_msgdesc_t wavetail_DesiredState_msg;
 #define wavetail_DesiredVlanEntry_size           55
 #define wavetail_DesiredVlan_size                36
 #define wavetail_DisconnectReport_size           58
-#define wavetail_EapReport_size                  1044
-#define wavetail_EapResponse_size                4122
+#define wavetail_EapReport_size                  2068
+#define wavetail_EapResponse_size                16410
 #define wavetail_EapolReport_size                570
-#define wavetail_EapolResponse_size              371
+#define wavetail_EapolResponse_size              4491
 #define wavetail_FingerprintEvent_size           2085
 #define wavetail_FingerprintReport_size          33408
 #define wavetail_GenericResponse_size            43
 #define wavetail_Hello_size                      136
+#define wavetail_InstallKeyPush_size             79
 #define wavetail_KeyedBssEntry_size              52
 #define wavetail_KeyedBssList_size               3456
 #define wavetail_OpsLink_size                    47

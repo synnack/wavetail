@@ -52,13 +52,16 @@ PB_BIND(wavetail_AuthReport, wavetail_AuthReport, 2)
 PB_BIND(wavetail_AuthorizeAction, wavetail_AuthorizeAction, AUTO)
 
 
-PB_BIND(wavetail_EapolResponse, wavetail_EapolResponse, 2)
+PB_BIND(wavetail_EapolResponse, wavetail_EapolResponse, 4)
 
 
 PB_BIND(wavetail_EapResponse, wavetail_EapResponse, 4)
 
 
-PB_BIND(wavetail_ClientResponse, wavetail_ClientResponse, AUTO)
+PB_BIND(wavetail_ClientResponse, wavetail_ClientResponse, 4)
+
+
+PB_BIND(wavetail_InstallKeyPush, wavetail_InstallKeyPush, AUTO)
 
 
 PB_BIND(wavetail_BindingResponse, wavetail_BindingResponse, 2)

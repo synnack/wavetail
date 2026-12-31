@@ -355,6 +355,42 @@ pub fn queue_push_pb(controller_id: &str, ap: &str, path: &str, body: Vec<u8>) {
     }
 }
 
+/// Send a controller-built 802.11 EAP/EAPOL MPDU to a non-split-MAC
+/// controller-handshake BSS through the owning AP agent's hostapd relay.
+pub(crate) fn push_eapol_tx(
+    controller_id: &str,
+    ap: &str,
+    iface: &str,
+    mac: &str,
+    frame: Vec<u8>,
+) {
+    let msg = pb::AuthReport {
+        mac: mac.to_string(),
+        iface: iface.to_string(),
+        frame,
+    };
+    queue_push_pb(controller_id, ap, "/v1/agent/eapol_tx", msg.encode_to_vec());
+}
+
+/// Install the controller-derived pairwise TK on a non-split-MAC
+/// controller-handshake AP after M4 verification.
+pub(crate) fn push_install_key(
+    controller_id: &str,
+    ap: &str,
+    iface: &str,
+    mac: &str,
+    tk: &[u8; 16],
+    suite: &str,
+) {
+    let msg = pb::InstallKeyPush {
+        mac: mac.to_string(),
+        iface: iface.to_string(),
+        tk: tk.to_vec(),
+        suite: suite.to_string(),
+    };
+    queue_push_pb(controller_id, ap, "/v1/agent/install_key", msg.encode_to_vec());
+}
+
 /// Look up an agent's push channel by CN (any controller; test helper).
 #[must_use] pub fn agent_by_cn(cn: &str) -> Option<AgentHandle> {
     registry()

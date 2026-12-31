@@ -503,7 +503,10 @@ fn agent_sniffs_eapol_on_multiple_radios() {
     // the ceiling has been raised before and may be again.
     let caps = ["16", "32", "64"];
     assert!(caps.iter().any(|c| src.contains(&format!("#define MAX_EAPOL {c}"))), "multi-BSS eapol array missing");
-    assert!(src.contains("eapol_append_splitmac_ifaces"), "bss.runtime splitmac eapol discovery missing");
+    assert!(src.contains("eapol_append_nonsplit_ifaces"), "bss.runtime non-split eapol discovery missing");
+    assert!(src.contains("hostapd_eapol_tx_ubus") && src.contains("hostapd_install_key_ubus") &&
+            src.contains("inject_eap_frame") && src.contains("client_bus_cb_pb"),
+            "agent must relay EAP/EAPOL frames and install controller-derived keys");
     assert!(src.contains("/etc/wavetail/bss.runtime"), "eapol must read desired-state BSS table");
     assert!(src.contains("strtok_r(list, \",\""), "comma-separated eapol iface parse missing");
     assert!(src.contains("eapol_open_monitor"), "per-radio monitor helper missing");
@@ -711,8 +714,11 @@ fn controller_handshake_uci_layer_is_wired() {
             "run_authorize must use direct ubus_invoke, not a shell/ubus fork");
     assert!(ra_body.contains("sscanf(mac, \"%2x:%2x:%2x:%2x:%2x:%2x%1s\""),
             "run_authorize must validate the controller-supplied MAC");
-    assert!(src.contains("Split-MAC controller-handshake BSSes are handled entirely in the"),
+    assert!(src.contains("Split-MAC controller-handshake BSSes handle EAPOL entirely in the"),
             "agent monitor sniffer must skip split-MAC controller-handshake BSSes");
+    assert!(src.contains("if (hs && !hs->splitmac)") &&
+            src.contains("/v1/agent/eap") && src.contains("/v1/agent/eapol"),
+            "agent must relay EAP and EAPOL-Key frames for non-split controller-handshake BSSes");
     let er = src.find("static void eapol_report_80211(").expect("eapol_report_80211");
     let er_end = src[er..].find("\n}\n").map_or(src.len(), |o| er + o);
     let er_body = &src[er..er_end];
@@ -787,6 +793,17 @@ fn controller_handshake_uci_layer_is_wired() {
     assert!(patch.contains("req->type == HOSTAPD_UBUS_ASSOC_REQ") &&
             patch.contains("!hapd->ubus.notify_response"),
             "hostapd must suppress the early assoc ubus notification for controller-handshake BSSes");
+    assert!(patch.contains("hostapd_bss_wavetail_eapol_tx") &&
+            patch.contains("hostapd_drv_hapd_send_eapol") &&
+            patch.contains("hostapd_bss_wavetail_install_key") &&
+            patch.contains("hostapd_drv_set_key") &&
+            patch.contains("KEY_FLAG_PAIRWISE_RX_TX"),
+            "hostapd must relay EAPOL payloads and install the controller-derived PTK");
+    assert!(agent_bus.contains("pub(crate) fn push_eapol_tx") &&
+            agent_bus.contains("pub(crate) fn push_install_key") &&
+            api.contains("frames: response_frames") &&
+            api.contains("frames: result_frames_hex"),
+            "controller must route relayed frames and key installs over the agent bus");
     assert!(patch.contains("sta->timeout_next == STA_DISASSOC") &&
             patch.contains("eloop_register_timeout(max_inactivity, 0, ap_handle_timer,") &&
             patch.contains("max_inactivity = AP_MAX_INACTIVITY;"),

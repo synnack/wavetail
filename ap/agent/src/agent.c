@@ -205,6 +205,11 @@ static void apply_client_action_push(const char *body);
 static void apply_blacklist_push(const char *body);
 static bool auth_hex_ok(const char *s, size_t min_bytes, size_t max_bytes);
 static bool hostapd_auth_tx_ubus(const char *ifname, const char *mac, const char *frame_hex);
+static bool hostapd_eapol_tx_ubus(const char *ifname, const char *mac,
+				  const unsigned char *frame, size_t len);
+static bool hostapd_install_key_ubus(const char *ifname, const char *mac,
+				     const char *tk_hex, const char *suite);
+static void inject_eap_frame(const unsigned char *frame, size_t len);
 static void blacklist_apply_now(const char *mac, bool banned);
 static bool client_action_apply(const char *mac, const char *action, long long seq);
 static int hex_encode(const unsigned char *in, int n, char *out, int outsz);
@@ -277,7 +282,8 @@ static bool snoop_mac_is_associated(const char *mac)
 }
 /* wavetail controller-handshake BSSes: MAC -> BSS netdev, rebuilt on each
  * desired-state apply, used by the authorize path below. */
-static struct { char mac[18]; char ifname[32]; bool splitmac; } g_keyed_map[64];
+struct handshake_bss_entry { char mac[18]; char ifname[32]; bool splitmac; };
+static struct handshake_bss_entry g_keyed_map[64];
 static int g_keyed_n;
 static bool g_bss_map_ready;
 
@@ -604,8 +610,38 @@ static void assoc_bus_cb_pb(void *ctx, bool ok, const char *status,
 	pb_istream_t stream = pb_istream_from_buffer((const pb_byte_t *)body, body_len);
 	if (!pb_decode(&stream, wavetail_EapolResponse_fields, &msg))
 		return;
+	for (pb_size_t i = 0; i < msg.frames_count; i++)
+		inject_eap_frame(msg.frames[i].bytes, msg.frames[i].size);
 	for (pb_size_t i = 0; i < msg.authorize_count; i++)
 		authorize_client(msg.authorize[i].mac, msg.authorize[i].method);
+}
+
+static void eap_bus_cb_pb(void *ctx, bool ok, const char *status,
+			  const char *body, size_t body_len)
+{
+	(void)ctx; (void)status;
+	if (!ok || !body || !body_len)
+		return;
+	wavetail_EapResponse msg = wavetail_EapResponse_init_zero;
+	pb_istream_t stream = pb_istream_from_buffer((const pb_byte_t *)body, body_len);
+	if (!pb_decode(&stream, wavetail_EapResponse_fields, &msg))
+		return;
+	for (pb_size_t i = 0; i < msg.frames_count; i++)
+		inject_eap_frame(msg.frames[i].bytes, msg.frames[i].size);
+}
+
+static void client_bus_cb_pb(void *ctx, bool ok, const char *status,
+			     const char *body, size_t body_len)
+{
+	(void)ctx; (void)status;
+	if (!ok || !body || !body_len)
+		return;
+	wavetail_ClientResponse msg = wavetail_ClientResponse_init_zero;
+	pb_istream_t stream = pb_istream_from_buffer((const pb_byte_t *)body, body_len);
+	if (!pb_decode(&stream, wavetail_ClientResponse_fields, &msg))
+		return;
+	for (pb_size_t i = 0; i < msg.frames_count; i++)
+		inject_eap_frame(msg.frames[i].bytes, msg.frames[i].size);
 }
 
 static bool agent_push_cb(const char *path, uint32_t body_format,
@@ -651,6 +687,27 @@ static bool agent_push_cb(const char *path, uint32_t body_format,
 			    !auth_hex_ok(out, 30, 512))
 				return false;
 			return hostapd_auth_tx_ubus(msg.iface, msg.mac, out);
+		}
+		if (!strcmp(path, "/v1/agent/eapol_tx")) {
+			/* Controller-initiated EAP/EAPOL frame for a non-split-MAC
+			 * controller-handshake BSS (4-way M1/M3 or EAP retransmit). */
+			wavetail_AuthReport msg = wavetail_AuthReport_init_zero;
+			if (!pb_decode(&stream, wavetail_AuthReport_fields, &msg))
+				return false;
+			if (msg.frame.size == 0)
+				return false;
+			return hostapd_eapol_tx_ubus(msg.iface, msg.mac,
+						     msg.frame.bytes, msg.frame.size);
+		}
+		if (!strcmp(path, "/v1/agent/install_key")) {
+			wavetail_InstallKeyPush msg = wavetail_InstallKeyPush_init_zero;
+			if (!pb_decode(&stream, wavetail_InstallKeyPush_fields, &msg))
+				return false;
+			char tk[33];
+			if (msg.tk.size != 16 ||
+			    hex_encode(msg.tk.bytes, (int)msg.tk.size, tk, sizeof(tk)) < 0)
+				return false;
+			return hostapd_install_key_ubus(msg.iface, msg.mac, tk, msg.suite);
 		}
 		return false;
 	}
@@ -3546,7 +3603,7 @@ static void post_assoc(const char *ifname, const char *mac, bool authorized,
 	for (int i = 0; i < g_cfg.controller_count; i++)
 		agent_bus_request_pb_to(i, "POST", "/v1/agent/client",
 					&msg, wavetail_ClientAssocReport_fields,
-					NULL, NULL);
+					client_bus_cb_pb, NULL);
 }
 
 static void post_bfd_state(const char *ip, bool up)
@@ -4607,6 +4664,88 @@ static bool hostapd_auth_tx_ubus(const char *ifname, const char *mac, const char
 	return ret == 0;
 }
 
+static bool hostapd_eapol_tx_ubus(const char *ifname, const char *mac,
+				  const unsigned char *frame, size_t len)
+{
+	if (!g_ubus || !ifname || !safe_ft_token(ifname) || !mac || !frame ||
+	    len < 24 + 8 + 4 || len > 2048)
+		return false;
+	unsigned short fc = frame[0] | (frame[1] << 8);
+	if (((fc >> 2) & 3) != 2 || !(fc & 0x0200))
+		return false;
+	size_t off = 24;
+	if (((fc >> 4) & 0xf) == 8)
+		off += 2;
+	if (len < off + 8 + 4 || !is_eapol_llc(frame + off))
+		return false;
+	char addr[18];
+	mac_to_str(frame + 4, addr);
+	if (strcasecmp(addr, mac) != 0)
+		return false;
+	const unsigned char *eapol = frame + off + 8;
+	size_t eapol_len = len - off - 8;
+	char eapol_hex[4097];
+	if (hex_encode(eapol, (int)eapol_len, eapol_hex, sizeof(eapol_hex)) < 0)
+		return false;
+	char obj[64];
+	snprintf(obj, sizeof(obj), "hostapd.%s", ifname);
+	uint32_t id = 0;
+	if (ubus_lookup_id(g_ubus, obj, &id) != 0)
+		return false;
+	struct blob_buf b = {0};
+	blob_buf_init(&b, 0);
+	blobmsg_add_string(&b, "addr", mac);
+	blobmsg_add_string(&b, "eapol", eapol_hex);
+	int ret = ubus_invoke(g_ubus, id, "wavetail_eapol_tx", b.head, NULL, NULL, 50);
+	blob_buf_free(&b);
+	return ret == 0;
+}
+
+static bool hostapd_install_key_ubus(const char *ifname, const char *mac,
+				     const char *tk_hex, const char *suite)
+{
+	if (!g_ubus || !ifname || !safe_ft_token(ifname) || !mac || !tk_hex || !suite)
+		return false;
+	char obj[64];
+	snprintf(obj, sizeof(obj), "hostapd.%s", ifname);
+	uint32_t id = 0;
+	if (ubus_lookup_id(g_ubus, obj, &id) != 0)
+		return false;
+	struct blob_buf b = {0};
+	blob_buf_init(&b, 0);
+	blobmsg_add_string(&b, "addr", mac);
+	blobmsg_add_string(&b, "tk", tk_hex);
+	blobmsg_add_string(&b, "suite", suite);
+	int ret = ubus_invoke(g_ubus, id, "wavetail_install_key", b.head, NULL, NULL, 50);
+	blob_buf_free(&b);
+	return ret == 0;
+}
+
+static void inject_eap_frame(const unsigned char *frame, size_t len)
+{
+	if (!frame || len < 24 + 8 + 4)
+		return;
+	unsigned short fc = frame[0] | (frame[1] << 8);
+	if (((fc >> 2) & 3) != 2 || !(fc & 0x0200))
+		return;
+	char addr[18], bssid[18], iface[IFNAMSIZ] = "";
+	mac_to_str(frame + 4, addr);
+	mac_to_str(frame + 10, bssid);
+	for (int j = 0; j < g_keyed_n; j++) {
+		if (!g_keyed_map[j].splitmac &&
+		    !strcasecmp(g_keyed_map[j].mac, bssid)) {
+			copy_str(iface, sizeof(iface), g_keyed_map[j].ifname);
+			break;
+		}
+	}
+	if (!iface[0])
+		iface_for_bssid(frame + 10, iface, sizeof(iface));
+	if (!iface[0])
+		return;
+	if (!hostapd_eapol_tx_ubus(iface, addr, frame, len))
+		fprintf(stderr, "eapol tx ubus failed for %s on %s\n", addr, iface);
+}
+
 struct auth_req_ctx {
 	char ifname[IFNAMSIZ];
 	char mac[18];
@@ -4674,7 +4813,11 @@ static void relay_wavetail_auth(const char *ifname, const char *mac, const char 
 			     wavetail_AuthReport_fields, auth_bus_cb_pb, ctx);
 }
 
-/* Report an EAPoL-Key frame found in a raw 802.11 data frame. */
+/* Report an EAPoL frame found in a raw 802.11 data frame. For
+ * controller-handshake non-split-MAC BSSes the agent relays EAP/EAPOL-Start/
+ * Logoff to /v1/agent/eap and EAPOL-Key frames to /v1/agent/eapol; split-MAC
+ * controller-handshake BSSes are handled entirely over the controller raw
+ * path, and AP-handshake BSSes keep the existing EAPOL-Key M1/M2 reporting. */
 static void eapol_report_80211(const unsigned char *f, int len, const char *iface)
 {
 	if (len < 26 + 8 + 4) return;
@@ -4686,34 +4829,57 @@ static void eapol_report_80211(const unsigned char *f, int len, const char *ifac
 	if (!is_eapol_llc(f + hlen)) return;
 	const unsigned char *eapol = f + hlen + 8;
 	int eapol_len = len - hlen - 8;
-	if (eapol_len < 99 || eapol[1] != 3 || eapol[4] != 2) return;
+	if (eapol_len < 4) return;
 
-	/* addr1 = dst, addr2 = src (transmitter) */
 	const unsigned char *addr1 = f + 4, *addr2 = f + 10;
-	char src[18], dst[18];
+	char src[18], dst[18], bstr[18];
 	mac_to_str(addr2, src);
 	mac_to_str(addr1, dst);
-	/* Resolve the actual BSS netdev for this frame's BSSID (multi-BSS
-	 * profiles need per-SSID PMK selection on the controller). */
-	char bss_iface[IFNAMSIZ];
 	const unsigned char *bssid = (fc & 0x0100) ? addr1 : addr2;
-	/* Split-MAC controller-handshake BSSes are handled entirely in the
-	 * controller: M1 is generated there and M2 arrives over the raw uplink
-	 * path, so don't report the same EAPOL-Key frames again from the
-	 * monitor. */
-	{
-		char bstr[18];
-		mac_to_str(bssid, bstr);
-		for (int j = 0; j < g_keyed_n; j++) {
-			if (g_keyed_map[j].splitmac &&
-			    !strcasecmp(g_keyed_map[j].mac, bstr))
-				return;
+	mac_to_str(bssid, bstr);
+	struct handshake_bss_entry *hs = NULL;
+	for (int j = 0; j < g_keyed_n; j++) {
+		if (!strcasecmp(g_keyed_map[j].mac, bstr)) {
+			hs = &g_keyed_map[j];
+			break;
 		}
 	}
+	if (hs && !hs->splitmac) {
+		/* Client -> AP only: the controller builds and injects the
+		 * AP -> client EAP/EAPOL-Key frames itself. */
+		if (!(fc & 0x0100)) return;
+		if (eapol[1] == 3) {
+			if (eapol_len < 99 || eapol[4] != 2) return;
+			if (eapol_len > (int)sizeof(((wavetail_EapolReport *)0)->frame.bytes))
+				return;
+			wavetail_EapolReport msg = wavetail_EapolReport_init_zero;
+			copy_str(msg.src, sizeof(msg.src), src);
+			copy_str(msg.dst, sizeof(msg.dst), dst);
+			copy_str(msg.iface, sizeof(msg.iface), hs->ifname);
+			msg.frame.size = (pb_size_t)eapol_len;
+			memcpy(msg.frame.bytes, eapol, (size_t)eapol_len);
+			agent_bus_request_pb("POST", "/v1/agent/eapol", &msg,
+					     wavetail_EapolReport_fields, assoc_bus_cb_pb, NULL);
+			return;
+		}
+		if (eapol[1] == 0 || eapol[1] == 1 || eapol[1] == 2) {
+			if (len > (int)sizeof(((wavetail_EapReport *)0)->frame.bytes))
+				return;
+			wavetail_EapReport msg = wavetail_EapReport_init_zero;
+			copy_str(msg.iface, sizeof(msg.iface), hs->ifname);
+			msg.frame.size = (pb_size_t)len;
+			memcpy(msg.frame.bytes, f, (size_t)len);
+			agent_bus_request_pb("POST", "/v1/agent/eap", &msg,
+					     wavetail_EapReport_fields, eap_bus_cb_pb, NULL);
+		}
+		return;
+	}
+	if (eapol_len < 99 || eapol[1] != 3 || eapol[4] != 2) return;
+	if (hs && hs->splitmac)
+		return;
+
+	char bss_iface[IFNAMSIZ];
 	iface_for_bssid(bssid, bss_iface, sizeof(bss_iface));
-	/* The monitor sees every BSS on the channel, including another AP
-	 * sharing it. Only report frames whose BSSID is a netdev on this AP;
-	 * otherwise a monitor report is attributed to the wrong AP's iface. */
 	if (!bss_iface[0]) return;
 	iface = bss_iface;
 	if (eapol_len > (int)sizeof(((wavetail_EapolReport *)0)->frame.bytes))
@@ -4728,7 +4894,6 @@ static void eapol_report_80211(const unsigned char *f, int len, const char *ifac
 	agent_bus_request_pb("POST", "/v1/agent/eapol", &msg,
 			     wavetail_EapolReport_fields, assoc_bus_cb_pb, NULL);
 }
-
 #define MAX_EAPOL 64
 struct eapol_mon {
 	int fd;
@@ -4941,25 +5106,27 @@ static bool eapol_list_has_iface(const char *list, const char *iface)
 	return false;
 }
 
-/* Raw split-MAC BSSes always need EAPoL M1/M2 sniffing so the controller
- * can derive their TK (PSK and enterprise alike).  Add every splitmac=1
- * ifname from the desired-state bss.runtime automatically instead of
- * maintaining a static list in agent.conf. */
-static void eapol_append_splitmac_ifaces(char *list, size_t len)
+/* Non-split-MAC BSSes need EAPoL sniffing on an air monitor:
+ * - AP-handshake BSSes report M1/M2 so the controller can track their TK;
+ * - controller-handshake BSSes relay EAP/EAPOL to the controller (the AP
+ *   holds no EAP authenticator or 4-way state machine).
+ * Split-MAC controller-handshake BSSes handle EAPOL entirely in the
+ * controller raw path, so they get no monitor. Add every splitmac=0
+ * profile ifname from bss.runtime automatically instead of maintaining a
+ * static list in agent.conf. Dynamic-VLAN entries have five fields and are
+ * skipped by the six-field parse. */
+static void eapol_append_nonsplit_ifaces(char *list, size_t len)
 {
 	FILE *f = fopen("/etc/wavetail/bss.runtime", "r");
 	if (!f) return;
-	char line[256];
+	char line[512];
 	while (fgets(line, sizeof(line), f)) {
-		char ifname[IFNAMSIZ];
-		int splitmac = 0;
-		if (sscanf(line, "%15s %*d %*s %*s %d", ifname, &splitmac) != 2)
+		char ifname[64], tm[64], sec[128];
+		int vlan, splitmac, ctrl_hs;
+		if (sscanf(line, "%63s %d %63s %127s %d %d",
+			   ifname, &vlan, tm, sec, &splitmac, &ctrl_hs) != 6)
 			continue;
-		if (!splitmac || !ifname[0]) continue;
-		/* Split-MAC controller-handshake BSSes handle EAPOL entirely in
-		 * the controller; binding an air monitor for them only churns
-		 * monitor interfaces on the shared phy. */
-		if (ifname_is_splitmac(ifname)) continue;
+		if (splitmac || !ifname[0]) continue;
 		if (eapol_list_has_iface(list, ifname)) continue;
 		size_t cur = strlen(list);
 		if (cur + 1 + strlen(ifname) >= len) continue;
@@ -4978,7 +5145,7 @@ static void poll_eapol(void)
 		g_eapol_init = true;
 	}
 	char list[1024] = "";
-	eapol_append_splitmac_ifaces(list, sizeof(list));
+	eapol_append_nonsplit_ifaces(list, sizeof(list));
 	if (!list[0]) return;
 	char *save = NULL;
 	int idx = 0;
@@ -5027,22 +5194,30 @@ static void poll_eapol(void)
 static void eapol_activate_iface(const char *iface)
 {
 	if (!g_cfg.controller_count || !g_bss_map_ready || !iface || !*iface ||
-	    ifname_is_keyed(iface))
+	    ifname_is_splitmac(iface))
 		return;
 	if (!g_eapol_init) {
 		for (int i = 0; i < MAX_EAPOL; i++) g_eapol[i].fd = -1;
 		g_eapol_init = true;
 	}
+	struct eapol_mon *slot = NULL;
 	for (int i = 0; i < MAX_EAPOL; i++) {
 		struct eapol_mon *m = &g_eapol[i];
-		if (!m->iface[0] || strcmp(m->iface, iface) != 0)
-			continue;
-		m->active_until = time(NULL) + 15;
-		if (m->fd < 0) {
-			if (eapol_open_monitor(m, iface) < 0)
-				fprintf(stderr, "eapol monitor open failed for %s\n", iface);
+		if (m->iface[0] && strcmp(m->iface, iface) == 0) {
+			slot = m;
+			break;
 		}
+		if (!m->iface[0] && !slot)
+			slot = m;
+	}
+	if (!slot)
 		return;
+	if (!slot->iface[0])
+		copy_str(slot->iface, sizeof(slot->iface), iface);
+	slot->active_until = time(NULL) + 15;
+	if (slot->fd < 0) {
+		if (eapol_open_monitor(slot, iface) < 0)
+			fprintf(stderr, "eapol monitor open failed for %s\n", iface);
 	}
 }
 
@@ -5368,9 +5543,10 @@ static bool hostapd_bssid_for(const struct hostapd_bss_map *map, int n,
 	return false;
 }
 
-/* Drop air monitors for ifaces that are now controller-handshake BSSes;
- * split-MAC BSSes handle EAPOL entirely in the controller, and non-split-MAC
- * controller-handshake needs the agent EAP relay (not yet wired). */
+/* Drop air monitors for ifaces that became split-MAC controller-handshake
+ * BSSes: the controller raw path handles their EAPOL, so an air monitor on
+ * the shared phy is pure churn. Non-split-MAC controller-handshake BSSes
+ * keep the monitor for the agent EAP/EAPOL relay. */
 static void eapol_drop_keyed_monitors(void)
 {
 	for (int i = 0; i < MAX_EAPOL; i++) {

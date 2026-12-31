@@ -42,6 +42,8 @@ struct FourWayRetx {
     frame: Vec<u8>,
     deadline_ms: u64,
     attempts: u8,
+    /// Non-split-MAC controller-handshake BSS: (AP CN, iface) for agent relay.
+    relay: Option<(String, String)>,
 }
 
 type FourWayKey = (String, [u8; 6]);
@@ -68,6 +70,7 @@ fn schedule_four_way_retx(
     frame: Vec<u8>,
     now: u64,
     preserve_attempts: bool,
+    relay: Option<(&str, &str)>,
 ) {
     let key = four_way_key(store, client);
     let mut map = four_way_retx_map()
@@ -84,6 +87,7 @@ fn schedule_four_way_retx(
             frame,
             deadline_ms: now.saturating_add(FOUR_WAY_TIMEOUT_MS),
             attempts,
+            relay: relay.map(|(ap, iface)| (ap.to_string(), iface.to_string())),
         },
     );
     drop(map);
@@ -127,7 +131,12 @@ fn four_way_retransmit_sweep(
     now: u64,
     only: Option<[u8; 6]>,
 ) -> Option<u64> {
-    let mut to_send: Vec<Vec<u8>> = Vec::new();
+    struct RetxSend {
+        client: [u8; 6],
+        frame: Vec<u8>,
+        relay: Option<(String, String)>,
+    }
+    let mut to_send: Vec<RetxSend> = Vec::new();
     let mut expired: Vec<FourWayKey> = Vec::new();
     let mut next_deadline: Option<u64> = None;
     {
@@ -148,7 +157,11 @@ fn four_way_retransmit_sweep(
                 expired.push((store_id.clone(), *client));
                 continue;
             }
-            to_send.push(pending.frame.clone());
+            to_send.push(RetxSend {
+                client: *client,
+                frame: pending.frame.clone(),
+                relay: pending.relay.clone(),
+            });
             pending.attempts = pending.attempts.saturating_add(1);
             pending.deadline_ms = now.saturating_add(FOUR_WAY_TIMEOUT_MS);
             if next_deadline.is_none_or(|cur| pending.deadline_ms < cur) {
@@ -163,8 +176,18 @@ fn four_way_retransmit_sweep(
         let mac = mac_str(&client);
         let _ = crate::users::kick_client(store, &mac, "4wh-timeout", now);
     }
-    for frame in to_send {
-        crate::dataplane::send_raw_client_frame(frame);
+    for send in to_send {
+        if let Some((ap_cn, iface)) = send.relay {
+            crate::agent_bus::push_eapol_tx(
+                store.controller_id(),
+                &ap_cn,
+                &iface,
+                &mac_str(&send.client),
+                send.frame,
+            );
+        } else {
+            crate::dataplane::send_raw_client_frame(send.frame);
+        }
     }
     next_deadline
 }
@@ -4465,6 +4488,11 @@ fn handle_assoc_keyed_inner(
         Some(p) => p.clone(),
         None => crate::ft::profile_for(store, ap_cn, iface, now)?,
     };
+    let relay_route = if crate::ft::is_agent_relayed(&profile) {
+        Some((ap_cn, iface))
+    } else {
+        None
+    };
     let ssid = profile.ssid.as_str();
     let psk = profile.key.as_str();
     let enc = profile.encryption.as_str();
@@ -4535,7 +4563,7 @@ fn handle_assoc_keyed_inner(
                 // two M2s and the controller build two M3 replay counters.
                 return None;
             }
-            schedule_four_way_retx(store, *client, frame.clone(), now, false);
+            schedule_four_way_retx(store, *client, frame.clone(), now, false, relay_route);
             return Some(frame);
         }
     }
@@ -4581,7 +4609,7 @@ fn handle_assoc_keyed_inner(
     let frame = build_eapol_m1_pmkid_80211(
         client, bssid, &anonce, rc, descriptor_ver, okc_pmkid.as_ref(),
     );
-    schedule_four_way_retx(store, *client, frame.clone(), now, false);
+    schedule_four_way_retx(store, *client, frame.clone(), now, false, relay_route);
     Some(frame)
 }
 
@@ -5936,6 +5964,163 @@ mod tests {
     }
 
     #[test]
+    fn relayed_controller_handshake_pushes_frames_and_installs_key() {
+        use prost::Message as _;
+        let store = StateStore::new("relay-ptk");
+        let cn = "ap2";
+        let client = [0x02u8, 0, 0, 0, 0, 0x51];
+        let bssid = [0x02u8, 0, 0, 0, 0, 2];
+        store.set_local(
+            StateKey::UserField { client: format!("ap:{cn}"), field: "keyed_bss".into() },
+            serde_json::json!({"phy0-ap0": "02:00:00:00:00:02"}),
+            None,
+        );
+        store.set_local(
+            StateKey::UserField {
+                client: format!("ap:{cn}"),
+                field: "profile:default_radio0".into(),
+            },
+            serde_json::json!({
+                "ifaces": "default_radio0",
+                "ifname": "phy0-ap0",
+                "ssid": "wavetail-keyed",
+                "encryption": "psk2",
+                "key": "hunter2",
+                "tunnel_mode": "local-breakout",
+                "controller_handshake": true,
+            }),
+            None,
+        );
+        crate::agent_bus::clear_pending_pushes(store.controller_id(), cn);
+        let _ = crate::dataplane::take_test_raw_frames();
+        let now = crate::now_ms();
+        let m1_raw = handle_assoc_keyed(&store, cn, &client, "phy0-ap0", now).unwrap();
+        assert!(crate::dataplane::take_test_raw_frames().is_empty(),
+                "relayed M1 must go back to the agent, not raw-inject");
+        let (pending, deadline, _) = four_way_retx_snapshot(&store, client).unwrap();
+        assert_eq!(pending, m1_raw);
+        four_way_retransmit_tick_client(&store, deadline, client);
+        assert!(crate::dataplane::take_test_raw_frames().is_empty());
+        let pushes = crate::agent_bus::pending_push_messages(store.controller_id(), cn);
+        assert_eq!(pushes.len(), 1, "M1 retransmit pushes to the agent: {pushes:?}");
+        assert_eq!(pushes[0].0, "/v1/agent/eapol_tx");
+        let msg = crate::agent_bus_pb::AuthReport::decode(pushes[0].1.as_slice()).unwrap();
+        assert_eq!(msg.mac, mac_str(&client));
+        assert_eq!(msg.iface, "phy0-ap0");
+        assert_eq!(msg.frame, m1_raw);
+        crate::agent_bus::clear_pending_pushes(store.controller_id(), cn);
+
+        let m1 = store
+            .get(
+                &StateKey::UserField {
+                    client: format!("eapol:{}", mac_str(&client)),
+                    field: "m1".into(),
+                },
+                now,
+            )
+            .unwrap();
+        let m1_rc = m1["rc"].as_u64().unwrap();
+        let mut anonce = [0u8; 32];
+        let anonce_hex = m1["anonce"].as_str().unwrap();
+        for (i, ch) in anonce_hex.as_bytes().chunks(2).enumerate() {
+            anonce[i] = u8::from_str_radix(std::str::from_utf8(ch).unwrap(), 16).unwrap();
+        }
+        let pmk = pmk_from_psk("hunter2", "wavetail-keyed");
+        let snonce = [9u8; 32];
+        let ptk = derive_ptk(&pmk, &bssid, &client, &anonce, &snonce);
+        let kck: [u8; 16] = ptk[0..16].try_into().unwrap();
+        let m2 = build_eapol_key(
+            0x0008 | 0x0100 | 2, 16, m1_rc, &snonce, &rsn_ie(4, 1), Some(&kck), bssid, client,
+        );
+        let r2 = handle_eapol(&store, cn, &client, &bssid, &m2[14..], Some("phy0-ap0")).unwrap();
+        assert_eq!(r2["detail"], "ptk derived and tk stored", "{r2}");
+        assert!(r2.get("authorize").is_none(), "M2 must not authorize: {r2}");
+        assert!(crate::dataplane::take_test_raw_frames().is_empty(),
+                "relayed M3 is returned in the response frames");
+        let m3_hex = r2["frames"].as_array().expect("M3 frames").first().unwrap()
+            .as_str().unwrap();
+        let m3 = crate::okc::hex_decode(m3_hex).unwrap();
+        let ek = EapolKey::parse(&m3[32..]).unwrap();
+        assert_ne!(ek.key_info & EAPOL_KEY_INFO_MIC, 0);
+        // A duplicate M2 re-sends the same M3 via the agent push path.
+        let r2dup = handle_eapol(&store, cn, &client, &bssid, &m2[14..], Some("phy0-ap0")).unwrap();
+        assert_eq!(r2dup["detail"], "m2 retransmit noted", "{r2dup}");
+        assert!(crate::dataplane::take_test_raw_frames().is_empty());
+        let pushes = crate::agent_bus::pending_push_messages(store.controller_id(), cn);
+        assert_eq!(pushes.len(), 1, "duplicate M2 pushes M3: {pushes:?}");
+        assert_eq!(pushes[0].0, "/v1/agent/eapol_tx");
+        let msg = crate::agent_bus_pb::AuthReport::decode(pushes[0].1.as_slice()).unwrap();
+        assert_eq!(msg.frame, m3);
+        crate::agent_bus::clear_pending_pushes(store.controller_id(), cn);
+
+        let m3_rc = store.eapol_tx_replay(&mac_str(&client), now).unwrap();
+        let m4 = test_build_m4(2, m3_rc, &kck, bssid, client, false);
+        let r4 = handle_eapol(&store, cn, &client, &bssid, &m4, Some("phy0-ap0")).unwrap();
+        assert_eq!(r4["detail"], "m4 verified and port authorized", "{r4}");
+        assert!(r4.get("authorize").is_none(),
+                "relayed M4 installs the key and authorizes in hostapd: {r4}");
+        assert!(crate::dataplane::take_test_raw_frames().is_empty());
+        let pushes = crate::agent_bus::pending_push_messages(store.controller_id(), cn);
+        assert_eq!(pushes.len(), 1, "M4 pushes the key install: {pushes:?}");
+        assert_eq!(pushes[0].0, "/v1/agent/install_key");
+        let key = crate::agent_bus_pb::InstallKeyPush::decode(pushes[0].1.as_slice()).unwrap();
+        assert_eq!(key.mac, mac_str(&client));
+        assert_eq!(key.iface, "phy0-ap0");
+        assert_eq!(key.suite, "ccmp");
+        assert_eq!(key.tk, ptk[32..48].to_vec());
+        assert_eq!(
+            store
+                .get(
+                    &StateKey::UserField { client: mac_str(&client), field: "tk".into() },
+                    now,
+                )
+                .unwrap()["kck_verified"],
+            true
+        );
+        crate::agent_bus::clear_pending_pushes(store.controller_id(), cn);
+    }
+
+    #[test]
+    fn splitmac_controller_handshake_stays_on_raw_path() {
+        let store = StateStore::new("split-ptk");
+        let cn = "ap2";
+        let client = [0x02u8, 0, 0, 0, 0, 0x52];
+        store.set_local(
+            StateKey::UserField { client: format!("ap:{cn}"), field: "keyed_bss".into() },
+            serde_json::json!({"phy0-ap0": "02:00:00:00:00:02"}),
+            None,
+        );
+        store.set_local(
+            StateKey::UserField {
+                client: format!("ap:{cn}"),
+                field: "profile:default_radio0".into(),
+            },
+            serde_json::json!({
+                "ifaces": "default_radio0",
+                "ifname": "phy0-ap0",
+                "ssid": "wavetail-keyed",
+                "encryption": "psk2",
+                "key": "hunter2",
+                "tunnel_mode": "gre-raw-crypted",
+                "controller_handshake": true,
+            }),
+            None,
+        );
+        crate::agent_bus::clear_pending_pushes(store.controller_id(), cn);
+        let _ = crate::dataplane::take_test_raw_frames();
+        let now = crate::now_ms();
+        let m1_raw = handle_assoc_keyed(&store, cn, &client, "phy0-ap0", now).unwrap();
+        assert!(crate::dataplane::take_test_raw_frames().is_empty(),
+                "association returns M1 to the caller (raw or relayed)");
+        let (pending, deadline, _) = four_way_retx_snapshot(&store, client).unwrap();
+        assert_eq!(pending, m1_raw);
+        four_way_retransmit_tick_client(&store, deadline, client);
+        let frames = crate::dataplane::take_test_raw_frames();
+        assert_eq!(frames, vec![m1_raw], "split-MAC retransmit uses raw injection");
+        assert!(crate::agent_bus::pending_push_messages(store.controller_id(), cn).is_empty());
+    }
+
+    #[test]
     fn keyed_m3_replay_counter_advances_past_m1_after_stale_tx_replay() {
         let store = StateStore::new("m3-replay-test");
         let cn = "ap2";
@@ -6555,9 +6740,23 @@ pub fn handle_eapol(
         // Pairwise Request (802.11-2020 §12.7.7.1/§12.7.10.2): replace the
         // PTKSA with a fresh 4-way handshake while preserving the PMK.
         invalidate_client_tk(store, &client);
+        let relay_route = iface.filter(|i| {
+            crate::ft::profile_for(store, ap_cn, i, now)
+                .is_some_and(|p| crate::ft::is_agent_relayed(&p))
+        });
         if let Some(frame) = handle_assoc_keyed(store, ap_cn, src, iface.unwrap_or(""), now) {
             let is_m1 = frame.get(33) == Some(&3);
-            crate::dataplane::send_raw_client_frame(frame);
+            if let Some(iface) = relay_route {
+                crate::agent_bus::push_eapol_tx(
+                    store.controller_id(),
+                    ap_cn,
+                    iface,
+                    &client,
+                    frame,
+                );
+            } else {
+                crate::dataplane::send_raw_client_frame(frame);
+            }
             return Ok(report(
                 true,
                 if is_m1 { "ptk rekey initiated" } else { "ptk rekey identity requested" },
@@ -6589,6 +6788,11 @@ pub fn handle_eapol(
         // src = client, dst = BSSID
         let client = mac_str(src);
         let bssid = mac_str(dst);
+        let relay_iface = iface.filter(|i| {
+            crate::ft::profile_for(store, ap_cn, i, now)
+                .is_some_and(|p| crate::ft::is_agent_relayed(&p))
+        });
+        let relay_route = relay_iface.map(|i| (ap_cn, i));
         // SSID + PMK lookup: select the profile bound to the radio whose
         // monitor reported this frame (phy1-ap0 → default_radio1), else the
         // RADIUS-captured PMK keyed by (client, ssid).
@@ -6817,7 +7021,17 @@ pub fn handle_eapol(
                         });
                     if same_kck {
                         if let Some(frame) = resend_four_way_retx(store, *src, now) {
-                            crate::dataplane::send_raw_client_frame(frame);
+                            if let Some((ap_cn, iface)) = relay_route {
+                                crate::agent_bus::push_eapol_tx(
+                                    store.controller_id(),
+                                    ap_cn,
+                                    iface,
+                                    &client,
+                                    frame,
+                                );
+                            } else {
+                                crate::dataplane::send_raw_client_frame(frame);
+                            }
                             return Ok(report(true, "m2 retransmit noted"));
                         }
                         duplicate_m3_rc = existing
@@ -7120,8 +7334,18 @@ pub fn handle_eapol(
                     return Ok(report(false, "client blacklisted"));
                 }
                 let raw = eapol_eth_to_80211(&m3);
-                crate::dataplane::send_raw_client_frame(raw.clone());
-                schedule_four_way_retx(store, *src, raw, now, true);
+                if let Some((ap_cn, iface)) = relay_route {
+                    schedule_four_way_retx(store, *src, raw.clone(), now, true, Some((ap_cn, iface)));
+                    if let Some(o) = r.as_object_mut() {
+                        o.insert(
+                            "frames".into(),
+                            serde_json::json!([crate::dp_protocol::hex_encode(&raw)]),
+                        );
+                    }
+                } else {
+                    crate::dataplane::send_raw_client_frame(raw.clone());
+                    schedule_four_way_retx(store, *src, raw, now, true, None);
+                }
             } else {
                 return Ok(report(false, "m3 build failed"));
             }
@@ -7226,7 +7450,19 @@ pub fn handle_eapol(
             auth_method
         );
         let mut r = report(true, "m4 verified and port authorized");
-        if let Some(o) = r.as_object_mut() {
+        if let Some((ap_cn, iface)) = iface.filter(|i| {
+            crate::ft::profile_for(store, ap_cn, i, now)
+                .is_some_and(|p| crate::ft::is_agent_relayed(&p))
+        }).map(|i| (ap_cn, i)) {
+            crate::agent_bus::push_install_key(
+                store.controller_id(),
+                ap_cn,
+                iface,
+                &client,
+                &tk,
+                suite,
+            );
+        } else if let Some(o) = r.as_object_mut() {
             o.insert(
                 "authorize".into(),
                 serde_json::json!([{ "mac": client, "method": auth_method }]),

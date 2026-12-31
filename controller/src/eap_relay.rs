@@ -274,6 +274,11 @@ pub struct EapSession {
     pub expected_eap_id: Option<u8>,
     /// BSSID this session belongs to, for authenticator-side retransmits.
     pub bssid: [u8; 6],
+    /// Non-split-MAC controller-handshake BSS: retransmits go to this AP
+    /// agent instead of the raw split-MAC path.
+    pub relay_controller: String,
+    pub relay_ap: String,
+    pub relay_iface: String,
     /// Last EAP-Request sent to the peer (RFC 3748 §4.3[b], RFC 3579 §2.3).
     pub last_eap_request: Vec<u8>,
     /// Next retransmission deadline in `now_ms` terms; 0 = timer disarmed.
@@ -378,7 +383,14 @@ fn spawn_eap_retransmit_sweeper(handle: &tokio::runtime::Handle) {
 /// counter is exhausted (RFC 3748 §4.1). Returns the next scheduled deadline
 /// so the sweeper can sleep until it instead of polling.
 fn eap_retransmit_sweep(now: u64) -> Option<u64> {
-    let mut to_send: Vec<Vec<u8>> = Vec::new();
+    struct EapSend {
+        client: [u8; 6],
+        frame: Vec<u8>,
+        relay_controller: String,
+        relay_ap: String,
+        relay_iface: String,
+    }
+    let mut to_send: Vec<EapSend> = Vec::new();
     let mut expired: Vec<[u8; 6]> = Vec::new();
     let mut next_deadline: Option<u64> = None;
     let consider = |at: u64, next: &mut Option<u64>| {
@@ -405,12 +417,24 @@ fn eap_retransmit_sweep(now: u64) -> Option<u64> {
         if sess.retransmit_count >= EAP_RETRANSMIT_MAX_RETRIES {
             let id = sess.last_eap_request.get(1).copied().unwrap_or(1);
             let fail = [4u8, id, 0, 4];
-            to_send.push(eapol_frame(client, sess.bssid, &fail));
+            to_send.push(EapSend {
+                client,
+                frame: eapol_frame(client, sess.bssid, &fail),
+                relay_controller: sess.relay_controller.clone(),
+                relay_ap: sess.relay_ap.clone(),
+                relay_iface: sess.relay_iface.clone(),
+            });
             sess.retransmit_at_ms = 0;
             expired.push(client);
             continue;
         }
-        to_send.push(eapol_frame(client, sess.bssid, &sess.last_eap_request));
+        to_send.push(EapSend {
+            client,
+            frame: eapol_frame(client, sess.bssid, &sess.last_eap_request),
+            relay_controller: sess.relay_controller.clone(),
+            relay_ap: sess.relay_ap.clone(),
+            relay_iface: sess.relay_iface.clone(),
+        });
         sess.retransmit_count = sess.retransmit_count.saturating_add(1);
         let cap = EAP_RETRANSMIT_MAX_MS.max(sess.retransmit_period_ms);
         let next = sess.retransmit_period_ms.saturating_mul(2).min(cap);
@@ -422,8 +446,18 @@ fn eap_retransmit_sweep(now: u64) -> Option<u64> {
         sessions().remove(&client);
         drop_session_socket(client);
     }
-    for frame in to_send {
-        crate::dataplane::send_raw_client_frame(frame);
+    for send in to_send {
+        if !send.relay_ap.is_empty() && !send.relay_iface.is_empty() {
+            crate::agent_bus::push_eapol_tx(
+                &send.relay_controller,
+                &send.relay_ap,
+                &send.relay_iface,
+                &crate::splitmac::mac_str(&send.client),
+                send.frame,
+            );
+        } else {
+            crate::dataplane::send_raw_client_frame(send.frame);
+        }
     }
     next_deadline
 }
@@ -2404,6 +2438,11 @@ fn complete_eap_response(
                     .max(EAP_RETRANSMIT_MIN_MS)
             });
             let timer_now = crate::now_ms();
+            let relayed = crate::ft::profile_for(store, ap_cn, iface, timer_now)
+                .is_some_and(|p| crate::ft::is_agent_relayed(&p));
+            let relay_controller = if relayed { store.controller_id().to_string() } else { String::new() };
+            let relay_ap = if relayed { ap_cn.to_string() } else { String::new() };
+            let relay_iface = if relayed { iface.to_string() } else { String::new() };
             {
                 let user_name_arc = session
                     .as_ref().map_or_else(|| user_name.clone(), |s| s.user_name.clone());
@@ -2420,6 +2459,9 @@ fn complete_eap_response(
                     sess.last_eap_len = eap_len;
                     sess.expected_eap_id = Some(eap_out[1]);
                     sess.bssid = bssid;
+                    sess.relay_controller = relay_controller;
+                    sess.relay_ap = relay_ap;
+                    sess.relay_iface = relay_iface;
                     sess.last_eap_request.clone_from(&eap_out);
                     sess.retransmit_at_ms = timer_now.saturating_add(period);
                     sess.retransmit_period_ms = period;
@@ -2437,6 +2479,9 @@ fn complete_eap_response(
                             last_eap_len: eap_len,
                             expected_eap_id: Some(eap_out[1]),
                             bssid,
+                            relay_controller,
+                            relay_ap,
+                            relay_iface,
                             last_eap_request: eap_out.clone(),
                             retransmit_at_ms: timer_now.saturating_add(period),
                             retransmit_period_ms: period,
@@ -2761,6 +2806,17 @@ async fn handle_eap_response_inner(
 /// (RFC 3748 §5.1): the supplicant sends EAPOL-Start right after
 /// association and times out within seconds if no request follows.
 #[must_use] pub fn respond_start(client: &[u8; 6], bssid: &[u8; 6]) -> Option<Vec<u8>> {
+    respond_start_for(client, bssid, "", "", "")
+}
+
+#[must_use]
+pub fn respond_start_for(
+    client: &[u8; 6],
+    bssid: &[u8; 6],
+    controller_id: &str,
+    ap_cn: &str,
+    iface: &str,
+) -> Option<Vec<u8>> {
     configured()?;
     let eap = identity_request_eap();
     let now = crate::now_ms();
@@ -2776,6 +2832,9 @@ async fn handle_eap_response_inner(
             last_eap_len: 0,
             expected_eap_id: Some(eap[1]),
             bssid: *bssid,
+            relay_controller: controller_id.to_string(),
+            relay_ap: ap_cn.to_string(),
+            relay_iface: iface.to_string(),
             last_eap_request: eap.to_vec(),
             retransmit_at_ms: now.saturating_add(EAP_RETRANSMIT_INITIAL_MS),
             retransmit_period_ms: EAP_RETRANSMIT_INITIAL_MS,
@@ -3990,6 +4049,9 @@ pub(crate) mod eap_relay_tests {
                 last_eap_len: 0,
                 expected_eap_id: None,
                 bssid: BSSID,
+                relay_controller: String::new(),
+                relay_ap: String::new(),
+                relay_iface: String::new(),
                 last_eap_request: Vec::new(),
                 retransmit_at_ms: 0,
                 retransmit_period_ms: EAP_RETRANSMIT_INITIAL_MS,
@@ -5450,6 +5512,65 @@ pub(crate) mod eap_relay_tests {
         eap_retransmit_tick(at);
         let frames = crate::dataplane::take_test_raw_frames();
         assert_eq!(frames, vec![raw]);
+        test_reset();
+    }
+
+    #[tokio::test]
+    async fn relayed_eap_challenge_and_retransmit_push_to_agent() {
+        use prost::Message as _;
+        let _g = TEST_LOCK.lock().await;
+        test_reset();
+        let store = store();
+        store.set_local(
+            crate::StateKey::UserField {
+                client: "ap:ap2".into(),
+                field: "keyed_bss".into(),
+            },
+            serde_json::json!({"w2v5": crate::splitmac::mac_str(&BSSID)}),
+            None,
+        );
+        store.set_local(
+            crate::StateKey::UserField {
+                client: "ap:ap2".into(),
+                field: "profile:default_radio0".into(),
+            },
+            serde_json::json!({
+                "ifaces": "default_radio0",
+                "ifname": "w2v5",
+                "ssid": "wavetail-eap",
+                "encryption": "wpa2",
+                "key": "",
+                "tunnel_mode": "local-breakout",
+                "controller_handshake": true,
+            }),
+            None,
+        );
+        let (srv, addr) = spawn_mock_radius_rounds(1);
+        install_cfg(addr);
+        crate::agent_bus::clear_pending_pushes(store.controller_id(), "ap2");
+        let out = submit(
+            &store, "ap2", "w2v5", CLIENT, BSSID,
+            eap_identity_resp(1, "walter"),
+        ).await;
+        srv.join().unwrap();
+        assert_eq!(out.len(), 1, "challenge relayed as one EAP frame");
+        let sess = test_sessions().get(&CLIENT).unwrap().clone();
+        assert_eq!(sess.relay_controller, store.controller_id());
+        assert_eq!(sess.relay_ap, "ap2");
+        assert_eq!(sess.relay_iface, "w2v5");
+        let _ = crate::dataplane::take_test_raw_frames();
+        let at = sess.retransmit_at_ms;
+        eap_retransmit_tick(at);
+        assert!(crate::dataplane::take_test_raw_frames().is_empty(),
+                "relayed EAP retransmit must not raw-inject");
+        let pushes = crate::agent_bus::pending_push_messages(store.controller_id(), "ap2");
+        assert_eq!(pushes.len(), 1, "EAP retransmit pushes to the agent: {pushes:?}");
+        assert_eq!(pushes[0].0, "/v1/agent/eapol_tx");
+        let msg = crate::agent_bus_pb::AuthReport::decode(pushes[0].1.as_slice()).unwrap();
+        assert_eq!(msg.mac, crate::splitmac::mac_str(&CLIENT));
+        assert_eq!(msg.iface, "w2v5");
+        assert_eq!(msg.frame, out[0]);
+        crate::agent_bus::clear_pending_pushes(store.controller_id(), "ap2");
         test_reset();
     }
 

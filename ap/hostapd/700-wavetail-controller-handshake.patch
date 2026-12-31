@@ -293,7 +293,7 @@ index e2c86e8..96a73cc 100644
  	u16 auth_alg;
  
 diff --git a/src/ap/ubus.c b/src/ap/ubus.c
-index e986dcc..b9a4cce 100644
+index e986dcc..05217f7 100644
 --- a/src/ap/ubus.c
 +++ b/src/ap/ubus.c
 @@ -13,9 +13,15 @@
@@ -312,7 +312,7 @@ index e986dcc..b9a4cce 100644
  #include "ubus.h"
  #include "ap_drv_ops.h"
  #include "beacon.h"
-@@ -1670,9 +1676,403 @@ hostapd_bss_get_sta_ies(struct ubus_context *ctx, struct ubus_object *obj,
+@@ -1670,9 +1676,509 @@ hostapd_bss_get_sta_ies(struct ubus_context *ctx, struct ubus_object *obj,
  #endif
  
  
@@ -412,6 +412,108 @@ index e986dcc..b9a4cce 100644
 +			mlme_authenticate_indication(hapd, sta);
 +		}
 +	}
++	return 0;
++}
++
++static const struct blobmsg_policy wavetail_tx_policy[] = {
++	{ "addr", BLOBMSG_TYPE_STRING },
++	{ "eapol", BLOBMSG_TYPE_STRING },
++};
++
++static int
++hostapd_bss_wavetail_eapol_tx(struct ubus_context *ctx,
++			      struct ubus_object *obj,
++			      struct ubus_request_data *req,
++			      const char *method, struct blob_attr *msg)
++{
++	struct blob_attr *tb[2];
++	struct hostapd_data *hapd = get_hapd_from_object(obj);
++	struct sta_info *sta;
++	u8 addr[ETH_ALEN], eapol[2048];
++	const char *eapol_hex;
++	size_t eapol_len;
++	u32 flags = 0;
++	int link_id = -1;
++
++	if (!hapd->conf->wavetail_controller_handshake ||
++	    hapd->conf->wavetail_splitmac)
++		return UBUS_STATUS_NOT_SUPPORTED;
++	blobmsg_parse(wavetail_tx_policy, 2, tb, blob_data(msg), blob_len(msg));
++	if (!tb[0] || !tb[1] || hwaddr_aton(blobmsg_get_string(tb[0]), addr))
++		return UBUS_STATUS_INVALID_ARGUMENT;
++	eapol_hex = blobmsg_get_string(tb[1]);
++	eapol_len = os_strlen(eapol_hex);
++	if (eapol_len < 8 || eapol_len % 2 ||
++	    eapol_len / 2 > sizeof(eapol) ||
++	    hexstr2bin(eapol_hex, eapol, eapol_len / 2))
++		return UBUS_STATUS_INVALID_ARGUMENT;
++	eapol_len /= 2;
++	if (eapol_len != 4 + WPA_GET_BE16(eapol + 2) || eapol[1] > 5)
++		return UBUS_STATUS_INVALID_ARGUMENT;
++	sta = ap_get_sta(hapd, addr);
++	if (sta) {
++		flags = hostapd_sta_flags_to_drv(sta->flags);
++#ifdef CONFIG_IEEE80211BE
++		if (ap_sta_is_mld(hapd, sta) &&
++		    (sta->flags & WLAN_STA_AUTHORIZED))
++			link_id = -1;
++		else
++			link_id = hapd->conf->mld_ap ? hapd->mld_link_id : -1;
++#endif /* CONFIG_IEEE80211BE */
++	}
++	if (hostapd_drv_hapd_send_eapol(hapd, addr, eapol, eapol_len,
++					0, flags, link_id) < 0)
++		return UBUS_STATUS_UNKNOWN_ERROR;
++	return 0;
++}
++
++static const struct blobmsg_policy wavetail_install_key_policy[] = {
++	{ "addr", BLOBMSG_TYPE_STRING },
++	{ "tk", BLOBMSG_TYPE_STRING },
++	{ "suite", BLOBMSG_TYPE_STRING },
++};
++
++static int
++hostapd_bss_wavetail_install_key(struct ubus_context *ctx,
++				 struct ubus_object *obj,
++				 struct ubus_request_data *req,
++				 const char *method, struct blob_attr *msg)
++{
++	struct blob_attr *tb[3];
++	struct hostapd_data *hapd = get_hapd_from_object(obj);
++	struct sta_info *sta;
++	u8 addr[ETH_ALEN], tk[16];
++	const char *tk_hex, *suite;
++	enum wpa_alg alg;
++
++	if (!hapd->conf->wavetail_controller_handshake ||
++	    hapd->conf->wavetail_splitmac)
++		return UBUS_STATUS_NOT_SUPPORTED;
++	blobmsg_parse(wavetail_install_key_policy, 3, tb,
++		      blob_data(msg), blob_len(msg));
++	if (!tb[0] || !tb[1] || !tb[2] ||
++	    hwaddr_aton(blobmsg_get_string(tb[0]), addr))
++		return UBUS_STATUS_INVALID_ARGUMENT;
++	sta = ap_get_sta(hapd, addr);
++	if (!sta)
++		return UBUS_STATUS_NOT_FOUND;
++	tk_hex = blobmsg_get_string(tb[1]);
++	suite = blobmsg_get_string(tb[2]);
++	if (os_strlen(tk_hex) != 2 * sizeof(tk) ||
++	    hexstr2bin(tk_hex, tk, sizeof(tk)))
++		return UBUS_STATUS_INVALID_ARGUMENT;
++	if (os_strcmp(suite, "gcmp") == 0)
++		alg = WPA_ALG_GCMP;
++	else if (os_strcmp(suite, "ccmp") == 0)
++		alg = WPA_ALG_CCMP;
++	else
++		return UBUS_STATUS_INVALID_ARGUMENT;
++	if (hostapd_drv_set_key(hapd->conf->iface, hapd, alg, sta->addr, 0,
++				0, 1, NULL, 0, tk, sizeof(tk),
++				KEY_FLAG_PAIRWISE_RX_TX) < 0)
++		return UBUS_STATUS_UNKNOWN_ERROR;
++	if (!(sta->flags & WLAN_STA_AUTHORIZED))
++		ieee802_1x_set_sta_authorized(hapd, sta, 1);
 +	return 0;
 +}
 +
@@ -703,6 +805,10 @@ index e986dcc..b9a4cce 100644
 +		    wavetail_authorize_policy),
 +	UBUS_METHOD("wavetail_auth_tx", hostapd_bss_wavetail_auth_tx,
 +		    wavetail_auth_tx_policy),
++	UBUS_METHOD("wavetail_eapol_tx", hostapd_bss_wavetail_eapol_tx,
++		    wavetail_tx_policy),
++	UBUS_METHOD("wavetail_install_key", hostapd_bss_wavetail_install_key,
++		    wavetail_install_key_policy),
 +	UBUS_METHOD("wavetail_sta_key", hostapd_bss_wavetail_sta_key,
 +		    wavetail_sta_key_policy),
 +	UBUS_METHOD("wavetail_sta_pmk", hostapd_bss_wavetail_sta_pmk,
@@ -716,7 +822,7 @@ index e986dcc..b9a4cce 100644
  #ifdef CONFIG_TAXONOMY
  	UBUS_METHOD("get_sta_ies", hostapd_bss_get_sta_ies, addr_policy),
  #endif
-@@ -1832,6 +2232,11 @@ int hostapd_ubus_handle_event(struct hostapd_data *hapd, struct hostapd_ubus_req
+@@ -1832,6 +2338,11 @@ int hostapd_ubus_handle_event(struct hostapd_data *hapd, struct hostapd_ubus_req
  	if (ban)
  		return WLAN_STATUS_AP_UNABLE_TO_HANDLE_NEW_STA;
  
