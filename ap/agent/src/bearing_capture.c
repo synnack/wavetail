@@ -393,7 +393,7 @@ enum {
 };
 
 #define MT76_CSI_MAX_TONES 512
-#define MT76_CSI_MAX_RECS 16
+#define MT76_CSI_MAX_RECS (BEARING_CAPTURE_MAX_TARGETS * 2)
 
 /* MediaTek connac2 CSI control configuration types and values. The
  * firmware only emits CSI reports when a frame-type filter and event
@@ -824,85 +824,88 @@ static int capture_mt76_csi_multi(const char *iface, const char *bssid,
 	}
 	int result_count = 0;
 	if (started) {
-		struct mt76_dump_ctx ctx = {
-			.unl = &unl, .layout = &layout, .n = 0,
-		};
-		uint64_t deadline = monotonic_ms() + timeout_ms;
-		while (monotonic_ms() < deadline && ctx.n < MT76_CSI_MAX_RECS) {
-			struct nl_msg *msg = unl_genl_msg(&unl, NL80211_CMD_VENDOR, true);
-			if (!msg)
-				break;
-			if (nla_put_u32(msg, NL80211_ATTR_IFINDEX, (uint32_t)ifindex) ||
-			    nla_put_u32(msg, NL80211_ATTR_VENDOR_ID, MTK_NL80211_VENDOR_ID) ||
-			    nla_put_u32(msg, NL80211_ATTR_VENDOR_SUBCMD,
-					MTK_NL80211_VENDOR_SUBCMD_CSI_CTRL)) {
-				nlmsg_free(msg);
-				break;
+		struct mt76_dump_ctx *ctx = calloc(1, sizeof(*ctx));
+		if (ctx) {
+			ctx->unl = &unl;
+			ctx->layout = &layout;
+			uint64_t deadline = monotonic_ms() + timeout_ms;
+			while (monotonic_ms() < deadline && ctx->n < MT76_CSI_MAX_RECS) {
+				struct nl_msg *msg = unl_genl_msg(&unl, NL80211_CMD_VENDOR, true);
+				if (!msg)
+					break;
+				if (nla_put_u32(msg, NL80211_ATTR_IFINDEX, (uint32_t)ifindex) ||
+				    nla_put_u32(msg, NL80211_ATTR_VENDOR_ID, MTK_NL80211_VENDOR_ID) ||
+				    nla_put_u32(msg, NL80211_ATTR_VENDOR_SUBCMD,
+						MTK_NL80211_VENDOR_SUBCMD_CSI_CTRL)) {
+					nlmsg_free(msg);
+					break;
+				}
+				struct nlattr *data = nla_nest_start(msg,
+								     NL80211_ATTR_VENDOR_DATA | NLA_F_NESTED);
+				if (!data) {
+					nlmsg_free(msg);
+					break;
+				}
+				if (nla_put_u16(msg, layout.attr_dump_num, 3)) {
+					nlmsg_free(msg);
+					break;
+				}
+				nla_nest_end(msg, data);
+				int before = ctx->n;
+				ret = mt76_request(&unl, msg, mt76_dump_cb, ctx,
+						   BEARING_MT76_REQ_TIMEOUT_MS);
+				if (ret == 0 && ctx->n > before)
+					continue;
+				usleep(50000);
 			}
-			struct nlattr *data = nla_nest_start(msg,
-							     NL80211_ATTR_VENDOR_DATA | NLA_F_NESTED);
-			if (!data) {
-				nlmsg_free(msg);
-				break;
-			}
-			if (nla_put_u16(msg, layout.attr_dump_num, 3)) {
-				nlmsg_free(msg);
-				break;
-			}
-			nla_nest_end(msg, data);
-			int before = ctx.n;
-			ret = mt76_request(&unl, msg, mt76_dump_cb, &ctx,
-					   BEARING_MT76_REQ_TIMEOUT_MS);
-			if (ret == 0 && ctx.n > before)
-				continue;
-			usleep(50000);
-		}
-		if (ntargets > 0) {
-			for (int i = 0; i < ntargets &&
-			     result_count < max_results; i++) {
-				struct bearing_capture_result *out =
-					&results[result_count];
-				memset(out, 0, sizeof(*out));
-				snprintf(out->mac, sizeof(out->mac),
-					 "%02x:%02x:%02x:%02x:%02x:%02x",
-					 targets[i][0], targets[i][1],
-					 targets[i][2], targets[i][3],
-					 targets[i][4], targets[i][5]);
-				snprintf(out->iface, sizeof(out->iface), "%s", iface);
-				snprintf(out->bssid, sizeof(out->bssid), "%s", bssid);
-				mt76_collect_pairs(&ctx, targets[i], freq, out);
-				if (out->count)
-					result_count++;
-			}
-		} else if (idle_sweep) {
-			uint64_t now = monotonic_ms();
-			for (int i = 0; i < ctx.n &&
-			     result_count < max_results; i++) {
-				const struct mt76_csi_rec *rec = &ctx.recs[i];
-				bool seen = false;
-				for (int j = 0; j < i; j++) {
-					if (memcmp(ctx.recs[j].ta, rec->ta, 6) == 0) {
-						seen = true;
-						break;
+			if (ntargets > 0) {
+				for (int i = 0; i < ntargets &&
+				     result_count < max_results; i++) {
+					struct bearing_capture_result *out =
+						&results[result_count];
+					memset(out, 0, sizeof(*out));
+					snprintf(out->mac, sizeof(out->mac),
+						 "%02x:%02x:%02x:%02x:%02x:%02x",
+						 targets[i][0], targets[i][1],
+						 targets[i][2], targets[i][3],
+						 targets[i][4], targets[i][5]);
+					snprintf(out->iface, sizeof(out->iface), "%s", iface);
+					snprintf(out->bssid, sizeof(out->bssid), "%s", bssid);
+					mt76_collect_pairs(ctx, targets[i], freq, out);
+					if (out->count)
+						result_count++;
+				}
+			} else if (idle_sweep) {
+				uint64_t now = monotonic_ms();
+				for (int i = 0; i < ctx->n &&
+				     result_count < max_results; i++) {
+					const struct mt76_csi_rec *rec = &ctx->recs[i];
+					bool seen = false;
+					for (int j = 0; j < i; j++) {
+						if (memcmp(ctx->recs[j].ta, rec->ta, 6) == 0) {
+							seen = true;
+							break;
+						}
+					}
+					if (seen || bg_seen_recent(rec->ta, now))
+						continue;
+					struct bearing_capture_result *out =
+						&results[result_count];
+					memset(out, 0, sizeof(*out));
+					snprintf(out->mac, sizeof(out->mac),
+						 "%02x:%02x:%02x:%02x:%02x:%02x",
+						 rec->ta[0], rec->ta[1], rec->ta[2],
+						 rec->ta[3], rec->ta[4], rec->ta[5]);
+					snprintf(out->iface, sizeof(out->iface), "%s", iface);
+					snprintf(out->bssid, sizeof(out->bssid), "%s", bssid);
+					mt76_collect_pairs(ctx, rec->ta, freq, out);
+					if (out->count) {
+						bg_seen_mark(rec->ta, now);
+						result_count++;
 					}
 				}
-				if (seen || bg_seen_recent(rec->ta, now))
-					continue;
-				struct bearing_capture_result *out =
-					&results[result_count];
-				memset(out, 0, sizeof(*out));
-				snprintf(out->mac, sizeof(out->mac),
-					 "%02x:%02x:%02x:%02x:%02x:%02x",
-					 rec->ta[0], rec->ta[1], rec->ta[2],
-					 rec->ta[3], rec->ta[4], rec->ta[5]);
-				snprintf(out->iface, sizeof(out->iface), "%s", iface);
-				snprintf(out->bssid, sizeof(out->bssid), "%s", bssid);
-				mt76_collect_pairs(&ctx, rec->ta, freq, out);
-				if (out->count) {
-					bg_seen_mark(rec->ta, now);
-					result_count++;
-				}
 			}
+			free(ctx);
 		}
 	}
 	/* Remove the station filters before stopping: mode 0 clears the
@@ -959,7 +962,7 @@ static void *bearing_worker_main(void *arg)
 						  targets[ntargets]))
 					ntargets++;
 			}
-			struct bearing_capture_result results[BEARING_BG_MAX_CLIENTS];
+			struct bearing_capture_result results[BEARING_CAPTURE_MAX_TARGETS];
 			memset(results, 0, sizeof(results));
 			int n = capture_mt76_csi_multi(
 				req.iface, req.bssid,
@@ -967,7 +970,7 @@ static void *bearing_worker_main(void *arg)
 				req.op_class, req.channel,
 				req.background ? BEARING_BG_TIMEOUT_MS :
 						 BEARING_MT76_TIMEOUT_MS,
-				results, BEARING_BG_MAX_CLIENTS,
+				results, BEARING_CAPTURE_MAX_TARGETS,
 				req.background && ntargets == 0);
 			for (int i = 0; i < n; i++)
 				write_result(&results[i]);

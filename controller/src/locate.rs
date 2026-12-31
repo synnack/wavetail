@@ -1223,6 +1223,54 @@ const DEFAULT_BEARING_SPACING_2G_MM: f64 = 62.0;
 const DEFAULT_BEARING_SPACING_5G_MM: f64 = 30.0;
 const DEFAULT_BEARING_SPACING_6G_MM: f64 = 25.0;
 const FLOOR_CAL_MAX_RMS_DEG: f64 = 60.0;
+const FLOOR_CAL_BEARING_CONFLICT_DEG: f64 = 30.0;
+const FLOOR_CAL_RSSI_MISMATCH_DB: f64 = 15.0;
+const FLOOR_CAL_RANGE_MISMATCH_M: f64 = 3.0;
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct CalibrationConflict {
+    pub kind: String,
+    pub ap: String,
+    pub band: String,
+    pub target: String,
+    pub target_ap: Option<String>,
+    pub expected: String,
+    pub observed: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct CalibrationUpdate {
+    pub ap: String,
+    pub band: String,
+    pub antenna_spacing_mm: f64,
+    pub phase_offset_deg: f64,
+    pub bearing_offset_deg: f64,
+    pub previous_phase_offset_deg: f64,
+    pub previous_bearing_offset_deg: f64,
+    pub phase_delta_deg: f64,
+    pub bearing_delta_deg: f64,
+    pub residual_rms_deg: f64,
+    pub observations: usize,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct CalibrationOutcome {
+    pub solved: bool,
+    pub updated: Vec<CalibrationUpdate>,
+    pub skipped: Vec<String>,
+    pub conflicts: Vec<CalibrationConflict>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct VerifyProgress {
+    pub floor: String,
+    pub total_aps: usize,
+    pub observed_aps: usize,
+    pub total_pairs: usize,
+    pub observed_pairs: usize,
+    pub observations: usize,
+}
 
 fn default_bearing_spacing_mm(band: &str) -> f64 {
     match band {
@@ -1232,20 +1280,90 @@ fn default_bearing_spacing_mm(band: &str) -> f64 {
     }
 }
 
-/// Solve bearing calibration for every AP on a floor from AP-to-AP bearing
-/// observations. The target AP positions are known from the floorplan; for
-/// each observer AP/band this grid-searches the array bearing offset and
-/// computes the circular-mean phase offset, then returns updates for every
-/// AP/band with enough consistent observations.
+/// Count APs and directed AP-to-AP pairs on a floor and how many have
+/// already contributed bearing observations, for the verify progress display.
+pub fn floor_verify_progress(store: &StateStore, floor: &str, at: u64) -> VerifyProgress {
+    let placements = crate::ui::ap_placements_snapshot(store, at);
+    let floor_aps: Vec<(String, Vec<crate::neighbor::BssEntry>)> = crate::neighbor::all_ap_bss(store, at)
+        .into_iter()
+        .filter(|(ap, _)| placements.get(ap).is_some_and(|(fl, _)| fl == floor))
+        .collect();
+    let total_aps = floor_aps.iter().filter(|(ap, _)| placements.contains_key(ap)).count();
+    let mut bss_info: HashMap<String, (String, String, u32, u32)> = HashMap::new();
+    for (ap, bsses) in &floor_aps {
+        for b in bsses {
+            if !b.bssid.is_empty() {
+                bss_info.insert(
+                    b.bssid.to_ascii_lowercase(),
+                    (ap.clone(), b.ssid.clone(), b.channel, b.op_class),
+                );
+            }
+        }
+    }
+    let mut total_pairs = 0usize;
+    for (obs_ap, obs_ssid, obs_ch, obs_oc) in bss_info.values() {
+        if *obs_ch == 0 || *obs_oc == 0 {
+            continue;
+        }
+        for (target_ap, target_ssid, target_ch, target_oc) in bss_info.values() {
+            if target_ap == obs_ap {
+                continue;
+            }
+            if target_ssid == obs_ssid && target_ch == obs_ch && target_oc == obs_oc {
+                total_pairs += 1;
+            }
+        }
+    }
+    let mut observed_aps: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut observed_pairs: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+    let mut observations = 0usize;
+    for (target_bssid, (target_ap, _, _, _)) in &bss_info {
+        let Some((_, target_ssid, target_ch, target_oc)) = bss_info.get(target_bssid) else { continue };
+        for o in client_bearing_observations(store, target_bssid, at) {
+            let obs_bssid = o.bssid.to_ascii_lowercase();
+            let Some((obs_ap, obs_ssid, obs_ch, obs_oc)) = bss_info.get(&obs_bssid) else { continue };
+            if obs_ap == target_ap {
+                continue;
+            }
+            observations += 1;
+            observed_aps.insert(obs_ap.clone());
+            if obs_ssid == target_ssid && obs_ch == target_ch && obs_oc == target_oc {
+                observed_pairs.insert((obs_bssid, target_bssid.clone()));
+            }
+        }
+    }
+    VerifyProgress {
+        floor: floor.to_string(),
+        total_aps,
+        observed_aps: observed_aps.len(),
+        total_pairs,
+        observed_pairs: observed_pairs.len(),
+        observations,
+    }
+}
+
+/// Solve bearing calibration for every AP on a floor (or one AP when
+/// `only_ap` is set) from AP-to-AP bearing observations. RSSI and range
+/// observations are cross-checked against the floorplan; any conflict blocks
+/// calibration and is reported with expected/observed values.
 pub fn calibrate_floor_bearings(
     store: &StateStore,
     floor: &str,
     only_ap: Option<&str>,
     at: u64,
-) -> Result<(Vec<(String, String, crate::rf::BearingCalibration)>, Vec<String>), String> {
+) -> Result<CalibrationOutcome, String> {
     let placements = crate::ui::ap_placements_snapshot(store, at);
+    let floors = crate::rf::load_floorplans(store, at);
+    let Some(fp) = floors.iter().find(|f| f.floor == floor) else {
+        return Err(format!("unknown floor '{floor}'"));
+    };
+    let profiles = crate::rf::load_wall_profiles(store, at);
+    let materials = crate::rf::load_materials(store, at);
+    let anchors = anchor_table(store, at);
     let mut targets: HashMap<String, (String, f64, f64)> = HashMap::new();
     let mut observers: HashMap<String, (String, f64, f64, f64)> = HashMap::new();
+    let mut bssid_freq: HashMap<String, f64> = HashMap::new();
+    let mut bssid_band: HashMap<String, String> = HashMap::new();
     for (ap, bsses) in crate::neighbor::all_ap_bss(store, at) {
         let Some((fl, p)) = placements.get(&ap) else { continue };
         if fl != floor {
@@ -1258,7 +1376,12 @@ pub fn calibrate_floor_bearings(
             }
             let key = b.bssid.to_ascii_lowercase();
             targets.insert(key.clone(), (ap.clone(), p.x, p.y));
-            observers.insert(key, (ap.clone(), p.x, p.y, az));
+            observers.insert(key.clone(), (ap.clone(), p.x, p.y, az));
+            let band = crate::neighbor::op_class_band(b.op_class).to_string();
+            if let Some(freq) = crate::rf::band_frequency_hz(&band) {
+                bssid_freq.insert(key.clone(), freq);
+            }
+            bssid_band.insert(key, band);
         }
     }
     let mut current: HashMap<String, HashMap<String, crate::rf::BearingCalibration>> = HashMap::new();
@@ -1281,13 +1404,11 @@ pub fn calibrate_floor_bearings(
         }
         current.insert(ap.clone(), cals);
     }
-    let mut groups: HashMap<(String, String), Vec<(f64, f64, f64, f64, f64)>> = HashMap::new();
+    let mut groups: HashMap<(String, String), Vec<(String, f64, f64, f64, f64, f64)>> = HashMap::new();
     for (target_bssid, (target_ap, tx, ty)) in &targets {
         let obs = client_bearing_observations(store, target_bssid, at);
         for o in obs {
-            let Some((obs_ap, ox, oy, az)) = observers.get(&o.bssid.to_ascii_lowercase()) else {
-                continue;
-            };
+            let Some((obs_ap, ox, oy, az)) = observers.get(&o.bssid.to_ascii_lowercase()) else { continue };
             if obs_ap == target_ap
                 || !o.phase_deg.is_finite()
                 || !o.sigma_deg.is_finite()
@@ -1299,12 +1420,89 @@ pub fn calibrate_floor_bearings(
             let band = band_for_frequency_mhz(o.frequency_mhz).to_string();
             let phi = (tx - ox).atan2(-(ty - oy));
             groups.entry((obs_ap.clone(), band)).or_default().push((
-                phi, o.phase_deg, o.sigma_deg, o.frequency_mhz, *az,
+                target_bssid.clone(), phi, o.phase_deg, o.sigma_deg, o.frequency_mhz, *az,
             ));
         }
     }
-    let mut updated = Vec::new();
-    let mut skipped = Vec::new();
+    let mut outcome = CalibrationOutcome {
+        solved: false,
+        updated: Vec::new(),
+        skipped: Vec::new(),
+        conflicts: Vec::new(),
+    };
+    // Cross-check RSSI and range observations of AP targets against geometry.
+    for (target_bssid, (target_ap, tx, ty)) in &targets {
+        let target_ap_name = target_ap.clone();
+        for o in client_observations(store, target_bssid, at) {
+            if o.rcpi == 0 {
+                continue;
+            }
+            let Some((obs_ap, _, _, _)) = observers.get(&o.bssid.to_ascii_lowercase()) else { continue };
+            if only_ap.is_some_and(|want| want != obs_ap.as_str()) {
+                continue;
+            }
+            let Some((_, ax, ay, eirp)) = anchors.get(&o.bssid.to_ascii_lowercase()) else { continue };
+            let freq_hz = bssid_freq
+                .get(&o.bssid.to_ascii_lowercase())
+                .copied()
+                .unwrap_or(5_500_000_000.0);
+            let d = ((tx - ax).powi(2) + (ty - ay).powi(2)).sqrt().max(0.25);
+            let wall_db = crate::rf::path_wall_loss_db(
+                fp, &profiles, &materials,
+                crate::rf::Point2 { x: *ax, y: *ay },
+                crate::rf::Point2 { x: *tx, y: *ty },
+                freq_hz,
+            );
+            let pl_1m = 20.0 * (freq_hz / 1e6).log10() - 27.55;
+            let predicted = eirp - (pl_1m + 10.0 * PATH_LOSS_EXPONENT * d.log10()) - wall_db;
+            let observed = rcpi_to_dbm(o.rcpi);
+            if (observed - predicted).abs() > FLOOR_CAL_RSSI_MISMATCH_DB {
+                outcome.conflicts.push(CalibrationConflict {
+                    kind: "rssi".into(),
+                    ap: obs_ap.clone(),
+                    band: bssid_band
+                        .get(&o.bssid.to_ascii_lowercase())
+                        .cloned()
+                        .unwrap_or_else(|| band_for_frequency_mhz(freq_hz / 1e6).to_string()),
+                    target: target_bssid.clone(),
+                    target_ap: Some(target_ap_name.clone()),
+                    expected: format!("{predicted:.1} dBm"),
+                    observed: format!("{observed:.1} dBm"),
+                    detail: format!(
+                        "RSSI mismatch for {target_ap_name}: floorplan predicts {predicted:.1} dBm, measured {observed:.1} dBm (delta {:+.1} dB, tolerance ±{FLOOR_CAL_RSSI_MISMATCH_DB:.0} dB)",
+                        observed - predicted
+                    ),
+                });
+            }
+        }
+        for r in client_range_observations(store, target_bssid, at) {
+            let Some((obs_ap, _, _, _)) = observers.get(&r.bssid.to_ascii_lowercase()) else { continue };
+            if only_ap.is_some_and(|want| want != obs_ap.as_str()) {
+                continue;
+            }
+            let Some((_, ax, ay, _)) = anchors.get(&r.bssid.to_ascii_lowercase()) else { continue };
+            let expected = ((tx - ax).powi(2) + (ty - ay).powi(2)).sqrt();
+            let tolerance = (r.error_m.max(1.0) * 3.0).max(FLOOR_CAL_RANGE_MISMATCH_M);
+            if (r.distance_m - expected).abs() > tolerance {
+                outcome.conflicts.push(CalibrationConflict {
+                    kind: "range".into(),
+                    ap: obs_ap.clone(),
+                    band: bssid_band
+                        .get(&r.bssid.to_ascii_lowercase())
+                        .cloned()
+                        .unwrap_or_else(|| "unknown".into()),
+                    target: target_bssid.clone(),
+                    target_ap: Some(target_ap_name.clone()),
+                    expected: format!("{expected:.2} m"),
+                    observed: format!("{:.2} m", r.distance_m),
+                    detail: format!(
+                        "Range mismatch for {target_ap_name}: floorplan distance {expected:.2} m, reported {:.2} m (delta {:+.2} m, tolerance {tolerance:.2} m)",
+                        r.distance_m, r.distance_m - expected
+                    ),
+                });
+            }
+        }
+    }
     for ((ap, band), list) in groups {
         if list.is_empty() {
             continue;
@@ -1313,13 +1511,12 @@ pub fn calibrate_floor_bearings(
             continue;
         }
         let existing = current.get(&ap).and_then(|m| m.get(&band)).copied();
-        let spacing = existing
-            .map_or_else(|| default_bearing_spacing_mm(&band), |c| c.antenna_spacing_mm);
+        let spacing = existing.map_or_else(|| default_bearing_spacing_mm(&band), |c| c.antenna_spacing_mm);
         let eval = |bo_deg: f64| -> (f64, f64) {
             let mut sum_sin = 0.0_f64;
             let mut sum_cos = 0.0_f64;
             let mut sum_w = 0.0_f64;
-            for &(phi, phase_deg, sigma_deg, freq_mhz, az) in &list {
+            for &(_, phi, phase_deg, sigma_deg, freq_mhz, az) in &list {
                 let sigma = sigma_deg.clamp(BEARING_SIGMA_MIN_DEG, BEARING_SIGMA_MAX_DEG);
                 let w = 1.0 / sigma.to_radians().powi(2);
                 let scale = 2.0 * std::f64::consts::PI * (spacing / 1000.0)
@@ -1336,7 +1533,7 @@ pub fn calibrate_floor_bearings(
             }
             let phase_offset = wrap_angle_deg(sum_sin.atan2(sum_cos).to_degrees());
             let mut err = 0.0_f64;
-            for &(phi, phase_deg, sigma_deg, freq_mhz, az) in &list {
+            for &(_, phi, phase_deg, sigma_deg, freq_mhz, az) in &list {
                 let sigma = sigma_deg.clamp(BEARING_SIGMA_MIN_DEG, BEARING_SIGMA_MAX_DEG);
                 let w = 1.0 / sigma.to_radians().powi(2);
                 let scale = 2.0 * std::f64::consts::PI * (spacing / 1000.0)
@@ -1348,51 +1545,111 @@ pub fn calibrate_floor_bearings(
             }
             (phase_offset, (err / sum_w).sqrt().to_degrees())
         };
-        let (bo_deg, phase_deg, rms) = if list.len() >= 2 {
-            let mut best_bo = 0.0_f64;
-            let mut best_phase = 0.0_f64;
-            let mut best_rms = f64::INFINITY;
-            let mut deg = -180.0_f64;
-            while deg < 180.0 {
-                let (ph, rms) = eval(deg);
-                if rms < best_rms {
-                    best_rms = rms;
-                    best_bo = deg;
-                    best_phase = ph;
-                }
-                deg += 1.0;
+        if list.len() < 2 {
+            outcome.skipped.push(format!("{ap} {band}: insufficient bearing observations ({})", list.len()));
+            continue;
+        }
+        let mut best_bo = 0.0_f64;
+        let mut best_phase = 0.0_f64;
+        let mut best_rms = f64::INFINITY;
+        let mut deg = -180.0_f64;
+        while deg < 180.0 {
+            let (ph, rms) = eval(deg);
+            if rms < best_rms {
+                best_rms = rms;
+                best_bo = deg;
+                best_phase = ph;
             }
-            let mut fine = best_bo - 1.0;
-            while fine <= best_bo + 1.0 {
-                let (ph, rms) = eval(fine);
-                if rms < best_rms {
-                    best_rms = rms;
-                    best_bo = fine;
-                    best_phase = ph;
-                }
-                fine += 0.1;
+            deg += 1.0;
+        }
+        let mut fine = best_bo - 1.0;
+        while fine <= best_bo + 1.0 {
+            let (ph, rms) = eval(fine);
+            if rms < best_rms {
+                best_rms = rms;
+                best_bo = fine;
+                best_phase = ph;
             }
-            (best_bo, best_phase, best_rms)
-        } else {
-            let bo = existing.map_or(0.0, |c| c.bearing_offset_deg);
-            let (ph, rms) = eval(bo);
-            (bo, ph, rms)
-        };
-        if !rms.is_finite() || rms > FLOOR_CAL_MAX_RMS_DEG {
-            skipped.push(format!("{ap} {band}: residual {rms:.1} deg"));
+            fine += 0.1;
+        }
+        if !best_rms.is_finite() || best_rms > FLOOR_CAL_MAX_RMS_DEG {
+            outcome.conflicts.push(CalibrationConflict {
+                kind: "bearing".into(),
+                ap: ap.clone(),
+                band: band.clone(),
+                target: "multiple".into(),
+                target_ap: None,
+                expected: format!("residual <= {FLOOR_CAL_MAX_RMS_DEG:.0} deg"),
+                observed: format!("{best_rms:.1} deg"),
+                detail: format!("AP-to-AP bearing observations disagree with floorplan geometry (RMS {best_rms:.1} deg)"),
+            });
+            continue;
+        }
+        let scale_cache: HashMap<u64, f64> = list
+            .iter()
+            .map(|(_, _, _, _, freq, _)| {
+                let key = freq.to_bits();
+                let scale = 2.0 * std::f64::consts::PI * (spacing / 1000.0)
+                    * (*freq * 1e6) / SPEED_OF_LIGHT_M_S;
+                (key, scale)
+            })
+            .collect();
+        let mut conflict_found = false;
+        for (target_bssid, phi, phase_deg, sigma_deg, freq_mhz, az) in &list {
+            let sigma = sigma_deg.clamp(BEARING_SIGMA_MIN_DEG, BEARING_SIGMA_MAX_DEG);
+            let scale = scale_cache.get(&freq_mhz.to_bits()).copied().unwrap_or(0.0);
+            let broadside = (az + best_bo).to_radians();
+            let predicted = scale * (*phi - broadside).sin().to_degrees();
+            let residual = wrap_angle_deg(*phase_deg - predicted - best_phase);
+            if residual.abs() > (FLOOR_CAL_BEARING_CONFLICT_DEG).max(sigma * 3.0) {
+                outcome.conflicts.push(CalibrationConflict {
+                    kind: "bearing".into(),
+                    ap: ap.clone(),
+                    band: band.clone(),
+                    target: target_bssid.clone(),
+                    target_ap: targets.get(target_bssid).map(|(name, _, _)| name.clone()),
+                    expected: format!("{:.1} deg", predicted + best_phase),
+                    observed: format!("{phase_deg:.1} deg"),
+                    detail: format!("Bearing residual {residual:+.1} deg exceeds tolerance for target {target_bssid}"),
+                });
+                conflict_found = true;
+            }
+        }
+        if conflict_found {
             continue;
         }
         let cal = crate::rf::BearingCalibration {
             antenna_spacing_mm: spacing,
-            phase_offset_deg: phase_deg,
-            bearing_offset_deg: wrap_angle_deg(bo_deg),
+            phase_offset_deg: best_phase,
+            bearing_offset_deg: wrap_angle_deg(best_bo),
         };
         cal.validate(&format!("AP '{ap}': bearing '{band}'"))?;
-        updated.push((ap, band, cal));
+        let previous_phase = existing.map_or(0.0, |c| c.phase_offset_deg);
+        let previous_bearing = existing.map_or(0.0, |c| c.bearing_offset_deg);
+        outcome.updated.push(CalibrationUpdate {
+            ap,
+            band,
+            antenna_spacing_mm: cal.antenna_spacing_mm,
+            phase_offset_deg: cal.phase_offset_deg,
+            bearing_offset_deg: cal.bearing_offset_deg,
+            previous_phase_offset_deg: previous_phase,
+            previous_bearing_offset_deg: previous_bearing,
+            phase_delta_deg: wrap_angle_deg(cal.phase_offset_deg - previous_phase),
+            bearing_delta_deg: wrap_angle_deg(cal.bearing_offset_deg - previous_bearing),
+            residual_rms_deg: best_rms,
+            observations: list.len(),
+        });
     }
-    updated.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    skipped.sort();
-    Ok((updated, skipped))
+    outcome.updated.sort_by(|a, b| a.ap.cmp(&b.ap).then_with(|| a.band.cmp(&b.band)));
+    outcome.skipped.sort();
+    outcome.conflicts.sort_by(|a, b| {
+        a.kind.cmp(&b.kind).then_with(|| a.ap.cmp(&b.ap)).then_with(|| a.target.cmp(&b.target))
+    });
+    outcome.solved = outcome.conflicts.is_empty() && !outcome.updated.is_empty();
+    if !outcome.conflicts.is_empty() {
+        outcome.updated.clear();
+    }
+    Ok(outcome)
 }
 
 #[cfg(test)]
@@ -1850,18 +2107,103 @@ mod tests {
                 }],
             );
         }
-        let (updated, _skipped) = calibrate_floor_bearings(&store, "1", None, now).unwrap();
-        let cal = updated
+        let outcome = calibrate_floor_bearings(&store, "1", None, now).unwrap();
+        assert!(outcome.solved, "conflicts: {:?}", outcome.conflicts);
+        let cal = outcome
+            .updated
             .iter()
-            .find(|(ap, band, _)| ap == "ap1" && band == "5g")
-            .map(|(_, _, c)| *c)
+            .find(|u| u.ap == "ap1" && u.band == "5g")
             .expect("ap1 5g calibration solved");
         assert!((cal.antenna_spacing_mm - 30.0).abs() < 1e-9);
         assert!((cal.phase_offset_deg - true_phase).abs() < 2.0, "{cal:?}");
         assert!((cal.bearing_offset_deg - true_bearing).abs() < 2.0, "{cal:?}");
-        let (only, _) = calibrate_floor_bearings(&store, "1", Some("ap1"), now).unwrap();
-        assert_eq!(only.len(), 1, "single-AP calibration must only update ap1: {only:?}");
-        assert_eq!(only[0].0, "ap1");
+        let only = calibrate_floor_bearings(&store, "1", Some("ap1"), now).unwrap();
+        assert_eq!(only.updated.len(), 1, "single-AP calibration must only update ap1: {only:?}");
+        assert_eq!(only.updated[0].ap, "ap1");
+    }
+
+    #[test]
+    fn floor_bearing_calibration_reports_rssi_and_range_conflicts_and_blocks_updates() {
+        let store = StateStore::new("floor-cal-conflict");
+        let now = crate::now_ms();
+        let fp = crate::rf::Floorplan {
+            floor: "1".into(), site: "s".into(), holes: vec![], name: "F".into(),
+            width_m: 30.0, height_m: 30.0, image_svg: None, background: None,
+            walls: vec![], areas: Vec::new(), default_wall_profile: None,
+            default_wall_attenuation_db: 3.0, floor_attenuation_db: 12.0,
+            ap_placements: vec![
+                crate::rf::ApPlacement {
+                    ap: "ap1".into(), x: 0.0, y: 0.0, height_m: 3.0,
+                    facing_deg: None, azimuth_deg: Some(0.0), elevation_deg: Some(-90.0),
+                    tx_power_dbm: Some(20.0), antenna_gain_dbi: Some(3.0), antenna_profile: None,
+                },
+                crate::rf::ApPlacement {
+                    ap: "ap2".into(), x: 10.0, y: 0.0, height_m: 3.0,
+                    facing_deg: None, azimuth_deg: Some(0.0), elevation_deg: Some(-90.0),
+                    tx_power_dbm: Some(20.0), antenna_gain_dbi: Some(3.0), antenna_profile: None,
+                },
+                crate::rf::ApPlacement {
+                    ap: "ap3".into(), x: 0.0, y: 10.0, height_m: 3.0,
+                    facing_deg: None, azimuth_deg: Some(0.0), elevation_deg: Some(-90.0),
+                    tx_power_dbm: Some(20.0), antenna_gain_dbi: Some(3.0), antenna_profile: None,
+                },
+            ],
+        };
+        crate::rf::save_floorplan(&store, &fp).unwrap();
+        for (ap, bssid) in [("ap1", "02:00:00:00:00:01"), ("ap2", "02:00:00:00:00:02"), ("ap3", "02:00:00:00:00:03")] {
+            crate::neighbor::set_ap_bss(&store, ap, &[crate::neighbor::BssEntry {
+                iface: "w5".into(), bssid: bssid.into(), ssid: "net".into(),
+                op_class: 128, channel: 36, ftm_responder: false,
+            }]);
+        }
+        for target_bssid in ["02:00:00:00:00:02", "02:00:00:00:00:03"] {
+            record_bearing_observations(
+                &store,
+                target_bssid,
+                &[BearingObservation {
+                    bssid: "02:00:00:00:00:01".into(),
+                    phase_deg: 10.0,
+                    sigma_deg: 5.0,
+                    frequency_mhz: 5180.0,
+                    method: "csi".into(),
+                }],
+            );
+        }
+        // ap1 hears ap2 far too strongly for 10 m, and reports ap3 30 m away.
+        record_observations(
+            &store,
+            "02:00:00:00:00:02",
+            &[Observation { bssid: "02:00:00:00:00:01".into(), rcpi: 220 }],
+        );
+        record_range_observations(
+            &store,
+            "02:00:00:00:00:03",
+            &[RangeObservation {
+                bssid: "02:00:00:00:00:01".into(),
+                distance_m: 30.0,
+                error_m: 1.0,
+                method: "ftm".into(),
+            }],
+        );
+        let progress = floor_verify_progress(&store, "1", now);
+        assert_eq!(progress.total_aps, 3);
+        assert_eq!(progress.total_pairs, 6);
+        assert_eq!(progress.observed_aps, 1);
+        assert_eq!(progress.observed_pairs, 2);
+        assert_eq!(progress.observations, 2);
+        let outcome = calibrate_floor_bearings(&store, "1", None, now).unwrap();
+        assert!(!outcome.solved, "conflicts must block calibration: {outcome:?}");
+        assert!(outcome.updated.is_empty(), "no calibration updates on conflict: {outcome:?}");
+        let rssi = outcome.conflicts.iter().find(|c| c.kind == "rssi").expect("RSSI conflict");
+        assert_eq!(rssi.ap, "ap1");
+        assert_eq!(rssi.target_ap.as_deref(), Some("ap2"));
+        assert!(rssi.detail.contains("floorplan predicts"));
+        assert!(rssi.detail.contains("measured"));
+        let range = outcome.conflicts.iter().find(|c| c.kind == "range").expect("range conflict");
+        assert_eq!(range.ap, "ap1");
+        assert_eq!(range.target_ap.as_deref(), Some("ap3"));
+        assert!(range.detail.contains("floorplan distance 10.00 m"));
+        assert!(range.detail.contains("reported 30.00 m"));
     }
 
     #[test]

@@ -1128,48 +1128,70 @@ async fn route_ui_mode(
             backend.clear_state(format!("wallprofile:{name}"), "config");
             json_resp("200 OK", &serde_json::json!({"ok": true, "reset": true}))
         }
+        ("GET", ["floorplans", floor, "verify", "progress"]) => {
+            let now = now_ms();
+            if !crate::rf::load_floorplans(store, now).iter().any(|f| f.floor == *floor) {
+                return err_resp("404 Not Found", "unknown floor");
+            }
+            let progress = crate::locate::floor_verify_progress(store, floor, now);
+            json_resp("200 OK", &serde_json::to_value(progress).unwrap_or_default())
+        }
         ("POST", ["floorplans", floor, "verify"]) => {
             let now = now_ms();
             if !crate::rf::load_floorplans(store, now).iter().any(|f| f.floor == *floor) {
                 return err_resp("404 Not Found", "unknown floor");
             }
             let placements = ap_placements_snapshot(store, now);
+            let all_bss = crate::neighbor::all_ap_bss(store, now);
             let mut aps = Vec::new();
             for (ap, (fl, _)) in &placements {
                 if fl != *floor {
                     continue;
                 }
-                let Some(obs_bss) = crate::neighbor::ap_bss(store, ap, now)
-                    .into_iter()
-                    .find(|b| !b.bssid.is_empty() && b.channel != 0 && b.op_class != 0)
+                let Some(obs_bsses) = all_bss
+                    .iter()
+                    .find(|(name, _)| name == ap)
+                    .map(|(_, bsses)| bsses)
                 else {
                     continue;
                 };
-                let mut targets = Vec::new();
-                for (other_ap, other_bsses) in crate::neighbor::all_ap_bss(store, now) {
-                    if other_ap == *ap
-                        || !placements.get(&other_ap).is_some_and(|(f, _)| f == floor)
-                    {
+                let mut targets: Vec<String> = Vec::new();
+                for obs_bss in obs_bsses {
+                    if obs_bss.bssid.is_empty() || obs_bss.channel == 0 || obs_bss.op_class == 0 {
                         continue;
                     }
-                    if let Some(b) = other_bsses.into_iter().find(|b| {
-                        !b.bssid.is_empty()
-                            && b.ssid == obs_bss.ssid
-                            && b.channel == obs_bss.channel
-                            && b.op_class == obs_bss.op_class
-                    }) {
-                        targets.push(b.bssid);
+                    for (other_ap, other_bsses) in &all_bss {
+                        if other_ap == ap
+                            || !placements.get(other_ap).is_some_and(|(f, _)| f == floor)
+                        {
+                            continue;
+                        }
+                        for b in other_bsses {
+                            if b.bssid.is_empty()
+                                || b.ssid != obs_bss.ssid
+                                || b.channel != obs_bss.channel
+                                || b.op_class != obs_bss.op_class
+                            {
+                                continue;
+                            }
+                            let target = b.bssid.to_ascii_lowercase();
+                            if !targets.contains(&target) {
+                                targets.push(target);
+                            }
+                        }
                     }
                 }
                 if targets.is_empty() {
                     continue;
                 }
+                // Agent protocol carries at most 16 range responders/targets.
+                targets.truncate(16);
                 let mac = targets[0].clone();
                 let extra: Vec<String> = targets.iter().skip(1).cloned().collect();
                 let req = serde_json::json!({
                     "mac": mac,
                     "seq": now,
-                    "iface": obs_bss.iface,
+                    "iface": "",
                     "request_beacon": false,
                     "request_ranging": false,
                     "request_bearing": true,
@@ -1180,7 +1202,103 @@ async fn route_ui_mode(
                 aps.push(ap.clone());
             }
             aps.sort();
-            json_resp("200 OK", &serde_json::json!({"ok": true, "aps": aps}))
+            json_resp("200 OK", &serde_json::json!({"ok": true, "aps": aps, "bands": "all"}))
+        }
+        ("POST", ["floorplans", floor, "calibration-channels"]) => {
+            let now = now_ms();
+            if !crate::rf::load_floorplans(store, now).iter().any(|f| f.floor == *floor) {
+                return err_resp("404 Not Found", "unknown floor");
+            }
+            #[derive(Deserialize)]
+            struct CalChannelsReq { #[serde(default)] confirm: bool }
+            let req: CalChannelsReq = match parse_json(body) {
+                Ok(r) => r,
+                Err(e) => return err_resp("400 Bad Request", e),
+            };
+            if !req.confirm {
+                return err_resp("400 Bad Request", "explicit confirm=true required");
+            }
+            let placements = ap_placements_snapshot(store, now);
+            let text_opt = backend.candidate_text().or(backend.active_text());
+            let Some(text) = text_opt else {
+                return err_resp("400 Bad Request", "no active or candidate configuration");
+            };
+            let fleet = match crate::fleet::parse_kdl(&text) {
+                Ok(f) => f,
+                Err(e) => return err_resp("400 Bad Request", format!("configuration parse: {e}")),
+            };
+            const CALIBRATION_CHANNELS: [(&str, u32); 3] = [("2g", 1), ("5g", 36), ("6g", 1)];
+            let mut targets: Vec<(String, String, u32)> = Vec::new();
+            for (ap_name, (fl, _)) in &placements {
+                if fl != *floor {
+                    continue;
+                }
+                let Some(ap) = fleet.aps.iter().find(|a| &a.name == ap_name) else { continue };
+                for (band, ch) in CALIBRATION_CHANNELS {
+                    let Some(profile_name) = radio_profile_for_band(&fleet, ap, band) else {
+                        continue;
+                    };
+                    let Some(profile) = fleet.radio_profiles.get(&profile_name) else {
+                        return err_resp(
+                            "400 Bad Request",
+                            format!("AP '{ap_name}' radio '{band}': missing radio-profile '{profile_name}'"),
+                        );
+                    };
+                    let ov = match band {
+                        "2g" => ap.radio_overrides_2g.as_ref(),
+                        "5g" => ap.radio_overrides_5g.as_ref(),
+                        "6g" => ap.radio_overrides_6g.as_ref(),
+                        _ => None,
+                    };
+                    let htmode = ov.and_then(|o| o.htmode.clone())
+                        .or_else(|| profile.htmode.clone())
+                        .or_else(|| profile.channel_width.map(|w| format!("HE{w}")));
+                    let country = ap_effective_country(&fleet, ap);
+                    if let Err(e) = crate::rf::validate_channel_for_width(
+                        band, htmode.as_deref(), country.as_deref(), ch,
+                    ) {
+                        return err_resp(
+                            "400 Bad Request",
+                            format!("AP '{ap_name}' radio '{band}': {e}"),
+                        );
+                    }
+                    targets.push((ap_name.clone(), band.to_string(), ch));
+                }
+            }
+            if targets.is_empty() {
+                return err_resp("400 Bad Request", "no AP radios placed on this floor");
+            }
+            let previous = backend.candidate_text();
+            let mut apply_result = Ok(());
+            for (ap_name, band, ch) in &targets {
+                if let Err(e) = backend.set_path(
+                    &format!("ap.{ap_name}.radio.{band}.channel"),
+                    &ch.to_string(),
+                ) {
+                    apply_result = Err(e);
+                    break;
+                }
+            }
+            if apply_result.is_ok() {
+                apply_result = backend.check_candidate();
+            }
+            if let Err(e) = apply_result {
+                if let Some(prev) = previous {
+                    let _ = backend.load_override(&prev);
+                } else {
+                    backend.discard();
+                }
+                return err_resp("400 Bad Request", e);
+            }
+            let changes: Vec<serde_json::Value> = targets
+                .iter()
+                .map(|(ap, band, ch)| serde_json::json!({"ap": ap, "band": band, "channel": ch}))
+                .collect();
+            json_resp("200 OK", &serde_json::json!({
+                "ok": true,
+                "changes": changes,
+                "diff": backend.compare_with(redact_diffs).unwrap_or_default(),
+            }))
         }
         ("POST", ["floorplans", floor, "calibrate"]) => {
             let now = now_ms();
@@ -1200,19 +1318,18 @@ async fn route_ui_mode(
                     return err_resp("400 Bad Request", "AP is not placed on this floor");
                 }
             }
-            let (updated, skipped) = match crate::locate::calibrate_floor_bearings(
+            let outcome = match crate::locate::calibrate_floor_bearings(
                 store, floor, only_ap, now,
             ) {
                 Ok(v) => v,
                 Err(e) => return err_resp("400 Bad Request", e),
             };
-            let mut names = Vec::new();
-            for (ap, band, cal) in updated {
-                let base = format!("ap.{ap}.bearing.{band}");
+            for update in &outcome.updated {
+                let base = format!("ap.{}.bearing.{}", update.ap, update.band);
                 for (prop, value) in [
-                    ("antenna-spacing-mm", cal.antenna_spacing_mm),
-                    ("phase-offset-deg", cal.phase_offset_deg),
-                    ("bearing-offset-deg", cal.bearing_offset_deg),
+                    ("antenna-spacing-mm", update.antenna_spacing_mm),
+                    ("phase-offset-deg", update.phase_offset_deg),
+                    ("bearing-offset-deg", update.bearing_offset_deg),
                 ] {
                     if let Err(e) = backend.set_path(
                         &format!("{base}.{prop}"),
@@ -1221,11 +1338,8 @@ async fn route_ui_mode(
                         return err_resp("400 Bad Request", e);
                     }
                 }
-                names.push(format!("{ap} {band}"));
             }
-            json_resp("200 OK", &serde_json::json!({
-                "ok": true, "updated": names, "skipped": skipped
-            }))
+            json_resp("200 OK", &serde_json::to_value(&outcome).unwrap_or_default())
         }
         ("GET", ["floorplans"]) => {
             let floors = floor_map_backend(backend);
@@ -2297,14 +2411,26 @@ ap "ap1" {
             floor_attenuation_db: 12.0,
         };
         crate::rf::save_floorplan(&store, &fp).unwrap();
-        crate::neighbor::set_ap_bss(&store, "ap1", &[crate::neighbor::BssEntry {
-            iface: "w6v5".into(), bssid: "02:00:00:00:00:01".into(), ssid: "net".into(),
-            op_class: 134, channel: 5, ftm_responder: true,
-        }]);
-        crate::neighbor::set_ap_bss(&store, "ap2", &[crate::neighbor::BssEntry {
-            iface: "w6v5".into(), bssid: "02:00:00:00:00:02".into(), ssid: "net".into(),
-            op_class: 134, channel: 5, ftm_responder: true,
-        }]);
+        crate::neighbor::set_ap_bss(&store, "ap1", &[
+            crate::neighbor::BssEntry {
+                iface: "w6v5".into(), bssid: "02:00:00:00:00:01".into(), ssid: "net".into(),
+                op_class: 134, channel: 5, ftm_responder: true,
+            },
+            crate::neighbor::BssEntry {
+                iface: "w6v2".into(), bssid: "02:00:00:00:00:11".into(), ssid: "net".into(),
+                op_class: 81, channel: 1, ftm_responder: false,
+            },
+        ]);
+        crate::neighbor::set_ap_bss(&store, "ap2", &[
+            crate::neighbor::BssEntry {
+                iface: "w6v5".into(), bssid: "02:00:00:00:00:02".into(), ssid: "net".into(),
+                op_class: 134, channel: 5, ftm_responder: true,
+            },
+            crate::neighbor::BssEntry {
+                iface: "w6v2".into(), bssid: "02:00:00:00:00:12".into(), ssid: "net".into(),
+                op_class: 81, channel: 1, ftm_responder: false,
+            },
+        ]);
         let mac = "02:00:00:00:00:81";
         store.set_local(
             StateKey::UserField { client: mac.into(), field: "ap".into() },
@@ -2335,6 +2461,11 @@ ap "ap1" {
         assert_eq!(peer["iface"], "w6v5");
         assert_eq!(peer["request_beacon"], false);
         assert_eq!(peer["request_bearing"], true);
+        let r = route_ui(&backend, "GET", "/v1/ui/floorplans/1/verify/progress", b"").await;
+        assert!(String::from_utf8_lossy(&r).starts_with("HTTP/1.1 200"));
+        let v = json(&r);
+        assert_eq!(v["total_aps"], 2, "{v}");
+        assert_eq!(v["total_pairs"], 4, "two APs across 2g and 5g: {v}");
         let r = route_ui(&backend, "POST", "/v1/ui/floorplans/1/verify", b"{}").await;
         assert!(String::from_utf8_lossy(&r).starts_with("HTTP/1.1 200"));
         let v = json(&r);
@@ -2342,22 +2473,68 @@ ap "ap1" {
         let peer = store
             .get(&StateKey::UserField { client: "ap:ap2".into(), field: "loc_req".into() }, now_ms())
             .expect("floor verify loc_req for ap2");
-        assert_eq!(peer["mac"], "02:00:00:00:00:01");
         assert_eq!(peer["request_bearing"], true);
+        assert_eq!(peer["iface"], "", "verify must cover every radio band");
+        let mut peer_targets = vec![peer["mac"].as_str().unwrap().to_string()];
+        peer_targets.extend(peer["range_responders"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()));
+        assert!(peer_targets.iter().any(|v| v == "02:00:00:00:00:01"), "{peer}");
+        assert!(peer_targets.iter().any(|v| v == "02:00:00:00:00:11"), "{peer}");
         let own = store
             .get(&StateKey::UserField { client: "ap:ap1".into(), field: "loc_req".into() }, now_ms())
             .expect("floor verify loc_req for ap1");
-        assert_eq!(own["mac"], "02:00:00:00:00:02");
+        assert_eq!(own["iface"], "", "verify must cover every radio band");
+        let mut own_targets = vec![own["mac"].as_str().unwrap().to_string()];
+        own_targets.extend(own["range_responders"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()));
+        assert!(own_targets.iter().any(|v| v == "02:00:00:00:00:02"), "{own}");
+        assert!(own_targets.iter().any(|v| v == "02:00:00:00:00:12"), "{own}");
         let r = route_ui(&backend, "POST", "/v1/ui/floorplans/1/calibrate", b"{}").await;
         assert!(String::from_utf8_lossy(&r).starts_with("HTTP/1.1 200"));
         let v = json(&r);
         assert!(v["updated"].as_array().is_some(), "{v}");
+        assert!(v["conflicts"].as_array().is_some(), "{v}");
+        assert!(v["skipped"].as_array().is_some(), "{v}");
         let ap_body = serde_json::json!({"ap": "ap1"}).to_string();
         let r = route_ui(&backend, "POST", "/v1/ui/floorplans/1/calibrate", ap_body.as_bytes()).await;
         assert!(String::from_utf8_lossy(&r).starts_with("HTTP/1.1 200"));
         let bad_body = serde_json::json!({"ap": "not-placed"}).to_string();
         let r = route_ui(&backend, "POST", "/v1/ui/floorplans/1/calibrate", bad_body.as_bytes()).await;
         assert!(String::from_utf8_lossy(&r).starts_with("HTTP/1.1 400"));
+    }
+
+    #[tokio::test]
+    async fn calibration_channel_override_requires_confirmation_and_stages_all_bands() {
+        let (mgr, _dir) = manager("calchannels");
+        let store = Arc::new(StateStore::new("controller0"));
+        let fp = crate::rf::Floorplan {
+            floor: "1".into(), site: "s".into(), holes: vec![], name: "F".into(),
+            width_m: 20.0, height_m: 20.0, image_svg: None, background: None,
+            walls: vec![],
+            ap_placements: vec![crate::rf::ApPlacement {
+                ap: "ap1".into(), x: 2.0, y: 2.0, height_m: 3.0,
+                facing_deg: None, azimuth_deg: None, elevation_deg: Some(-90.0),
+                tx_power_dbm: Some(20.0), antenna_gain_dbi: Some(3.0), antenna_profile: None,
+            }],
+            areas: Vec::new(),
+            default_wall_profile: None, default_wall_attenuation_db: 3.0,
+            floor_attenuation_db: 12.0,
+        };
+        crate::rf::save_floorplan(&store, &fp).unwrap();
+        let backend = UiBackend::Local { store: &store, config: &mgr };
+        let r = route_ui(&backend, "POST", "/v1/ui/floorplans/1/calibration-channels", b"{}").await;
+        assert!(String::from_utf8_lossy(&r).starts_with("HTTP/1.1 400"));
+        let r = route_ui(
+            &backend, "POST", "/v1/ui/floorplans/1/calibration-channels",
+            br#"{"confirm":true}"#,
+        ).await;
+        assert!(String::from_utf8_lossy(&r).starts_with("HTTP/1.1 200"), "{}", String::from_utf8_lossy(&r));
+        let v = json(&r);
+        let changes = v["changes"].as_array().unwrap();
+        assert_eq!(changes.len(), 2, "2g and 5g radios on ap1: {v}");
+        assert!(changes.iter().any(|c| c["band"] == "2g" && c["channel"] == 1));
+        assert!(changes.iter().any(|c| c["band"] == "5g" && c["channel"] == 36));
+        let diff = v["diff"].as_str().unwrap_or("");
+        assert!(diff.contains("channel 1"), "{diff}");
+        assert!(diff.contains("channel 36"), "{diff}");
     }
 
     #[tokio::test]

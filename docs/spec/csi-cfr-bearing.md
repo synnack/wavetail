@@ -114,12 +114,28 @@ of the background sweep via the worker busy check.
 The controller broadcasts locate requests to every other AP that has a
 same-SSID BSS on the serving channel/op-class so all APs that can hear the
 client contribute bearings. In the floorplan edit view step 4, **Verify
-floor** queues locate requests on every AP on the floor targeting every other
-AP sharing its BSS channel/op-class; **Calibrate floor** jointly solves the
-bearing calibration (spacing, phase offset and bearing offset) for all APs and
-bands on the floor from those AP-to-AP bearing observations and stages the
-result in the candidate configuration. **Calibrate selected AP** runs the same
-solver restricted to one AP when a single AP needs recalibration.
+floor (all bands)** queues locate requests on every AP on the floor targeting
+every other AP sharing each BSS channel/op-class across all radio bands; the
+agent wildcard interface path selects one interface per distinct channel so
+each band is captured once instead of once per BSS. **Calibrate floor**
+jointly solves the bearing calibration (spacing, phase offset and bearing
+offset) for all APs and bands on the floor from those AP-to-AP bearing
+observations and stages the result in the candidate configuration. **Calibrate
+selected AP** runs the same solver restricted to one AP when a single AP needs
+recalibration. The step-4 progress bar polls AP/pair observation counts while
+verify is running. The calibration solver cross-checks AP-to-AP RSSI and range
+observations against the floorplan geometry; RSSI mismatches beyond 15 dB,
+range mismatches beyond the reported uncertainty or 3 m, and inconsistent
+bearing residuals are reported as conflicts with expected/observed values, and
+any conflict blocks all calibration updates. Solved updates show old/new phase
+and bearing offsets and are overlaid on the plan together with conflict lines.
+
+The destructive **Place all radios on calibration channels** action requires a
+confirmation dialog and stages per-AP channel overrides of 2.4 GHz channel 1,
+5 GHz channel 36 and 6 GHz channel 1 for every AP placed on the floor, so all
+APs on each band share one channel during calibration. It only stages the
+candidate configuration; review, commit or discard through the normal pending
+configuration flow.
 
 ### 802.11mc FTM responder status
 

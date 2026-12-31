@@ -1614,7 +1614,7 @@ function gotoFloor(id) { goto('/floorplan/' + encodeURIComponent(id)); }
 
 async function selectFloor(id) {
   const changed = currentFloor !== id;
-  if (changed) { selectedWallId = null; selectedAp = null; selectedAreaName = null; areaDraft = []; areaDrawMode = false; probePos = null; placeApMode = false; probeMode = false; moveApMode = false; dragTarget = null; stopSimAnimation(); stopWaveAnimation(); updateModeButtons(); }
+  if (changed) { selectedWallId = null; selectedAp = null; selectedAreaName = null; areaDraft = []; areaDrawMode = false; probePos = null; placeApMode = false; probeMode = false; moveApMode = false; dragTarget = null; stopSimAnimation(); stopWaveAnimation(); stopFpVerifyPoll(); fpCalOutcome = null; setFpProgress('No verification running.', 0); const cr = $('fp-cal-result'); if (cr) cr.replaceChildren(); updateModeButtons(); }
   currentFloor = id;
   reflectFloorInHash(id);
   document.querySelectorAll('#floors-list button').forEach(b => b.classList.toggle('active', b.dataset.floor === id));
@@ -1663,6 +1663,9 @@ let fpStep = 'import';
 let measureMode = false, measurePts = [], drawWallMode = false, wallPts = [];
 let areaDrawMode = false, areaDraft = [], selectedAreaName = null;
 let dragTarget = null; // {kind:'ap'|'vertex'|'wall', ...}
+let fpCalOutcome = null;
+let fpVerifyTimer = null;
+let fpVerifySeq = 0;
 function updateFpStepUi() {
   document.querySelectorAll('.fp-step-btn').forEach(b => {
     const active = b.dataset.fpStep === fpStep;
@@ -1719,6 +1722,124 @@ function setFpStep(step) {
     const fp = floors.find(f => f.floor === currentFloor);
     if (fp) { drawFloor(fp); renderWallInspector(fp); renderApInspector(fp); renderAreaInspector(fp); }
   }
+}
+function setFpProgress(label, pct, cls) {
+  const lbl = $('fp-verify-progress-label');
+  const pctEl = $('fp-verify-progress-pct');
+  const fill = $('fp-verify-progress-fill');
+  const p = Math.max(0, Math.min(100, Number(pct) || 0));
+  if (lbl) lbl.textContent = label;
+  if (pctEl) pctEl.textContent = Math.round(p) + '%';
+  if (fill) {
+    fill.style.width = p.toFixed(1) + '%';
+    fill.className = 'bar-fill' + (cls ? ' ' + cls : '');
+  }
+}
+function stopFpVerifyPoll() {
+  if (fpVerifyTimer) { clearTimeout(fpVerifyTimer); fpVerifyTimer = null; }
+  fpVerifySeq++;
+  const btn = $('fp-verify-stop-btn');
+  if (btn) btn.classList.add('hidden');
+}
+function startFpVerifyPoll(fl) {
+  stopFpVerifyPoll();
+  const token = ++fpVerifySeq;
+  const deadline = Date.now() + 30000;
+  const stopBtn = $('fp-verify-stop-btn');
+  if (stopBtn) stopBtn.classList.remove('hidden');
+  const poll = async () => {
+    if (token !== fpVerifySeq || currentFloor !== fl || !fpEditMode) return;
+    try {
+      const p = await api('/v1/ui/floorplans/' + encodeURIComponent(fl) + '/verify/progress');
+      if (token !== fpVerifySeq) return;
+      const totalPairs = Number(p.total_pairs || 0), obsPairs = Number(p.observed_pairs || 0);
+      const totalAps = Number(p.total_aps || 0), obsAps = Number(p.observed_aps || 0);
+      const obs = Number(p.observations || 0);
+      const pct = totalPairs > 0 ? (100 * obsPairs / totalPairs) : (totalAps > 0 ? (100 * obsAps / totalAps) : 0);
+      const done = totalPairs > 0 && obsPairs >= totalPairs;
+      setFpProgress('Verify floor (all bands) ' + fl + ': ' + obsPairs + '/' + totalPairs + ' AP pairs observed, ' + obsAps + '/' + totalAps + ' APs reporting, ' + obs + ' bearing observation(s)', pct, done ? '' : 'warn');
+      const msgEl = $('fp-verify-status');
+      if (done || Date.now() >= deadline) {
+        const msg = done
+          ? 'Verify floor complete: ' + obsPairs + '/' + totalPairs + ' AP pairs reported, ' + obs + ' bearing observation(s). Run Calibrate floor to solve.'
+          : 'Verify floor: ' + obsPairs + '/' + totalPairs + ' AP pairs reported, ' + obs + ' bearing observation(s). Stopped waiting; you can still run Calibrate floor.';
+        if (msgEl) { msgEl.textContent = msg; msgEl.className = done ? 'ok' : 'warn'; }
+        stopFpVerifyPoll();
+        return;
+      }
+    } catch (e) {
+      if (token !== fpVerifySeq) return;
+      const msgEl = $('fp-verify-status');
+      if (msgEl) { msgEl.textContent = 'Verify progress error: ' + e.message; msgEl.className = 'bad'; }
+      stopFpVerifyPoll();
+      return;
+    }
+    fpVerifyTimer = setTimeout(poll, 1000);
+  };
+  fpVerifyTimer = setTimeout(poll, 400);
+}
+function fmtDeg(v) {
+  const n = Number(v) || 0;
+  return (n >= 0 ? '+' : '') + n.toFixed(1) + '°';
+}
+function renderCalibrationOutcome(r, scope) {
+  const root = $('fp-cal-result');
+  if (!root) return;
+  const conflicts = Array.isArray(r.conflicts) ? r.conflicts : [];
+  const updated = Array.isArray(r.updated) ? r.updated : [];
+  const skipped = Array.isArray(r.skipped) ? r.skipped : [];
+  const scopeText = scope ? ' (' + scope + ')' : '';
+  let summary, cls;
+  if (r.solved) {
+    summary = 'Calibration solved' + scopeText + ' for ' + updated.length + ' AP/band(s). Candidate config staged for review.';
+    cls = 'ok';
+  } else if (conflicts.length) {
+    summary = 'Calibration NOT solved' + scopeText + ': ' + conflicts.length + ' conflict(s) block all calibration updates. Fix the mismatches below first — with conflicts any calibration is useless.';
+    cls = 'bad';
+  } else {
+    summary = 'Calibration not solved' + scopeText + ': no AP/band had enough consistent bearing observations.';
+    cls = 'warn';
+  }
+  const box = mk('div', { class: 'fp-result-box ' + cls }, mk('div', { class: cls }, summary));
+  if (conflicts.length) {
+    box.appendChild(mk('h4', null, 'Conflicts blocking calibration'));
+    const table = mk('table', { class: 'fp-conflict-table' });
+    table.appendChild(mk('thead', null, mk('tr', null,
+      ['Kind', 'Observer AP', 'Band', 'Target AP', 'Expected', 'Observed', 'Why'].map(h => mk('th', null, h)))));
+    const tbody = mk('tbody');
+    conflicts.forEach(c => tbody.appendChild(mk('tr', null,
+      mk('td', { class: 'fp-conflict-kind' }, c.kind || 'conflict'),
+      mk('td', null, c.ap || '-'),
+      mk('td', null, c.band || '-'),
+      mk('td', null, c.target_ap || c.target || '-'),
+      mk('td', null, c.expected || '-'),
+      mk('td', null, c.observed || '-'),
+      mk('td', null, c.detail || ''))));
+    table.appendChild(tbody);
+    box.appendChild(table);
+  }
+  if (updated.length) {
+    box.appendChild(mk('h4', null, 'Bearing calibration updates'));
+    const table = mk('table');
+    table.appendChild(mk('thead', null, mk('tr', null,
+      ['AP', 'Band', 'Spacing mm', 'Phase offset old → new', 'Bearing offset old → new', 'Residual RMS', 'Observations'].map(h => mk('th', null, h)))));
+    const tbody = mk('tbody');
+    updated.forEach(u => tbody.appendChild(mk('tr', null,
+      mk('td', null, u.ap),
+      mk('td', null, u.band),
+      mk('td', null, Number(u.antenna_spacing_mm || 0).toFixed(1)),
+      mk('td', null, Number(u.previous_phase_offset_deg || 0).toFixed(1) + '° → ' + Number(u.phase_offset_deg || 0).toFixed(1) + '° (' + fmtDeg(u.phase_delta_deg) + ')'),
+      mk('td', null, Number(u.previous_bearing_offset_deg || 0).toFixed(1) + '° → ' + Number(u.bearing_offset_deg || 0).toFixed(1) + '° (' + fmtDeg(u.bearing_delta_deg) + ')'),
+      mk('td', null, Number(u.residual_rms_deg || 0).toFixed(1) + '°'),
+      mk('td', null, String(u.observations || 0)))));
+    table.appendChild(tbody);
+    box.appendChild(table);
+  }
+  if (skipped.length) {
+    box.appendChild(mk('h4', null, 'Skipped AP/bands'));
+    box.appendChild(mk('ul', null, ...skipped.map(x => mk('li', null, x))));
+  }
+  root.replaceChildren(box);
 }
 function updateModeButtons() {
   const pb = $('fp-place-ap-btn'); if (pb) pb.textContent = placeApMode ? 'Cancel placing' : 'Place AP on plan';
@@ -2700,6 +2821,45 @@ function drawFloor(fp) {
         ctx.strokeStyle='#d98b00'; ctx.lineWidth=3; ctx.beginPath(); ctx.moveTo(tx(p.x),ty(p.y)); ctx.lineTo(tx(p.x)+Math.cos(a)*len, ty(p.y)+Math.sin(a)*len); ctx.stroke();
       }
     }
+    if (fpCalOutcome && fpCalOutcome.floor === fp.floor && (!fpEditMode || fpStep === 'simulate')) {
+      const byAp = new Map((fp.ap_placements || []).map(p => [p.ap, p]));
+      for (const c of (fpCalOutcome.conflicts || [])) {
+        const a = byAp.get(c.ap);
+        if (!a) continue;
+        const b = c.target_ap ? byAp.get(c.target_ap) : null;
+        if (b && b !== a) {
+          ctx.strokeStyle = 'rgba(198,40,40,0.75)'; ctx.lineWidth = 3; ctx.setLineDash([8,5]);
+          ctx.beginPath(); ctx.moveTo(tx(a.x),ty(a.y)); ctx.lineTo(tx(b.x),ty(b.y)); ctx.stroke();
+          ctx.setLineDash([]);
+        }
+        ctx.strokeStyle = '#c62828'; ctx.lineWidth = 3;
+        ctx.beginPath(); ctx.arc(tx(a.x),ty(a.y),21,0,Math.PI*2); ctx.stroke();
+        ctx.font = '600 12px sans-serif';
+        const lbl = (c.kind || 'conflict').toUpperCase() + (c.target_ap ? ' → ' + c.target_ap : '');
+        ctx.lineWidth = 3; ctx.strokeStyle = 'rgba(255,255,255,0.9)';
+        ctx.strokeText(lbl, tx(a.x)+22, ty(a.y)+22);
+        ctx.fillStyle = '#c62828'; ctx.fillText(lbl, tx(a.x)+22, ty(a.y)+22);
+      }
+      for (const u of (fpCalOutcome.updated || [])) {
+        const a = byAp.get(u.ap);
+        if (!a) continue;
+        const az = a.azimuth_deg != null ? a.azimuth_deg : (a.facing_deg != null ? a.facing_deg : 0);
+        const drawRay = (deg, color, dash) => {
+          const rad = deg * Math.PI / 180;
+          ctx.strokeStyle = color; ctx.lineWidth = 2.5; ctx.setLineDash(dash);
+          ctx.beginPath(); ctx.moveTo(tx(a.x),ty(a.y));
+          ctx.lineTo(tx(a.x) + Math.sin(rad) * 70, ty(a.y) - Math.cos(rad) * 70); ctx.stroke();
+          ctx.setLineDash([]);
+        };
+        drawRay(az + Number(u.previous_bearing_offset_deg || 0), 'rgba(217,139,0,0.85)', [6,4]);
+        drawRay(az + Number(u.bearing_offset_deg || 0), 'rgba(0,137,123,0.95)', []);
+        ctx.font = '600 12px sans-serif';
+        const lbl = u.band + ' Δbearing ' + fmtDeg(u.bearing_delta_deg) + ' Δphase ' + fmtDeg(u.phase_delta_deg);
+        ctx.lineWidth = 3; ctx.strokeStyle = 'rgba(255,255,255,0.9)';
+        ctx.strokeText(lbl, tx(a.x)+22, ty(a.y)+36);
+        ctx.fillStyle = '#00695c'; ctx.fillText(lbl, tx(a.x)+22, ty(a.y)+36);
+      }
+    }
     if (probePos) {
       ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 7; ctx.beginPath(); ctx.arc(tx(probePos.x),ty(probePos.y),12,0,Math.PI*2); ctx.stroke();
       ctx.strokeStyle = '#7b61ff'; ctx.lineWidth = 4; ctx.beginPath(); ctx.arc(tx(probePos.x),ty(probePos.y),12,0,Math.PI*2); ctx.stroke();
@@ -3491,26 +3651,91 @@ document.addEventListener('click', ev => {
     case 'verify-floorplan': {
       const fl = currentFloor || (floors[0] && floors[0].floor);
       if (!fl) { status('no floorplan selected', 'bad'); break; }
+      stopFpVerifyPoll();
+      setFpProgress('Verify floor (all bands) ' + fl + ': queuing location requests…', 0, 'warn');
       api('/v1/ui/floorplans/' + encodeURIComponent(fl) + '/verify', {method:'POST', body:'{}'})
-        .then(r => { const msg = 'verifying floor via ' + ((r.aps || []).length) + ' AP(s)'; status(msg); const el = $('fp-verify-status'); if (el) el.textContent = msg; })
+        .then(r => {
+          const n = (r.aps || []).length;
+          const msg = 'Verify floor (all bands): queued on ' + n + ' AP(s) — waiting for bearing observations…';
+          status(msg);
+          const el = $('fp-verify-status');
+          if (el) { el.textContent = msg; el.className = 'muted'; }
+          if (n > 0) startFpVerifyPoll(fl);
+          else { setFpProgress('No same-channel AP pairs on this floor to verify.', 0); stopFpVerifyPoll(); }
+        })
+        .catch(e => { status(e.message, 'bad'); setFpProgress('Verify failed: ' + e.message, 0, 'bad'); });
+      break;
+    }
+    case 'stop-verify-floorplan': {
+      stopFpVerifyPoll();
+      status('stopped waiting for verify observations');
+      break;
+    }
+    case 'set-calibration-channels': {
+      const fl = currentFloor || (floors[0] && floors[0].floor);
+      if (!fl) { status('no floorplan selected', 'bad'); break; }
+      const ok = window.confirm(
+        'DESTRUCTIVE: Place every radio on floor ' + fl + ' on calibration channels?\n\n' +
+        '2.4 GHz = channel 1\n5 GHz = channel 36\n6 GHz = channel 1\n\n' +
+        'All APs on this floor will share one channel per band for calibration. ' +
+        'Client traffic may be disrupted until the candidate configuration is reverted or committed. Continue?'
+      );
+      if (!ok) break;
+      api('/v1/ui/floorplans/' + encodeURIComponent(fl) + '/calibration-channels', {method:'POST', body:JSON.stringify({confirm:true})})
+        .then(r => {
+          const n = (r.changes || []).length;
+          const msg = 'calibration channels staged for ' + n + ' radio(s) on floor ' + fl + ' (2g=1, 5g=36, 6g=1)';
+          status(msg);
+          const el = $('fp-verify-status');
+          if (el) { el.textContent = msg; el.className = 'warn'; }
+          refreshPendingBadge(true);
+        })
         .catch(e => status(e.message, 'bad'));
       break;
     }
     case 'calibrate-floorplan': {
       const fl = currentFloor || (floors[0] && floors[0].floor);
       if (!fl) { status('no floorplan selected', 'bad'); break; }
+      stopFpVerifyPoll();
       api('/v1/ui/floorplans/' + encodeURIComponent(fl) + '/calibrate', {method:'POST', body:'{}'})
-        .then(r => { const msg = 'calibrated ' + ((r.updated || []).length) + ' AP/band(s)' + ((r.skipped || []).length ? ', skipped ' + r.skipped.length : ''); status(msg); const el = $('fp-verify-status'); if (el) el.textContent = msg; refreshPendingBadge(); })
-        .catch(e => status(e.message, 'bad'));
+        .then(r => {
+          fpCalOutcome = Object.assign({ floor: fl }, r);
+          renderCalibrationOutcome(r, 'entire floor');
+          const conflicts = (r.conflicts || []).length;
+          const msg = r.solved
+            ? 'calibrated ' + ((r.updated || []).length) + ' AP/band(s)'
+            : (conflicts ? 'calibration NOT solved: ' + conflicts + ' conflict(s) block all updates' : 'calibration not solved: insufficient observations');
+          status(msg, r.solved ? '' : 'bad');
+          const el = $('fp-verify-status');
+          if (el) { el.textContent = msg; el.className = r.solved ? 'ok' : 'bad'; }
+          if (r.solved) refreshPendingBadge();
+          const fp = floors.find(f => f.floor === currentFloor);
+          if (fp) drawFloor(fp);
+        })
+        .catch(e => { status(e.message, 'bad'); const el = $('fp-verify-status'); if (el) { el.textContent = 'calibration failed: ' + e.message; el.className = 'bad'; } });
       break;
     }
     case 'calibrate-selected-ap': {
       const fl = currentFloor || (floors[0] && floors[0].floor);
       if (!fl) { status('no floorplan selected', 'bad'); break; }
       if (!selectedAp) { status('select an AP on the plan to calibrate', 'bad'); break; }
+      stopFpVerifyPoll();
       api('/v1/ui/floorplans/' + encodeURIComponent(fl) + '/calibrate', {method:'POST', body:JSON.stringify({ap:selectedAp})})
-        .then(r => { const msg = 'calibrated ' + selectedAp + ': ' + ((r.updated || []).length) + ' AP/band(s)' + ((r.skipped || []).length ? ', skipped ' + r.skipped.length : ''); status(msg); const el = $('fp-verify-status'); if (el) el.textContent = msg; refreshPendingBadge(); })
-        .catch(e => status(e.message, 'bad'));
+        .then(r => {
+          fpCalOutcome = Object.assign({ floor: fl }, r);
+          renderCalibrationOutcome(r, selectedAp);
+          const conflicts = (r.conflicts || []).length;
+          const msg = r.solved
+            ? 'calibrated ' + selectedAp + ': ' + ((r.updated || []).length) + ' AP/band(s)'
+            : (conflicts ? 'calibration NOT solved for ' + selectedAp + ': ' + conflicts + ' conflict(s) block all updates' : 'calibration not solved for ' + selectedAp + ': insufficient observations');
+          status(msg, r.solved ? '' : 'bad');
+          const el = $('fp-verify-status');
+          if (el) { el.textContent = msg; el.className = r.solved ? 'ok' : 'bad'; }
+          if (r.solved) refreshPendingBadge();
+          const fp = floors.find(f => f.floor === currentFloor);
+          if (fp) drawFloor(fp);
+        })
+        .catch(e => { status(e.message, 'bad'); const el = $('fp-verify-status'); if (el) { el.textContent = 'calibration failed: ' + e.message; el.className = 'bad'; } });
       break;
     }
     case 'kick-sta': kickSta(); break;

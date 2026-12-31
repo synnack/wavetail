@@ -6763,11 +6763,21 @@ static void run_loc_req(json_object *root)
 	if (!strcmp(last_key, key))
 		return;
 	bool matched = false;
+	bool multi_band = locate_req_multi_band(want_iface, request_bearing,
+						request_beacon, request_ranging);
+	bool multi_band_ok = false;
+	unsigned seen_op_class[MAX_IFACES], seen_channel[MAX_IFACES];
+	int seen_bands = 0;
 	for (int i = 0; i < g_iface_count; i++) {
 		if (!locate_req_iface_selected(want_iface, g_ifaces[i].name))
 			continue;
 		if (!g_ifaces[i].channel || !g_ifaces[i].op_class)
 			continue; /* status not yet polled */
+		if (multi_band &&
+		    locate_req_band_seen(seen_op_class, seen_channel, seen_bands,
+					 g_ifaces[i].op_class,
+					 g_ifaces[i].channel))
+			continue;
 		matched = true;
 		bool any_ok = false;
 		if (request_beacon) {
@@ -6840,11 +6850,26 @@ static void run_loc_req(json_object *root)
 			}
 		}
 		if (any_ok) {
+			if (multi_band) {
+				if (seen_bands < MAX_IFACES) {
+					seen_op_class[seen_bands] =
+						g_ifaces[i].op_class;
+					seen_channel[seen_bands] =
+						g_ifaces[i].channel;
+					seen_bands++;
+				}
+				multi_band_ok = true;
+				continue;
+			}
 			copy_str(last_key, sizeof(last_key), key);
 			return;
 		}
 		fprintf(stderr, "locate %s: request failed via %s\n",
 			cmac, g_ifaces[i].name);
+	}
+	if (multi_band_ok) {
+		copy_str(last_key, sizeof(last_key), key);
+		return;
 	}
 	if (!matched)
 		fprintf(stderr, "locate %s: no ready interface%s%s\n", cmac,

@@ -148,6 +148,17 @@ pre { white-space:pre-wrap; word-break:break-word; background:#f8fafc; padding:8
 .fp-coverage { margin-top:10px; border-top:1px solid var(--line); padding-top:8px; }
 .fp-coverage > summary { cursor:pointer; color:var(--accent); font-weight:600; }
 .fp-coverage[open] > summary { margin-bottom:8px; }
+.fp-progress-head { display:flex; justify-content:space-between; gap:8px; font-size:12px; }
+.fp-progress-track { margin-top:4px; }
+.fp-result-box { border:1px solid var(--line); border-radius:6px; padding:8px; background:#f8fafc; }
+.fp-result-box.bad { border-color:#e3b4b4; background:#fdf1f1; color:var(--fg); }
+.fp-result-box.ok { border-color:#b7dfc2; background:#eef8f1; color:var(--fg); }
+.fp-result-box.warn { border-color:#f0d29a; background:#fff8ec; color:var(--fg); }
+.fp-result-box h4 { margin:8px 0 4px; font-size:12px; color:#102a43; }
+.fp-result-box table { font-size:11px; }
+.fp-result-box th, .fp-result-box td { padding:3px 4px; }
+.fp-conflict-table td:last-child { min-width:240px; white-space:normal; }
+.fp-conflict-kind { font-weight:700; text-transform:uppercase; color:var(--bad); }
 
 /* STA association timeline (SVG) */
 .sta-timeline-svg { width:100%; max-width:1040px; height:auto; display:block; background:#fff; border:1px solid var(--line); border-radius:6px; }

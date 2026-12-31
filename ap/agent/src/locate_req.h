@@ -48,4 +48,23 @@ static inline bool locate_req_iface_selected(const char *want, const char *iface
 	return iface && strcmp(want, iface) == 0;
 }
 
+/* A wildcard bearing-only locate request must visit every distinct
+ * (op_class, channel) band once instead of once per BSS on that band. */
+static inline bool locate_req_multi_band(const char *want_iface, bool bearing,
+					 bool beacon, bool ranging)
+{
+	return (!want_iface || !*want_iface) && bearing && !beacon && !ranging;
+}
+
+static inline bool locate_req_band_seen(const unsigned int *op_class,
+					const unsigned int *channel, int count,
+					unsigned int op, unsigned int ch)
+{
+	for (int i = 0; i < count; i++) {
+		if (op_class[i] == op && channel[i] == ch)
+			return true;
+	}
+	return false;
+}
+
 #endif

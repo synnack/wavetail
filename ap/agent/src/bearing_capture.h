@@ -14,7 +14,7 @@
 #include <stdint.h>
 
 #define BEARING_CAPTURE_MAX_OBS 4
-#define BEARING_CAPTURE_MAX_TARGETS 8
+#define BEARING_CAPTURE_MAX_TARGETS 16
 
 struct bearing_capture_obs {
 	int32_t phase_mdeg;

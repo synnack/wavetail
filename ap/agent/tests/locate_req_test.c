@@ -24,6 +24,18 @@ int main(void)
 	CHECK(locate_req_iface_selected("w2v102", "w2v102"));
 	CHECK(!locate_req_iface_selected("w2v102", "w5v102"));
 	CHECK(!locate_req_iface_selected("w2v102", NULL));
+	CHECK(locate_req_multi_band("", true, false, false));
+	CHECK(locate_req_multi_band(NULL, true, false, false));
+	CHECK(!locate_req_multi_band("w2v102", true, false, false));
+	CHECK(!locate_req_multi_band("", true, true, false));
+	CHECK(!locate_req_multi_band("", true, false, true));
+	CHECK(!locate_req_multi_band("", false, false, false));
+	const unsigned int ops[2] = { 81, 128 };
+	const unsigned int chs[2] = { 1, 36 };
+	CHECK(locate_req_band_seen(ops, chs, 2, 81, 1));
+	CHECK(locate_req_band_seen(ops, chs, 2, 128, 36));
+	CHECK(!locate_req_band_seen(ops, chs, 2, 128, 40));
+	CHECK(!locate_req_band_seen(ops, chs, 0, 81, 1));
 	if (failures)
 		return 1;
 	printf("locate_req: ok\n");
