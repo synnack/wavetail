@@ -679,7 +679,7 @@ mod tests {
         assert!(html.contains("id=\"fp-floor\" size=\"8\" placeholder=\"0\" value=\"0\""), "default floor id must be 0");
         assert!(js.contains("currentFloor = '0'"), "default current floor must be 0");
         assert!(js.contains("DOMParser"), "floorplan preview must render the sanitized SVG");
-        assert!(js.contains("if (!fp.image_svg || fpEditMode)"), "imported SVG background must not be obscured by traced wall overlay");
+        assert!(js.contains("if (!(fp.background || fp.image_svg) || fpEditMode)"), "imported SVG background must not be obscured by traced wall overlay");
         assert!(js.contains("a.ap === p.ap && a.band === activeBand"), "AP marker label must use the selected RF band");
         assert!(js.contains("Computing channel / TX-power plan") && js.contains("scrollIntoView"), "plan action must show progress and reveal its result");
         for marker in ["renderWallInspector", "renderApInspector", "wallAtCanvasPoint", "apAtCanvasPoint", "toggleProbe", "togglePlaceAp", "placeApAt", "moveApOnPlan", "moveApToFloor", "returnApToInventory", "startSimAnimation", "startWaveAnimation", "drawWaveFrame", "/v1/ui/rf/wave", "requestAnimationFrame"] {

@@ -268,6 +268,7 @@ fn same_profile(a: &ProfileInfo, b: &ProfileInfo) -> bool {
 }
 
 fn floor_number(fp: &crate::rf::Floorplan) -> f64 {
+    if let Ok(n) = fp.floor.trim().parse::<f64>() { return n; }
     let digits: String = fp
         .floor
         .chars()
@@ -286,12 +287,7 @@ fn ap_positions(store: &StateStore, at: u64) -> HashMap<String, (String, f64, f6
     let floors = crate::rf::load_floorplans(store, at);
     let floor_z: HashMap<String, f64> = floors
         .iter()
-        .map(|f| {
-            (
-                f.floor.clone(),
-                f.z_m.unwrap_or_else(|| floor_number(f) * FLOOR_HEIGHT_M),
-            )
-        })
+        .map(|f| (f.floor.clone(), floor_number(f) * FLOOR_HEIGHT_M))
         .collect();
     let mut out = HashMap::new();
     for fp in &floors {
@@ -743,7 +739,7 @@ mod tests {
         store.set_local(key, serde_json::Value::Object(map), None);
     }
 
-    fn place(store: &StateStore, floor: &str, z: f64, ap: &str, x: f64, y: f64) {
+    fn place(store: &StateStore, floor: &str, _z: f64, ap: &str, x: f64, y: f64) {
         let fp_key = crate::rf::floorplan_key(floor);
         let mut fp = store
             .get(&fp_key, crate::now_ms())
@@ -756,16 +752,13 @@ mod tests {
                 width_m: 100.0,
                 height_m: 100.0,
                 image_svg: None,
-                scale_m_per_unit: 1.0,
-                scale_source: String::new(),
-                scale_confidence: 1.0,
+                background: None,
                 walls: vec![],
                 ap_placements: vec![],
                 areas: Vec::new(),
                 default_wall_profile: None,
                 default_wall_attenuation_db: 3.0,
                 floor_attenuation_db: 12.0,
-                z_m: Some(z),
             });
         fp.ap_placements.push(crate::rf::ApPlacement {
             ap: ap.into(),
@@ -1021,9 +1014,7 @@ mod tests {
             width_m: 100.0,
             height_m: 100.0,
             image_svg: None,
-            scale_m_per_unit: 1.0,
-            scale_source: String::new(),
-            scale_confidence: 1.0,
+            background: None,
             walls: vec![],
             ap_placements: vec![
                 crate::rf::ApPlacement {
@@ -1041,7 +1032,6 @@ mod tests {
             default_wall_profile: None,
             default_wall_attenuation_db: 3.0,
             floor_attenuation_db: 12.0,
-            z_m: Some(0.0),
         };
         s.set_local(
             StateKey::UserField { client: "floorplan:1".into(), field: "config".into() },

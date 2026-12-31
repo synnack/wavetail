@@ -1841,9 +1841,31 @@ pub fn parse_kdl(text: &str) -> Result<FleetConfig, String> {
                     }
                 }
             }
+            "floorplan" => {
+                if let Some(children) = node.children() {
+                    for child in children.nodes() {
+                        if child.name().value() != "floor" {
+                            return Err(format!("floorplan: unknown child node '{}'", child.name().value()));
+                        }
+                        let (id, fp) = parse_floor_node(child)?;
+                        if floorplans.contains_key(&id) {
+                            return Err(format!("duplicate floor '{id}'"));
+                        }
+                        floorplans.insert(id, fp);
+                    }
+                }
+            }
             "floorplans" => {
                 if let Some(children) = node.children() {
                     for child in children.nodes() {
+                        if child.name().value() == "floor" {
+                            let (id, fp) = parse_floor_node(child)?;
+                            if floorplans.contains_key(&id) {
+                                return Err(format!("duplicate floor '{id}'"));
+                            }
+                            floorplans.insert(id, fp);
+                            continue;
+                        }
                         if child.name().value() != "floorplan" {
                             return Err(format!("floorplans: unknown child node '{}'", child.name().value()));
                         }
@@ -2120,6 +2142,32 @@ pub fn parse_kdl(text: &str) -> Result<FleetConfig, String> {
     for node in root_ap_nodes {
         aps.push(parse_ap_node(node)?);
     }
+    // Real AP positions live on the `ap` nodes; floorplan placement entries
+    // are only kept for unprovisioned/planned APs.
+    let configured_aps: HashSet<String> = aps.iter().map(|a| a.name.clone()).collect();
+    for fp in floorplans.values_mut() {
+        fp.ap_placements.retain(|p| !configured_aps.contains(&p.ap));
+        for ap in &aps {
+            if ap.floor.as_deref() != Some(fp.floor.as_str()) { continue; }
+            let Some(pos) = ap.position.as_deref() else { continue; };
+            let parts: Vec<&str> = pos.split([',', ' ']).filter(|s| !s.is_empty()).collect();
+            if parts.len() < 2 { continue; }
+            let (Ok(x), Ok(y)) = (parts[0].parse::<f64>(), parts[1].parse::<f64>()) else { continue; };
+            fp.ap_placements.push(crate::rf::ApPlacement {
+                ap: ap.name.clone(),
+                x: crate::rf::mm_to_m(x),
+                y: crate::rf::mm_to_m(y),
+                height_m: crate::rf::mm_to_m(ap.height.unwrap_or(3000.0)),
+                facing_deg: ap.facing,
+                azimuth_deg: ap.azimuth.or(ap.facing),
+                elevation_deg: ap.elevation,
+                tx_power_dbm: ap.tx_power_dbm,
+                antenna_gain_dbi: ap.antenna_gain_dbi,
+                antenna_profile: ap.antenna_profile.clone(),
+            });
+        }
+        fp.validate().map_err(|e| format!("floor '{}': {e}", fp.floor))?;
+    }
     Ok(FleetConfig { sites, syslog, ui_users, api_keys, radio_profiles, ssid_profiles, vlans, groups, areas, mdns_devices, blacklist, client_roles, aps, floorplans })
 }
 
@@ -2153,6 +2201,241 @@ fn push_stmt_opt_i32(doc: &mut KdlDocument, name: &str, value: Option<i32>) {
 
 fn push_stmt_bool(doc: &mut KdlDocument, name: &str, value: bool) {
     push_stmt_str(doc, name, if value { "enable" } else { "disable" });
+}
+
+fn kdl_f64(v: &KdlValue) -> Option<f64> {
+    match v {
+        KdlValue::Float(f) => Some(*f),
+        KdlValue::Integer(i) => Some(*i as f64),
+        KdlValue::String(s) => s.parse::<f64>().ok(),
+        _ => None,
+    }
+}
+
+fn node_field_f64(node: &KdlNode, names: &[&str]) -> Result<Option<f64>, String> {
+    let Some(v) = node_field_value(node, names) else { return Ok(None); };
+    kdl_f64(v).map(Some).ok_or_else(|| format!("node '{}': expected number", node.name().value()))
+}
+
+fn node_args_pair_mm(node: &KdlNode) -> Result<(f64, f64), String> {
+    let x = node.get(0).and_then(kdl_f64)
+        .ok_or_else(|| format!("node '{}': expected x y in mm", node.name().value()))?;
+    let y = node.get(1).and_then(kdl_f64)
+        .ok_or_else(|| format!("node '{}': expected x y in mm", node.name().value()))?;
+    Ok((crate::rf::mm_to_m(x), crate::rf::mm_to_m(y)))
+}
+
+fn push_pair_mm(doc: &mut KdlDocument, name: &str, x: f64, y: f64) {
+    let mut n = KdlNode::new(name);
+    n.push(KdlEntry::new(KdlValue::from(i128::from(crate::rf::m_to_mm(x)))));
+    n.push(KdlEntry::new(KdlValue::from(i128::from(crate::rf::m_to_mm(y)))));
+    doc.nodes_mut().push(n);
+}
+
+fn push_stmt_f64(doc: &mut KdlDocument, name: &str, value: f64) {
+    push_stmt(doc, name, KdlValue::from(value));
+}
+
+fn push_stmt_opt_f64(doc: &mut KdlDocument, name: &str, value: Option<f64>) {
+    if let Some(v) = value { push_stmt_f64(doc, name, v); }
+}
+
+/// Apply hierarchical KDL formatting to a floorplan subtree.
+pub(crate) fn format_kdl_node_tree(node: &mut KdlNode, leading: &str) {
+    if let Some(fmt) = node.format_mut() {
+        fmt.leading = leading.to_string();
+        fmt.before_children = " ".into();
+        fmt.trailing = "\n".into();
+    }
+    let child_indent = format!("{}    ", leading.strip_prefix('\n').unwrap_or(leading));
+    let parent_indent = leading.strip_prefix('\n').unwrap_or(leading).to_string();
+    if let Some(children) = node.children_mut().as_mut() {
+        if let Some(cf) = children.format_mut() {
+            cf.leading.clear();
+            cf.trailing = parent_indent;
+        }
+        for child in children.nodes_mut() {
+            format_kdl_node_tree(child, &format!("\n{child_indent}"));
+        }
+    }
+}
+
+/// Serialize one floorplan record as structured KDL under `floorplan { floor "..." { ... } }`.
+/// AP placements for configured APs live on the `ap` nodes and are not duplicated.
+pub(crate) fn floorplan_to_kdl_node(
+    id: &str,
+    fp: &crate::rf::Floorplan,
+    fleet_aps: &HashSet<String>,
+) -> KdlNode {
+    let mut n = KdlNode::new("floor");
+    n.push(KdlEntry::new(KdlValue::from(id)));
+    let mut cc = KdlDocument::new();
+    if !fp.name.is_empty() { push_stmt_str(&mut cc, "name", &fp.name); }
+    if !fp.site.is_empty() { push_stmt_str(&mut cc, "site", &fp.site); }
+    push_stmt(&mut cc, "width-mm", KdlValue::from(i128::from(crate::rf::m_to_mm(fp.width_m))));
+    push_stmt(&mut cc, "height-mm", KdlValue::from(i128::from(crate::rf::m_to_mm(fp.height_m))));
+    push_stmt_opt_str(&mut cc, "background", fp.background.as_ref());
+    push_stmt_opt_str(&mut cc, "default-wall-profile", fp.default_wall_profile.as_ref());
+    push_stmt_f64(&mut cc, "default-wall-attenuation-db", fp.default_wall_attenuation_db);
+    push_stmt_f64(&mut cc, "floor-attenuation-db", fp.floor_attenuation_db);
+    for w in &fp.walls {
+        let mut wn = KdlNode::new("wall");
+        wn.push(KdlEntry::new(KdlValue::from(w.id.as_str())));
+        let mut wc = KdlDocument::new();
+        push_pair_mm(&mut wc, "start", w.start.x, w.start.y);
+        push_pair_mm(&mut wc, "end", w.end.x, w.end.y);
+        push_stmt_opt_str(&mut wc, "profile", w.profile.as_ref());
+        push_stmt_opt_f64(&mut wc, "attenuation-db", w.attenuation_db);
+        wn.set_children(wc);
+        cc.nodes_mut().push(wn);
+    }
+    for h in &fp.holes {
+        let mut hn = KdlNode::new("hole");
+        let mut hc = KdlDocument::new();
+        for pt in &h.points { push_pair_mm(&mut hc, "point", pt.x, pt.y); }
+        hn.set_children(hc);
+        cc.nodes_mut().push(hn);
+    }
+    for a in &fp.areas {
+        let mut an = KdlNode::new("area");
+        an.push(KdlEntry::new(KdlValue::from(a.area.as_str())));
+        let mut ac = KdlDocument::new();
+        for pt in &a.points { push_pair_mm(&mut ac, "point", pt.x, pt.y); }
+        an.set_children(ac);
+        cc.nodes_mut().push(an);
+    }
+    for p in &fp.ap_placements {
+        if fleet_aps.contains(&p.ap) { continue; }
+        let mut apn = KdlNode::new("ap");
+        apn.push(KdlEntry::new(KdlValue::from(p.ap.as_str())));
+        let mut apc = KdlDocument::new();
+        push_pair_mm(&mut apc, "position", p.x, p.y);
+        push_stmt(&mut apc, "height-mm", KdlValue::from(i128::from(crate::rf::m_to_mm(p.height_m))));
+        push_stmt_opt_f64(&mut apc, "facing-deg", p.facing_deg);
+        push_stmt_opt_f64(&mut apc, "azimuth-deg", p.azimuth_deg);
+        push_stmt_opt_f64(&mut apc, "elevation-deg", p.elevation_deg);
+        push_stmt_opt_f64(&mut apc, "tx-power-dbm", p.tx_power_dbm);
+        push_stmt_opt_f64(&mut apc, "antenna-gain-dbi", p.antenna_gain_dbi);
+        push_stmt_opt_str(&mut apc, "antenna-profile", p.antenna_profile.as_ref());
+        apn.set_children(apc);
+        cc.nodes_mut().push(apn);
+    }
+    n.set_children(cc);
+    n
+}
+
+fn parse_floor_node(node: &KdlNode) -> Result<(String, crate::rf::Floorplan), String> {
+    let id = node_arg_string(node, 0).ok_or("floor missing id argument")?;
+    if id.trim().is_empty() { return Err("floor id must not be empty".into()); }
+    let width_mm = node_field_f64(node, &["width-mm"])?
+        .ok_or_else(|| format!("floor '{id}': width-mm required"))?;
+    let height_mm = node_field_f64(node, &["height-mm"])?
+        .ok_or_else(|| format!("floor '{id}': height-mm required"))?;
+    let background = node_field_string(node, &["background"]);
+    let mut fp = crate::rf::Floorplan {
+        floor: id.clone(),
+        site: node_field_string(node, &["site"]).unwrap_or_default(),
+        holes: Vec::new(),
+        name: node_field_string(node, &["name"]).unwrap_or_else(|| id.clone()),
+        width_m: crate::rf::mm_to_m(width_mm),
+        height_m: crate::rf::mm_to_m(height_mm),
+        image_svg: background.as_deref().and_then(crate::floorplan_import::read_svg_background),
+        background,
+        walls: Vec::new(),
+        ap_placements: Vec::new(),
+        areas: Vec::new(),
+        default_wall_profile: node_field_string(node, &["default-wall-profile"]),
+        default_wall_attenuation_db: node_field_f64(node, &["default-wall-attenuation-db"])?.unwrap_or(0.0),
+        floor_attenuation_db: node_field_f64(node, &["floor-attenuation-db"])?.unwrap_or(0.0),
+    };
+    if let Some(children) = node.children() {
+        for child in children.nodes() {
+            match child.name().value() {
+                "name" | "site" | "width-mm" | "height-mm" | "background"
+                | "default-wall-profile" | "default-wall-attenuation-db" | "floor-attenuation-db" => {}
+                "wall" => {
+                    let wid = node_arg_string(child, 0).ok_or_else(|| format!("floor '{id}': wall missing id"))?;
+                    let mut start = None;
+                    let mut end = None;
+                    if let Some(wc) = child.children() {
+                        for f in wc.nodes() {
+                            match f.name().value() {
+                                "start" => start = Some(node_args_pair_mm(f)?),
+                                "end" => end = Some(node_args_pair_mm(f)?),
+                                "profile" | "attenuation-db" => {}
+                                other => return Err(format!("floor '{id}': wall '{wid}': unknown child '{other}'")),
+                            }
+                        }
+                    }
+                    let (sx, sy) = start.ok_or_else(|| format!("floor '{id}': wall '{wid}' missing start"))?;
+                    let (ex, ey) = end.ok_or_else(|| format!("floor '{id}': wall '{wid}' missing end"))?;
+                    fp.walls.push(crate::rf::Wall {
+                        id: wid,
+                        start: crate::rf::Point2 { x: sx, y: sy },
+                        end: crate::rf::Point2 { x: ex, y: ey },
+                        profile: node_field_string(child, &["profile"]),
+                        attenuation_db: node_field_f64(child, &["attenuation-db"])?,
+                    });
+                }
+                "hole" => {
+                    let mut points = Vec::new();
+                    if let Some(hc) = child.children() {
+                        for f in hc.nodes() {
+                            if f.name().value() != "point" {
+                                return Err(format!("floor '{id}': hole: unknown child '{}'", f.name().value()));
+                            }
+                            let (x, y) = node_args_pair_mm(f)?;
+                            points.push(crate::rf::Point2 { x, y });
+                        }
+                    }
+                    fp.holes.push(crate::rf::FloorHole { points });
+                }
+                "area" => {
+                    let area = node_arg_string(child, 0).ok_or_else(|| format!("floor '{id}': area missing name"))?;
+                    let mut points = Vec::new();
+                    if let Some(ac) = child.children() {
+                        for f in ac.nodes() {
+                            if f.name().value() != "point" {
+                                return Err(format!("floor '{id}': area '{area}': unknown child '{}'", f.name().value()));
+                            }
+                            let (x, y) = node_args_pair_mm(f)?;
+                            points.push(crate::rf::Point2 { x, y });
+                        }
+                    }
+                    fp.areas.push(crate::rf::AreaPolygon { area, points });
+                }
+                "ap" => {
+                    let ap = node_arg_string(child, 0).ok_or_else(|| format!("floor '{id}': ap missing name"))?;
+                    let pos_node = child.children().and_then(|c| c.nodes().iter().find(|n| n.name().value() == "position"))
+                        .ok_or_else(|| format!("floor '{id}': ap '{ap}' missing position"))?;
+                    let (x, y) = node_args_pair_mm(pos_node)?;
+                    if let Some(ac) = child.children() {
+                        for f in ac.nodes() {
+                            match f.name().value() {
+                                "position" | "height-mm" | "facing-deg" | "azimuth-deg" | "elevation-deg"
+                                | "tx-power-dbm" | "antenna-gain-dbi" | "antenna-profile" => {}
+                                other => return Err(format!("floor '{id}': ap '{ap}': unknown child '{other}'")),
+                            }
+                        }
+                    }
+                    fp.ap_placements.push(crate::rf::ApPlacement {
+                        ap,
+                        x, y,
+                        height_m: crate::rf::mm_to_m(node_field_f64(child, &["height-mm"])?.unwrap_or(3000.0)),
+                        facing_deg: node_field_f64(child, &["facing-deg"])?,
+                        azimuth_deg: node_field_f64(child, &["azimuth-deg"])?,
+                        elevation_deg: node_field_f64(child, &["elevation-deg"])?,
+                        tx_power_dbm: node_field_f64(child, &["tx-power-dbm"])?,
+                        antenna_gain_dbi: node_field_f64(child, &["antenna-gain-dbi"])?,
+                        antenna_profile: node_field_string(child, &["antenna-profile"]),
+                    });
+                }
+                other => return Err(format!("floor '{id}': unknown child node '{other}'")),
+            }
+        }
+    }
+    fp.validate().map_err(|e| format!("floor '{id}': {e}"))?;
+    Ok((id, fp))
 }
 
 /// Render a `FleetConfig` to the KDL fleet configuration format.
@@ -2201,16 +2484,17 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
     if !fleet.floorplans.is_empty() {
         let mut names: Vec<&String> = fleet.floorplans.keys().collect();
         names.sort();
-        let mut cont = KdlNode::new("floorplans");
+        let mut cont = KdlNode::new("floorplan");
+        if let Some(fmt) = cont.format_mut() {
+            fmt.leading = "\n".into();
+            fmt.before_children = " ".into();
+            fmt.trailing = "\n".into();
+        }
         let mut cd = KdlDocument::new();
+        let ap_names: HashSet<String> = fleet.aps.iter().map(|a| a.name.clone()).collect();
         for floor in names {
-            let mut n = KdlNode::new("floorplan");
-            n.push(KdlEntry::new(KdlValue::from(floor.as_str())));
-            let mut cc = KdlDocument::new();
-            let json = serde_json::to_string(&fleet.floorplans[floor])
-                .map_err(|e| format!("floorplan '{floor}' serialize: {e}"))?;
-            push_stmt_str(&mut cc, "json", &json);
-            n.set_children(cc);
+            let mut n = floorplan_to_kdl_node(floor, &fleet.floorplans[floor], &ap_names);
+            format_kdl_node_tree(&mut n, "\n    ");
             cd.nodes_mut().push(n);
         }
         cont.set_children(cd);
@@ -5819,5 +6103,68 @@ ap "test-ap" {
         let fallback_key = KDL.replace("key \"guest-unique-psk\"", "key \"shared-fallback-psk\"");
         let fleet = parse_kdl(&fallback_key).unwrap();
         assert!(crate::config::validate_fleet(&fleet).unwrap_err().contains("differ from the fallback key"));
+    }
+    #[test]
+    fn floorplan_kdl_is_structured_and_roundtrips() {
+        let kdl = r#"site "lab" {
+}
+ap "ap1" {
+    ap-group "g"
+    floor "0"
+    position "2000,5000"
+    height 3000
+    azimuth 15
+}
+floorplan {
+    floor "0" {
+        name "Ground"
+        site "lab"
+        width-mm 20000
+        height-mm 10000
+        background "abc.svg"
+        default-wall-attenuation-db 6.0
+        floor-attenuation-db 12.0
+        wall "w1" {
+            start 1000 1000
+            end 5000 1000
+            attenuation-db 3.0
+        }
+        hole {
+            point 1000 1000
+            point 2000 1000
+            point 2000 2000
+        }
+        area "lobby" {
+            point 0 0
+            point 1000 0
+            point 1000 1000
+        }
+        ap "planned-1" {
+            position 3000 4000
+            height-mm 3200
+        }
+    }
+}
+"#;
+        let fleet = parse_kdl(kdl).unwrap();
+        let fp = &fleet.floorplans["0"];
+        assert_eq!(fp.walls.len(), 1);
+        assert_eq!(fp.holes.len(), 1);
+        assert_eq!(fp.areas.len(), 1);
+        assert_eq!(fp.background.as_deref(), Some("abc.svg"));
+        assert!(fp.ap_placements.iter().any(|p| p.ap == "ap1" && (p.x - 2.0).abs() < 1e-9 && p.azimuth_deg == Some(15.0)));
+        assert!(fp.ap_placements.iter().any(|p| p.ap == "planned-1"));
+        let rendered = render_kdl(&fleet).unwrap();
+        assert!(rendered.contains("floorplan {\n    floor \"0\" {\n        name Ground\n"), "{rendered}");
+        assert!(!rendered.contains("json \""), "{rendered}");
+        assert!(!rendered.contains("z_mm"), "{rendered}");
+        assert!(!rendered.contains("scale_mm_per_unit"), "{rendered}");
+        assert_eq!(rendered.matches("ap ap1").count(), 1, "configured AP position must not be duplicated: {rendered}");
+        assert!(rendered.contains("ap planned-1"), "{rendered}");
+        let reparsed = parse_kdl(&rendered).unwrap();
+        assert_eq!(reparsed.floorplans["0"].walls.len(), 1);
+        let legacy = "site \"lab\" {\n}\nfloorplans {\n    floorplan \"1\" {\n        json \"{\\\"floor\\\":\\\"1\\\",\\\"width_mm\\\":1000,\\\"height_mm\\\":1000,\\\"scale_mm_per_unit\\\":1.0,\\\"z_mm\\\":0}\"\n    }\n}\n";
+        let lf = parse_kdl(legacy).unwrap();
+        assert_eq!(lf.floorplans["1"].width_m, 1.0);
     }
 }

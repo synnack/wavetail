@@ -1403,15 +1403,23 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
             set_kdl_property(node, &segs[2], raw)
         }
         "floorplan" => {
-            if segs.len() != 3 || segs[2] != "json" {
-                return Err("usage: set floorplan <id> json <json>".into());
+            if segs.len() < 2 || segs.len() > 3 || (segs.len() == 3 && segs[2] != "json") {
+                return Err("usage: set floorplan <id> [json] <json>".into());
             }
             let mut fp: crate::rf::Floorplan = serde_json::from_str(raw)
                 .map_err(|e| format!("floorplan '{}': invalid JSON: {e}", segs[1]))?;
             fp.floor.clone_from(&segs[1]);
             fp.validate()?;
-            let node = ensure_container_node(doc, "floorplans", "floorplan", &segs[1]);
-            set_kdl_property(node, "json", raw)
+            let ap_names: HashSet<String> = doc.nodes().iter().filter_map(|n| {
+                if n.name().value() == "ap" { kdl_node_ident(n) } else { None }
+            }).collect();
+            let new_node = crate::fleet::floorplan_to_kdl_node(&segs[1], &fp, &ap_names);
+            let node = ensure_container_node(doc, "floorplan", "floor", &segs[1]);
+            let fmt = node.format().cloned();
+            *node = new_node;
+            let leading = fmt.as_ref().map_or("\n    ".to_string(), |f| f.leading.clone());
+            crate::fleet::format_kdl_node_tree(node, &leading);
+            Ok(())
         }
         "area" => {
             if segs.len() == 2 {
@@ -1962,16 +1970,18 @@ fn delete_kdl_path_inner(doc: &mut KdlDocument, segs: &[String]) -> Result<(), S
             if segs.len() != 2 {
                 return Err("usage: delete floorplan <id>".into());
             }
-            let cont = doc.get_mut("floorplans").ok_or("missing floorplans node")?;
-            let children = cont.children_mut().as_mut().ok_or("missing floorplans children")?;
-            let before = children.nodes().len();
-            children.nodes_mut().retain(|n| {
-                !(n.name().value() == "floorplan"
-                    && kdl_node_ident(n).as_deref() == Some(segs[1].as_str()))
-            });
-            if children.nodes().len() == before {
-                return Err(format!("floorplan '{}' not found", segs[1]));
+            let mut removed = false;
+            for (container, child) in [("floorplan", "floor"), ("floorplans", "floorplan")] {
+                let Some(cont) = doc.get_mut(container) else { continue; };
+                let Some(children) = cont.children_mut().as_mut() else { continue; };
+                let before = children.nodes().len();
+                children.nodes_mut().retain(|n| {
+                    !(n.name().value() == child
+                        && kdl_node_ident(n).as_deref() == Some(segs[1].as_str()))
+                });
+                if children.nodes().len() != before { removed = true; }
             }
+            if !removed { return Err(format!("floorplan '{}' not found", segs[1])); }
             Ok(())
         }
         "area" => {

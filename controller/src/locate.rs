@@ -751,8 +751,8 @@ mod tests {
         let store = StateStore::new("locate-fusion");
         let fp = Floorplan {
             floor: "0".into(), site: String::new(), holes: vec![], name: "Lab".into(),
-            width_m: 20.0, height_m: 20.0, image_svg: None, scale_m_per_unit: 1.0,
-            scale_source: "test".into(), scale_confidence: 1.0,
+            width_m: 20.0, height_m: 20.0, image_svg: None,
+            background: None,
             walls: Vec::new(),
             ap_placements: vec![
                 ApPlacement {
@@ -773,7 +773,7 @@ mod tests {
             ],
             areas: Vec::new(),
             default_wall_profile: None, default_wall_attenuation_db: 3.0,
-            floor_attenuation_db: 12.0, z_m: Some(0.0),
+            floor_attenuation_db: 12.0,
         };
         crate::rf::save_floorplan(&store, &fp).unwrap();
         for (ap, bssid) in [
@@ -839,8 +839,8 @@ mod tests {
         let store = StateStore::new("t");
         let fp = Floorplan {
             floor: "0".into(), site: String::new(), holes: vec![], name: "Lab".into(),
-            width_m: 12.0, height_m: 12.0, image_svg: None, scale_m_per_unit: 1.0,
-            scale_source: "test".into(), scale_confidence: 1.0,
+            width_m: 12.0, height_m: 12.0, image_svg: None,
+            background: None,
             walls: vec![Wall {
                 id: "w1".into(),
                 start: Point2 { x: 5.0, y: 0.0 },
@@ -855,7 +855,7 @@ mod tests {
             }],
             areas: Vec::new(),
             default_wall_profile: None, default_wall_attenuation_db: 3.0,
-            floor_attenuation_db: 12.0, z_m: Some(0.0),
+            floor_attenuation_db: 12.0,
         };
         crate::rf::save_floorplan(&store, &fp).unwrap();
         crate::neighbor::set_ap_bss(&store, "ap1", &[crate::neighbor::BssEntry {

@@ -5173,15 +5173,16 @@ ap "a1" {
         }
         let fp = crate::rf::Floorplan {
             floor: "1".into(), site: "s".into(), holes: vec![], name: "F".into(),
-            width_m: 50.0, height_m: 50.0, image_svg: None, scale_m_per_unit: 1.0,
-            scale_source: String::new(), scale_confidence: 1.0, walls: vec![],
+            width_m: 50.0, height_m: 50.0, image_svg: None,
+            background: None,
+            walls: vec![],
             ap_placements: vec![
                 placement("ap1", 5.0, 5.0),
                 placement("ap2", 10.0, 5.0),
             ],
             areas: Vec::new(),
             default_wall_profile: None, default_wall_attenuation_db: 3.0,
-            floor_attenuation_db: 12.0, z_m: Some(0.0),
+            floor_attenuation_db: 12.0,
         };
         crate::rf::save_floorplan(&store, &fp).unwrap();
         store.set_local(
@@ -5250,12 +5251,13 @@ ap "a1" {
         }
         let fp = crate::rf::Floorplan {
             floor: "1".into(), site: "s".into(), holes: vec![], name: "F".into(),
-            width_m: 50.0, height_m: 50.0, image_svg: None, scale_m_per_unit: 1.0,
-            scale_source: String::new(), scale_confidence: 1.0, walls: vec![],
+            width_m: 50.0, height_m: 50.0, image_svg: None,
+            background: None,
+            walls: vec![],
             ap_placements: vec![placement("ap1", 5.0, 5.0), placement("ap2", 10.0, 5.0)],
             areas: Vec::new(),
             default_wall_profile: None, default_wall_attenuation_db: 3.0,
-            floor_attenuation_db: 12.0, z_m: Some(0.0),
+            floor_attenuation_db: 12.0,
         };
         crate::rf::save_floorplan(&store, &fp).unwrap();
         store.set_local(
@@ -5316,12 +5318,13 @@ ap "a1" {
         }
         let fp = crate::rf::Floorplan {
             floor: "1".into(), site: "s".into(), holes: vec![], name: "F".into(),
-            width_m: 50.0, height_m: 50.0, image_svg: None, scale_m_per_unit: 1.0,
-            scale_source: String::new(), scale_confidence: 1.0, walls: vec![],
+            width_m: 50.0, height_m: 50.0, image_svg: None,
+            background: None,
+            walls: vec![],
             ap_placements: vec![placement("ap1", 5.0, 5.0), placement("ap2", 8.0, 5.0)],
             areas: Vec::new(),
             default_wall_profile: None, default_wall_attenuation_db: 3.0,
-            floor_attenuation_db: 12.0, z_m: Some(0.0),
+            floor_attenuation_db: 12.0,
         };
         crate::rf::save_floorplan(&store, &fp).unwrap();
         store.set_local(
@@ -5440,12 +5443,13 @@ ap "a1" {
             }
             let fp = crate::rf::Floorplan {
                 floor: "1".into(), site: "s".into(), holes: vec![], name: "F".into(),
-                width_m: 50.0, height_m: 50.0, image_svg: None, scale_m_per_unit: 1.0,
-                scale_source: String::new(), scale_confidence: 1.0, walls: vec![],
+                width_m: 50.0, height_m: 50.0, image_svg: None,
+                background: None,
+                walls: vec![],
                 ap_placements: placed,
                 areas: Vec::new(),
                 default_wall_profile: None, default_wall_attenuation_db: 3.0,
-                floor_attenuation_db: 12.0, z_m: Some(0.0),
+                floor_attenuation_db: 12.0,
             };
             crate::rf::save_floorplan(&store, &fp).unwrap();
         }
@@ -6572,11 +6576,10 @@ ap "a1" {
             floor: "1".into(), site: "s".into(), holes: vec![], name: "F".into(),
             width_m: 50.0, height_m: 50.0,
             image_svg: Some("<svg>TOP-SECRET-FLOORPLAN</svg>".into()),
-            scale_m_per_unit: 1.0, scale_source: String::new(), scale_confidence: 1.0,
+            background: None,
             walls: vec![], ap_placements: vec![],
             areas: Vec::new(), default_wall_profile: None,
             default_wall_attenuation_db: 3.0, floor_attenuation_db: 12.0,
-            z_m: Some(0.0),
         };
         crate::rf::save_floorplan(&store, &fp).unwrap();
         let resp = route(&store, "GET", "/v1/agent/desired", b"", false, Some("ap1"), None).await;
@@ -6897,8 +6900,9 @@ ap "ap1" {
         }
         let fp = crate::rf::Floorplan {
             floor: "1".into(), site: "s".into(), holes: vec![], name: "F1".into(),
-            width_m: 50.0, height_m: 50.0, image_svg: None, scale_m_per_unit: 1.0,
-            scale_source: String::new(), scale_confidence: 1.0, walls: vec![],
+            width_m: 50.0, height_m: 50.0, image_svg: None,
+            background: None,
+            walls: vec![],
             ap_placements: vec![
                 crate::rf::ApPlacement {
                     ap: "ap1".into(), x: 5.0, y: 5.0, height_m: 3.0,
@@ -6913,7 +6917,7 @@ ap "ap1" {
             ],
             areas: Vec::new(),
             default_wall_profile: None, default_wall_attenuation_db: 3.0,
-            floor_attenuation_db: 12.0, z_m: Some(0.0),
+            floor_attenuation_db: 12.0,
         };
         crate::rf::save_floorplan(&store, &fp).unwrap();
         let desired = route(&store, "GET", "/v1/agent/desired", b"", false, Some("ap1"), None).await;

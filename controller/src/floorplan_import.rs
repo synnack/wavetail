@@ -367,6 +367,44 @@ pub fn sanitize_svg(svg: &str) -> Result<String, String> {
     None
 }
 
+/// Store a sanitized SVG background in the content-addressed asset directory
+/// and return its file name for the fleet config reference.
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
+pub fn save_svg_background(svg: &str) -> Result<String, String> {
+    let safe = sanitize_svg(svg)?;
+    let digest = ring::digest::digest(&ring::digest::SHA256, safe.as_bytes());
+    let sha = crate::dp_protocol::hex_encode(digest.as_ref());
+    let name = format!("{sha}.svg");
+    let dir = asset_dir()?;
+    let path = dir.join(&name);
+    match std::fs::symlink_metadata(&path) {
+        Ok(md) if md.file_type().is_symlink() || !md.is_file() => {
+            return Err("unsafe floorplan asset path".into());
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            write_new_file(&path, safe.as_bytes())?;
+        }
+        Err(e) => return Err(format!("stat floorplan background: {e}")),
+    }
+    Ok(name)
+}
+
+/// Read a previously stored SVG background by its content-addressed file name.
+#[must_use]
+pub fn read_svg_background(name: &str) -> Option<String> {
+    if !valid_name(name) || !std::path::Path::new(name)
+        .extension().is_some_and(|ext| ext.eq_ignore_ascii_case("svg")) { return None; }
+    let dir = asset_dir().ok()?;
+    let path = dir.join(name);
+    let md = std::fs::symlink_metadata(&path).ok()?;
+    if md.file_type().is_symlink() || !md.is_file() { return None; }
+    let svg = std::fs::read_to_string(path).ok()?;
+    sanitize_svg(&svg).ok()
+}
+
 fn valid_name(s: &str) -> bool {
     !s.is_empty() && s.len() <= 80 && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
 }
@@ -648,17 +686,14 @@ pub fn floorplans_from_model(model: &ImportModel) -> Result<Vec<Floorplan>, Stri
             name: if f.name.is_empty() { f.id.clone() } else { f.name.clone() },
             width_m: f.width_m,
             height_m: f.height_m,
+            background: Some(save_svg_background(&svg)?),
             image_svg: Some(svg),
-            scale_m_per_unit: if f.scale_m_per_unit > 0.0 { f.scale_m_per_unit } else { 1.0 },
-            scale_source: format!("import:{}", model.source.format),
-            scale_confidence: f.scale_confidence,
             walls,
             ap_placements: Vec::new(),
             areas: Vec::new(),
             default_wall_profile: Some("wood_gypsum".into()),
             default_wall_attenuation_db: 6.0,
             floor_attenuation_db: 12.0,
-            z_m: Some(f.elevation_m),
         };
         fp.validate()?;
         out.push(fp);

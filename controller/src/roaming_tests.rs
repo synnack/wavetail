@@ -338,9 +338,7 @@ fn place_aps(store: &StateStore) {
         width_m: 100.0,
         height_m: 100.0,
         image_svg: None,
-        scale_m_per_unit: 1.0,
-        scale_source: String::new(),
-        scale_confidence: 1.0,
+        background: None,
         walls: vec![],
         ap_placements: vec![
             crate::rf::ApPlacement {
@@ -358,7 +356,6 @@ fn place_aps(store: &StateStore) {
         default_wall_profile: None,
         default_wall_attenuation_db: 3.0,
         floor_attenuation_db: 12.0,
-        z_m: Some(0.0),
     };
     crate::rf::save_floorplan(store, &fp).unwrap();
 }
@@ -959,8 +956,9 @@ async fn neighbor_key_distribution_is_limited_to_floorplan_neighbors() {
     );
     let fp = crate::rf::Floorplan {
         floor: "1".into(), site: "s".into(), holes: vec![], name: "1".into(),
-        width_m: 100.0, height_m: 100.0, image_svg: None, scale_m_per_unit: 1.0,
-        scale_source: String::new(), scale_confidence: 1.0, walls: vec![],
+        width_m: 100.0, height_m: 100.0, image_svg: None,
+        background: None,
+        walls: vec![],
         ap_placements: vec![
             crate::rf::ApPlacement { ap: "ap1".into(), x: 5.0, y: 5.0, height_m: 3.0, facing_deg: None, azimuth_deg: None, elevation_deg: None, tx_power_dbm: None, antenna_gain_dbi: None, antenna_profile: None },
             crate::rf::ApPlacement { ap: "ap2".into(), x: 15.0, y: 5.0, height_m: 3.0, facing_deg: None, azimuth_deg: None, elevation_deg: None, tx_power_dbm: None, antenna_gain_dbi: None, antenna_profile: None },
@@ -972,20 +970,20 @@ async fn neighbor_key_distribution_is_limited_to_floorplan_neighbors() {
         default_wall_profile: None,
         default_wall_attenuation_db: 3.0,
         floor_attenuation_db: 12.0,
-        z_m: Some(0.0),
     };
     crate::rf::save_floorplan(&store, &fp).unwrap();
     // Second floor adjacent neighbor ap5 at (5,5), z=3.6m.
     let fp2 = crate::rf::Floorplan {
         floor: "2".into(), site: "s".into(), holes: vec![], name: "2".into(),
-        width_m: 100.0, height_m: 100.0, image_svg: None, scale_m_per_unit: 1.0,
-        scale_source: String::new(), scale_confidence: 1.0, walls: vec![],
+        width_m: 100.0, height_m: 100.0, image_svg: None,
+        background: None,
+        walls: vec![],
         ap_placements: vec![
             crate::rf::ApPlacement { ap: "ap5".into(), x: 5.0, y: 5.0, height_m: 3.0, facing_deg: None, azimuth_deg: None, elevation_deg: None, tx_power_dbm: None, antenna_gain_dbi: None, antenna_profile: None },
         ],
         areas: Vec::new(),
         default_wall_profile: None, default_wall_attenuation_db: 3.0,
-        floor_attenuation_db: 12.0, z_m: Some(3.6),
+        floor_attenuation_db: 12.0,
     };
     crate::rf::save_floorplan(&store, &fp2).unwrap();
     // ap6 serves a different SSID.

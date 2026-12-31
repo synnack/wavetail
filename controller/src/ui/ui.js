@@ -1601,9 +1601,9 @@ async function selectFloor(id) {
   try {
     const fp = await api('/v1/ui/floorplans/'+encodeURIComponent(id));
     $('fp-floor').value = fp.floor; $('fp-name').value = fp.name||''; $('fp-width').value = fp.width_mm; $('fp-height').value = fp.height_mm;
-    $('fp-scale').value = fp.scale_mm_per_unit; $('fp-flooratt').value = fp.floor_attenuation_db; $('fp-z').value = fp.z_mm??'';
+    $('fp-flooratt').value = fp.floor_attenuation_db;
     $('fp-default-profile').value = fp.default_wall_profile||''; $('fp-default-att').value = fp.default_wall_attenuation_db;
-    $('fp-title').textContent = '— floor '+fp.floor+' (length '+fp.width_mm+' mm × width '+fp.height_mm+' mm, scale '+fp.scale_mm_per_unit+' mm/unit '+fp.scale_source+')';
+    $('fp-title').textContent = '— floor '+fp.floor+' (length '+fp.width_mm+' mm × width '+fp.height_mm+' mm)';
     if (selectedWallId && !(fp.walls || []).some(w => w.id === selectedWallId)) selectedWallId = null;
     if (selectedAp && !(fp.ap_placements || []).some(p => p.ap === selectedAp)) selectedAp = null;
     if (selectedAreaName && !areaPolygonFor(fp, selectedAreaName)) selectedAreaName = null;
@@ -1619,7 +1619,7 @@ async function selectFloor(id) {
 
 async function saveFloor() {
   const id = $('fp-floor').value.trim(); if (!id) return status('floor id required','bad');
-  const body = {name:$('fp-name').value, width_mm:+$('fp-width').value, height_mm:+$('fp-height').value, scale_mm_per_unit:+$('fp-scale').value, floor_attenuation_db:+$('fp-flooratt').value, z_mm:$('fp-z').value===''?null:+$('fp-z').value};
+  const body = {name:$('fp-name').value, width_mm:+$('fp-width').value, height_mm:+$('fp-height').value, floor_attenuation_db:+$('fp-flooratt').value};
   try { await api('/v1/ui/floorplans/'+encodeURIComponent(id), {method:'POST', body:JSON.stringify(body)}); currentFloor=id; await loadFloorData(); refreshPendingBadge(); status('floor saved'); }
   catch(e) { status(e.message,'bad'); }
 }
@@ -2604,9 +2604,9 @@ function drawFloor(fp) {
         }
       }
     }
-    if (!fp.image_svg || fpEditMode) {
+    if (!(fp.background || fp.image_svg) || fpEditMode) {
       for (const w of fp.walls) {
-        if (fp.image_svg) {
+        if (fp.background || fp.image_svg) {
           ctx.strokeStyle = 'rgba(11,107,203,0.55)'; ctx.lineWidth = 1.5;
           ctx.beginPath(); ctx.moveTo(tx(w.start.x),ty(w.start.y)); ctx.lineTo(tx(w.end.x),ty(w.end.y)); ctx.stroke();
         } else {
@@ -2692,8 +2692,8 @@ function drawFloor(fp) {
       ctx.fillStyle = '#102a43'; ctx.fillText(lbl, tx(locateFix.x)+10, ty(locateFix.y)-r-6);
     }
   };
-  if (fp.image_svg) {
-    const key = fp.floor + '|' + (fp.image_svg.length || 0);
+  if (fp.background || fp.image_svg) {
+    const key = fp.floor + '|' + (fp.background || (fp.image_svg ? fp.image_svg.length : ''));
     drawFloor.bgCache = drawFloor.bgCache || {};
     let entry = drawFloor.bgCache[key];
     const paint = (img) => {
