@@ -237,3 +237,71 @@ ath12k AP, CPU2 is no longer saturated and `greplain` DOWN moves from
 - The IPsec and WireGuard rows above were captured before this RPS change;
   their uplink path is still WLAN-NAPI/ESP CPU0-bound, while tunnel DOWN
   post-decap processing also benefits from the same RPS spread.
+
+### ath12k/NWA130BE post-fix matrix (2026-12-31)
+
+Same four-STA, two-radio workload and `bench_ath12k.py` method on `zyxel-00`
+(ath12k/ath12k_wifi7, 4 cores), dual-controller active/active, target
+controller0. Protection switched through plain, IPsec (ESP transport,
+aes128gcm16 / rfc4106-gcm-aes-ce) and WireGuard. Rates in Mbit/s
+(`sum_received`). Raw logs:
+`/tmp/opencode/bench-ath12k/{plain-final,ipsec-final2,wg-final2}-run.log`.
+
+Fixes in this run:
+
+- ath12k uses hardware WLAN crypto (`crypto_mode=0`) with a per-BSS
+  `hw_crypto_disabled` override for raw split-MAC BSSes, and `ghash-ce` is
+  loaded before IPsec SAs are created.
+- `wavetail-dp-worker` restores its TAP read buffer length before every
+  downlink read (it previously truncated every frame to the previous frame's
+  size).
+- IPv6 raw-chunk sizing uses the agent/fleet-configured MTU (2030), not the
+  controller interface MTU, and includes the 8-byte IPv6 Tunnel
+  Encapsulation Limit destination option added by Linux `ip6gretap`
+  (IPv6 40 + DSTOPT 8 + GRE key 8 + inner Ethernet 14 + chunk header 10 = 80).
+- The AP ath12k chunk header carries the 16-bit client flow hash at bytes
+  4..5 (the stale build tree had the older 8-bit flow/more-flag layout, which
+  dropped 5G A-MSDU uplinks); `zyxel-00` `br-lan` IPv6 MTU was restored to
+  2030 after the RA MTU option was removed.
+- Duplicate M1/M2 retransmissions are idempotent on the controller (same M1
+  not re-injected while pending; duplicate M2 resends the same M3 replay
+  counter).
+
+#### Plain underlay
+
+| Mode | UP A2g | UP A5g | UP B2g | UP B5g | **UP agg** | DOWN A2g | DOWN A5g | DOWN B2g | DOWN B5g | **DOWN agg** |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| local-breakout | 72.4 | 277.4 | 72.6 | 311.2 | **733.6** | 69.0 | 372.8 | 70.0 | 368.6 | **880.4** |
+| vxlan | 66.6 | 295.1 | 77.0 | 288.1 | **726.8** | 68.7 | 297.4 | 69.7 | 427.2 | **863.0** |
+| greplain (gre-decrypted) | 70.2 | 296.4 | 76.5 | 324.7 | **767.8** | 68.1 | 308.4 | 70.0 | 407.3 | **853.8** |
+| gre (gre-raw-crypted / split-MAC) | 77.8 | 244.8 | 64.4 | 320.3 | **707.3** | 70.6 | 320.6 | 69.3 | 382.5 | **843.0** |
+
+#### IPsec (ESP transport, aes128gcm16 / rfc4106-gcm-aes-ce)
+
+| Mode | UP A2g | UP A5g | UP B2g | UP B5g | **UP agg** | DOWN A2g | DOWN A5g | DOWN B2g | DOWN B5g | **DOWN agg** |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| local-breakout | 74.0 | 285.8 | 76.0 | 323.8 | **759.6** | 67.7 | 451.6 | 68.9 | 303.3 | **891.5** |
+| vxlan | 94.1 | 149.9 | 58.2 | 142.5 | **444.6** | 64.3 | 217.8 | 73.0 | 203.4 | **558.5** |
+| greplain (gre-decrypted) | 88.4 | 144.3 | 61.6 | 166.4 | **460.7** | 41.5 | 166.0 | 55.1 | 134.0 | **396.6** |
+| gre (gre-raw-crypted / split-MAC) | 80.3 | 143.9 | 85.0 | 91.6 | **400.8** | 79.9 | 170.8 | 41.9 | 134.6 | **427.3** |
+
+#### WireGuard (UDP/51820)
+
+| Mode | UP A2g | UP A5g | UP B2g | UP B5g | **UP agg** | DOWN A2g | DOWN A5g | DOWN B2g | DOWN B5g | **DOWN agg** |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| local-breakout | 70.2 | 325.2 | 78.6 | 296.7 | **770.7** | 65.7 | 357.3 | 71.4 | 400.0 | **894.5** |
+| vxlan | 21.7 | 355.3 | 121.1 | 89.1 | **587.2** | 79.1 | 178.4 | 45.9 | 340.5 | **643.8** |
+| greplain (gre-decrypted) | 40.4 | 351.3 | 92.1 | 82.8 | **566.6** | 59.7 | 166.0 | 53.2 | 325.1 | **603.9** |
+| gre (gre-raw-crypted / split-MAC) | 39.9 | 268.7 | 99.0 | 100.7 | **508.4** | 72.0 | 207.4 | 25.1 | 217.1 | **521.6** |
+
+- Plain DOWN is consistently >800 Mbit/s across all four modes; plain UP is
+  707–768 Mbit/s in this run (2G radios ~64–78 each, 5G ~245–325 each;
+  shared-radio run-to-run variance is ~10–20%).
+- With IPsec, `br-lan` IPv6 MTU must match the agent-configured 2030; if an
+  RA clamps it to 1500, AP→controller ESP packets above 1500 are dropped and
+  tunnel-mode UP collapses while DOWN still works.
+- Controller1 initially retained a stale AP WireGuard public key across an
+  AP key change; restarting controller1 reloaded the current key from
+  ClickHouse and established both AP↔controller WireGuard peers.
+- Client STAs were `cudy-00`/`cudy-01` (10.255.5.193/194) moved into `ns-2g`/
+  `ns-5g` with `sta-2g`/`sta-5g`.
