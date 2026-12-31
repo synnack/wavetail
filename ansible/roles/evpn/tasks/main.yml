@@ -23,21 +23,13 @@
     mode: "0640"
   notify: Restart frr
 
-- name: Install wavetail VXLAN service unit
-  ansible.builtin.template:
-    src: wavetail-vxlan.service.j2
-    dest: /etc/systemd/system/wavetail-vxlan.service
-    owner: root
-    group: root
-    mode: "0644"
-  notify: Restart wavetail-vxlan
-
-- name: Enable and start wavetail VXLAN
-  ansible.builtin.systemd_service:
-    name: wavetail-vxlan
-    daemon_reload: true
-    enabled: true
-    state: started
+- name: Remove legacy wavetail-vxlan unit (wavetail-controller owns br100/vxlan100)
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /etc/systemd/system/wavetail-vxlan.service
+    - /etc/systemd/system/multi-user.target.wants/wavetail-vxlan.service
 
 - name: Enable and start FRR
   ansible.builtin.systemd_service:
