@@ -189,19 +189,19 @@
       <span id="fp-mode-note" class="muted">Read-only view</span>
       <div id="floors-list" class="floor-list"></div>
       <button id="fp-edit-btn" data-action="toggle-floor-edit">Edit floorplan</button>
+      <button id="fp-verify-btn" class="fp-edit-only hidden" data-action="verify-floorplan" title="Request location measurements from every other AP to validate this AP's floorplan placement and calibration">Verify floorplan</button>
     </div>
     <div class="row">
       <div class="panel fp-panel-left">
-        <div class="fp-locate-box">
+        <div class="muted" id="fp-hint">Read-only view. Click a wall to inspect it; click Edit floorplan to modify.</div>
+        <div class="muted" id="fp-plan-msg"></div>
+        <div class="fp-locate-box" id="fp-locate-box">
           <h3>Locate client</h3>
           <div class="row">
             <label>client <select id="fp-locate-client" class="w220"></select></label>
             <button data-action="locate-floor-client">Locate client</button>
-            <button data-action="verify-floorplan" title="Request location measurements from every AP on the same channel to validate the floorplan">Verify floorplan</button>
           </div>
-          <div class="muted" id="fp-hint">Read-only view. Click a wall to inspect it; click Edit floorplan to modify.</div>
           <div class="muted" id="fp-locate-note"></div>
-          <div class="muted" id="fp-plan-msg"></div>
           <div id="fp-locate-obs-empty" class="muted">No measurements yet.</div>
           <div id="fp-locate-obs-wrap" class="scroll fp-obs-wrap hidden">
             <table id="fp-locate-obs"></table>
@@ -239,16 +239,6 @@
               <button data-action="toggle-measure">Calibrate scale (2 points)</button>
               <button data-action="toggle-draw-wall">Draw wall (2 points)</button>
             </div>
-          </div>
-          <div class="fp-section">
-            <h3>Wall profiles &amp; materials</h3>
-            <label>profile <select id="wp-select" data-change="load-profile-editor"></select></label>
-            <button data-action="new-profile">New profile</button>
-            <textarea id="wp-json" rows="8" class="mono w100"></textarea>
-            <button class="primary" data-action="save-profile">Save profile</button>
-            <button class="danger" data-action="reset-profile">Reset profile</button>
-            <h3>Materials</h3>
-            <div id="mat-list" class="scroll"></div>
           </div>
         </div>
         <div class="fp-step-panel hidden" data-fp-step="areas">
@@ -309,7 +299,16 @@
           <div class="panel fp-inspector" data-fp-step="areas"><h2>Selected area boundary</h2><div id="fp-area-inspector" class="muted">Click a shaded area on the plan to inspect it.</div></div>
           <div class="panel fp-inspector" data-fp-step="aps"><h2>Selected AP</h2><div id="fp-ap-inspector" class="muted">Click an AP marker to inspect or move it.</div></div>
         </div>
-        <div class="panel"><h2>RF plan result</h2><div id="rf-plan-result" class="muted">No plan yet.</div></div>
+        <div class="fp-section fp-step-panel hidden" data-fp-step="walls" id="fp-wall-materials">
+          <h3>Wall profiles &amp; materials</h3>
+          <label>profile <select id="wp-select" data-change="load-profile-editor"></select></label>
+          <button data-action="new-profile">New profile</button>
+          <textarea id="wp-json" rows="8" class="mono w100"></textarea>
+          <button class="primary" data-action="save-profile">Save profile</button>
+          <button class="danger" data-action="reset-profile">Reset profile</button>
+          <h3>Materials</h3>
+          <div id="mat-list" class="scroll"></div>
+        </div>
       </div>
       <div class="panel fp-panel-right">
         <h2>Plan view <span id="fp-title" class="muted"></span></h2>
@@ -334,6 +333,10 @@
         <div class="rf-legend-labels"><span>-90</span><span>-80</span><span>-70</span><span>-60</span><span>-50</span><span>-40</span><span>-30</span></div>
       </div>
       <div id="rf-summary" class="muted mt8"></div>
+      <div class="fp-section">
+        <h3>RF plan result</h3>
+        <div id="rf-plan-result" class="muted">No plan yet.</div>
+      </div>
     </details>
   </section>
 

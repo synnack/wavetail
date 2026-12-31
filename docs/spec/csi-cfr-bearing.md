@@ -113,9 +113,10 @@ of the background sweep via the worker busy check.
 
 The controller broadcasts locate requests to every other AP that has a
 same-SSID BSS on the serving channel/op-class so all APs that can hear the
-client contribute bearings. The floorplan edit view's **Verify floorplan**
-action uses the same broadcast path for the selected client to validate
-floorplan geometry and bearing calibration.
+client contribute bearings. In the floorplan edit view, selecting an AP and
+using **Verify floorplan** queues locate requests on every other AP sharing
+that AP's BSS channel/op-class, targeting the selected AP's BSSID to validate
+floorplan placement and bearing calibration.
 
 ### 802.11mc FTM responder status
 

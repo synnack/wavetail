@@ -1751,6 +1751,8 @@ function toggleFloorEdit() {
     fpStep = 'walls';
   }
   document.querySelectorAll('.fp-edit-only').forEach(el => el.classList.toggle('hidden', !fpEditMode));
+  const locateBox = $('fp-locate-box');
+  if (locateBox) locateBox.classList.toggle('hidden', fpEditMode);
   $('fp-edit-btn').textContent = fpEditMode ? 'Done editing' : 'Edit floorplan';
   $('fp-mode-note').textContent = fpEditMode ? 'Editing · ' + (fpStep === 'walls' ? 'Model walls' : fpStep === 'areas' ? 'Define areas' : 'Place access points') : 'Read-only view';
   updateFpStepUi();
@@ -3469,12 +3471,11 @@ document.addEventListener('click', ev => {
       break;
     }
     case 'verify-floorplan': {
-      const sel = $('fp-locate-client');
-      if (!sel || !sel.value) { status('select a client to verify', 'bad'); break; }
       const fl = currentFloor || (floors[0] && floors[0].floor);
       if (!fl) { status('no floorplan selected', 'bad'); break; }
-      api('/v1/ui/floorplans/' + encodeURIComponent(fl) + '/verify', {method:'POST', body:JSON.stringify({mac:sel.value})})
-        .then(r => { status('floorplan verify requested on ' + ((r.aps || []).length) + ' AP(s)'); locateSta(sel.value); })
+      if (!selectedAp) { status('select an AP on the plan to verify', 'bad'); break; }
+      api('/v1/ui/floorplans/' + encodeURIComponent(fl) + '/verify', {method:'POST', body:JSON.stringify({ap:selectedAp})})
+        .then(r => status('verifying ' + selectedAp + ' via ' + ((r.aps || []).length) + ' other AP(s)'))
         .catch(e => status(e.message, 'bad'));
       break;
     }
