@@ -225,8 +225,7 @@ compliance with every requirement of each standard.
 | IEEE 802.11v-2011 (WNM/BTM) | BSS Transition Management requests with candidate neighbor list, 8 dB margin, no down-steer, cooldown/blacklist and agent deduplication. |
 | IEEE 802.11w-2009 (PMF) | Mandatory PMF for WPA3/SAE/OWE profiles with IGTK KDE in M3; WPA2 profiles currently keep `ieee80211w=0` for client compatibility. |
 
-Not claimed: 802.11ai/FILS, 802.11s mesh, 802.11be/MLO and 6 GHz/RNR
-operation.
+Not claimed: 802.11ai/FILS, 802.11s mesh, 802.11be/MLO.
 
 ### Identity, RADIUS and IP services
 
@@ -270,8 +269,10 @@ other referenced documents are also kept in `docs/spec`.
 ## To investigate
 
 - Airtime fairness impact
-- CSI phase / attenuation for adding angle to user position
+- 802.11mc / 802.11az RTT / FTM client location improvement
+- CSI phase / attenuation for adding angle tn client location
 - Spectral scan feature, because it's fun
+- ath9k, ath10k support
 
 ## License
 
@@ -284,10 +285,7 @@ shipped. Third-party notices are collected in the `NOTICE` file.
 
 ## Not yet implemented / future work
 
-- **6 GHz / Wi-Fi 6E / Wi-Fi 7:** the Zyxel NWA130BE (`zyxel-00`,
-  `ath12k_wifi7`) is the validated 6 GHz AP target for AP-mode 6 GHz, EHT160,
-  RNR and NL LPI 6 GHz regulatory behaviour. Multi-link operation (MLO) link
-  management is not yet implemented end-to-end.
+- **Multi-link operation (MLO)**: MLO link management is not yet implemented end-to-end.
 - **Captive portal:** guest/captive portals
 - **Voice / Streaming optimization**: QoS DSCP set for Voice queue
 - **WIDS/WIPS and spectrum analysis:** not planned; rogue/evil-twin detection
