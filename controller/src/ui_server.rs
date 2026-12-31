@@ -680,6 +680,16 @@ mod tests {
         assert!(js.contains("currentFloor = '0'"), "default current floor must be 0");
         assert!(js.contains("DOMParser"), "floorplan preview must render the sanitized SVG");
         assert!(js.contains("if (!(fp.background || fp.image_svg) || fpEditMode)"), "imported SVG background must not be obscured by traced wall overlay");
+        assert!(js.contains("(length '+fp.width_mm+' mm × width '+fp.height_mm+' mm)"), "floorplan header must use millimetre API fields");
+        for marker in [
+            "b == null ? '-' :",
+            "m && m.airtime_utilization != null ? m.airtime_utilization.toFixed(2)",
+            "Number.isFinite(p.value) ? p.value : 0",
+            "Number(simData.frequency_mhz ?? 0).toFixed(0)",
+            "Number(anim.time_ns || 0).toFixed(1)",
+        ] {
+            assert!(js.contains(marker), "ui.js numeric formatter must tolerate missing fields: {marker}");
+        }
         assert!(js.contains("a.ap === p.ap && a.band === activeBand"), "AP marker label must use the selected RF band");
         assert!(js.contains("Computing channel / TX-power plan") && js.contains("scrollIntoView"), "plan action must show progress and reveal its result");
         for marker in ["renderWallInspector", "renderApInspector", "wallAtCanvasPoint", "apAtCanvasPoint", "toggleProbe", "togglePlaceAp", "placeApAt", "moveApOnPlan", "moveApToFloor", "returnApToInventory", "startSimAnimation", "startWaveAnimation", "drawWaveFrame", "/v1/ui/rf/wave", "requestAnimationFrame"] {

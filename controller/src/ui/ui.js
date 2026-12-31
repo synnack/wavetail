@@ -283,6 +283,7 @@ const STA_CONNECT_WINDOW_MS = 30000;
 const STA_TIMELINE_TARGET_MS = 1000;
 
 function fmtDurMs(ms) {
+  ms = Number.isFinite(Number(ms)) ? Number(ms) : 0;
   if (ms < 1000) return ms + 'ms';
   if (ms < 60000) return (ms / 1000).toFixed(2) + 's';
   return Math.floor(ms / 60000) + 'm' + String(Math.floor((ms % 60000) / 1000)).padStart(2, '0') + 's';
@@ -766,7 +767,7 @@ function lineChartMulti(el, series, unitFmt, includeZero=true) {
   const ys = v => padT + (max - v) / span * plotH;
   const svg = svgEl('svg', { width: '100%', height: h, viewBox: '0 0 '+w+' '+h, preserveAspectRatio: 'xMinYMid meet' });
   [0,0.25,0.5,0.75,1].forEach(t => {
-    const v = max - t*span;
+    const v = Number.isFinite(max - t*span) ? max - t*span : 0;
     const y = padT + t*plotH;
     const lbl = unitFmt ? unitFmt(v) : v.toFixed(1);
     svg.appendChild(svgEl('line', { x1: padL, y1: y.toFixed(1), x2: w-14, y2: y.toFixed(1), stroke: '#e7ecf2' }));
@@ -919,7 +920,7 @@ async function renderAp(name) {
       {label:'RX', color:'#0b6bcb', points:(d.bandwidth_series||[]).map(p=>({t_ms:p.t_ms,value:p.rx_bps}))},
       {label:'TX (negative)', color:'#1a7f37', points:(d.bandwidth_series||[]).map(p=>({t_ms:p.t_ms,value:-p.tx_bps}))},
     ], fmtBpsAxis);
-    const radioSeries = (arr, transform) => (arr || []).map((s,i) => ({label:s.device, color:PALETTE[i % PALETTE.length], points:(s.points||[]).map(p=>({t_ms:p.t_ms, value: transform ? transform(p.value) : p.value}))}));
+    const radioSeries = (arr, transform) => (arr || []).map((s,i) => ({label:s.device, color:PALETTE[i % PALETTE.length], points:(s.points||[]).map(p=>({t_ms:p.t_ms, value: transform ? transform(Number.isFinite(p.value) ? p.value : 0) : p.value}))}));
     lineChartMulti($('ap-chart-noise'), radioSeries(d.noise_series), v => v.toFixed(0) + ' dBm', false);
     lineChartMulti($('ap-chart-airtime'), radioSeries(d.airtime_series), v => v.toFixed(0) + '%');
     lineChartMulti($('ap-chart-clients'), [{label:'clients', color:'#0b6bcb', points:(d.clients_series||[]).map(p=>({t_ms:p.t_ms, value:p.value}))}], v => v.toFixed(0));
@@ -928,7 +929,7 @@ async function renderAp(name) {
     const ifaceMetrics = new Map((d.interfaces || []).map(i => [i.device, i]));
     table($('ap-bsses'), ['Device', 'Band', 'Channel', 'Op class', 'SSID', 'BSSID', 'Airtime', 'Noise dBm'], (d.bsses || []).map(b => {
       const m = ifaceMetrics.get(b.iface);
-      return [b.iface, opClassBand(b.op_class), b.channel ?? '-', b.op_class ?? '-', b.ssid || '-', b.bssid || '-', m ? m.airtime_utilization.toFixed(2) + '%' : '-', m && m.noise_dbm != null ? m.noise_dbm.toFixed(1) : '-'];
+      return [b.iface, opClassBand(b.op_class), b.channel ?? '-', b.op_class ?? '-', b.ssid || '-', b.bssid || '-', m && m.airtime_utilization != null ? m.airtime_utilization.toFixed(2) + '%' : '-', m && m.noise_dbm != null ? m.noise_dbm.toFixed(1) : '-'];
     }));
     const clients = d.clients || [];
     table($('ap-clients'), ['STA','User','Outer identity','SSID','Band / Ch','VLAN','IPv4','IPv6','Signal','TX Mbit/s','RX Mbit/s','Expected bps','Retries','Failed'], clients.map(c => [
@@ -954,7 +955,7 @@ async function loadOverview() {
     const range = $('ov-range').value || 21600;
     const d = await api('/v1/ui/dashboard?range=' + encodeURIComponent(range));
     vlanNames = d.vlan_names || {};
-    const fmtBps = b => b >= 1e9 ? (b/1e9).toFixed(2)+' Gbit/s' : b >= 1e6 ? (b/1e6).toFixed(2)+' Mbit/s' : b >= 1e3 ? (b/1e3).toFixed(1)+' kbit/s' : b.toFixed(0)+' bit/s';
+    const fmtBps = b => b == null ? '-' : (b >= 1e9 ? (b/1e9).toFixed(2)+' Gbit/s' : b >= 1e6 ? (b/1e6).toFixed(2)+' Mbit/s' : b >= 1e3 ? (b/1e3).toFixed(1)+' kbit/s' : b.toFixed(0)+' bit/s');
     $('ov-cards').replaceChildren(...cardNodes([
       ['APs', d.aps_total], ['Online', d.aps_online], ['Warning', d.aps_warning], ['Offline', d.aps_offline],
       ['Clients', d.clients_total], ['Total bandwidth', fmtBps(d.bandwidth_total_bps || 0)],
@@ -2027,8 +2028,8 @@ function renderApInspector(fp) {
   const detail = mk('div', { class: 'muted mt8' },
     (planned ? 'PLANNED · ' : '') +
     'height ' + Math.round(p.height_mm) + ' mm · antenna ' + (p.antenna_profile || 'default') +
-    ' · azimuth ' + az.toFixed(0) + '° · elevation ' + elv.toFixed(0) +
-    '° · tx ' + (p.tx_power_dbm != null ? p.tx_power_dbm.toFixed(0) + ' dBm' : 'default') +
+    ' · azimuth ' + Number(az).toFixed(0) + '° · elevation ' + Number(elv).toFixed(0) +
+    '° · tx ' + (p.tx_power_dbm != null ? Number(p.tx_power_dbm).toFixed(0) + ' dBm' : 'default') +
     ' · gain ' + (p.antenna_gain_dbi != null ? p.antenna_gain_dbi : 3) + ' dBi');
   if (planned) {
     const spec = planned.radios.map(r => r.band + ' ' + (r.htmode || '20MHz') + (r.channel != null ? ' ch' + r.channel : '')).join(' · ');
@@ -2534,7 +2535,7 @@ function drawWaveFrame(ctx, fp, pad, scale, anim) {
   ctx.imageSmoothingQuality = 'high';
   ctx.drawImage(anim.off, 0, 0, cols, rows, pad, pad, cols * anim.step_m * 1000 * scale, rows * anim.step_m * 1000 * scale);
   ctx.restore();
-  const label = 't = ' + anim.time_ns.toFixed(1) + ' ns / 100 ns';
+  const label = 't = ' + Number(anim.time_ns || 0).toFixed(1) + ' ns / 100 ns';
   ctx.font = '700 20px sans-serif';
   ctx.lineWidth = 5; ctx.strokeStyle = 'rgba(255,255,255,0.9)'; ctx.strokeText(label, pad + 12, pad + 30);
   ctx.fillStyle = '#102a43'; ctx.fillText(label, pad + 12, pad + 30);
@@ -3062,7 +3063,7 @@ async function simulateFloor() {
     const pct = simData.total_cells ? (100 * simData.covered_cells / simData.total_cells).toFixed(1) : '0.0';
     const localAps = apInputs.filter(a => a.floor === currentFloor && a.band === $('rf-band').value);
     $('rf-legend').classList.remove('hidden');
-    let summary = simData.method+' · '+simData.frequency_mhz.toFixed(0)+' MHz · grid '+simData.cols+'×'+simData.rows+' @ '+simData.step_m+' m · '+simData.solver_iterations+' time steps · '+pct+'% covered · '+simData.blind_cells+' blind cells below '+simData.threshold_dbm+' dBm'+(overlayAp ? ' · overlay '+overlayAp : ' · best signal');
+    let summary = simData.method+' · '+Number(simData.frequency_mhz ?? 0).toFixed(0)+' MHz · grid '+simData.cols+'×'+simData.rows+' @ '+simData.step_m+' m · '+simData.solver_iterations+' time steps · '+pct+'% covered · '+simData.blind_cells+' blind cells below '+simData.threshold_dbm+' dBm'+(overlayAp ? ' · overlay '+overlayAp : ' · best signal');
     if (!localAps.length) summary = 'No APs placed on this floor for band ' + $('rf-band').value + ' · ' + summary;
     $('rf-summary').textContent = summary + ' · time-domain wave 0–100 ns';
     $('fp-hint').textContent = 'Simulation: '+simData.covered_cells+'/'+simData.total_cells+' cells covered, '+simData.blind_cells+' blind cells at '+simData.threshold_dbm+' dBm.';
@@ -3121,7 +3122,7 @@ async function planRf() {
 function renderPlan() {
   if (!lastPlan) return;
   const p = lastPlan, s = p.summary;
-  const nodes = [mk('div', null, 'Coverage '+s.covered_pct_before.toFixed(1)+'% → '+s.covered_pct_after.toFixed(1)+'%, blind cells '+s.blind_cells_before+' → '+s.blind_cells_after+', overlapping pairs '+s.overlapping_pairs_before+' → '+s.overlapping_pairs_after)];
+  const nodes = [mk('div', null, 'Coverage '+Number(s.covered_pct_before ?? 0).toFixed(1)+'% → '+Number(s.covered_pct_after ?? 0).toFixed(1)+'%, blind cells '+s.blind_cells_before+' → '+s.blind_cells_after+', overlapping pairs '+s.overlapping_pairs_before+' → '+s.overlapping_pairs_after)];
   if (!p.changes.length) {
     nodes.push(mk('div', { class: 'ok' }, 'No channel/TX-power changes recommended.'));
   } else {
