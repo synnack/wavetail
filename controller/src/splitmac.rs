@@ -49,6 +49,10 @@ const WG_WORST_OVERHEAD: u32 = 80;
 const IPSEC_OVERHEAD: u32 = 40;
 const MIN_RAW_CHUNK: usize = 256;
 const RAW_CHUNK_UDP_OVERHEAD: u32 = UDP_HDR_LEN as u32;
+/// Linux ip6gretap inserts an 8-byte Tunnel Encapsulation Limit destination
+/// options header (RFC 2473) on IPv6 outer packets when encaplimit is set
+/// (the default is 4), in addition to the IPv6 header and GRE key header.
+const IPV6_TNL_ENCAP_LIMIT_OPT_LEN: u32 = 8;
 
 /// Locally-administered `EtherType` for raw 802.11 frames (must match the
 /// AP mt76 `WAVETAIL_ETH_P` and `ap/tunnel-setup.sh`).
@@ -67,7 +71,8 @@ pub const MAX_RAW_FRAME: usize = 16384;
 /// transport protection overhead. This formula must match tunnel-setup.sh.
 #[must_use] pub fn raw_chunk_size(mtu: u32, ipsec: bool, wireguard: bool, outer_v6: bool) -> usize {
     let ip_hdr = if outer_v6 { IPV6_HDR_LEN } else { IPV4_MIN_HDR_LEN } as u32;
-    let base = ip_hdr + RAW_CHUNK_UDP_OVERHEAD + ETH_HDR_LEN as u32 + FRAG_HDR_LEN as u32;
+    let encap_opt = if outer_v6 { IPV6_TNL_ENCAP_LIMIT_OPT_LEN } else { 0 };
+    let base = ip_hdr + encap_opt + RAW_CHUNK_UDP_OVERHEAD + ETH_HDR_LEN as u32 + FRAG_HDR_LEN as u32;
     let protection = if wireguard {
         // Match ap_transport::wireguard's worst-case MTU when a WG interface
         // has any IPv6 peer.
@@ -1690,14 +1695,16 @@ mod tests {
     #[test]
     fn dynamic_chunk_size_covers_remote_underlay_and_reassembles() {
         assert_eq!(raw_chunk_size(1492, false, false, false), 1440);
-        assert_eq!(raw_chunk_size(1492, false, false, true), 1420);
+        assert_eq!(raw_chunk_size(1492, false, false, true), 1412);
         assert_eq!(raw_chunk_size(1492, true, false, false), 1400);
         assert_eq!(raw_chunk_size(1492, false, true, false), 1360);
-        assert_eq!(raw_chunk_size(1492, false, true, true), 1340);
+        assert_eq!(raw_chunk_size(1492, false, true, true), 1332);
         assert_eq!(raw_chunk_size(2030, false, false, false), 1900);
         // An IPv6 underlay clamped to 1500 by router advertisements must
-        // leave room for the IPv6/GRE/Ethernet/chunk headers (72 bytes).
-        assert_eq!(raw_chunk_size(1500, false, false, true), 1428);
+        // leave room for IPv6 (40), the tunnel encap-limit DSTOPT option
+        // (8), GRE key header (8), inner Ethernet (14) and chunk header
+        // (10) = 80 bytes.
+        assert_eq!(raw_chunk_size(1500, false, false, true), 1420);
 
         let inline = vec![0x88u8; 1900];
         assert_eq!(chunk_raw_80211(&inline, 1900, 1), vec![inline.clone()]);

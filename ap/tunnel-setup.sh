@@ -548,7 +548,9 @@ raw_chunk_size() {
     case "$mtu" in ''|*[!0-9]*) mtu=2030 ;; esac
     case "${1:-}" in
         *:*)
-            base=72
+            # IPv6 (40) + tunnel encap-limit DSTOPT option (8) + GRE key (8)
+            # + inner Ethernet (14) + chunk header (10) = 80 bytes.
+            base=80
             # IPv6 router advertisements can clamp the effective MTU below
             # the Ethernet device MTU; chunks must fit the IPv6 MTU too.
             dev=$(ip -6 -o addr show 2>/dev/null | awk -v ip="$1" 'index($4, ip "/") == 1 {print $2; exit}')
