@@ -48,7 +48,7 @@ automatically on GitHub.
 - OpenWrt Native: Lightweight agent integration built specifically to unlock enterprise-grade capabilities on OpenWrt hardware.
 
 # Supported hardware
-- Any OpenWrt AP is supported (though defaults are HE20, H80, older need extra config)
+- Any OpenWrt AP is supported (though defaults are HE20 @ 2.4, HE80 @ 5GHz, HE160 @ 6 GHz, older need extra config)
 - MediaTek-based (mt76) or Qualcomm (ath12k) is required for the highest security mode: full crypto on the controllers, APs don't get any keys.
 - ath9k, ath10k under investigation
 ## Specific hardware
