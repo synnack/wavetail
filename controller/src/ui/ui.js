@@ -3249,6 +3249,11 @@ async function applyPlan() {
   if (!lastPlan) return;
   try {
     const r = await api('/v1/ui/rf/apply', {method:'POST', body:JSON.stringify({plan:lastPlan, approve:true})});
+    lastPlan = null;
+    for (const id of ['rf-plan-result', 'rf-plan-result2']) {
+      const el = $(id);
+      if (el) el.replaceChildren(mk('div', { class: 'muted' }, 'No plan yet.'));
+    }
     status('candidate updated');
     showPendingDiff(r.diff || '');
     refreshPendingBadge(true);
