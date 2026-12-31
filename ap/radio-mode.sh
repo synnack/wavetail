@@ -54,15 +54,18 @@ mac_5g="${STA_5G_MAC:-$default_mac_5g}"
 
 kill_patterns() {
     for proc_dir in "$proc_root"/[0-9]*; do
+        pid="${proc_dir##*/}"
+        [ "$pid" = "$$" ] && continue
+        [ "$pid" = "${PPID:-0}" ] && continue
         [ -r "$proc_dir/cmdline" ] || continue
         cmdline=$(tr '\0' ' ' < "$proc_dir/cmdline" 2>/dev/null)
         case "$cmdline" in
-            *wavetail-agent*|*wavetail-telemetry*|*wavetail-sta-sim*|*wifictl-sta-sim*|\
+            *wavetail-agent*|*wavetail-telemetry*|*sta-sim*|\
             *wpa_supplicant*"-i $if_2g"*|*wpa_supplicant*"-i $if_5g"*|\
             *wpa_cli*"-i $if_2g"*|*wpa_cli*"-i $if_5g"*|\
             *udhcpc*"-i $if_2g"*|*udhcpc*"-i $if_5g"*|\
             *odhcp6c*" $if_2g"*|*odhcp6c*" $if_5g"*)
-                kill -9 "${proc_dir##*/}" 2>/dev/null || true
+                kill -9 "$pid" 2>/dev/null || true
                 ;;
         esac
     done
@@ -75,6 +78,7 @@ stop_services() {
         fi
     done
     kill_patterns
+    rm -f "$tmp"/sta-sim-*.pid "$run_dir"/wavetail-sta-sim*.pid 2>/dev/null || true
 }
 
 stop_wpad() {

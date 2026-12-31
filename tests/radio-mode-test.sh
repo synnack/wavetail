@@ -191,7 +191,18 @@ grep -Fq 'sta-sim-psk wifictl-lab-test-key' "$log" || {
 }
 
 : > "$log"
+sleep 300 &
+fake_sim_pid=$!
+mkdir -p "$state/proc/$fake_sim_pid"
+printf '%s' "wavetail-sta-sim 300" > "$state/proc/$fake_sim_pid/cmdline"
 run_mode agent
+state_after=$(awk '{print $3}' "/proc/$fake_sim_pid/stat" 2>/dev/null || echo Z)
+[ "$state_after" = "Z" ] || {
+    echo "FAIL: stale sta-sim process was not cleaned up" >&2
+    kill -9 "$fake_sim_pid" 2>/dev/null || true
+    exit 1
+}
+wait "$fake_sim_pid" 2>/dev/null || true
 [ -f "$state/sys/main/phy14" ] || { echo "FAIL: 2g phy not returned to main" >&2; exit 1; }
 [ -f "$state/sys/main/phy15" ] || { echo "FAIL: 5g phy not returned to main" >&2; exit 1; }
 [ ! -d "$state/sys/ns-2g" ] || { echo "FAIL: ns-2g not deleted" >&2; exit 1; }
