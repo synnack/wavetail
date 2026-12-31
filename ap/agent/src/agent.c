@@ -6795,11 +6795,24 @@ static void run_loc_req(json_object *root)
 			}
 		}
 		if (request_bearing && g_ifaces[i].bssid[0] && g_ifaces[i].channel) {
-			if (bearing_capture_request(cmac, g_ifaces[i].name,
-						    g_ifaces[i].bssid,
-						    g_ifaces[i].op_class,
-						    g_ifaces[i].channel))
+			if (!request_ranging && nresp > 0) {
+				const char *macs[BEARING_CAPTURE_MAX_TARGETS];
+				int nmacs = 0;
+				macs[nmacs++] = cmac;
+				for (int r = 0; r < nresp &&
+				     nmacs < BEARING_CAPTURE_MAX_TARGETS; r++)
+					macs[nmacs++] = responders[r];
+				if (bearing_capture_multi_request(
+					    g_ifaces[i].name, g_ifaces[i].bssid,
+					    g_ifaces[i].op_class, g_ifaces[i].channel,
+					    macs, nmacs))
+					any_ok = true;
+			} else if (bearing_capture_request(
+					   cmac, g_ifaces[i].name,
+					   g_ifaces[i].bssid, g_ifaces[i].op_class,
+					   g_ifaces[i].channel)) {
 				any_ok = true;
+			}
 		}
 		if (request_ranging) {
 			struct blob_buf b = {0};

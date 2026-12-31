@@ -950,7 +950,7 @@ static void *bearing_worker_main(void *arg)
 		g_busy = true;
 		pthread_mutex_unlock(&g_q_lock);
 
-		if (req.background) {
+		if (req.background || req.n_macs > 0) {
 			uint8_t targets[BEARING_CAPTURE_MAX_TARGETS][6];
 			int ntargets = 0;
 			for (int i = 0; i < req.n_macs; i++) {
@@ -965,8 +965,10 @@ static void *bearing_worker_main(void *arg)
 				req.iface, req.bssid,
 				ntargets > 0 ? targets : NULL, ntargets,
 				req.op_class, req.channel,
-				BEARING_BG_TIMEOUT_MS, results,
-				BEARING_BG_MAX_CLIENTS, ntargets == 0);
+				req.background ? BEARING_BG_TIMEOUT_MS :
+						 BEARING_MT76_TIMEOUT_MS,
+				results, BEARING_BG_MAX_CLIENTS,
+				req.background && ntargets == 0);
 			for (int i = 0; i < n; i++)
 				write_result(&results[i]);
 		} else {
@@ -1067,6 +1069,46 @@ bool bearing_capture_background_request(const char *iface, const char *bssid,
 		r->op_class = op_class;
 		r->channel = channel;
 		r->background = true;
+		r->n_macs = (uint8_t)n_macs;
+		for (int i = 0; i < n_macs; i++)
+			memcpy(r->macs[i], cmacs[i], sizeof(r->macs[i]));
+		g_q_tail = (g_q_tail + 1) % BEARING_QUEUE_MAX;
+		g_q_count++;
+		pthread_cond_signal(&g_q_cond);
+		queued = true;
+	}
+	pthread_mutex_unlock(&g_q_lock);
+	return queued;
+}
+
+bool bearing_capture_multi_request(const char *iface, const char *bssid,
+				   unsigned op_class, unsigned channel,
+				   const char *const *macs, int n_macs)
+{
+	if (!g_worker_started || !iface || !bssid || !macs ||
+	    n_macs < 1 || n_macs > BEARING_CAPTURE_MAX_TARGETS)
+		return false;
+	if (!valid_iface(iface) || !op_class || !channel)
+		return false;
+	char cbssid[18], canon[18];
+	uint8_t bytes[6];
+	if (!canonical_mac(bssid, cbssid, bytes))
+		return false;
+	char cmacs[BEARING_CAPTURE_MAX_TARGETS][18];
+	for (int i = 0; i < n_macs; i++) {
+		if (!canonical_mac(macs[i], canon, bytes))
+			return false;
+		memcpy(cmacs[i], canon, sizeof(cmacs[i]));
+	}
+	bool queued = false;
+	pthread_mutex_lock(&g_q_lock);
+	if (g_q_count < BEARING_QUEUE_MAX) {
+		struct bearing_req *r = &g_q[g_q_tail];
+		memset(r, 0, sizeof(*r));
+		snprintf(r->iface, sizeof(r->iface), "%s", iface);
+		snprintf(r->bssid, sizeof(r->bssid), "%s", cbssid);
+		r->op_class = op_class;
+		r->channel = channel;
 		r->n_macs = (uint8_t)n_macs;
 		for (int i = 0; i < n_macs; i++)
 			memcpy(r->macs[i], cmacs[i], sizeof(r->macs[i]));

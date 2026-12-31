@@ -1659,7 +1659,7 @@ async function saveFloorSettings() {
 
 let pendingImport = null;
 let fpEditMode = false;
-let fpStep = 'walls';
+let fpStep = 'import';
 let measureMode = false, measurePts = [], drawWallMode = false, wallPts = [];
 let areaDrawMode = false, areaDraft = [], selectedAreaName = null;
 let dragTarget = null; // {kind:'ap'|'vertex'|'wall', ...}
@@ -1675,7 +1675,8 @@ function updateFpStepUi() {
   document.querySelectorAll('.fp-inspector').forEach(p => {
     let show;
     if (fpEditMode) {
-      show = p.dataset.fpStep === fpStep;
+      show = p.dataset.fpStep === fpStep ||
+        (fpStep === 'simulate' && p.dataset.fpStep === 'aps');
     } else {
       show = (p.dataset.fpStep === 'walls' && !!selectedWallId)
         || (p.dataset.fpStep === 'areas' && !!selectedAreaName)
@@ -1688,19 +1689,29 @@ function focusFpStep(step) {
   if (!fpEditMode || fpStep === step) return;
   fpStep = step;
   const note = $('fp-mode-note');
-  if (note) note.textContent = 'Editing · ' + (fpStep === 'walls' ? 'Model walls' : fpStep === 'areas' ? 'Define areas' : 'Place access points');
+  if (note) note.textContent = 'Editing · ' + fpStepLabel(fpStep);
   updateFpStepUi();
   updateModeButtons();
   updateFpHint();
 }
+function fpStepLabel(step) {
+  switch (step) {
+    case 'import': return 'Import & align floorplan';
+    case 'walls': return 'Model walls';
+    case 'aps': return 'Place access points';
+    case 'simulate': return 'Simulate / RF / verify';
+    case 'areas': return 'Define areas';
+    default: return 'Edit floorplan';
+  }
+}
 function setFpStep(step) {
-  if (!fpEditMode || !['walls', 'areas', 'aps'].includes(step)) return;
+  if (!fpEditMode || !['import', 'walls', 'aps', 'simulate', 'areas'].includes(step)) return;
   fpStep = step;
   measureMode = false; measurePts = []; drawWallMode = false; wallPts = [];
   areaDrawMode = false; areaDraft = []; placeApMode = false; moveApMode = false;
   probeMode = false; dragTarget = null;
   const note = $('fp-mode-note');
-  if (note) note.textContent = 'Editing · ' + (fpStep === 'walls' ? 'Model walls' : fpStep === 'areas' ? 'Define areas' : 'Place access points');
+  if (note) note.textContent = 'Editing · ' + fpStepLabel(fpStep);
   updateFpStepUi();
   updateModeButtons();
   updateFpHint();
@@ -1726,9 +1737,11 @@ function updateFpHint(msg) {
   else if (moveApMode) $('fp-hint').textContent = 'Click the plan to move '+(selectedAp || 'the selected AP')+'.';
   else if (probeMode) $('fp-hint').textContent = 'Click the plan to probe predicted signal at that point.';
   else if (fpEditMode) {
-    if (fpStep === 'walls') $('fp-hint').textContent = 'Model walls: calibrate scale, draw a wall, or drag a wall or its endpoints on the plan.';
-    else if (fpStep === 'areas') $('fp-hint').textContent = 'Define areas: pick or create an area, then draw or drag its boundary vertices and assign APs inside.';
-    else $('fp-hint').textContent = 'Place access points: select or create an AP, then drag it on the plan or use Move on plan.';
+    if (fpStep === 'import') $('fp-hint').textContent = 'Import and align the floorplan: set floor dimensions, import a plan, and calibrate scale with two known points.';
+    else if (fpStep === 'walls') $('fp-hint').textContent = 'Model walls: draw walls and select a wall to edit its profile or attenuation.';
+    else if (fpStep === 'aps') $('fp-hint').textContent = 'Place access points: select or create an AP, then drag it on the plan or use Move on plan.';
+    else if (fpStep === 'simulate') $('fp-hint').textContent = 'Simulate coverage, plan RF, validate AP placement and calibrate CSI for the entire floor.';
+    else $('fp-hint').textContent = 'Define areas: pick or create an area, then draw or drag its boundary vertices and assign APs inside.';
   }
   else $('fp-hint').textContent = 'Read-only view. Click a wall to inspect it; click Edit floorplan to modify.';
 }
@@ -1748,13 +1761,13 @@ function toggleFloorEdit() {
     placeApMode = false; probeMode = false; moveApMode = false;
     areaDrawMode = false; areaDraft = []; dragTarget = null;
   } else {
-    fpStep = 'walls';
+    fpStep = 'import';
   }
   document.querySelectorAll('.fp-edit-only').forEach(el => el.classList.toggle('hidden', !fpEditMode));
   const locateBox = $('fp-locate-box');
   if (locateBox) locateBox.classList.toggle('hidden', fpEditMode);
   $('fp-edit-btn').textContent = fpEditMode ? 'Done editing' : 'Edit floorplan';
-  $('fp-mode-note').textContent = fpEditMode ? 'Editing · ' + (fpStep === 'walls' ? 'Model walls' : fpStep === 'areas' ? 'Define areas' : 'Place access points') : 'Read-only view';
+  $('fp-mode-note').textContent = fpEditMode ? 'Editing · ' + fpStepLabel(fpStep) : 'Read-only view';
   updateFpStepUi();
   updateModeButtons();
   updateFpHint();
@@ -3473,9 +3486,16 @@ document.addEventListener('click', ev => {
     case 'verify-floorplan': {
       const fl = currentFloor || (floors[0] && floors[0].floor);
       if (!fl) { status('no floorplan selected', 'bad'); break; }
-      if (!selectedAp) { status('select an AP on the plan to verify', 'bad'); break; }
-      api('/v1/ui/floorplans/' + encodeURIComponent(fl) + '/verify', {method:'POST', body:JSON.stringify({ap:selectedAp})})
-        .then(r => status('verifying ' + selectedAp + ' via ' + ((r.aps || []).length) + ' other AP(s)'))
+      api('/v1/ui/floorplans/' + encodeURIComponent(fl) + '/verify', {method:'POST', body:'{}'})
+        .then(r => { const msg = 'verifying floor via ' + ((r.aps || []).length) + ' AP(s)'; status(msg); const el = $('fp-verify-status'); if (el) el.textContent = msg; })
+        .catch(e => status(e.message, 'bad'));
+      break;
+    }
+    case 'calibrate-floorplan': {
+      const fl = currentFloor || (floors[0] && floors[0].floor);
+      if (!fl) { status('no floorplan selected', 'bad'); break; }
+      api('/v1/ui/floorplans/' + encodeURIComponent(fl) + '/calibrate', {method:'POST', body:'{}'})
+        .then(r => { const msg = 'calibrated ' + ((r.updated || []).length) + ' AP/band(s)' + ((r.skipped || []).length ? ', skipped ' + r.skipped.length : ''); status(msg); const el = $('fp-verify-status'); if (el) el.textContent = msg; refreshPendingBadge(); })
         .catch(e => status(e.message, 'bad'));
       break;
     }

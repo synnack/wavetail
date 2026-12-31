@@ -41,5 +41,8 @@ bool bearing_capture_request(const char *mac, const char *iface,
 bool bearing_capture_background_request(const char *iface, const char *bssid,
 					unsigned op_class, unsigned channel,
 					const char *const *macs, int n_macs);
+bool bearing_capture_multi_request(const char *iface, const char *bssid,
+				   unsigned op_class, unsigned channel,
+				   const char *const *macs, int n_macs);
 
 #endif /* WAVETAIL_BEARING_CAPTURE_H */

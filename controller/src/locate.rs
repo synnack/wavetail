@@ -1219,6 +1219,178 @@ pub fn anchor_table(
     out
 }
 
+const DEFAULT_BEARING_SPACING_2G_MM: f64 = 62.0;
+const DEFAULT_BEARING_SPACING_5G_MM: f64 = 30.0;
+const DEFAULT_BEARING_SPACING_6G_MM: f64 = 25.0;
+const FLOOR_CAL_MAX_RMS_DEG: f64 = 60.0;
+
+fn default_bearing_spacing_mm(band: &str) -> f64 {
+    match band {
+        "2g" => DEFAULT_BEARING_SPACING_2G_MM,
+        "6g" => DEFAULT_BEARING_SPACING_6G_MM,
+        _ => DEFAULT_BEARING_SPACING_5G_MM,
+    }
+}
+
+/// Solve bearing calibration for every AP on a floor from AP-to-AP bearing
+/// observations. The target AP positions are known from the floorplan; for
+/// each observer AP/band this grid-searches the array bearing offset and
+/// computes the circular-mean phase offset, then returns updates for every
+/// AP/band with enough consistent observations.
+pub fn calibrate_floor_bearings(
+    store: &StateStore,
+    floor: &str,
+    at: u64,
+) -> Result<(Vec<(String, String, crate::rf::BearingCalibration)>, Vec<String>), String> {
+    let placements = crate::ui::ap_placements_snapshot(store, at);
+    let mut targets: HashMap<String, (String, f64, f64)> = HashMap::new();
+    let mut observers: HashMap<String, (String, f64, f64, f64)> = HashMap::new();
+    for (ap, bsses) in crate::neighbor::all_ap_bss(store, at) {
+        let Some((fl, p)) = placements.get(&ap) else { continue };
+        if fl != floor {
+            continue;
+        }
+        let az = p.azimuth_deg.or(p.facing_deg).unwrap_or(0.0);
+        for b in bsses {
+            if b.bssid.is_empty() {
+                continue;
+            }
+            let key = b.bssid.to_ascii_lowercase();
+            targets.insert(key.clone(), (ap.clone(), p.x, p.y));
+            observers.insert(key, (ap.clone(), p.x, p.y, az));
+        }
+    }
+    let mut current: HashMap<String, HashMap<String, crate::rf::BearingCalibration>> = HashMap::new();
+    for (_, (ap, _, _, _)) in &observers {
+        if current.contains_key(ap) {
+            continue;
+        }
+        let mut cals = HashMap::new();
+        if let Some(v) = store.get(
+            &StateKey::UserField { client: format!("ap:{ap}"), field: "fleet".into() },
+            at,
+        ) {
+            if let Some(cal_json) = v.get("bearing_calibrations") {
+                if let Ok(parsed) = serde_json::from_value::<
+                    HashMap<String, crate::rf::BearingCalibration>,
+                >(cal_json.clone()) {
+                    cals = parsed;
+                }
+            }
+        }
+        current.insert(ap.clone(), cals);
+    }
+    let mut groups: HashMap<(String, String), Vec<(f64, f64, f64, f64, f64)>> = HashMap::new();
+    for (target_bssid, (target_ap, tx, ty)) in &targets {
+        let obs = client_bearing_observations(store, target_bssid, at);
+        for o in obs {
+            let Some((obs_ap, ox, oy, az)) = observers.get(&o.bssid.to_ascii_lowercase()) else {
+                continue;
+            };
+            if obs_ap == target_ap
+                || !o.phase_deg.is_finite()
+                || !o.sigma_deg.is_finite()
+                || !o.frequency_mhz.is_finite()
+                || !(BEARING_FREQ_MIN_MHZ..=BEARING_FREQ_MAX_MHZ).contains(&o.frequency_mhz)
+            {
+                continue;
+            }
+            let band = band_for_frequency_mhz(o.frequency_mhz).to_string();
+            let phi = (tx - ox).atan2(-(ty - oy));
+            groups.entry((obs_ap.clone(), band)).or_default().push((
+                phi, o.phase_deg, o.sigma_deg, o.frequency_mhz, *az,
+            ));
+        }
+    }
+    let mut updated = Vec::new();
+    let mut skipped = Vec::new();
+    for ((ap, band), list) in groups {
+        if list.is_empty() {
+            continue;
+        }
+        let existing = current.get(&ap).and_then(|m| m.get(&band)).copied();
+        let spacing = existing
+            .map_or_else(|| default_bearing_spacing_mm(&band), |c| c.antenna_spacing_mm);
+        let eval = |bo_deg: f64| -> (f64, f64) {
+            let mut sum_sin = 0.0_f64;
+            let mut sum_cos = 0.0_f64;
+            let mut sum_w = 0.0_f64;
+            for &(phi, phase_deg, sigma_deg, freq_mhz, az) in &list {
+                let sigma = sigma_deg.clamp(BEARING_SIGMA_MIN_DEG, BEARING_SIGMA_MAX_DEG);
+                let w = 1.0 / sigma.to_radians().powi(2);
+                let scale = 2.0 * std::f64::consts::PI * (spacing / 1000.0)
+                    * (freq_mhz * 1e6) / SPEED_OF_LIGHT_M_S;
+                let broadside = (az + bo_deg).to_radians();
+                let predicted = scale * (phi - broadside).sin();
+                let diff = wrap_angle_deg(phase_deg - predicted.to_degrees()).to_radians();
+                sum_sin += w * diff.sin();
+                sum_cos += w * diff.cos();
+                sum_w += w;
+            }
+            if !(sum_w > 0.0) {
+                return (0.0, f64::INFINITY);
+            }
+            let phase_offset = wrap_angle_deg(sum_sin.atan2(sum_cos).to_degrees());
+            let mut err = 0.0_f64;
+            for &(phi, phase_deg, sigma_deg, freq_mhz, az) in &list {
+                let sigma = sigma_deg.clamp(BEARING_SIGMA_MIN_DEG, BEARING_SIGMA_MAX_DEG);
+                let w = 1.0 / sigma.to_radians().powi(2);
+                let scale = 2.0 * std::f64::consts::PI * (spacing / 1000.0)
+                    * (freq_mhz * 1e6) / SPEED_OF_LIGHT_M_S;
+                let broadside = (az + bo_deg).to_radians();
+                let predicted = scale * (phi - broadside).sin().to_degrees();
+                let residual = wrap_angle_deg(phase_deg - predicted - phase_offset);
+                err += w * residual.to_radians().powi(2);
+            }
+            (phase_offset, (err / sum_w).sqrt().to_degrees())
+        };
+        let (bo_deg, phase_deg, rms) = if list.len() >= 2 {
+            let mut best_bo = 0.0_f64;
+            let mut best_phase = 0.0_f64;
+            let mut best_rms = f64::INFINITY;
+            let mut deg = -180.0_f64;
+            while deg < 180.0 {
+                let (ph, rms) = eval(deg);
+                if rms < best_rms {
+                    best_rms = rms;
+                    best_bo = deg;
+                    best_phase = ph;
+                }
+                deg += 1.0;
+            }
+            let mut fine = best_bo - 1.0;
+            while fine <= best_bo + 1.0 {
+                let (ph, rms) = eval(fine);
+                if rms < best_rms {
+                    best_rms = rms;
+                    best_bo = fine;
+                    best_phase = ph;
+                }
+                fine += 0.1;
+            }
+            (best_bo, best_phase, best_rms)
+        } else {
+            let bo = existing.map_or(0.0, |c| c.bearing_offset_deg);
+            let (ph, rms) = eval(bo);
+            (bo, ph, rms)
+        };
+        if !rms.is_finite() || rms > FLOOR_CAL_MAX_RMS_DEG {
+            skipped.push(format!("{ap} {band}: residual {rms:.1} deg"));
+            continue;
+        }
+        let cal = crate::rf::BearingCalibration {
+            antenna_spacing_mm: spacing,
+            phase_offset_deg: phase_deg,
+            bearing_offset_deg: wrap_angle_deg(bo_deg),
+        };
+        cal.validate(&format!("AP '{ap}': bearing '{band}'"))?;
+        updated.push((ap, band, cal));
+    }
+    updated.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    skipped.sort();
+    Ok((updated, skipped))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1612,6 +1784,77 @@ mod tests {
                 assert_eq!(row.ap_rssi_dbm, None);
             }
         }
+    }
+
+    #[test]
+    fn floor_bearing_calibration_solves_all_aps_from_ap_to_ap_observations() {
+        let store = StateStore::new("floor-cal");
+        let now = crate::now_ms();
+        let fp = crate::rf::Floorplan {
+            floor: "1".into(), site: "s".into(), holes: vec![], name: "F".into(),
+            width_m: 30.0, height_m: 30.0, image_svg: None, background: None,
+            walls: vec![], areas: Vec::new(), default_wall_profile: None,
+            default_wall_attenuation_db: 3.0, floor_attenuation_db: 12.0,
+            ap_placements: vec![
+                crate::rf::ApPlacement {
+                    ap: "ap1".into(), x: 0.0, y: 0.0, height_m: 3.0,
+                    facing_deg: None, azimuth_deg: Some(0.0), elevation_deg: Some(-90.0),
+                    tx_power_dbm: Some(20.0), antenna_gain_dbi: Some(3.0), antenna_profile: None,
+                },
+                crate::rf::ApPlacement {
+                    ap: "ap2".into(), x: 10.0, y: 0.0, height_m: 3.0,
+                    facing_deg: None, azimuth_deg: Some(0.0), elevation_deg: Some(-90.0),
+                    tx_power_dbm: Some(20.0), antenna_gain_dbi: Some(3.0), antenna_profile: None,
+                },
+                crate::rf::ApPlacement {
+                    ap: "ap3".into(), x: 0.0, y: 10.0, height_m: 3.0,
+                    facing_deg: None, azimuth_deg: Some(0.0), elevation_deg: Some(-90.0),
+                    tx_power_dbm: Some(20.0), antenna_gain_dbi: Some(3.0), antenna_profile: None,
+                },
+            ],
+        };
+        crate::rf::save_floorplan(&store, &fp).unwrap();
+        for (ap, bssid) in [("ap1", "02:00:00:00:00:01"), ("ap2", "02:00:00:00:00:02"), ("ap3", "02:00:00:00:00:03")] {
+            crate::neighbor::set_ap_bss(&store, ap, &[crate::neighbor::BssEntry {
+                iface: "w5".into(), bssid: bssid.into(), ssid: "net".into(),
+                op_class: 128, channel: 36, ftm_responder: false,
+            }]);
+        }
+        let true_phase = 20.0_f64;
+        let true_bearing = 10.0_f64;
+        let spacing_m = 0.030_f64;
+        let freq_mhz = 5180.0_f64;
+        let scale = 2.0 * std::f64::consts::PI * spacing_m * (freq_mhz * 1e6)
+            / SPEED_OF_LIGHT_M_S;
+        let broadside = (0.0 + true_bearing).to_radians();
+        for (target_bssid, tx, ty) in [
+            ("02:00:00:00:00:02", 10.0_f64, 0.0_f64),
+            ("02:00:00:00:00:03", 0.0_f64, 10.0_f64),
+        ] {
+            let phi = (tx - 0.0_f64).atan2(-(ty - 0.0_f64));
+            let predicted = scale * (phi - broadside).sin();
+            let phase = wrap_angle_deg(predicted.to_degrees() + true_phase);
+            record_bearing_observations(
+                &store,
+                target_bssid,
+                &[BearingObservation {
+                    bssid: "02:00:00:00:00:01".into(),
+                    phase_deg: phase,
+                    sigma_deg: 5.0,
+                    frequency_mhz: freq_mhz,
+                    method: "csi".into(),
+                }],
+            );
+        }
+        let (updated, _skipped) = calibrate_floor_bearings(&store, "1", now).unwrap();
+        let cal = updated
+            .iter()
+            .find(|(ap, band, _)| ap == "ap1" && band == "5g")
+            .map(|(_, _, c)| *c)
+            .expect("ap1 5g calibration solved");
+        assert!((cal.antenna_spacing_mm - 30.0).abs() < 1e-9);
+        assert!((cal.phase_offset_deg - true_phase).abs() < 2.0, "{cal:?}");
+        assert!((cal.bearing_offset_deg - true_bearing).abs() < 2.0, "{cal:?}");
     }
 
     #[test]
