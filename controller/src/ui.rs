@@ -253,7 +253,7 @@ fn floor_map_backend(backend: &UiBackend<'_>) -> Vec<Floorplan> {
 fn find_floor_backend(backend: &UiBackend<'_>, floor: &str) -> Result<Floorplan, String> {
     floor_map_backend(backend)
         .into_iter()
-        .find(|f| f.floor == floor)
+        .find(|f| f.floor == *floor)
         .ok_or_else(|| format!("unknown floor '{floor}'"))
 }
 
@@ -747,6 +747,76 @@ async fn apply_plan_to_candidate(backend: &UiBackend<'_>, plan: &rf::RfPlan, red
     }
     result
 }
+fn queue_locate_requests(
+    backend: &UiBackend<'_>,
+    canonical: &str,
+    serving_ap: &str,
+    serving_iface: Option<&str>,
+) -> Vec<(String, String)> {
+    let store = backend.store();
+    let now = now_ms();
+    let placements = ap_placements_snapshot(store, now);
+    let positions: std::collections::HashMap<String, (String, f64, f64)> = placements
+        .iter()
+        .map(|(name, (floor, p))| (name.clone(), (floor.clone(), p.x, p.y)))
+        .collect();
+    let floor_z: std::collections::HashMap<String, f64> = crate::rf::load_floorplans(store, now)
+        .iter()
+        .map(|f| (f.floor.clone(), crate::rf::floor_number(f)))
+        .collect();
+    let responders = serving_iface
+        .map(|ifname| crate::neighbor::range_responders_for(
+            store, serving_ap, ifname, &positions, &floor_z, now))
+        .unwrap_or_default();
+    let mut req = serde_json::json!({
+        "mac": canonical,
+        "seq": now,
+        "request_beacon": true,
+        "request_ranging": !responders.is_empty(),
+        "request_bearing": true,
+        "min_range_responders": responders.len().min(crate::neighbor::MAX_RANGE_RESPONDERS),
+        "range_responders": responders,
+    });
+    if let Some(iface) = serving_iface {
+        req["iface"] = serde_json::json!(iface);
+    }
+    backend.set_state(format!("ap:{serving_ap}"), "loc_req", req, Some(120_000));
+    let mut queued = vec![(serving_ap.to_string(), serving_iface.unwrap_or("").to_string())];
+    let Some(iface) = serving_iface else { return queued };
+    let Some(serving_bss) = crate::neighbor::ap_bss(store, serving_ap, now)
+        .into_iter()
+        .find(|b| b.iface == iface)
+    else {
+        return queued;
+    };
+    for (ap, bsses) in crate::neighbor::all_ap_bss(store, now) {
+        if ap == serving_ap {
+            continue;
+        }
+        let Some(peer) = bsses.into_iter().find(|b| {
+            !b.bssid.is_empty()
+                && b.ssid == serving_bss.ssid
+                && b.channel == serving_bss.channel
+                && b.op_class == serving_bss.op_class
+        }) else {
+            continue;
+        };
+        let peer_req = serde_json::json!({
+            "mac": canonical,
+            "seq": now,
+            "iface": peer.iface,
+            "request_beacon": false,
+            "request_ranging": false,
+            "request_bearing": true,
+            "min_range_responders": 0,
+            "range_responders": [],
+        });
+        backend.set_state(format!("ap:{ap}"), "loc_req", peer_req, Some(120_000));
+        queued.push((ap, peer.iface));
+    }
+    queued
+}
+
 pub async fn route_ui(
     backend: &UiBackend<'_>,
     method: &str,
@@ -857,35 +927,9 @@ async fn route_ui_mode(
                     now_ms(),
                 )
                 .and_then(|v| v.as_str().map(String::from));
-            let now = now_ms();
-            let placements = crate::ui::ap_placements_snapshot(store, now);
-            let positions: std::collections::HashMap<String, (String, f64, f64)> = placements
-                .iter()
-                .map(|(name, (floor, p))| (name.clone(), (floor.clone(), p.x, p.y)))
-                .collect();
-            let floor_z: std::collections::HashMap<String, f64> = crate::rf::load_floorplans(store, now)
-                .iter()
-                .map(|f| (f.floor.clone(), crate::rf::floor_number(f)))
-                .collect();
-            let responders = iface
-                .as_deref()
-                .map(|ifname| crate::neighbor::range_responders_for(
-                    store, &ap, ifname, &positions, &floor_z, now))
-                .unwrap_or_default();
-            let mut req = serde_json::json!({
-                "mac": canonical,
-                "seq": now,
-                "request_beacon": true,
-                "request_ranging": !responders.is_empty(),
-                "request_bearing": true,
-                "min_range_responders": responders.len().min(crate::neighbor::MAX_RANGE_RESPONDERS),
-                "range_responders": responders,
-            });
-            if let Some(iface) = iface {
-                req["iface"] = serde_json::json!(iface);
-            }
-            backend.set_state(format!("ap:{ap}"), "loc_req", req, Some(120_000));
-            json_resp("200 OK", &serde_json::json!({"ok": true, "ap": ap}))
+            let queued = queue_locate_requests(backend, &canonical, &ap, iface.as_deref());
+            let aps: Vec<String> = queued.into_iter().map(|(a, _)| a).collect();
+            json_resp("200 OK", &serde_json::json!({"ok": true, "ap": ap, "aps": aps}))
         }
         ("GET", ["locate", mac]) => {
             if !valid_name(mac) { return err_resp("400 Bad Request", "invalid mac"); }
@@ -1083,6 +1127,33 @@ async fn route_ui_mode(
             if !valid_name(name) { return err_resp("400 Bad Request", "invalid profile name"); }
             backend.clear_state(format!("wallprofile:{name}"), "config");
             json_resp("200 OK", &serde_json::json!({"ok": true, "reset": true}))
+        }
+        ("POST", ["floorplans", floor, "verify"]) => {
+            let now = now_ms();
+            if !crate::rf::load_floorplans(store, now).iter().any(|f| f.floor == *floor) {
+                return err_resp("404 Not Found", "unknown floor");
+            }
+            let body_json: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+            let mac = body_json.get("mac").and_then(serde_json::Value::as_str).unwrap_or("");
+            if !valid_name(mac) {
+                return err_resp("400 Bad Request", "mac required");
+            }
+            let canonical = match crate::ha::parse_mac(mac) {
+                Ok(m) => crate::splitmac::mac_str(&m),
+                Err(_) => return err_resp("400 Bad Request", "invalid mac"),
+            };
+            let serving_ap = store
+                .get(&StateKey::UserField { client: canonical.clone(), field: "ap".into() }, now)
+                .and_then(|v| v.as_str().map(String::from));
+            let Some(ap) = serving_ap.filter(|a| !a.is_empty()) else {
+                return err_resp("404 Not Found", "client has no serving AP");
+            };
+            let iface = store
+                .get(&StateKey::UserField { client: canonical.clone(), field: "iface".into() }, now)
+                .and_then(|v| v.as_str().map(String::from));
+            let queued = queue_locate_requests(backend, &canonical, &ap, iface.as_deref());
+            let aps: Vec<String> = queued.into_iter().map(|(a, _)| a).collect();
+            json_resp("200 OK", &serde_json::json!({"ok": true, "ap": ap, "aps": aps}))
         }
         ("GET", ["floorplans"]) => {
             let floors = floor_map_backend(backend);
@@ -2185,6 +2256,18 @@ ap "ap1" {
         assert!(responders.iter().any(|v| v == "02:00:00:00:00:01"));
         assert!(responders.iter().any(|v| v == "02:00:00:00:00:02"));
         assert_eq!(req["min_range_responders"], 2);
+        let peer = store
+            .get(&StateKey::UserField { client: "ap:ap2".into(), field: "loc_req".into() }, now_ms())
+            .expect("peer AP loc_req queued");
+        assert_eq!(peer["mac"], mac);
+        assert_eq!(peer["iface"], "w6v5");
+        assert_eq!(peer["request_beacon"], false);
+        assert_eq!(peer["request_bearing"], true);
+        let verify_body = serde_json::json!({"mac": mac}).to_string();
+        let r = route_ui(&backend, "POST", "/v1/ui/floorplans/1/verify", verify_body.as_bytes()).await;
+        assert!(String::from_utf8_lossy(&r).starts_with("HTTP/1.1 200"));
+        let v = json(&r);
+        assert_eq!(v["aps"].as_array().unwrap().len(), 2, "{v}");
     }
 
     #[tokio::test]

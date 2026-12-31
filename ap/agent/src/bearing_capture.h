@@ -14,6 +14,7 @@
 #include <stdint.h>
 
 #define BEARING_CAPTURE_MAX_OBS 4
+#define BEARING_CAPTURE_MAX_TARGETS 8
 
 struct bearing_capture_obs {
 	int32_t phase_mdeg;
@@ -33,8 +34,12 @@ struct bearing_capture_result {
 typedef void (*bearing_capture_report_cb)(const struct bearing_capture_result *r);
 
 void bearing_capture_init(bearing_capture_report_cb cb);
+bool bearing_capture_busy(void);
 bool bearing_capture_request(const char *mac, const char *iface,
 			     const char *bssid, unsigned op_class,
 			     unsigned channel);
+bool bearing_capture_background_request(const char *iface, const char *bssid,
+					unsigned op_class, unsigned channel,
+					const char *const *macs, int n_macs);
 
 #endif /* WAVETAIL_BEARING_CAPTURE_H */

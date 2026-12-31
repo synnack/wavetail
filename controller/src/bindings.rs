@@ -2422,3 +2422,30 @@ fn mt76_csi_patch_and_agent_sequence_are_present() {
     assert!(frame < event && event < start,
         "agent must configure frame-type filter and event output before starting CSI");
 }
+
+#[test]
+fn agent_background_csi_sweep_and_whitelist_are_wired() {
+    let agent = include_str!("../../ap/agent/src/agent.c");
+    for marker in [
+        "bearing_bg_tick",
+        "bearing_capture_background_request",
+        "bearing_capture_busy",
+        "st->weak = g_cfg.all_clients",
+        "locate_after = now + 30",
+        "uloop_timeout_set(&bearing_bg_timer, 1000)",
+    ] {
+        assert!(agent.contains(marker), "agent weak/background CSI marker missing: {marker}");
+    }
+    let capture = include_str!("../../ap/agent/src/bearing_capture.c");
+    for marker in [
+        "BEARING_BG_TIMEOUT_MS 400",
+        "BEARING_IDLE_COOLDOWN_MS 30000",
+        "BEARING_BG_MAX_CLIENTS 8",
+        "capture_mt76_csi_multi",
+        "bg_seen_recent",
+        "idle_sweep",
+        "bearing_capture_background_request",
+    ] {
+        assert!(capture.contains(marker), "background CSI capture marker missing: {marker}");
+    }
+}

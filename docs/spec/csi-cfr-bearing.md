@@ -99,6 +99,24 @@ Observations for one BSSID are kept as a batch and fused on the controller
 with a weighted circular mean, tightening the phase sigma when independent
 captures agree. The report carries at most eight bearing observations.
 
+### Background sweep and whitelist
+
+On mt76 APs the agent keeps a bounded background CSI sweep at roughly one
+short capture per second, rotating one radio per tick. When weak clients
+(signal at or below `low_snr_threshold_dbm`, or `beacon_all_clients`) are
+present, up to eight of them are added to the driver's per-phy CSI MAC
+filter whitelist for the capture window and removed afterwards; each client
+is retried at most once per 30 s. When no weak clients are pending, the idle
+sweep runs without a MAC filter and reports per-transmitter observations,
+with a 30 s per-client report cooldown. Explicit locate requests queue ahead
+of the background sweep via the worker busy check.
+
+The controller broadcasts locate requests to every other AP that has a
+same-SSID BSS on the serving channel/op-class so all APs that can hear the
+client contribute bearings. The floorplan edit view's **Verify floorplan**
+action uses the same broadcast path for the selected client to validate
+floorplan geometry and bearing calibration.
+
 ### 802.11mc FTM responder status
 
 The controller and agent already propagate `ftm_responder` only to BSSes

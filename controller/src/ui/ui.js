@@ -3468,6 +3468,16 @@ document.addEventListener('click', ev => {
       else status('select a client to locate', 'bad');
       break;
     }
+    case 'verify-floorplan': {
+      const sel = $('fp-locate-client');
+      if (!sel || !sel.value) { status('select a client to verify', 'bad'); break; }
+      const fl = currentFloor || (floors[0] && floors[0].floor);
+      if (!fl) { status('no floorplan selected', 'bad'); break; }
+      api('/v1/ui/floorplans/' + encodeURIComponent(fl) + '/verify', {method:'POST', body:JSON.stringify({mac:sel.value})})
+        .then(r => { status('floorplan verify requested on ' + ((r.aps || []).length) + ' AP(s)'); locateSta(sel.value); })
+        .catch(e => status(e.message, 'bad'));
+      break;
+    }
     case 'kick-sta': kickSta(); break;
     case 'reauth-sta': reauthSta(); break;
     case 'toggle-blacklist-sta': toggleBlacklistSta(); break;

@@ -910,8 +910,10 @@ struct client_state {
 	time_t pending_until;
 	time_t blacklist_until;
 	time_t last_seen;
+	time_t locate_after;
 	int strikes;
 	bool pending;
+	bool weak;
 };
 
 static struct config g_cfg;
@@ -1626,6 +1628,9 @@ static void clients_cb(struct ubus_request *req, int type, struct blob_attr *msg
 		if (st) {
 			st->last_seen = now;
 			copy_str(st->iface, sizeof(st->iface), cc->iface);
+			st->weak = g_cfg.all_clients ||
+				(pc->has_signal &&
+				 pc->signal <= g_cfg.low_snr_threshold_dbm);
 		}
 		if (!pc->rrm || !st)
 			continue;
@@ -8287,6 +8292,112 @@ static void bearing_report_cb(const struct bearing_capture_result *r)
 					NULL, NULL);
 }
 
+static bool iface_phy_name(const char *iface, char *out, size_t out_sz)
+{
+	char path[160], buf[256];
+	snprintf(path, sizeof(path), "/sys/class/net/%s/phy80211", iface);
+	ssize_t n = readlink(path, buf, sizeof(buf) - 1);
+	if (n <= 0)
+		return false;
+	buf[n] = 0;
+	const char *base = strrchr(buf, '/');
+	base = base ? base + 1 : buf;
+	if (!*base)
+		return false;
+	copy_str(out, out_sz, base);
+	return true;
+}
+
+/* Bounded background CSI sweep: weak clients get a multi-entry MAC filter
+ * whitelist at most once every 30 s; when the weak list is empty, rotate one
+ * short unfiltered capture per radio per second so any transmitting client
+ * heard by the AP can contribute a bearing. On-demand locate requests are
+ * queued immediately and preempt this sweep via bearing_capture_busy(). */
+static void bearing_bg_tick(struct uloop_timeout *timer)
+{
+	uloop_timeout_set(timer, 1000);
+	if (bearing_capture_busy() || g_iface_count <= 0)
+		return;
+	if (access("/sys/module/mt7915e", F_OK) != 0 &&
+	    access("/sys/module/mt7996e", F_OK) != 0)
+		return;
+	time_t now = time(NULL);
+	const char *target_macs[BEARING_CAPTURE_MAX_TARGETS];
+	char target_buf[BEARING_CAPTURE_MAX_TARGETS][18];
+	int ntargets = 0;
+	const struct iface_entry *iface_e = NULL;
+	for (int i = 0; i < g_client_count &&
+	     ntargets < BEARING_CAPTURE_MAX_TARGETS; i++) {
+		struct client_state *c = &g_clients[i];
+		if (!c->weak || !c->iface[0] || now < c->locate_after)
+			continue;
+		if (!c->last_seen || now - c->last_seen > 90)
+			continue;
+		if (!iface_e) {
+			for (int j = 0; j < g_iface_count; j++) {
+				if (!strcmp(g_ifaces[j].name, c->iface) &&
+				    g_ifaces[j].bssid[0] &&
+				    g_ifaces[j].channel &&
+				    g_ifaces[j].op_class) {
+					iface_e = &g_ifaces[j];
+					break;
+				}
+			}
+			if (!iface_e)
+				continue;
+		} else if (strcmp(c->iface, iface_e->name)) {
+			continue;
+		}
+		copy_str(target_buf[ntargets], sizeof(target_buf[ntargets]),
+			 c->mac);
+		target_macs[ntargets] = target_buf[ntargets];
+		ntargets++;
+	}
+	if (iface_e && ntargets > 0) {
+		if (bearing_capture_background_request(
+			    iface_e->name, iface_e->bssid, iface_e->op_class,
+			    iface_e->channel, target_macs, ntargets)) {
+			for (int i = 0; i < g_client_count; i++) {
+				if (g_clients[i].weak &&
+				    !strcmp(g_clients[i].iface, iface_e->name))
+					g_clients[i].locate_after = now + 30;
+			}
+		}
+		return;
+	}
+	static int rr;
+	struct {
+		const struct iface_entry *e;
+		char phy[32];
+	} reps[4];
+	int nreps = 0;
+	for (int i = 0; i < g_iface_count && nreps < 4; i++) {
+		const struct iface_entry *e = &g_ifaces[i];
+		if (!e->bssid[0] || !e->channel || !e->op_class)
+			continue;
+		char phy[32];
+		if (!iface_phy_name(e->name, phy, sizeof(phy)))
+			continue;
+		bool dup = false;
+		for (int j = 0; j < nreps; j++) {
+			if (!strcmp(reps[j].phy, phy)) {
+				dup = true;
+				break;
+			}
+		}
+		if (dup)
+			continue;
+		reps[nreps].e = e;
+		copy_str(reps[nreps].phy, sizeof(reps[nreps].phy), phy);
+		nreps++;
+	}
+	if (!nreps)
+		return;
+	const struct iface_entry *e = reps[rr++ % nreps].e;
+	bearing_capture_background_request(e->name, e->bssid,
+					   e->op_class, e->channel, NULL, 0);
+}
+
 /* ---- pstore crash-log upload ----
  * After a panic the kernel leaves dmesg-ramoops-* in /sys/fs/pstore. The
  * logd ring dies with the box, so those lines NEVER reach the OTLP logs
@@ -8586,6 +8697,9 @@ int main(int argc, char **argv)
 
 	bfd_init();
 	bearing_capture_init(bearing_report_cb);
+	static struct uloop_timeout bearing_bg_timer;
+	bearing_bg_timer.cb = bearing_bg_tick;
+	uloop_timeout_set(&bearing_bg_timer, 1000);
 	poll_eapol(); /* bind monitors only for raw BSSes with stations */
 	eapol_idle_timer.cb = eapol_idle_cb;
 	uloop_timeout_set(&eapol_idle_timer, 1000);
