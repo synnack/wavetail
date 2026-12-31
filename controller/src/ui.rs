@@ -1187,7 +1187,22 @@ async fn route_ui_mode(
             if !crate::rf::load_floorplans(store, now).iter().any(|f| f.floor == *floor) {
                 return err_resp("404 Not Found", "unknown floor");
             }
-            let (updated, skipped) = match crate::locate::calibrate_floor_bearings(store, floor, now) {
+            let body_json: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+            let only_ap = body_json.get("ap").and_then(serde_json::Value::as_str);
+            if let Some(ap) = only_ap {
+                if !valid_name(ap) {
+                    return err_resp("400 Bad Request", "invalid ap");
+                }
+                let placed = ap_placements_snapshot(store, now)
+                    .get(ap)
+                    .is_some_and(|(fl, _)| fl == *floor);
+                if !placed {
+                    return err_resp("400 Bad Request", "AP is not placed on this floor");
+                }
+            }
+            let (updated, skipped) = match crate::locate::calibrate_floor_bearings(
+                store, floor, only_ap, now,
+            ) {
                 Ok(v) => v,
                 Err(e) => return err_resp("400 Bad Request", e),
             };
@@ -2337,6 +2352,12 @@ ap "ap1" {
         assert!(String::from_utf8_lossy(&r).starts_with("HTTP/1.1 200"));
         let v = json(&r);
         assert!(v["updated"].as_array().is_some(), "{v}");
+        let ap_body = serde_json::json!({"ap": "ap1"}).to_string();
+        let r = route_ui(&backend, "POST", "/v1/ui/floorplans/1/calibrate", ap_body.as_bytes()).await;
+        assert!(String::from_utf8_lossy(&r).starts_with("HTTP/1.1 200"));
+        let bad_body = serde_json::json!({"ap": "not-placed"}).to_string();
+        let r = route_ui(&backend, "POST", "/v1/ui/floorplans/1/calibrate", bad_body.as_bytes()).await;
+        assert!(String::from_utf8_lossy(&r).starts_with("HTTP/1.1 400"));
     }
 
     #[tokio::test]

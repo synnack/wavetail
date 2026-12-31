@@ -3499,6 +3499,15 @@ document.addEventListener('click', ev => {
         .catch(e => status(e.message, 'bad'));
       break;
     }
+    case 'calibrate-selected-ap': {
+      const fl = currentFloor || (floors[0] && floors[0].floor);
+      if (!fl) { status('no floorplan selected', 'bad'); break; }
+      if (!selectedAp) { status('select an AP on the plan to calibrate', 'bad'); break; }
+      api('/v1/ui/floorplans/' + encodeURIComponent(fl) + '/calibrate', {method:'POST', body:JSON.stringify({ap:selectedAp})})
+        .then(r => { const msg = 'calibrated ' + selectedAp + ': ' + ((r.updated || []).length) + ' AP/band(s)' + ((r.skipped || []).length ? ', skipped ' + r.skipped.length : ''); status(msg); const el = $('fp-verify-status'); if (el) el.textContent = msg; refreshPendingBadge(); })
+        .catch(e => status(e.message, 'bad'));
+      break;
+    }
     case 'kick-sta': kickSta(); break;
     case 'reauth-sta': reauthSta(); break;
     case 'toggle-blacklist-sta': toggleBlacklistSta(); break;

@@ -118,7 +118,8 @@ floor** queues locate requests on every AP on the floor targeting every other
 AP sharing its BSS channel/op-class; **Calibrate floor** jointly solves the
 bearing calibration (spacing, phase offset and bearing offset) for all APs and
 bands on the floor from those AP-to-AP bearing observations and stages the
-result in the candidate configuration.
+result in the candidate configuration. **Calibrate selected AP** runs the same
+solver restricted to one AP when a single AP needs recalibration.
 
 ### 802.11mc FTM responder status
 

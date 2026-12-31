@@ -1240,6 +1240,7 @@ fn default_bearing_spacing_mm(band: &str) -> f64 {
 pub fn calibrate_floor_bearings(
     store: &StateStore,
     floor: &str,
+    only_ap: Option<&str>,
     at: u64,
 ) -> Result<(Vec<(String, String, crate::rf::BearingCalibration)>, Vec<String>), String> {
     let placements = crate::ui::ap_placements_snapshot(store, at);
@@ -1306,6 +1307,9 @@ pub fn calibrate_floor_bearings(
     let mut skipped = Vec::new();
     for ((ap, band), list) in groups {
         if list.is_empty() {
+            continue;
+        }
+        if only_ap.is_some_and(|want| want != ap) {
             continue;
         }
         let existing = current.get(&ap).and_then(|m| m.get(&band)).copied();
@@ -1846,7 +1850,7 @@ mod tests {
                 }],
             );
         }
-        let (updated, _skipped) = calibrate_floor_bearings(&store, "1", now).unwrap();
+        let (updated, _skipped) = calibrate_floor_bearings(&store, "1", None, now).unwrap();
         let cal = updated
             .iter()
             .find(|(ap, band, _)| ap == "ap1" && band == "5g")
@@ -1855,6 +1859,9 @@ mod tests {
         assert!((cal.antenna_spacing_mm - 30.0).abs() < 1e-9);
         assert!((cal.phase_offset_deg - true_phase).abs() < 2.0, "{cal:?}");
         assert!((cal.bearing_offset_deg - true_bearing).abs() < 2.0, "{cal:?}");
+        let (only, _) = calibrate_floor_bearings(&store, "1", Some("ap1"), now).unwrap();
+        assert_eq!(only.len(), 1, "single-AP calibration must only update ap1: {only:?}");
+        assert_eq!(only[0].0, "ap1");
     }
 
     #[test]
