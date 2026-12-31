@@ -559,6 +559,8 @@ pub struct ApConfig {
     pub steer_btm: Option<bool>,
     /// Coverage area this AP serves (declared in the areas block).
     pub area: Option<String>,
+    /// Per-band CSI/CFR bearing calibration (band -> calibration).
+    pub bearing_calibrations: HashMap<String, crate::rf::BearingCalibration>,
 }
 
 #[derive(Debug, Clone)]
@@ -1600,6 +1602,7 @@ fn parse_ap_node(node: &KdlNode) -> Result<ApConfig, String> {
     let radios = parse_radio_nodes(node, &format!("ap '{name}'"))?;
     let mut groups = Vec::new();
     let mut uci = HashMap::new();
+    let mut bearing_calibrations = HashMap::new();
     if let Some(children) = node.children() {
         for child in children.nodes() {
             match child.name().value() {
@@ -1612,6 +1615,41 @@ fn parse_ap_node(node: &KdlNode) -> Result<ApConfig, String> {
                     let k = node_arg_string(child, 0).ok_or("uci node missing key")?;
                     let v = node_arg_string(child, 1).unwrap_or_default();
                     uci.insert(k, v);
+                }
+                "bearing" => {
+                    let band = node_arg_string(child, 0)
+                        .ok_or_else(|| format!("ap '{name}': bearing missing band"))?;
+                    if !matches!(band.as_str(), "2g" | "5g" | "6g") {
+                        return Err(format!("ap '{name}': bearing: unknown band '{band}'"));
+                    }
+                    if let Some(c) = child.children() {
+                        for prop in c.nodes() {
+                            match prop.name().value() {
+                                "antenna-spacing-mm" | "phase-offset-deg"
+                                | "bearing-offset-deg" => {}
+                                other => {
+                                    return Err(format!(
+                                        "ap '{name}': bearing '{band}': unknown child '{other}'"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    let spacing = node_field_f64(child, &["antenna-spacing-mm"])?
+                        .ok_or_else(|| format!(
+                            "ap '{name}': bearing '{band}': antenna-spacing-mm required"
+                        ))?;
+                    let calibration = crate::rf::BearingCalibration {
+                        antenna_spacing_mm: spacing,
+                        phase_offset_deg: node_field_f64(child, &["phase-offset-deg"])?
+                            .unwrap_or(0.0),
+                        bearing_offset_deg: node_field_f64(child, &["bearing-offset-deg"])?
+                            .unwrap_or(0.0),
+                    };
+                    calibration.validate(&format!("ap '{name}': bearing '{band}'"))?;
+                    if bearing_calibrations.insert(band, calibration).is_some() {
+                        return Err(format!("ap '{name}': duplicate bearing band"));
+                    }
                 }
                 // mgmt-ip is silently ignored: AP endpoints come from the
                 // authenticated agent connection. Older hand-written
@@ -1664,6 +1702,7 @@ fn parse_ap_node(node: &KdlNode) -> Result<ApConfig, String> {
         beacon_all_clients: node_field_bool(node, &["beacon-all-clients"])?,
         steer_btm: node_field_bool(node, &["steer-btm"])?,
         area,
+        bearing_calibrations,
     })
 }
 
@@ -2919,6 +2958,23 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
         if let Some(v) = ap.tx_power_dbm { push_stmt(&mut ac, "txpower", KdlValue::Float(v)); }
         if let Some(v) = ap.antenna_gain_dbi { push_stmt(&mut ac, "antenna-gain", KdlValue::Float(v)); }
         if let Some(v) = &ap.antenna_profile { push_stmt_str(&mut ac, "antenna-profile", v); }
+        let mut bands: Vec<&String> = ap.bearing_calibrations.keys().collect();
+        bands.sort();
+        for band in bands {
+            let cal = &ap.bearing_calibrations[band];
+            let mut bn = KdlNode::new("bearing");
+            bn.push(KdlEntry::new(KdlValue::from(band.as_str())));
+            let mut bc = KdlDocument::new();
+            push_stmt(&mut bc, "antenna-spacing-mm", KdlValue::Float(cal.antenna_spacing_mm));
+            if cal.phase_offset_deg != 0.0 {
+                push_stmt(&mut bc, "phase-offset-deg", KdlValue::Float(cal.phase_offset_deg));
+            }
+            if cal.bearing_offset_deg != 0.0 {
+                push_stmt(&mut bc, "bearing-offset-deg", KdlValue::Float(cal.bearing_offset_deg));
+            }
+            bn.set_children(bc);
+            ac.nodes_mut().push(bn);
+        }
         for g in &ap.groups {
             push_stmt_str(&mut ac, "ap-group", g);
         }
@@ -3463,6 +3519,7 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, Str
             "txpower": ap.tx_power_dbm,
             "antenna_gain": ap.antenna_gain_dbi,
             "antenna_profile": ap.antenna_profile,
+            "bearing_calibrations": ap.bearing_calibrations,
             "floorplan_assigned": ap.floor.is_some() || ap.position.is_some(),
         });
         store.set_local(

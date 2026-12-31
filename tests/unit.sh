@@ -91,6 +91,12 @@ ro_tmp="/tmp/opencode/wavetail-range-obs-test.$$"
 trap 'rm -f "$lb_tmp" "$arp_tmp" "$bp_tmp" "$bo_tmp" "$ro_tmp"' EXIT
 cc $cflags -Iap/agent/src -o "$ro_tmp" ap/agent/tests/range_obs_test.c
 "$ro_tmp"
+echo "== Agent CSI/CFR bearing phase estimation =="
+br_tmp="/tmp/opencode/wavetail-bearing-obs-test.$$"
+trap 'rm -f "$lb_tmp" "$arp_tmp" "$bp_tmp" "$bo_tmp" "$ro_tmp" "$br_tmp"' EXIT
+cc $cflags -Iap/agent/src -o "$br_tmp" ap/agent/tests/bearing_obs_test.c -lm
+"$br_tmp"
+rm -f "$br_tmp"
 echo "== Agent profile option helpers =="
 po_tmp="/tmp/opencode/wavetail-profile-opts-test.$$"
 trap 'rm -f "$lb_tmp" "$arp_tmp" "$bp_tmp" "$bo_tmp" "$po_tmp" "$lr_tmp"' EXIT
@@ -321,12 +327,16 @@ node <<'NODEEOF'
 const src = require("fs").readFileSync("controller/src/ui/ui.js","utf8");
 const m = src.match(/function locateNoteText\(fix\)[\s\S]*?\n\}/);
 if (!m) throw new Error("locateNoteText missing");
+let locateBearings = [];
 eval(m[0]);
 const eq = (a,b) => { if (a!==b) throw new Error(a+" != "+b); };
 eq(locateNoteText(null), "");
 eq(locateNoteText({mac:"02:00:00:00:00:01", floor:"1", radius_mm:2340}), "Located client 02:00:00:00:00:01 on floor 1 (±2340 mm)");
 eq(locateNoteText({mac:"02:00:00:00:00:01", floor:"1", radius_mm:20000, coarse:true}), "Located client 02:00:00:00:00:01 near serving AP on floor 1 (±20000 mm)");
+locateBearings = [{floor:"1", rays_deg:[30,150]}, {floor:"1", rays_deg:[90,270]}];
+eq(locateNoteText({mac:"02:00:00:00:00:01", floor:"1", radius_mm:2340}), "Located client 02:00:00:00:00:01 on floor 1 (±2340 mm) · 2 bearing vectors");
 if (!src.includes("locateFocusFloor")) throw new Error("locateFocusFloor routing missing");
+if (!src.includes("bv.rays_deg") || !src.includes("locateBearings = Array.isArray(r.bearing_vectors)")) throw new Error("bearing ray overlay missing");
 if (!src.includes("serving AP location")) throw new Error("coarse locate fallback missing");
 if (!src.includes("goto('/floorplan/' + encodeURIComponent(r.fix.floor))")) throw new Error("locate auto-floorplan navigation missing");
 if (!src.includes("locateFix.region")) throw new Error("wall-aware locate region drawing missing");

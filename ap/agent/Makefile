@@ -7,7 +7,7 @@ PKG_LICENSE:=GPL-2.0-or-later
 PKG_LICENSE_FILES:=../COPYING
 PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)-$(PKG_VERSION)
 WAVETAIL_CFLAGS:=-std=gnu17 -Wall -Wextra -Werror -pedantic -pedantic-errors -O3
-WAVETAIL_CPPFLAGS:=$(patsubst -I%,-isystem %,$(TARGET_CPPFLAGS))
+WAVETAIL_CPPFLAGS:=$(patsubst -I%,-isystem %,$(TARGET_CPPFLAGS)) -isystem $(STAGING_DIR)/usr/include/libnl-tiny
 
 include $(INCLUDE_DIR)/package.mk
 
@@ -15,7 +15,7 @@ define Package/wavetail-agent
   SECTION:=net
   CATEGORY:=Network
   TITLE:=wavetail AP control agent
-  DEPENDS:=+libubus +libubox +libblobmsg-json +libopenssl +libjson-c
+  DEPENDS:=+libubus +libubox +libblobmsg-json +libopenssl +libjson-c +libnl-tiny
 endef
 
 define Package/wavetail-agent/description
@@ -33,9 +33,10 @@ define Build/Compile
 		$(PKG_BUILD_DIR)/lb_proxy_pkt.c $(PKG_BUILD_DIR)/arp_snoop_pkt.c \
 		$(PKG_BUILD_DIR)/bfd_pkt.c \
 		$(PKG_BUILD_DIR)/probe_pkt.c $(PKG_BUILD_DIR)/ops_probe.c \
+		$(PKG_BUILD_DIR)/bearing_capture.c \
 		$(PKG_BUILD_DIR)/agent_bus.pb.c $(PKG_BUILD_DIR)/pb_common.c \
 		$(PKG_BUILD_DIR)/pb_decode.c $(PKG_BUILD_DIR)/pb_encode.c \
-		-lubus -lubox -lblobmsg_json -lssl -lcrypto -ljson-c
+		-lubus -lubox -lblobmsg_json -lssl -lcrypto -ljson-c -lnl-tiny -lm
 endef
 
 define Package/wavetail-agent/install

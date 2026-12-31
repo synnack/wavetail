@@ -335,6 +335,33 @@ pub struct RangeReport {
     #[prost(uint32, tag = "4")]
     pub report_mode: u32,
 }
+/// CSI/CFR vector-bearing observations from the AP that received the STA's
+/// frame. phase_mdeg is the raw cross-chain phase difference at the channel
+/// centre in millidegrees (chain 1 relative to chain 0), sigma_mdeg its
+/// uncertainty. The controller applies per-AP/per-band calibration.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BearingObs {
+    #[prost(string, tag = "1")]
+    pub bssid: ::prost::alloc::string::String,
+    #[prost(int32, tag = "2")]
+    pub phase_mdeg: i32,
+    #[prost(uint32, tag = "3")]
+    pub sigma_mdeg: u32,
+    #[prost(uint32, tag = "4")]
+    pub frequency_mhz: u32,
+    /// "csi" (mt76) or "cfr" (ath12k)
+    #[prost(string, tag = "5")]
+    pub method: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BearingReport {
+    #[prost(string, tag = "1")]
+    pub iface: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub client: ::prost::alloc::string::String,
+    #[prost(message, repeated, tag = "3")]
+    pub bearings: ::prost::alloc::vec::Vec<BearingObs>,
+}
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct FingerprintEvent {
     #[prost(string, tag = "1")]
@@ -679,6 +706,8 @@ pub struct DesiredLocReq {
     pub request_ranging: bool,
     #[prost(bool, tag = "7")]
     pub request_beacon: bool,
+    #[prost(bool, tag = "8")]
+    pub request_bearing: bool,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct DesiredBlacklist {

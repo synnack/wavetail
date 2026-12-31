@@ -243,6 +243,10 @@ mod tests {
                 ranges: vec![pb::RangeObs { bssid: "02:00:00:00:00:02".into(), distance_mm: 4500, error_mm: 1000, method: "ftm".into() }],
                 report_mode: 0 }.encode_to_vec()).await;
         assert_eq!(st, "200 OK");
+        let (st, _) = send_pb(&mut c, 227, "POST", "/v1/agent/bearing-report",
+            pb::BearingReport { iface: "w2v5".into(), client: "02:00:00:00:00:01".into(),
+                bearings: vec![pb::BearingObs { bssid: "02:00:00:00:00:02".into(), phase_mdeg: 45000, sigma_mdeg: 12000, frequency_mhz: 5180, method: "cfr".into() }] }.encode_to_vec()).await;
+        assert_eq!(st, "200 OK");
         let (st, _) = send_pb(&mut c, 206, "POST", "/v1/agent/fingerprint",
             pb::FingerprintReport { events: vec![pb::FingerprintEvent { r#type: "arp".into(), vlan: 100, observed_mono_ms: None, frame: vec![0u8; 42] }] }.encode_to_vec()).await;
         assert_eq!(st, "200 OK");

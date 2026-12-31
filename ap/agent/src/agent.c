@@ -53,6 +53,8 @@
 #include "beacon_obs.h"
 #include "locate_req.h"
 #include "range_obs.h"
+#include "bearing_obs.h"
+#include "bearing_capture.h"
 #include "profile_opts.h"
 #include "steer.h"
 #include "iface_cache.h"
@@ -6680,6 +6682,7 @@ static void flush_beacon_obs(void)
 /* Locate request from desired:
  * {"loc_req":{"mac":..,"seq":..,"iface":"w2v102",
  *             "request_beacon":true,"request_ranging":true,
+ *             "request_bearing":true,
  *             "min_range_responders":3,
  *             "range_responders":["aa:..","bb:..",..]}}.
  * Always requests both the 802.11k beacon report and, when the controller
@@ -6720,6 +6723,7 @@ static void run_loc_req(json_object *root)
 		 m[0], m[1], m[2], m[3], m[4], m[5]);
 	bool request_beacon = json_get_bool_or(o, "request_beacon", true);
 	bool request_ranging = json_get_bool_or(o, "request_ranging", false);
+	bool request_bearing = json_get_bool_or(o, "request_bearing", false);
 	uint32_t min_ap = 0;
 	json_object *v = NULL;
 	if (json_object_object_get_ex(o, "min_range_responders", &v) && v)
@@ -6745,7 +6749,7 @@ static void run_loc_req(json_object *root)
 		request_ranging = false;
 	if (min_ap == 0 || min_ap > (uint32_t)nresp || min_ap > 15)
 		min_ap = (uint32_t)(nresp > 15 ? 15 : nresp);
-	if (!request_beacon && !request_ranging)
+	if (!request_beacon && !request_ranging && !request_bearing)
 		return;
 	char key[128];
 	snprintf(key, sizeof(key), "%s|%lld|%s", cmac, seq,
@@ -6784,6 +6788,13 @@ static void run_loc_req(json_object *root)
 					break;
 				}
 			}
+		}
+		if (request_bearing && g_ifaces[i].bssid[0] && g_ifaces[i].channel) {
+			if (bearing_capture_request(cmac, g_ifaces[i].name,
+						    g_ifaces[i].bssid,
+						    g_ifaces[i].op_class,
+						    g_ifaces[i].channel))
+				any_ok = true;
 		}
 		if (request_ranging) {
 			struct blob_buf b = {0};
@@ -7802,6 +7813,8 @@ static json_object *desired_pb_to_json(const wavetail_DesiredState *m)
 			json_object_new_boolean(m->loc_req.request_beacon));
 		json_object_object_add(e, "request_ranging",
 			json_object_new_boolean(m->loc_req.request_ranging));
+		json_object_object_add(e, "request_bearing",
+			json_object_new_boolean(m->loc_req.request_bearing));
 		json_object_object_add(e, "min_range_responders",
 			json_object_new_int((int)m->loc_req.min_range_responders));
 		if (m->loc_req.range_responders_count) {
@@ -8244,6 +8257,31 @@ static void report_ap_info(void)
 	free(msg);
 }
 
+/* Report one compact CSI/CFR phase observation from the capture worker. */
+static void bearing_report_cb(const struct bearing_capture_result *r)
+{
+	if (!r || !g_cfg.controller_count)
+		return;
+	wavetail_BearingReport msg = wavetail_BearingReport_init_zero;
+	copy_str(msg.iface, sizeof(msg.iface), r->iface);
+	copy_str(msg.client, sizeof(msg.client), r->mac);
+	if (msg.bearings_count < (pb_size_t)(sizeof(msg.bearings) /
+					     sizeof(msg.bearings[0]))) {
+		wavetail_BearingObs *o = &msg.bearings[msg.bearings_count++];
+		copy_str(o->bssid, sizeof(o->bssid), r->bssid);
+		o->phase_mdeg = r->phase_mdeg;
+		o->sigma_mdeg = r->sigma_mdeg;
+		o->frequency_mhz = r->freq_mhz;
+		copy_str(o->method, sizeof(o->method), r->method);
+	}
+	if (!msg.bearings_count)
+		return;
+	for (int c = 0; c < g_cfg.controller_count; c++)
+		agent_bus_request_pb_to(c, "POST", "/v1/agent/bearing-report",
+					&msg, wavetail_BearingReport_fields,
+					NULL, NULL);
+}
+
 /* ---- pstore crash-log upload ----
  * After a panic the kernel leaves dmesg-ramoops-* in /sys/fs/pstore. The
  * logd ring dies with the box, so those lines NEVER reach the OTLP logs
@@ -8542,6 +8580,7 @@ int main(int argc, char **argv)
 	}
 
 	bfd_init();
+	bearing_capture_init(bearing_report_cb);
 	poll_eapol(); /* bind monitors only for raw BSSes with stations */
 	eapol_idle_timer.cb = eapol_idle_cb;
 	uloop_timeout_set(&eapol_idle_timer, 1000);

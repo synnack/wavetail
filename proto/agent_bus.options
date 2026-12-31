@@ -70,6 +70,11 @@ wavetail.RangeObs.method max_size:8
 wavetail.RangeReport.iface max_size:32
 wavetail.RangeReport.client max_size:18
 wavetail.RangeReport.ranges max_count:16
+wavetail.BearingObs.bssid max_size:18
+wavetail.BearingObs.method max_size:8
+wavetail.BearingReport.iface max_size:32
+wavetail.BearingReport.client max_size:18
+wavetail.BearingReport.bearings max_count:8
 wavetail.FingerprintEvent.type max_size:16
 wavetail.FingerprintEvent.frame max_size:2048
 wavetail.FingerprintReport.events max_count:16

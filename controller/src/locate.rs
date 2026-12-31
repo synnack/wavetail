@@ -39,6 +39,12 @@ const RANGE_UNKNOWN_SIGMA_M: f64 = 3.0;
 const RANGE_MIN_SIGMA_M: f64 = 0.5;
 const RANGE_MAX_DISTANCE_M: f64 = 4096.0;
 const RANGE_ALLOWED_METHODS: [&str; 2] = ["ftm", "ngp"];
+const BEARING_ALLOWED_METHODS: [&str; 2] = ["csi", "cfr"];
+const BEARING_FREQ_MIN_MHZ: f64 = 2_400.0;
+const BEARING_FREQ_MAX_MHZ: f64 = 7_125.0;
+const BEARING_SIGMA_MIN_DEG: f64 = 5.0;
+const BEARING_SIGMA_MAX_DEG: f64 = 90.0;
+const SPEED_OF_LIGHT_M_S: f64 = 299_792_458.0;
 
 /// Convert RCPI to dBm (802.11-2020 §9.4.2.37: RCPI/2 - 110, saturated at 220).
 #[must_use] pub fn rcpi_to_dbm(rcpi: u32) -> f64 {
@@ -99,6 +105,69 @@ pub struct RangeObservation {
         return Some(m);
     }
     None
+}
+
+/// One vector bearing observation from an AP's CSI/CFR capture.
+/// `phase_deg` is the raw cross-chain phase difference at the channel centre
+/// (chain 1 relative to chain 0), `sigma_deg` its angular uncertainty and
+/// `frequency_mhz` the channel centre frequency. The controller applies the
+/// per-AP/per-band calibration from fleet config to convert phase to a
+/// geometric bearing likelihood (docs/spec/csi-cfr-bearing.md).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BearingObservation {
+    pub bssid: String,
+    pub phase_deg: f64,
+    pub sigma_deg: f64,
+    pub frequency_mhz: f64,
+    pub method: String,
+}
+
+/// Normalize a bearing source name to the wire vocabulary.
+#[must_use] pub fn normalize_bearing_method(method: &str) -> Option<String> {
+    let m = method.trim().to_ascii_lowercase();
+    if m.is_empty() || m == "csi" || m == "mt76" {
+        return Some("csi".into());
+    }
+    if m == "cfr" || m == "ath12k" {
+        return Some("cfr".into());
+    }
+    if BEARING_ALLOWED_METHODS.contains(&m.as_str()) {
+        return Some(m);
+    }
+    None
+}
+
+/// Wrap an angle in degrees into (-180, 180].
+#[must_use] pub fn wrap_angle_deg(angle: f64) -> f64 {
+    let mut a = angle % 360.0;
+    if a > 180.0 {
+        a -= 360.0;
+    } else if a <= -180.0 {
+        a += 360.0;
+    }
+    a
+}
+
+/// Wrap an angle in radians into (-pi, pi].
+fn wrap_angle_rad(angle: f64) -> f64 {
+    let two_pi = 2.0 * std::f64::consts::PI;
+    let mut a = angle % two_pi;
+    if a > std::f64::consts::PI {
+        a -= two_pi;
+    } else if a <= -std::f64::consts::PI {
+        a += two_pi;
+    }
+    a
+}
+
+fn band_for_frequency_mhz(freq_mhz: f64) -> &'static str {
+    if freq_mhz < 3_000.0 {
+        "2g"
+    } else if freq_mhz < 5_925.0 {
+        "5g"
+    } else {
+        "6g"
+    }
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -306,7 +375,19 @@ pub fn localize_with_ranges(
     ranges: &[RangeObservation],
     at: u64,
 ) -> Option<Fix> {
-    if obs.is_empty() && ranges.is_empty() {
+    localize_with_bearings(store, obs, ranges, &[], at)
+}
+
+/// Fused RRM + ranging + CSI/CFR bearing localization. Every available
+/// observation source contributes to the same wall-aware grid likelihood.
+pub fn localize_with_bearings(
+    store: &StateStore,
+    obs: &[Observation],
+    ranges: &[RangeObservation],
+    bearings: &[BearingObservation],
+    at: u64,
+) -> Option<Fix> {
+    if obs.is_empty() && ranges.is_empty() && bearings.is_empty() {
         return None;
     }
     let anchors = anchor_table(store, at);
@@ -343,6 +424,16 @@ pub fn localize_with_ranges(
         ay: f64,
         distance_m: f64,
         sigma_m: f64,
+    }
+    struct BearingMeasured<'a> {
+        bssid: &'a str,
+        floor: &'a str,
+        ax: f64,
+        ay: f64,
+        broadside_rad: f64,
+        phase_scale: f64,
+        measured_phase_rad: f64,
+        sigma_rad: f64,
     }
     let mut measured = Vec::new();
     for o in obs {
@@ -389,7 +480,43 @@ pub fn localize_with_ranges(
             sigma_m,
         });
     }
-    if measured.is_empty() && range_measured.is_empty() {
+    let bearing_anchors = bearing_anchor_table(store, at);
+    let mut bearing_measured = Vec::new();
+    for b in bearings {
+        if !b.phase_deg.is_finite()
+            || !b.sigma_deg.is_finite()
+            || !b.frequency_mhz.is_finite()
+            || !(BEARING_FREQ_MIN_MHZ..=BEARING_FREQ_MAX_MHZ).contains(&b.frequency_mhz)
+            || normalize_bearing_method(&b.method).is_none()
+        {
+            continue;
+        }
+        let key = b.bssid.to_ascii_lowercase();
+        let Some(anchor) = bearing_anchors.get(&key) else { continue };
+        let band = band_for_frequency_mhz(b.frequency_mhz);
+        let Some(cal) = anchor.calibrations.get(band) else { continue };
+        let spacing_m = cal.antenna_spacing_mm / 1000.0;
+        if !(spacing_m.is_finite() && spacing_m > 0.0) {
+            continue;
+        }
+        let broadside_rad = (anchor.azimuth_deg + cal.bearing_offset_deg).to_radians();
+        let phase_scale = 2.0 * std::f64::consts::PI * spacing_m
+            * (b.frequency_mhz * 1e6)
+            / SPEED_OF_LIGHT_M_S;
+        let measured_phase_rad = wrap_angle_deg(b.phase_deg - cal.phase_offset_deg).to_radians();
+        let sigma_deg = b.sigma_deg.clamp(BEARING_SIGMA_MIN_DEG, BEARING_SIGMA_MAX_DEG);
+        bearing_measured.push(BearingMeasured {
+            bssid: &b.bssid,
+            floor: anchor.floor.as_str(),
+            ax: anchor.x,
+            ay: anchor.y,
+            broadside_rad,
+            phase_scale,
+            measured_phase_rad,
+            sigma_rad: sigma_deg.to_radians(),
+        });
+    }
+    if measured.is_empty() && range_measured.is_empty() && bearing_measured.is_empty() {
         return None;
     }
 
@@ -410,7 +537,9 @@ pub fn localize_with_ranges(
         let on_floor_rssi: Vec<&Measured> = measured.iter().filter(|m| m.floor == fp.floor).collect();
         let on_floor_range: Vec<&RangeMeasured> =
             range_measured.iter().filter(|m| m.floor == fp.floor).collect();
-        if on_floor_rssi.is_empty() && on_floor_range.is_empty() {
+        let on_floor_bearing: Vec<&BearingMeasured> =
+            bearing_measured.iter().filter(|m| m.floor == fp.floor).collect();
+        if on_floor_rssi.is_empty() && on_floor_range.is_empty() && on_floor_bearing.is_empty() {
             continue;
         }
         let cols = (fp.width_m / STEP_M).ceil().max(1.0) as usize;
@@ -439,6 +568,19 @@ pub fn localize_with_ranges(
                 for m in &on_floor_range {
                     let d = ((x - m.ax).powi(2) + (y - m.ay).powi(2)).sqrt().max(0.25);
                     let diff = (d - m.distance_m) / m.sigma_m;
+                    sum += diff * diff;
+                }
+                for m in &on_floor_bearing {
+                    // 0 = north (-y), clockwise positive, matching the AP
+                    // placement azimuth convention. A two-chain linear array
+                    // measures sin(phi - broadside), which is inherently
+                    // symmetric about the array axis (two rays in 2D, a cone
+                    // in 3D); wrapping the phase residual preserves that
+                    // (docs/spec/csi-cfr-bearing.md).
+                    let phi = (x - m.ax).atan2(-(y - m.ay));
+                    let predicted = m.phase_scale * (phi - m.broadside_rad).sin();
+                    let residual = wrap_angle_rad(predicted - m.measured_phase_rad);
+                    let diff = residual / m.sigma_rad;
                     sum += diff * diff;
                 }
                 let idx = r * cols + c;
@@ -546,6 +688,7 @@ pub fn localize_with_ranges(
         .iter()
         .map(|m| m.bssid.to_string())
         .chain(range_measured.iter().map(|m| m.bssid.to_string()))
+        .chain(bearing_measured.iter().map(|m| m.bssid.to_string()))
         .collect();
     anchors_used.sort();
     anchors_used.dedup();
@@ -685,6 +828,209 @@ pub fn client_range_observations(store: &StateStore, client: &str, at: u64) -> V
             })
         })
         .collect()
+}
+
+/// Record one bearing observation batch for a client. Entries live 10
+/// minutes, matching beacon and range observations.
+pub fn record_bearing_observations(store: &StateStore, client: &str, obs: &[BearingObservation]) {
+    if obs.is_empty() {
+        return;
+    }
+    let now = crate::now_ms();
+    let key = StateKey::UserField { client: client.to_string(), field: "bearing_obs".into() };
+    let mut map = store
+        .get(&key, now)
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    for o in obs {
+        if !o.phase_deg.is_finite()
+            || !o.sigma_deg.is_finite()
+            || !o.frequency_mhz.is_finite()
+            || !(BEARING_FREQ_MIN_MHZ..=BEARING_FREQ_MAX_MHZ).contains(&o.frequency_mhz)
+        {
+            continue;
+        }
+        let Some(method) = normalize_bearing_method(&o.method) else { continue };
+        map.insert(
+            o.bssid.to_ascii_lowercase(),
+            serde_json::json!({
+                "phase_deg": wrap_angle_deg(o.phase_deg),
+                "sigma_deg": o.sigma_deg,
+                "frequency_mhz": o.frequency_mhz,
+                "method": method,
+                "at_ms": now,
+            }),
+        );
+    }
+    let cutoff = now.saturating_sub(OBS_TTL_MS);
+    map.retain(|_, v| v.get("at_ms").and_then(serde_json::Value::as_u64).unwrap_or(0) >= cutoff);
+    let ttl = Some(now + OBS_STORE_TTL_MS);
+    store.set_local(key, serde_json::Value::Object(map), ttl);
+}
+
+/// The stored, unexpired bearing observations of a client.
+pub fn client_bearing_observations(store: &StateStore, client: &str, at: u64) -> Vec<BearingObservation> {
+    let Some(v) = store.get(
+        &StateKey::UserField { client: client.to_string(), field: "bearing_obs".into() },
+        at,
+    ) else {
+        return Vec::new();
+    };
+    let Some(obj) = v.as_object() else { return Vec::new() };
+    let cutoff = at.saturating_sub(OBS_TTL_MS);
+    obj.iter()
+        .filter_map(|(bssid, e)| {
+            let at_ms = e.get("at_ms").and_then(serde_json::Value::as_u64)?;
+            if at_ms < cutoff {
+                return None;
+            }
+            let phase_deg = e.get("phase_deg").and_then(serde_json::Value::as_f64)?;
+            let sigma_deg = e.get("sigma_deg").and_then(serde_json::Value::as_f64)?;
+            let frequency_mhz = e.get("frequency_mhz").and_then(serde_json::Value::as_f64)?;
+            let method = normalize_bearing_method(
+                e.get("method").and_then(serde_json::Value::as_str).unwrap_or(""),
+            )?;
+            if !phase_deg.is_finite()
+                || !sigma_deg.is_finite()
+                || !frequency_mhz.is_finite()
+                || !(BEARING_FREQ_MIN_MHZ..=BEARING_FREQ_MAX_MHZ).contains(&frequency_mhz)
+            {
+                return None;
+            }
+            Some(BearingObservation {
+                bssid: bssid.clone(),
+                phase_deg,
+                sigma_deg,
+                frequency_mhz,
+                method,
+            })
+        })
+        .collect()
+}
+
+/// One calibrated bearing vector for visualization (rays in world degrees,
+/// 0 = north, clockwise positive). Two-chain arrays have mirror/grating
+/// lobes; each local minimum of the phase likelihood is listed.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct BearingVector {
+    pub bssid: String,
+    pub floor: String,
+    pub x: f64,
+    pub y: f64,
+    pub rays_deg: Vec<f64>,
+    pub sigma_deg: f64,
+    pub method: String,
+}
+
+/// Calibrated bearing vectors for a client's stored observations, used by
+/// the UI to draw the AP-to-client ray likelihoods on the floorplan.
+pub fn client_bearing_vectors(store: &StateStore, client: &str, at: u64) -> Vec<BearingVector> {
+    let obs = client_bearing_observations(store, client, at);
+    if obs.is_empty() {
+        return Vec::new();
+    }
+    let anchors = bearing_anchor_table(store, at);
+    let mut out = Vec::new();
+    for b in obs {
+        let key = b.bssid.to_ascii_lowercase();
+        let Some(anchor) = anchors.get(&key) else { continue };
+        let band = band_for_frequency_mhz(b.frequency_mhz);
+        let Some(cal) = anchor.calibrations.get(band) else { continue };
+        let spacing_m = cal.antenna_spacing_mm / 1000.0;
+        if !(spacing_m.is_finite() && spacing_m > 0.0) {
+            continue;
+        }
+        let broadside_rad = (anchor.azimuth_deg + cal.bearing_offset_deg).to_radians();
+        let phase_scale = 2.0 * std::f64::consts::PI * spacing_m
+            * (b.frequency_mhz * 1e6)
+            / SPEED_OF_LIGHT_M_S;
+        let measured = wrap_angle_deg(b.phase_deg - cal.phase_offset_deg).to_radians();
+        let sigma_deg = b.sigma_deg.clamp(BEARING_SIGMA_MIN_DEG, BEARING_SIGMA_MAX_DEG);
+        let sigma_rad = sigma_deg.to_radians();
+        let mut scores = [0.0_f64; 360];
+        for (deg, score) in scores.iter_mut().enumerate() {
+            let phi = (deg as f64).to_radians();
+            let predicted = phase_scale * (phi - broadside_rad).sin();
+            let residual = wrap_angle_rad(predicted - measured);
+            *score = residual.abs() / sigma_rad;
+        }
+        let mut rays = Vec::new();
+        for deg in 0..360usize {
+            let prev = scores[(deg + 359) % 360];
+            let next = scores[(deg + 1) % 360];
+            if scores[deg] <= prev && scores[deg] <= next && scores[deg] <= 1.5 {
+                rays.push(deg as f64);
+                if rays.len() >= 4 {
+                    break;
+                }
+            }
+        }
+        if rays.is_empty() {
+            if let Some((deg, _)) = scores.iter().enumerate()
+                .min_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+            {
+                rays.push(deg as f64);
+            }
+        }
+        out.push(BearingVector {
+            bssid: b.bssid,
+            floor: anchor.floor.clone(),
+            x: anchor.x,
+            y: anchor.y,
+            rays_deg: rays,
+            sigma_deg,
+            method: b.method,
+        });
+    }
+    out.sort_by(|a, b| a.bssid.cmp(&b.bssid));
+    out
+}
+
+#[derive(Debug, Clone)]
+struct BearingAnchor {
+    floor: String,
+    x: f64,
+    y: f64,
+    azimuth_deg: f64,
+    calibrations: HashMap<String, crate::rf::BearingCalibration>,
+}
+
+/// BSSID → AP placement + per-band bearing calibration.
+fn bearing_anchor_table(store: &StateStore, at: u64) -> HashMap<String, BearingAnchor> {
+    let placements = crate::ui::ap_placements_snapshot(store, at);
+    let mut out = HashMap::new();
+    for (ap, bsses) in crate::neighbor::all_ap_bss(store, at) {
+        let Some((floor, p)) = placements.get(&ap) else { continue };
+        let fleet = store.get(
+            &StateKey::UserField { client: format!("ap:{ap}"), field: "fleet".into() },
+            at,
+        );
+        let Some(cal_json) = fleet
+            .as_ref()
+            .and_then(|v| v.get("bearing_calibrations"))
+        else {
+            continue;
+        };
+        let Ok(calibrations) =
+            serde_json::from_value::<HashMap<String, crate::rf::BearingCalibration>>(cal_json.clone())
+        else {
+            continue;
+        };
+        if calibrations.is_empty() {
+            continue;
+        }
+        let anchor = BearingAnchor {
+            floor: floor.clone(),
+            x: p.x,
+            y: p.y,
+            azimuth_deg: p.azimuth_deg.or(p.facing_deg).unwrap_or(0.0),
+            calibrations,
+        };
+        for b in bsses {
+            out.insert(b.bssid.to_ascii_lowercase(), anchor.clone());
+        }
+    }
+    out
 }
 
 /// Anchor table for lateration: reporting BSSID → (floor, x, y, EIRP dBm).
@@ -961,6 +1307,124 @@ mod tests {
         assert_eq!(ranges[0].method, "ngp");
         assert!((ranges[0].distance_m - 4.5).abs() < 1e-9);
         assert!(client_range_observations(&store, "02:00:00:00:00:01", now + 700_000).is_empty());
+    }
+
+    #[test]
+    fn bearing_observations_expire_and_roundtrip() {
+        let store = StateStore::new("t");
+        record_bearing_observations(
+            &store,
+            "02:00:00:00:00:01",
+            &[
+                BearingObservation {
+                    bssid: "AA:AA:AA:AA:AA:01".into(),
+                    phase_deg: 370.0,
+                    sigma_deg: 15.0,
+                    frequency_mhz: 5180.0,
+                    method: "cfr".into(),
+                },
+                BearingObservation {
+                    bssid: "aa:aa:aa:aa:aa:02".into(),
+                    phase_deg: 0.0,
+                    sigma_deg: 15.0,
+                    frequency_mhz: 100.0,
+                    method: "cfr".into(),
+                },
+                BearingObservation {
+                    bssid: "aa:aa:aa:aa:aa:03".into(),
+                    phase_deg: 0.0,
+                    sigma_deg: 15.0,
+                    frequency_mhz: 5180.0,
+                    method: "bogus".into(),
+                },
+            ],
+        );
+        let now = crate::now_ms();
+        let bearings = client_bearing_observations(&store, "02:00:00:00:00:01", now);
+        assert_eq!(bearings.len(), 1);
+        assert_eq!(bearings[0].bssid, "aa:aa:aa:aa:aa:01");
+        assert_eq!(bearings[0].method, "cfr");
+        assert!((bearings[0].phase_deg - 10.0).abs() < 1e-9, "wrapped phase");
+        assert!(client_bearing_observations(&store, "02:00:00:00:00:01", now + 700_000).is_empty());
+    }
+
+    fn seed_bearing_calibrations(store: &StateStore, spacing_mm: f64, offset_deg: f64) {
+        for ap in ["ap1", "ap2", "ap3"] {
+            store.set_local(
+                StateKey::UserField { client: format!("ap:{ap}"), field: "fleet".into() },
+                serde_json::json!({
+                    "bearing_calibrations": {
+                        "2g": {
+                            "antenna_spacing_mm": spacing_mm,
+                            "phase_offset_deg": offset_deg,
+                            "bearing_offset_deg": 0.0
+                        }
+                    }
+                }),
+                None,
+            );
+        }
+    }
+
+    fn bearing_observations_at(
+        anchors: &HashMap<String, (String, f64, f64, f64)>,
+        x: f64,
+        y: f64,
+        spacing_mm: f64,
+        offset_deg: f64,
+    ) -> Vec<BearingObservation> {
+        let freq_mhz = 2437.0;
+        let scale = 2.0 * std::f64::consts::PI * (spacing_mm / 1000.0)
+            * (freq_mhz * 1e6) / SPEED_OF_LIGHT_M_S;
+        anchors.iter().map(|(bssid, (_, ax, ay, _))| {
+            let phi = (x - ax).atan2(-(y - ay));
+            let phase_deg = (scale * phi.sin() + offset_deg.to_radians()).to_degrees();
+            BearingObservation {
+                bssid: bssid.clone(),
+                phase_deg,
+                sigma_deg: 8.0,
+                frequency_mhz: freq_mhz,
+                method: "cfr".into(),
+            }
+        }).collect()
+    }
+
+    #[test]
+    fn fused_bearings_resolve_position_with_calibration() {
+        let store = three_anchor_store();
+        let now = crate::now_ms();
+        let anchors = anchor_table(&store, now);
+        let truth = (7.0, 9.0);
+        seed_bearing_calibrations(&store, 30.0, 17.0);
+        let bearings = bearing_observations_at(&anchors, truth.0, truth.1, 30.0, 17.0);
+
+        let fix = localize_with_bearings(&store, &[], &[], &bearings, now)
+            .expect("bearing-only fix");
+        assert!(fix.wall_aware);
+        assert!(distance_to(&fix, truth.0, truth.1) < 2.5,
+                "three calibrated bearings must resolve the mirror branches: {fix:?}");
+        assert_eq!(fix.anchors.len(), 3);
+
+        let client = "02:00:00:00:00:77";
+        record_bearing_observations(&store, client, &bearings);
+        let vectors = client_bearing_vectors(&store, client, now);
+        assert_eq!(vectors.len(), 3);
+        for v in &vectors {
+            assert_eq!(v.floor, "0");
+            assert_eq!(v.rays_deg.len(), 2, "two-chain array has two mirror rays: {v:?}");
+            assert_eq!(v.method, "cfr");
+        }
+        // AP1 sees the client at atan2(6, -8) ~= 143.13 deg; its mirror
+        // branch is 36.87 deg.
+        let ap1 = vectors.iter().find(|v| v.bssid == "02:00:00:00:00:01").unwrap();
+        assert!(ap1.rays_deg.iter().any(|d| (*d - 143.0).abs() <= 1.5), "{:?}", ap1.rays_deg);
+        assert!(ap1.rays_deg.iter().any(|d| (*d - 37.0).abs() <= 1.5), "{:?}", ap1.rays_deg);
+
+        // A wrong phase offset without calibration is not used: the same
+        // observations with calibration removed fall back to no fix.
+        let store2 = three_anchor_store();
+        let fix_missing = localize_with_bearings(&store2, &[], &[], &bearings, now);
+        assert!(fix_missing.is_none(), "uncalibrated APs must not invent bearings");
     }
 
     #[test]

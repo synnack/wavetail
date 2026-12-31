@@ -2,6 +2,7 @@ const $ = id => document.getElementById(id);
 let floors = [], profiles = [], materials = [], apInputs = [], fleetAps = [], plannedAps = [], plannedGroups = [], areas = [], currentFloor = '0', currentWallProfile = null, lastPlan = null, simData = null, activeSta = null, vlanNames = {};
 let selectedWallId = null, probePos = null, probeMode = false, placeApMode = false, selectedAp = null, moveApMode = false, simAnim = null, waveAnim = null;
 let locateFix = null; // {mac, floor, x, y, radius_mm} client-position overlay (mm)
+let locateBearings = []; // calibrated AP bearing rays for the active locate
 let locateFocusFloor = null;
 let activeStaBlacklisted = false;
 let csrfToken = '', currentUser = null;
@@ -615,8 +616,9 @@ function renderStaTimeline(el, u) {
 function locateNoteText(fix) {
   if (!fix) return '';
   const where = fix.coarse ? ' near serving AP on floor ' : ' on floor ';
+  const br = locateBearings.length ? ' · ' + locateBearings.length + ' bearing vector' + (locateBearings.length === 1 ? '' : 's') : '';
   return 'Located client ' + (fix.mac || 'client') + where + fix.floor +
-    ' (±' + Math.round(Number(fix.radius_mm || 0)) + ' mm)';
+    ' (±' + Math.round(Number(fix.radius_mm || 0)) + ' mm)' + br;
 }
 
 function updateLocateNote() {
@@ -2664,6 +2666,38 @@ function drawFloor(fp) {
       ctx.beginPath(); ctx.moveTo(tx(probePos.x)-20,ty(probePos.y)); ctx.lineTo(tx(probePos.x)+20,ty(probePos.y));
       ctx.moveTo(tx(probePos.x),ty(probePos.y)-20); ctx.lineTo(tx(probePos.x),ty(probePos.y)+20); ctx.stroke();
     }
+    for (const bv of locateBearings) {
+      if (!bv || bv.floor !== fp.floor || !Array.isArray(bv.rays_deg)) continue;
+      const ax = tx(bv.x), ay = ty(bv.y);
+      const len = Math.hypot(c.width, c.height) * 0.9;
+      const sigma = Math.max(3, Math.min(60, Number(bv.sigma_deg) || 10));
+      for (const ray of bv.rays_deg) {
+        const a = ray * Math.PI / 180;
+        const dx = Math.sin(a), dy = -Math.cos(a);
+        const a0 = (ray - sigma) * Math.PI / 180;
+        const a1 = (ray + sigma) * Math.PI / 180;
+        const rWedge = 85;
+        ctx.fillStyle = 'rgba(123,97,255,0.12)';
+        ctx.beginPath();
+        ctx.moveTo(ax, ay);
+        ctx.lineTo(ax + Math.sin(a0) * rWedge, ay - Math.cos(a0) * rWedge);
+        ctx.arc(ax, ay, rWedge, a0 - Math.PI / 2, a1 - Math.PI / 2);
+        ctx.closePath();
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(123,97,255,0.65)';
+        ctx.lineWidth = 2;
+        ctx.setLineDash([9, 6]);
+        ctx.beginPath(); ctx.moveTo(ax, ay); ctx.lineTo(ax + dx * len, ay + dy * len); ctx.stroke();
+        ctx.setLineDash([]);
+      }
+      ctx.fillStyle = '#5b3fd6';
+      ctx.beginPath(); ctx.arc(ax, ay, 4, 0, Math.PI * 2); ctx.fill();
+      ctx.font = '600 12px sans-serif';
+      const lbl = (bv.method || 'csi').toUpperCase() + ' ±' + Math.round(sigma) + '°';
+      ctx.lineWidth = 3; ctx.strokeStyle = 'rgba(255,255,255,0.9)';
+      ctx.strokeText(lbl, ax + 12, ay + 18);
+      ctx.fillStyle = '#5b3fd6'; ctx.fillText(lbl, ax + 12, ay + 18);
+    }
     if (locateFix && locateFix.floor === fp.floor) {
       const r = Math.max(8, locateFix.radius_mm * scale);
       ctx.fillStyle = 'rgba(198,40,40,0.18)';
@@ -3312,6 +3346,7 @@ async function unblacklistMac(mac) {
 async function locateSta() {
   if (!activeSta) return;
   locateFix = null;
+  locateBearings = [];
   locateFocusFloor = null;
   updateLocateNote();
   try {
@@ -3324,19 +3359,21 @@ async function locateStaPoll() {
   if (!activeSta) return;
   try {
     const r = await api('/v1/ui/locate/' + encodeURIComponent(activeSta));
+    locateBearings = Array.isArray(r.bearing_vectors) ? r.bearing_vectors : [];
     if (r.fix && r.fix.floor) {
       const region = r.fix.region ? r.fix.region.map(poly => poly.map(p => [p[0] * 1000, p[1] * 1000])) : null;
       locateFix = { mac: activeSta, floor: r.fix.floor, x: r.fix.x * 1000, y: r.fix.y * 1000, radius_mm: r.fix.radius_m * 1000, coarse: !!r.coarse, region, wall_aware: !!r.fix.wall_aware };
       locateFocusFloor = r.fix.floor;
       updateLocateNote();
       const coarseNote = r.coarse ? ' (serving AP location; client has no 11k beacon report)' : '';
-      status('located on floor ' + r.fix.floor + ' ±' + Math.round(r.fix.radius_m * 1000) + ' mm' + coarseNote);
+      const bearingNote = locateBearings.length ? ' · ' + locateBearings.length + ' bearing' + (locateBearings.length === 1 ? '' : 's') : '';
+      status('located on floor ' + r.fix.floor + ' ±' + Math.round(r.fix.radius_m * 1000) + ' mm' + bearingNote + coarseNote);
       const fp = floors.find(f=>f.floor===r.fix.floor);
       if (fp && currentFloor === r.fix.floor) drawFloor(fp);
       else if (!$('tab-floorplan').classList.contains('hidden')) { currentFloor = r.fix.floor; selectFloor(r.fix.floor); }
       else goto('/floorplan/' + encodeURIComponent(r.fix.floor));
     } else {
-      status('locating… ' + (r.observed || 0) + ' beacon observations — waiting for AP report');
+      status('locating… ' + (r.observed || 0) + ' beacon, ' + (r.ranges || 0) + ' range, ' + (r.bearings || 0) + ' bearing observations — waiting for AP report');
       setTimeout(locateStaPoll, 3000);
     }
   } catch(e) { /* keep the previous state; button can be pressed again */ }

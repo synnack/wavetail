@@ -215,6 +215,24 @@ message RangeReport {
   uint32 report_mode = 4;
 }
 
+// CSI/CFR vector-bearing observations from the AP that received the STA's
+// frame. phase_mdeg is the raw cross-chain phase difference at the channel
+// centre in millidegrees (chain 1 relative to chain 0), sigma_mdeg its
+// uncertainty. The controller applies per-AP/per-band calibration.
+message BearingObs {
+  string bssid = 1;
+  int32 phase_mdeg = 2;
+  uint32 sigma_mdeg = 3;
+  uint32 frequency_mhz = 4;
+  string method = 5; // "csi" (mt76) or "cfr" (ath12k)
+}
+
+message BearingReport {
+  string iface = 1;
+  string client = 2;
+  repeated BearingObs bearings = 3;
+}
+
 message FingerprintEvent {
   string type = 1;
   uint32 vlan = 2;
@@ -432,6 +450,7 @@ message DesiredLocReq {
   uint32 min_range_responders = 5;
   bool request_ranging = 6;
   bool request_beacon = 7;
+  bool request_bearing = 8;
 }
 
 message DesiredBlacklist {

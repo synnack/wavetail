@@ -877,6 +877,7 @@ async fn route_ui_mode(
                 "seq": now,
                 "request_beacon": true,
                 "request_ranging": !responders.is_empty(),
+                "request_bearing": true,
                 "min_range_responders": responders.len().min(crate::neighbor::MAX_RANGE_RESPONDERS),
                 "range_responders": responders,
             });
@@ -895,8 +896,10 @@ async fn route_ui_mode(
             let now = now_ms();
             let obs = crate::locate::client_observations(store, &canonical, now);
             let ranges = crate::locate::client_range_observations(store, &canonical, now);
+            let bearings = crate::locate::client_bearing_observations(store, &canonical, now);
+            let bearing_vectors = crate::locate::client_bearing_vectors(store, &canonical, now);
             let anchors = crate::locate::anchor_table(store, now);
-            let mut fix = crate::locate::localize_with_ranges(store, &obs, &ranges, now)
+            let mut fix = crate::locate::localize_with_bearings(store, &obs, &ranges, &bearings, now)
                 .or_else(|| crate::locate::laterate(&obs, &anchors));
             let mut coarse = false;
             if fix.is_none() {
@@ -966,6 +969,8 @@ async fn route_ui_mode(
                     "mac": canonical,
                     "observed": obs.len(),
                     "ranges": ranges.len(),
+                    "bearings": bearings.len(),
+                    "bearing_vectors": bearing_vectors,
                     "fix": fix,
                     "coarse": coarse,
                 }),
@@ -2056,6 +2061,7 @@ ap "ap1" {
         assert!(req["seq"].as_u64().is_some());
         assert_eq!(req["request_beacon"], true);
         assert_eq!(req["request_ranging"], false);
+        assert_eq!(req["request_bearing"], true);
         assert!(req["range_responders"].as_array().unwrap().is_empty());
 
         crate::locate::record_observations(
@@ -2066,10 +2072,22 @@ ap "ap1" {
                 rcpi: 120,
             }],
         );
+        crate::locate::record_bearing_observations(
+            &store,
+            mac,
+            &[crate::locate::BearingObservation {
+                bssid: "02:00:00:00:06:01".into(),
+                phase_deg: 20.0,
+                sigma_deg: 10.0,
+                frequency_mhz: 5180.0,
+                method: "cfr".into(),
+            }],
+        );
         let r = route_ui(&backend, "GET", &format!("/v1/ui/locate/{mac}"), b"").await;
         assert!(String::from_utf8_lossy(&r).starts_with("HTTP/1.1 200"));
         let v = json(&r);
         assert_eq!(v["observed"], 1);
+        assert_eq!(v["bearings"], 1);
         assert!(v["fix"].is_null(), "one observation is not enough for a fix");
         assert_eq!(v["coarse"], false);
 
@@ -2151,6 +2169,7 @@ ap "ap1" {
             .expect("loc_req queued");
         assert_eq!(req["request_beacon"], true);
         assert_eq!(req["request_ranging"], true);
+        assert_eq!(req["request_bearing"], true);
         let responders = req["range_responders"].as_array().unwrap();
         assert_eq!(responders.len(), 2, "own + neighbor FTM responder: {req}");
         assert!(responders.iter().any(|v| v == "02:00:00:00:00:01"));

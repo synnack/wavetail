@@ -586,6 +586,45 @@ impl AntennaProfile {
     }
 }
 
+/// Per-AP, per-band phase-array calibration for CSI/CFR bearing estimation.
+/// The agent reports the raw cross-chain phase difference at the channel
+/// centre; the controller removes `phase_offset_deg`, converts it to a
+/// geometric angle with the calibrated antenna spacing, and rotates the
+/// array broadside by the AP's placement azimuth plus `bearing_offset_deg`.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct BearingCalibration {
+    pub antenna_spacing_mm: f64,
+    #[serde(default)]
+    pub phase_offset_deg: f64,
+    #[serde(default)]
+    pub bearing_offset_deg: f64,
+}
+
+impl BearingCalibration {
+    /// # Errors
+    ///
+    /// Returns an error when the calibration values are outside physical
+    /// bounds.
+    pub fn validate(&self, owner: &str) -> Result<(), String> {
+        if !(self.antenna_spacing_mm.is_finite()
+            && (1.0..=1000.0).contains(&self.antenna_spacing_mm))
+        {
+            return Err(format!("{owner}: antenna-spacing-mm out of range"));
+        }
+        if !(self.phase_offset_deg.is_finite()
+            && (-360.0..=360.0).contains(&self.phase_offset_deg))
+        {
+            return Err(format!("{owner}: phase-offset-deg out of range"));
+        }
+        if !(self.bearing_offset_deg.is_finite()
+            && (-360.0..=360.0).contains(&self.bearing_offset_deg))
+        {
+            return Err(format!("{owner}: bearing-offset-deg out of range"));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ApPlacement {
     pub ap: String,

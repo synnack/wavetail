@@ -225,6 +225,25 @@ struct RangeReportEntry {
 }
 
 #[derive(Debug, Deserialize)]
+struct BearingReportRequest {
+    #[allow(dead_code)]
+    iface: String,
+    client: String,
+    #[serde(default)]
+    bearings: Vec<BearingReportEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BearingReportEntry {
+    bssid: String,
+    phase_mdeg: i32,
+    sigma_mdeg: u32,
+    frequency_mhz: u32,
+    #[serde(default)]
+    method: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct BfdReportRequest {
     peer: String,
     up: bool,
@@ -1602,6 +1621,7 @@ fn desired_value_to_pb(v: &serde_json::Value) -> crate::agent_bus_pb::DesiredSta
                 min_range_responders: o.get("min_range_responders").and_then(serde_json::Value::as_u64).unwrap_or(0) as u32,
                 request_ranging: o.get("request_ranging").and_then(serde_json::Value::as_bool).unwrap_or(false),
                 request_beacon: o.get("request_beacon").and_then(serde_json::Value::as_bool).unwrap_or(true),
+                request_bearing: o.get("request_bearing").and_then(serde_json::Value::as_bool).unwrap_or(false),
             })
         }),
         blacklist: arr("blacklist").map(|a| a.iter().filter_map(|e| {
@@ -1862,6 +1882,24 @@ async fn route_proto_impl(
                 report_mode: req.report_mode,
             };
             handle_agent_range(store, conv, client_cn, true)
+        }
+        ("POST", "/v1/agent/bearing-report") => {
+            let req = match crate::agent_bus_pb::BearingReport::decode(body) {
+                Ok(r) => r,
+                Err(e) => return error_response("400 Bad Request", e.to_string()),
+            };
+            let conv = BearingReportRequest {
+                iface: req.iface,
+                client: req.client,
+                bearings: req.bearings.into_iter().map(|r| BearingReportEntry {
+                    bssid: r.bssid,
+                    phase_mdeg: r.phase_mdeg,
+                    sigma_mdeg: r.sigma_mdeg,
+                    frequency_mhz: r.frequency_mhz,
+                    method: r.method,
+                }).collect(),
+            };
+            handle_agent_bearing(store, conv, client_cn, true)
         }
         ("POST", "/v1/agent/keyed") => {
             let req = match crate::agent_bus_pb::KeyedBssList::decode(body) {
@@ -2207,6 +2245,44 @@ fn handle_agent_range(store: &StateStore, req: impl std::borrow::Borrow<RangeRep
         return response_bytes("200 OK", &prost::Message::encode_to_vec(&msg));
     }
     response("200 OK", &serde_json::json!({"ok": true, "ranges": n}))
+}
+
+fn handle_agent_bearing(store: &StateStore, req: impl std::borrow::Borrow<BearingReportRequest>, client_cn: Option<&str>, proto: bool) -> Vec<u8> {
+    let req = req.borrow();
+    let Some(_cn) = client_cn else {
+        return error_response("403 Forbidden", "client certificate CN required");
+    };
+    let Ok(client) = crate::ha::parse_mac(&req.client) else {
+        return error_response("400 Bad Request", "invalid client mac");
+    };
+    let client_s = crate::splitmac::mac_str(&client);
+    let mut obs = Vec::new();
+    for b in &req.bearings {
+        let Ok(bssid) = crate::ha::parse_mac(&b.bssid) else { continue };
+        let Some(method) = crate::locate::normalize_bearing_method(&b.method) else { continue };
+        if b.frequency_mhz < 2400 || b.frequency_mhz > 7125 {
+            continue;
+        }
+        let phase_deg = f64::from(b.phase_mdeg) / 1000.0;
+        let sigma_deg = f64::from(b.sigma_mdeg) / 1000.0;
+        if !(phase_deg.is_finite() && sigma_deg.is_finite() && sigma_deg > 0.0) {
+            continue;
+        }
+        obs.push(crate::locate::BearingObservation {
+            bssid: crate::splitmac::mac_str(&bssid),
+            phase_deg,
+            sigma_deg,
+            frequency_mhz: f64::from(b.frequency_mhz),
+            method,
+        });
+    }
+    let n = obs.len();
+    crate::locate::record_bearing_observations(store, &client_s, &obs);
+    if proto {
+        let msg = crate::agent_bus_pb::GenericResponse { ok: true, ignored: String::new(), count: n as u32, m1_sent: false };
+        return response_bytes("200 OK", &prost::Message::encode_to_vec(&msg));
+    }
+    response("200 OK", &serde_json::json!({"ok": true, "bearings": n}))
 }
 
 fn handle_agent_tk(store: &StateStore, req: impl std::borrow::Borrow<KeyedTkReport>, client_cn: Option<&str>, proto: bool) -> Vec<u8> {
@@ -3610,6 +3686,15 @@ async fn route_inner(
             };
             handle_agent_range(store, req, client_cn, false)
         }
+        ("POST", "/v1/agent/bearing-report") => {
+            // CSI/CFR cross-chain phase vector bearings captured by the
+            // serving AP. Fused with RRM and ranging in locate.
+            let req: BearingReportRequest = match serde_json::from_slice(body) {
+                Ok(r) => r,
+                Err(e) => return error_response("400 Bad Request", e.to_string()),
+            };
+            handle_agent_bearing(store, req, client_cn, false)
+        }
         ("POST", "/v1/agent/tk") => {
             // Controller-handshake FT: hostapd derived the target-BSS PTK/TK
             // during FT reassociation; the agent reports it so the controller
@@ -4057,8 +4142,10 @@ async fn route_read(
             let at = now_ms();
             let obs = crate::locate::client_observations(store, &canonical, at);
             let ranges = crate::locate::client_range_observations(store, &canonical, at);
+            let bearings = crate::locate::client_bearing_observations(store, &canonical, at);
+            let bearing_vectors = crate::locate::client_bearing_vectors(store, &canonical, at);
             let anchors = crate::locate::anchor_table(store, at);
-            let fix = crate::locate::localize_with_ranges(store, &obs, &ranges, at)
+            let fix = crate::locate::localize_with_bearings(store, &obs, &ranges, &bearings, at)
                 .or_else(|| crate::locate::laterate(&obs, &anchors));
             let map_svg = fix.as_ref().and_then(|f| locate_map_svg(store, f, at));
             response(
@@ -4067,6 +4154,8 @@ async fn route_read(
                     "mac": canonical,
                     "observed": obs.len(),
                     "ranges": ranges.len(),
+                    "bearings": bearings.len(),
+                    "bearing_vectors": bearing_vectors,
                     "fix": fix,
                     // Schematic floor plan with the position and its certainty
                     // circle drawn on top (none when unfixed / no floor model).
@@ -7786,6 +7875,54 @@ mod private_psk_api_tests {
             assert_eq!(ppsk["vlan"], 105, "{prof}");
             assert_eq!(ppsk["client_role"], "iot", "{prof}");
         }
+    }
+
+    #[tokio::test]
+    async fn agent_bearing_report_records_bearings_and_read_locate_exposes_count() {
+        let store = std::sync::Arc::new(StateStore::new("bearing-api"));
+        let dir = std::env::temp_dir().join(format!("wavetail-bearing-api-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = std::sync::Arc::new(ConfigManager::new(
+            std::sync::Arc::new(StateStore::new("controller0")),
+            dir.join("fleet.kdl"),
+            crate::config::GitConfig {
+                dir: Some(dir.join("git")),
+                mode: crate::config::GitMode::Local,
+                remote: None,
+                branch: "main".into(),
+                push: false,
+                poll_s: 60,
+            },
+        ));
+        std::fs::write(&cfg.fleet_path, "site \"s\" {}\n").unwrap();
+        cfg.startup().unwrap();
+        let mac = "02:00:00:00:00:01";
+        let body = serde_json::json!({
+            "iface": "w5v5",
+            "client": mac,
+            "bearings": [
+                {"bssid": "02:00:00:00:00:02", "phase_mdeg": 45000, "sigma_mdeg": 12000,
+                 "frequency_mhz": 5180, "method": "cfr"},
+                {"bssid": "02:00:00:00:00:03", "phase_mdeg": -12000, "sigma_mdeg": 8000,
+                 "frequency_mhz": 2437, "method": "mt76"},
+                {"bssid": "not-a-mac", "phase_mdeg": 1000, "sigma_mdeg": 8000,
+                 "frequency_mhz": 2437, "method": "csi"},
+                {"bssid": "02:00:00:00:00:04", "phase_mdeg": 1000, "sigma_mdeg": 8000,
+                 "frequency_mhz": 100, "method": "csi"}
+            ],
+        }).to_string();
+        let resp = route(&store, "POST", "/v1/agent/bearing-report", body.as_bytes(), false, Some("ap1"), None).await;
+        assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200"), "{}", String::from_utf8_lossy(&resp));
+        let now = crate::now_ms();
+        let bearings = crate::locate::client_bearing_observations(&store, mac, now);
+        assert_eq!(bearings.len(), 2, "invalid MAC/frequency must be dropped");
+        assert!(bearings.iter().any(|b| b.method == "cfr" && (b.phase_deg - 45.0).abs() < 1e-9));
+        assert!(bearings.iter().any(|b| b.method == "csi" && (b.phase_deg + 12.0).abs() < 1e-9));
+        let resp = route_read(&store, &cfg, &format!("/v1/read/locate?mac={mac}"), false).await;
+        let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&resp[split + 4..]).unwrap();
+        assert_eq!(v["bearings"], 2);
     }
 
     #[tokio::test]

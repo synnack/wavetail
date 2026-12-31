@@ -781,6 +781,12 @@ pub fn validate_fleet(fleet: &FleetConfig) -> Result<(), String> {
                 return Err(format!("AP '{}': antenna-profile '{}' requires azimuth or facing", ap.name, parsed.as_str()));
             }
         }
+        for (band, calibration) in &ap.bearing_calibrations {
+            if !matches!(band.as_str(), "2g" | "5g" | "6g") {
+                return Err(format!("AP '{}': bearing: unknown band '{band}'", ap.name));
+            }
+            calibration.validate(&format!("AP '{}': bearing '{band}'", ap.name))?;
+        }
         crate::fleet::effective_country(fleet, ap)?;
     }
     Ok(())
@@ -1729,6 +1735,41 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
                 let _ = &key;
                 return Ok(());
             }
+            if segs[2] == "bearing" {
+                if segs.len() != 5 {
+                    return Err(
+                        "usage: set ap <name> bearing <2g|5g|6g> <antenna-spacing-mm|phase-offset-deg|bearing-offset-deg> <value>"
+                            .into(),
+                    );
+                }
+                let band = &segs[3];
+                if !matches!(band.as_str(), "2g" | "5g" | "6g") {
+                    return Err(format!("unknown band '{band}'"));
+                }
+                let prop = &segs[4];
+                if !matches!(
+                    prop.as_str(),
+                    "antenna-spacing-mm" | "phase-offset-deg" | "bearing-offset-deg"
+                ) {
+                    return Err(format!("bearing: unknown property '{prop}'"));
+                }
+                let ap = ensure_root_ap(doc, &segs[1]);
+                let children = ensure_children(ap);
+                let existing = children.nodes_mut().iter_mut().find(|n| {
+                    n.name().value() == "bearing"
+                        && n.get(0).and_then(|v| v.as_string()) == Some(band.as_str())
+                });
+                let child = if let Some(c) = existing {
+                    c
+                } else {
+                    let mut c = new_kdl_node("bearing");
+                    c.push(KdlEntry::new(KdlValue::from(band.as_str())));
+                    push_kdl_child(children, c);
+                    children.nodes_mut().last_mut().unwrap()
+                };
+                set_kdl_property(child, prop, raw)?;
+                return Ok(());
+            }
             let ap = ensure_root_ap(doc, &segs[1]);
             if segs[2] == "radio" {
                 if segs.len() < 4 {
@@ -2270,6 +2311,30 @@ fn delete_kdl_path_inner(doc: &mut KdlDocument, segs: &[String]) -> Result<(), S
                 }
                 return Ok(());
             }
+            if segs[2] == "bearing" {
+                if segs.len() < 4 || segs.len() > 5 {
+                    return Err("usage: delete ap <name> bearing <band> [property]".into());
+                }
+                let band = &segs[3];
+                let children = ap.children_mut().as_mut().ok_or("no bearing entries")?;
+                let before = children.nodes().len();
+                if segs.len() == 4 {
+                    children.nodes_mut().retain(|n| {
+                        !(n.name().value() == "bearing"
+                            && n.get(0).and_then(|v| v.as_string()) == Some(band.as_str()))
+                    });
+                    if children.nodes().len() == before {
+                        return Err(format!("bearing '{band}' not found"));
+                    }
+                    return Ok(());
+                }
+                let bearing = children.nodes_mut().iter_mut().find(|n| {
+                    n.name().value() == "bearing"
+                        && n.get(0).and_then(|v| v.as_string()) == Some(band.as_str())
+                }).ok_or_else(|| format!("bearing '{band}' not found"))?;
+                remove_kdl_property(bearing, &segs[4])?;
+                return Ok(());
+            }
             if segs.len() >= 5 && segs[2] == "radio" {
                 let band = &segs[3];
                 let children = ap.children_mut().as_mut().ok_or("no children")?;
@@ -2758,10 +2823,10 @@ pub fn render_set_commands(text: &str) -> Result<String, String> {
                 let parent = vec!["ap".to_string(), ident];
                 if let Some(cs) = node.children() {
                     for c in cs.nodes() {
-                        if c.name().value() == "radio" {
+                        if c.name().value() == "radio" || c.name().value() == "bearing" {
                             let band = c.get(0).map(kdl_value_set_repr).unwrap_or_default();
                             let mut rparent = parent.clone();
-                            rparent.push("radio".into());
+                            rparent.push(c.name().value().into());
                             rparent.push(band.trim_matches('"').to_string());
                             if let Some(rcs) = c.children() {
                                 for rc in rcs.nodes() {
@@ -4371,6 +4436,38 @@ ap "ap1" {
         assert!(deleted.contains("allowed-channels 1 5 9 13"), "{deleted}");
         let err = set_config_path(BASE, "ap-group.default.radio.5g.allowed-channels", "36,999").unwrap_err();
         assert!(err.contains("invalid channel 999"), "{err}");
+    }
+
+    #[test]
+    fn bearing_calibration_config_paths_roundtrip_and_validate() {
+        let text = set_config_path(BASE, "ap.ap1.bearing.5g.antenna-spacing-mm", "30.0").unwrap();
+        let text = set_config_path(&text, "ap.ap1.bearing.5g.phase-offset-deg", "12.5").unwrap();
+        let text = set_config_path(&text, "ap.ap1.bearing.5g.bearing-offset-deg", "-90").unwrap();
+        assert!(text.contains("bearing \"5g\""), "{text}");
+        let fleet = parse_fleet_text(&text).unwrap();
+        validate_fleet(&fleet).unwrap();
+        let ap = fleet.aps.iter().find(|a| a.name == "ap1").unwrap();
+        let cal = ap.bearing_calibrations["5g"];
+        assert!((cal.antenna_spacing_mm - 30.0).abs() < 1e-9);
+        assert!((cal.phase_offset_deg - 12.5).abs() < 1e-9);
+        assert!((cal.bearing_offset_deg + 90.0).abs() < 1e-9);
+        let cmds = render_set_commands(&text).unwrap();
+        assert!(cmds.contains("set ap ap1 bearing 5g antenna-spacing-mm 30.0"), "{cmds}");
+        let rendered = crate::fleet::render_kdl(&fleet).unwrap();
+        assert!(rendered.contains("bearing \"5g\""), "{rendered}");
+        let reparsed = parse_fleet_text(&rendered).unwrap();
+        let rap = reparsed.aps.iter().find(|a| a.name == "ap1").unwrap();
+        assert!((rap.bearing_calibrations["5g"].antenna_spacing_mm - 30.0).abs() < 1e-9);
+        let bad = set_config_path(&text, "ap.ap1.bearing.5g.antenna-spacing-mm", "0").unwrap();
+        assert!(parse_fleet_text(&bad).unwrap_err().contains("antenna-spacing-mm"));
+        let deleted = delete_config_path(&text, "ap.ap1.bearing.5g.phase-offset-deg").unwrap();
+        let fleet = parse_fleet_text(&deleted).unwrap();
+        let ap = fleet.aps.iter().find(|a| a.name == "ap1").unwrap();
+        assert_eq!(ap.bearing_calibrations["5g"].phase_offset_deg, 0.0);
+        let deleted = delete_config_path(&deleted, "ap.ap1.bearing.5g").unwrap();
+        let fleet = parse_fleet_text(&deleted).unwrap();
+        let ap = fleet.aps.iter().find(|a| a.name == "ap1").unwrap();
+        assert!(!ap.bearing_calibrations.contains_key("5g"));
     }
 
     #[test]

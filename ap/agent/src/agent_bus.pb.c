@@ -103,6 +103,12 @@ PB_BIND(wavetail_RangeObs, wavetail_RangeObs, AUTO)
 PB_BIND(wavetail_RangeReport, wavetail_RangeReport, 2)
 
 
+PB_BIND(wavetail_BearingObs, wavetail_BearingObs, AUTO)
+
+
+PB_BIND(wavetail_BearingReport, wavetail_BearingReport, 2)
+
+
 PB_BIND(wavetail_FingerprintEvent, wavetail_FingerprintEvent, 2)
 
 

@@ -10,8 +10,6 @@
 #endif
 
 /* Struct definitions */
-/* Framed agent bus envelope. Wire framing remains 4-byte big-endian length
- followed by one encoded `AgentBusMessage`. */
 typedef struct _wavetail_Hello {
     char ap[128];
     uint32_t proto;
@@ -22,7 +20,6 @@ typedef struct _wavetail_Request {
     char method[16];
     char path[256];
     pb_bytes_array_t *body;
-    /* 0 = legacy JSON body, 1 = typed protobuf payload for the hot API. */
     uint32_t body_format;
 } wavetail_Request;
 
@@ -36,7 +33,6 @@ typedef struct _wavetail_Push {
     uint64_t id;
     char path[256];
     pb_bytes_array_t *body;
-    /* 0 = legacy JSON body, 1 = typed protobuf payload. */
     uint32_t body_format;
 } wavetail_Push;
 
@@ -61,7 +57,6 @@ typedef struct _wavetail_AgentBusMessage {
 } wavetail_AgentBusMessage;
 
 typedef PB_BYTES_ARRAY_T(512) wavetail_EapolReport_frame_t;
-/* Typed hot-path agent API payloads (`body_format` = 1). */
 typedef struct _wavetail_EapolReport {
     char src[18];
     char dst[18];
@@ -165,7 +160,6 @@ typedef struct _wavetail_AuthResponse {
     wavetail_AuthResponse_frame_t frame;
 } wavetail_AuthResponse;
 
-/* Remaining fixed agent API payloads (`body_format` = 1). */
 typedef struct _wavetail_PmksaGetRequest {
     char mac[18];
     char iface[32];
@@ -230,14 +224,11 @@ typedef struct _wavetail_BeaconReport {
     wavetail_BeaconObs reports[32];
 } wavetail_BeaconReport;
 
-/* 802.11mc FTM / 802.11az NGP ranging observations. Distances and errors are
- normalized to millimetres so the wire format is independent of the
- measurement method's native units. */
 typedef struct _wavetail_RangeObs {
     char bssid[18];
     uint32_t distance_mm;
     uint32_t error_mm;
-    char method[8]; /* "ftm" (802.11mc) or "ngp" (802.11az) */
+    char method[8];
 } wavetail_RangeObs;
 
 typedef struct _wavetail_RangeReport {
@@ -247,6 +238,21 @@ typedef struct _wavetail_RangeReport {
     wavetail_RangeObs ranges[16];
     uint32_t report_mode;
 } wavetail_RangeReport;
+
+typedef struct _wavetail_BearingObs {
+    char bssid[18];
+    int32_t phase_mdeg;
+    uint32_t sigma_mdeg;
+    uint32_t frequency_mhz;
+    char method[8];
+} wavetail_BearingObs;
+
+typedef struct _wavetail_BearingReport {
+    char iface[32];
+    char client[18];
+    pb_size_t bearings_count;
+    wavetail_BearingObs bearings[8];
+} wavetail_BearingReport;
 
 typedef PB_BYTES_ARRAY_T(2048) wavetail_FingerprintEvent_frame_t;
 typedef struct _wavetail_FingerprintEvent {
@@ -483,10 +489,7 @@ typedef struct _wavetail_DesiredNeighborList {
 typedef struct _wavetail_DesiredBtm {
     char mac[18];
     char target[18];
-    /* Legacy single candidate (most preferred), kept for older agents. */
     char neighbor_report[256];
-    /* Full candidate list in descending preference order; each entry carries
- its BSS Transition Candidate Preference subelement. */
     pb_size_t neighbor_reports_count;
     char neighbor_reports[8][256];
 } wavetail_DesiredBtm;
@@ -495,13 +498,12 @@ typedef struct _wavetail_DesiredLocReq {
     char mac[18];
     uint64_t seq;
     char iface[32];
-    /* FTM-capable same-SSID neighbor BSSIDs for an 802.11mc/802.11az range
- report. Both RRM beacon reports and ranging are requested together. */
     pb_size_t range_responders_count;
     char range_responders[16][18];
     uint32_t min_range_responders;
     bool request_ranging;
     bool request_beacon;
+    bool request_bearing;
 } wavetail_DesiredLocReq;
 
 typedef struct _wavetail_DesiredBlacklist {
@@ -609,6 +611,8 @@ extern "C" {
 #define wavetail_BeaconReport_init_default       {"", "", 0, {wavetail_BeaconObs_init_default, wavetail_BeaconObs_init_default, wavetail_BeaconObs_init_default, wavetail_BeaconObs_init_default, wavetail_BeaconObs_init_default, wavetail_BeaconObs_init_default, wavetail_BeaconObs_init_default, wavetail_BeaconObs_init_default, wavetail_BeaconObs_init_default, wavetail_BeaconObs_init_default, wavetail_BeaconObs_init_default, wavetail_BeaconObs_init_default, wavetail_BeaconObs_init_default, wavetail_BeaconObs_init_default, wavetail_BeaconObs_init_default, wavetail_BeaconObs_init_default, wavetail_BeaconObs_init_default, wavetail_BeaconObs_init_default, wavetail_BeaconObs_init_default, wavetail_BeaconObs_init_default, wavetail_BeaconObs_init_default, wavetail_BeaconObs_init_default, wavetail_BeaconObs_init_default, wavetail_BeaconObs_init_default, wavetail_BeaconObs_init_default, wavetail_BeaconObs_init_default, wavetail_BeaconObs_init_default, wavetail_BeaconObs_init_default, wavetail_BeaconObs_init_default, wavetail_BeaconObs_init_default, wavetail_BeaconObs_init_default, wavetail_BeaconObs_init_default}}
 #define wavetail_RangeObs_init_default           {"", 0, 0, ""}
 #define wavetail_RangeReport_init_default        {"", "", 0, {wavetail_RangeObs_init_default, wavetail_RangeObs_init_default, wavetail_RangeObs_init_default, wavetail_RangeObs_init_default, wavetail_RangeObs_init_default, wavetail_RangeObs_init_default, wavetail_RangeObs_init_default, wavetail_RangeObs_init_default, wavetail_RangeObs_init_default, wavetail_RangeObs_init_default, wavetail_RangeObs_init_default, wavetail_RangeObs_init_default, wavetail_RangeObs_init_default, wavetail_RangeObs_init_default, wavetail_RangeObs_init_default, wavetail_RangeObs_init_default}, 0}
+#define wavetail_BearingObs_init_default         {"", 0, 0, 0, ""}
+#define wavetail_BearingReport_init_default      {"", "", 0, {wavetail_BearingObs_init_default, wavetail_BearingObs_init_default, wavetail_BearingObs_init_default, wavetail_BearingObs_init_default, wavetail_BearingObs_init_default, wavetail_BearingObs_init_default, wavetail_BearingObs_init_default, wavetail_BearingObs_init_default}}
 #define wavetail_FingerprintEvent_init_default   {"", 0, false, 0, {0, {0}}}
 #define wavetail_FingerprintReport_init_default  {0, {wavetail_FingerprintEvent_init_default, wavetail_FingerprintEvent_init_default, wavetail_FingerprintEvent_init_default, wavetail_FingerprintEvent_init_default, wavetail_FingerprintEvent_init_default, wavetail_FingerprintEvent_init_default, wavetail_FingerprintEvent_init_default, wavetail_FingerprintEvent_init_default, wavetail_FingerprintEvent_init_default, wavetail_FingerprintEvent_init_default, wavetail_FingerprintEvent_init_default, wavetail_FingerprintEvent_init_default, wavetail_FingerprintEvent_init_default, wavetail_FingerprintEvent_init_default, wavetail_FingerprintEvent_init_default, wavetail_FingerprintEvent_init_default}}
 #define wavetail_KeyedBssEntry_init_default      {"", ""}
@@ -636,7 +640,7 @@ extern "C" {
 #define wavetail_DesiredNeighbor_init_default    {"", "", ""}
 #define wavetail_DesiredNeighborList_init_default {"", 0, {wavetail_DesiredNeighbor_init_default, wavetail_DesiredNeighbor_init_default, wavetail_DesiredNeighbor_init_default, wavetail_DesiredNeighbor_init_default, wavetail_DesiredNeighbor_init_default, wavetail_DesiredNeighbor_init_default, wavetail_DesiredNeighbor_init_default, wavetail_DesiredNeighbor_init_default, wavetail_DesiredNeighbor_init_default, wavetail_DesiredNeighbor_init_default, wavetail_DesiredNeighbor_init_default, wavetail_DesiredNeighbor_init_default, wavetail_DesiredNeighbor_init_default, wavetail_DesiredNeighbor_init_default, wavetail_DesiredNeighbor_init_default, wavetail_DesiredNeighbor_init_default, wavetail_DesiredNeighbor_init_default, wavetail_DesiredNeighbor_init_default, wavetail_DesiredNeighbor_init_default, wavetail_DesiredNeighbor_init_default, wavetail_DesiredNeighbor_init_default, wavetail_DesiredNeighbor_init_default, wavetail_DesiredNeighbor_init_default, wavetail_DesiredNeighbor_init_default, wavetail_DesiredNeighbor_init_default, wavetail_DesiredNeighbor_init_default, wavetail_DesiredNeighbor_init_default, wavetail_DesiredNeighbor_init_default, wavetail_DesiredNeighbor_init_default, wavetail_DesiredNeighbor_init_default, wavetail_DesiredNeighbor_init_default, wavetail_DesiredNeighbor_init_default}}
 #define wavetail_DesiredBtm_init_default         {"", "", "", 0, {"", "", "", "", "", "", "", ""}}
-#define wavetail_DesiredLocReq_init_default      {"", 0, "", 0, {"", "", "", "", "", "", "", "", "", "", "", "", "", "", "", ""}, 0, 0, 0}
+#define wavetail_DesiredLocReq_init_default      {"", 0, "", 0, {"", "", "", "", "", "", "", "", "", "", "", "", "", "", "", ""}, 0, 0, 0, 0}
 #define wavetail_DesiredBlacklist_init_default   {""}
 #define wavetail_DesiredClientAction_init_default {"", "", 0}
 #define wavetail_DesiredMdnsDevice_init_default  {"", 0, {"", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", ""}}
@@ -673,6 +677,8 @@ extern "C" {
 #define wavetail_BeaconReport_init_zero          {"", "", 0, {wavetail_BeaconObs_init_zero, wavetail_BeaconObs_init_zero, wavetail_BeaconObs_init_zero, wavetail_BeaconObs_init_zero, wavetail_BeaconObs_init_zero, wavetail_BeaconObs_init_zero, wavetail_BeaconObs_init_zero, wavetail_BeaconObs_init_zero, wavetail_BeaconObs_init_zero, wavetail_BeaconObs_init_zero, wavetail_BeaconObs_init_zero, wavetail_BeaconObs_init_zero, wavetail_BeaconObs_init_zero, wavetail_BeaconObs_init_zero, wavetail_BeaconObs_init_zero, wavetail_BeaconObs_init_zero, wavetail_BeaconObs_init_zero, wavetail_BeaconObs_init_zero, wavetail_BeaconObs_init_zero, wavetail_BeaconObs_init_zero, wavetail_BeaconObs_init_zero, wavetail_BeaconObs_init_zero, wavetail_BeaconObs_init_zero, wavetail_BeaconObs_init_zero, wavetail_BeaconObs_init_zero, wavetail_BeaconObs_init_zero, wavetail_BeaconObs_init_zero, wavetail_BeaconObs_init_zero, wavetail_BeaconObs_init_zero, wavetail_BeaconObs_init_zero, wavetail_BeaconObs_init_zero, wavetail_BeaconObs_init_zero}}
 #define wavetail_RangeObs_init_zero              {"", 0, 0, ""}
 #define wavetail_RangeReport_init_zero           {"", "", 0, {wavetail_RangeObs_init_zero, wavetail_RangeObs_init_zero, wavetail_RangeObs_init_zero, wavetail_RangeObs_init_zero, wavetail_RangeObs_init_zero, wavetail_RangeObs_init_zero, wavetail_RangeObs_init_zero, wavetail_RangeObs_init_zero, wavetail_RangeObs_init_zero, wavetail_RangeObs_init_zero, wavetail_RangeObs_init_zero, wavetail_RangeObs_init_zero, wavetail_RangeObs_init_zero, wavetail_RangeObs_init_zero, wavetail_RangeObs_init_zero, wavetail_RangeObs_init_zero}, 0}
+#define wavetail_BearingObs_init_zero            {"", 0, 0, 0, ""}
+#define wavetail_BearingReport_init_zero         {"", "", 0, {wavetail_BearingObs_init_zero, wavetail_BearingObs_init_zero, wavetail_BearingObs_init_zero, wavetail_BearingObs_init_zero, wavetail_BearingObs_init_zero, wavetail_BearingObs_init_zero, wavetail_BearingObs_init_zero, wavetail_BearingObs_init_zero}}
 #define wavetail_FingerprintEvent_init_zero      {"", 0, false, 0, {0, {0}}}
 #define wavetail_FingerprintReport_init_zero     {0, {wavetail_FingerprintEvent_init_zero, wavetail_FingerprintEvent_init_zero, wavetail_FingerprintEvent_init_zero, wavetail_FingerprintEvent_init_zero, wavetail_FingerprintEvent_init_zero, wavetail_FingerprintEvent_init_zero, wavetail_FingerprintEvent_init_zero, wavetail_FingerprintEvent_init_zero, wavetail_FingerprintEvent_init_zero, wavetail_FingerprintEvent_init_zero, wavetail_FingerprintEvent_init_zero, wavetail_FingerprintEvent_init_zero, wavetail_FingerprintEvent_init_zero, wavetail_FingerprintEvent_init_zero, wavetail_FingerprintEvent_init_zero, wavetail_FingerprintEvent_init_zero}}
 #define wavetail_KeyedBssEntry_init_zero         {"", ""}
@@ -700,7 +706,7 @@ extern "C" {
 #define wavetail_DesiredNeighbor_init_zero       {"", "", ""}
 #define wavetail_DesiredNeighborList_init_zero   {"", 0, {wavetail_DesiredNeighbor_init_zero, wavetail_DesiredNeighbor_init_zero, wavetail_DesiredNeighbor_init_zero, wavetail_DesiredNeighbor_init_zero, wavetail_DesiredNeighbor_init_zero, wavetail_DesiredNeighbor_init_zero, wavetail_DesiredNeighbor_init_zero, wavetail_DesiredNeighbor_init_zero, wavetail_DesiredNeighbor_init_zero, wavetail_DesiredNeighbor_init_zero, wavetail_DesiredNeighbor_init_zero, wavetail_DesiredNeighbor_init_zero, wavetail_DesiredNeighbor_init_zero, wavetail_DesiredNeighbor_init_zero, wavetail_DesiredNeighbor_init_zero, wavetail_DesiredNeighbor_init_zero, wavetail_DesiredNeighbor_init_zero, wavetail_DesiredNeighbor_init_zero, wavetail_DesiredNeighbor_init_zero, wavetail_DesiredNeighbor_init_zero, wavetail_DesiredNeighbor_init_zero, wavetail_DesiredNeighbor_init_zero, wavetail_DesiredNeighbor_init_zero, wavetail_DesiredNeighbor_init_zero, wavetail_DesiredNeighbor_init_zero, wavetail_DesiredNeighbor_init_zero, wavetail_DesiredNeighbor_init_zero, wavetail_DesiredNeighbor_init_zero, wavetail_DesiredNeighbor_init_zero, wavetail_DesiredNeighbor_init_zero, wavetail_DesiredNeighbor_init_zero, wavetail_DesiredNeighbor_init_zero}}
 #define wavetail_DesiredBtm_init_zero            {"", "", "", 0, {"", "", "", "", "", "", "", ""}}
-#define wavetail_DesiredLocReq_init_zero         {"", 0, "", 0, {"", "", "", "", "", "", "", "", "", "", "", "", "", "", "", ""}, 0, 0, 0}
+#define wavetail_DesiredLocReq_init_zero         {"", 0, "", 0, {"", "", "", "", "", "", "", "", "", "", "", "", "", "", "", ""}, 0, 0, 0, 0}
 #define wavetail_DesiredBlacklist_init_zero      {""}
 #define wavetail_DesiredClientAction_init_zero   {"", "", 0}
 #define wavetail_DesiredMdnsDevice_init_zero     {"", 0, {"", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", ""}}
@@ -824,6 +830,14 @@ extern "C" {
 #define wavetail_RangeReport_client_tag          2
 #define wavetail_RangeReport_ranges_tag          3
 #define wavetail_RangeReport_report_mode_tag     4
+#define wavetail_BearingObs_bssid_tag            1
+#define wavetail_BearingObs_phase_mdeg_tag       2
+#define wavetail_BearingObs_sigma_mdeg_tag       3
+#define wavetail_BearingObs_frequency_mhz_tag    4
+#define wavetail_BearingObs_method_tag           5
+#define wavetail_BearingReport_iface_tag         1
+#define wavetail_BearingReport_client_tag        2
+#define wavetail_BearingReport_bearings_tag      3
 #define wavetail_FingerprintEvent_type_tag       1
 #define wavetail_FingerprintEvent_vlan_tag       2
 #define wavetail_FingerprintEvent_observed_mono_ms_tag 3
@@ -952,6 +966,7 @@ extern "C" {
 #define wavetail_DesiredLocReq_min_range_responders_tag 5
 #define wavetail_DesiredLocReq_request_ranging_tag 6
 #define wavetail_DesiredLocReq_request_beacon_tag 7
+#define wavetail_DesiredLocReq_request_bearing_tag 8
 #define wavetail_DesiredBlacklist_mac_tag        1
 #define wavetail_DesiredClientAction_mac_tag     1
 #define wavetail_DesiredClientAction_action_tag  2
@@ -1232,6 +1247,23 @@ X(a, STATIC,   SINGULAR, UINT32,   report_mode,       4)
 #define wavetail_RangeReport_DEFAULT NULL
 #define wavetail_RangeReport_ranges_MSGTYPE wavetail_RangeObs
 
+#define wavetail_BearingObs_FIELDLIST(X, a) \
+X(a, STATIC,   SINGULAR, STRING,   bssid,             1) \
+X(a, STATIC,   SINGULAR, INT32,    phase_mdeg,        2) \
+X(a, STATIC,   SINGULAR, UINT32,   sigma_mdeg,        3) \
+X(a, STATIC,   SINGULAR, UINT32,   frequency_mhz,     4) \
+X(a, STATIC,   SINGULAR, STRING,   method,            5)
+#define wavetail_BearingObs_CALLBACK NULL
+#define wavetail_BearingObs_DEFAULT NULL
+
+#define wavetail_BearingReport_FIELDLIST(X, a) \
+X(a, STATIC,   SINGULAR, STRING,   iface,             1) \
+X(a, STATIC,   SINGULAR, STRING,   client,            2) \
+X(a, STATIC,   REPEATED, MESSAGE,  bearings,          3)
+#define wavetail_BearingReport_CALLBACK NULL
+#define wavetail_BearingReport_DEFAULT NULL
+#define wavetail_BearingReport_bearings_MSGTYPE wavetail_BearingObs
+
 #define wavetail_FingerprintEvent_FIELDLIST(X, a) \
 X(a, STATIC,   SINGULAR, STRING,   type,              1) \
 X(a, STATIC,   SINGULAR, UINT32,   vlan,              2) \
@@ -1480,7 +1512,8 @@ X(a, STATIC,   SINGULAR, STRING,   iface,             3) \
 X(a, STATIC,   REPEATED, STRING,   range_responders,   4) \
 X(a, STATIC,   SINGULAR, UINT32,   min_range_responders,   5) \
 X(a, STATIC,   SINGULAR, BOOL,     request_ranging,   6) \
-X(a, STATIC,   SINGULAR, BOOL,     request_beacon,    7)
+X(a, STATIC,   SINGULAR, BOOL,     request_beacon,    7) \
+X(a, STATIC,   SINGULAR, BOOL,     request_bearing,   8)
 #define wavetail_DesiredLocReq_CALLBACK NULL
 #define wavetail_DesiredLocReq_DEFAULT NULL
 
@@ -1581,6 +1614,8 @@ extern const pb_msgdesc_t wavetail_BeaconObs_msg;
 extern const pb_msgdesc_t wavetail_BeaconReport_msg;
 extern const pb_msgdesc_t wavetail_RangeObs_msg;
 extern const pb_msgdesc_t wavetail_RangeReport_msg;
+extern const pb_msgdesc_t wavetail_BearingObs_msg;
+extern const pb_msgdesc_t wavetail_BearingReport_msg;
 extern const pb_msgdesc_t wavetail_FingerprintEvent_msg;
 extern const pb_msgdesc_t wavetail_FingerprintReport_msg;
 extern const pb_msgdesc_t wavetail_KeyedBssEntry_msg;
@@ -1647,6 +1682,8 @@ extern const pb_msgdesc_t wavetail_DesiredState_msg;
 #define wavetail_BeaconReport_fields &wavetail_BeaconReport_msg
 #define wavetail_RangeObs_fields &wavetail_RangeObs_msg
 #define wavetail_RangeReport_fields &wavetail_RangeReport_msg
+#define wavetail_BearingObs_fields &wavetail_BearingObs_msg
+#define wavetail_BearingReport_fields &wavetail_BearingReport_msg
 #define wavetail_FingerprintEvent_fields &wavetail_FingerprintEvent_msg
 #define wavetail_FingerprintReport_fields &wavetail_FingerprintReport_msg
 #define wavetail_KeyedBssEntry_fields &wavetail_KeyedBssEntry_msg
@@ -1697,6 +1734,8 @@ extern const pb_msgdesc_t wavetail_DesiredState_msg;
 #define wavetail_AuthorizePush_size              2432
 #define wavetail_BeaconObs_size                  31
 #define wavetail_BeaconReport_size               1108
+#define wavetail_BearingObs_size                 51
+#define wavetail_BearingReport_size              476
 #define wavetail_BfdReport_size                  67
 #define wavetail_BindingReport_size              177
 #define wavetail_BindingResponse_size            359
@@ -1713,13 +1752,13 @@ extern const pb_msgdesc_t wavetail_DesiredState_msg;
 #define wavetail_DesiredBoolEntry_size           67
 #define wavetail_DesiredBtm_size                 2360
 #define wavetail_DesiredClientAction_size        47
-#define wavetail_DesiredLocReq_size              377
+#define wavetail_DesiredLocReq_size              379
 #define wavetail_DesiredMdnsDevice_size          2099
 #define wavetail_DesiredNeighborList_size        10081
 #define wavetail_DesiredNeighbor_size            311
 #define wavetail_DesiredPrivatePsk_size          188
 #define wavetail_DesiredProfile_size             76085
-#define wavetail_DesiredState_size               8654577
+#define wavetail_DesiredState_size               8654579
 #define wavetail_DesiredUciEntry_size            388
 #define wavetail_DesiredVlanEntry_size           55
 #define wavetail_DesiredVlan_size                36
