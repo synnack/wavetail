@@ -172,6 +172,12 @@ pub struct RadiusProfileConfig {
     pub secret: String,
     /// "udp" (default) or "radsec".
     pub transport: String,
+    /// RadSec client CA/certificate/key paths (independent of the controller PKI).
+    pub ca: String,
+    pub cert: String,
+    pub key: String,
+    /// Optional TLS verification name when it differs from `server`.
+    pub server_name: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -2011,6 +2017,10 @@ pub fn parse_kdl(text: &str) -> Result<FleetConfig, String> {
                             Some(p) => Some(u16::try_from(p)
                                 .map_err(|_| format!("radius-profile '{name}': port {p} out of range"))?),
                         };
+                        let ca = node_field_string(child, &["ca"]).unwrap_or_default();
+                        let cert = node_field_string(child, &["cert"]).unwrap_or_default();
+                        let key = node_field_string(child, &["key"]).unwrap_or_default();
+                        let server_name = node_field_string(child, &["server-name"]);
                         let transport = node_field_string(child, &["transport"])
                             .unwrap_or_else(|| "udp".into())
                             .to_ascii_lowercase();
@@ -2022,7 +2032,8 @@ pub fn parse_kdl(text: &str) -> Result<FleetConfig, String> {
                         if let Some(children) = child.children() {
                             for prop in children.nodes() {
                                 match prop.name().value() {
-                                    "server" | "port" | "secret" | "transport" => {}
+                                    "server" | "port" | "secret" | "transport"
+                                    | "ca" | "cert" | "key" | "server-name" => {}
                                     other => return Err(format!(
                                         "radius-profile '{name}': unknown child node '{other}'"
                                     )),
@@ -2034,8 +2045,13 @@ pub fn parse_kdl(text: &str) -> Result<FleetConfig, String> {
                                 "radius-profile '{name}': server and secret are required"
                             ));
                         }
+                        if cert.trim().is_empty() != key.trim().is_empty() {
+                            return Err(format!(
+                                "radius-profile '{name}': cert and key must both be provided"
+                            ));
+                        }
                         radius_profiles.insert(name, RadiusProfileConfig {
-                            server, port, secret, transport,
+                            server, port, secret, transport, ca, cert, key, server_name,
                         });
                     }
                 }
@@ -2863,6 +2879,18 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
             push_stmt_str(&mut pc, "secret", &rp.secret);
             if rp.transport != "udp" {
                 push_stmt_str(&mut pc, "transport", &rp.transport);
+            }
+            if !rp.ca.is_empty() {
+                push_stmt_str(&mut pc, "ca", &rp.ca);
+            }
+            if !rp.cert.is_empty() {
+                push_stmt_str(&mut pc, "cert", &rp.cert);
+            }
+            if !rp.key.is_empty() {
+                push_stmt_str(&mut pc, "key", &rp.key);
+            }
+            if let Some(sn) = &rp.server_name {
+                push_stmt_str(&mut pc, "server-name", sn);
             }
             n.set_children(pc);
             children.nodes_mut().push(n);
@@ -3754,15 +3782,21 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, Str
             // consumers that require the field do not skip the profile.
             let effective_key = if is_transition { "" } else { profile_cfg.key.as_str() };
             p.insert("key".into(), serde_json::json!(effective_key));
-            let (radius_server, radius_secret, radius_port, radius_transport) =
+            let (radius_server, radius_secret, radius_port, radius_transport,
+                 radius_ca, radius_cert, radius_key, radius_server_name) =
                 if let Some(rp_name) = &profile_cfg.radius_profile {
                     let rp = fleet.radius_profiles.get(rp_name).ok_or_else(|| format!(
                         "ap {}: ssid-profile '{}': unknown radius-profile '{rp_name}'",
                         resolved.name, binding.profile
                     ))?;
-                    (rp.server.as_str(), rp.secret.as_str(), rp.port, rp.transport.as_str())
+                    (
+                        rp.server.as_str(), rp.secret.as_str(), rp.port,
+                        rp.transport.as_str(), rp.ca.as_str(), rp.cert.as_str(),
+                        rp.key.as_str(), rp.server_name.as_deref(),
+                    )
                 } else {
-                    (profile_cfg.radius_server.as_str(), profile_cfg.radius_secret.as_str(), None, "udp")
+                    (profile_cfg.radius_server.as_str(), profile_cfg.radius_secret.as_str(),
+                     None, "udp", "", "", "", None)
                 };
             if !radius_server.is_empty() {
                 p.insert("radius_server".into(), serde_json::json!(radius_server));
@@ -3771,6 +3805,18 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, Str
                     p.insert("radius_port".into(), serde_json::json!(port));
                 }
                 p.insert("radius_transport".into(), serde_json::json!(radius_transport));
+                if !radius_ca.is_empty() {
+                    p.insert("radius_ca".into(), serde_json::json!(radius_ca));
+                }
+                if !radius_cert.is_empty() {
+                    p.insert("radius_cert".into(), serde_json::json!(radius_cert));
+                }
+                if !radius_key.is_empty() {
+                    p.insert("radius_key".into(), serde_json::json!(radius_key));
+                }
+                if let Some(sn) = radius_server_name {
+                    p.insert("radius_server_name".into(), serde_json::json!(sn));
+                }
             }
             p.insert("country".into(), serde_json::json!(resolved.country));
             if let Some(hm) = &binding.htmode {
@@ -5342,6 +5388,10 @@ radius-profiles {
         port 2083
         secret "shared-secret"
         transport "radsec"
+        ca "/etc/wavetail/radsec/ca.crt"
+        cert "/etc/wavetail/radsec/client.crt"
+        key "/etc/wavetail/radsec/client.key"
+        server-name "radius.example.org"
     }
 }
 ssid-profiles {
@@ -5373,6 +5423,10 @@ ap "ap1" {
         assert_eq!(rp.port, Some(2083));
         assert_eq!(rp.secret, "shared-secret");
         assert_eq!(rp.transport, "radsec");
+        assert_eq!(rp.ca, "/etc/wavetail/radsec/ca.crt");
+        assert_eq!(rp.cert, "/etc/wavetail/radsec/client.crt");
+        assert_eq!(rp.key, "/etc/wavetail/radsec/client.key");
+        assert_eq!(rp.server_name.as_deref(), Some("radius.example.org"));
         assert_eq!(fleet.ssid_profiles["corp"].radius_profile.as_deref(), Some("corp-radius"));
         let rendered = render_kdl(&fleet).unwrap();
         assert!(rendered.contains("radius-profile") && rendered.contains("corp-radius"));
@@ -5400,6 +5454,10 @@ ap "ap1" {
         assert_eq!(prof["radius_secret"], "shared-secret");
         assert_eq!(prof["radius_port"], 2083);
         assert_eq!(prof["radius_transport"], "radsec");
+        assert_eq!(prof["radius_ca"], "/etc/wavetail/radsec/ca.crt");
+        assert_eq!(prof["radius_cert"], "/etc/wavetail/radsec/client.crt");
+        assert_eq!(prof["radius_key"], "/etc/wavetail/radsec/client.key");
+        assert_eq!(prof["radius_server_name"], "radius.example.org");
     }
 
     #[test]

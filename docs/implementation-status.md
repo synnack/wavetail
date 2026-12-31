@@ -40,7 +40,7 @@ Two parts:
 - **EAP relay** for controller-handshake enterprise BSSes: the controller is
   the NAS, terminates EAP, drives EAP-TLS/TTLS/PEAP conversations toward the
   RADIUS server configured on each SSID profile (`radius-server` /
-  `radius-secret` or a shared `radius-profile`), over UDP or RadSec, captures
+  `radius-secret` or a shared `radius-profile`), over UDP or RadSec (system/custom CA, optional client cert, RADIUS shared secret), captures
   MSK/PMK, and builds M1/M3.
   Split-MAC (`gre-raw-crypted`) BSSes exchange EAPOL/EAP frames over the
   controller raw path; non-split-MAC controller-handshake BSSes use the

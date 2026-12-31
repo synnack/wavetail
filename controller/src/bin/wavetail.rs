@@ -117,7 +117,7 @@ const SSID_PROPS: &[&str] = &[
     "private-psk",
 ];
 const PRIVATE_PSK_PROPS: &[&str] = &["mac", "key", "vlan", "client-role"];
-const RADIUS_PROFILE_PROPS: &[&str] = &["server", "port", "secret", "transport"];
+const RADIUS_PROFILE_PROPS: &[&str] = &["server", "port", "secret", "transport", "ca", "cert", "key", "server-name"];
 const RADIO_PROFILE_PROPS: &[&str] = &[
     "htmode", "txpower", "channel", "min-rate", "basic-rate", "channel-width",
     "ofdma", "mu-mimo", "airtime-fairness", "beacon-interval", "dtim-period",
@@ -1100,6 +1100,7 @@ fn option_description(tokens: &[&str], opt: &str) -> &'static str {
             "server" => "RADIUS server address",
             "secret" => "RADIUS shared secret",
             "transport" => "RADIUS transport (udp or radsec)",
+            "server-name" => "RadSec TLS server name override",
             "vlan" => "Default VLAN name (or numeric VLAN id)",
             "dynamic-vlan" => "Honor RADIUS Tunnel-Private-Group-ID",
             "ft" | "ieee80211r" => "Enable 802.11r fast BSS transition (FT-EAP/FT-PSK/FT-SAE)",

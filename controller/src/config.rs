@@ -997,6 +997,7 @@ fn coerce_kdl_value(prop: &str, raw: &str) -> Result<KdlValue, String> {
     let string_props = [
         "name", "site", "country", "ssid", "encryption", "tunnel-mode", "htmode", "key",
         "radius-server", "radius-secret", "radius-profile", "server", "secret", "transport",
+        "server-name",
         "floor", "position", "subnet", "controller-port",
         "name-server", "subnet-ipv4", "subnet-ipv6", "dhcp-relay",
         "antenna-profile",

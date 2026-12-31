@@ -39,8 +39,6 @@ use std::time::Duration;
 pub struct EapRelayConfig {
     pub nas_identifier: String,
     pub timeout: Duration,
-    /// mTLS client config for RadSec upstreams (controller certificate).
-    pub tls: Option<Arc<tokio_rustls::rustls::ClientConfig>>,
 }
 
 #[derive(Clone)]
@@ -50,6 +48,38 @@ struct RadiusTarget {
     secret: Arc<Vec<u8>>,
     radsec: bool,
     tls_name: String,
+    tls: Option<Arc<tokio_rustls::rustls::ClientConfig>>,
+}
+
+type RadSecClientKey = (String, String, String);
+type RadSecClientCache = Mutex<HashMap<RadSecClientKey, Arc<tokio_rustls::rustls::ClientConfig>>>;
+static RADSEC_CLIENTS: OnceLock<RadSecClientCache> = OnceLock::new();
+
+fn radsec_client(
+    ca: &str,
+    cert: &str,
+    key: &str,
+) -> Result<Arc<tokio_rustls::rustls::ClientConfig>, String> {
+    let cache_key = (ca.to_string(), cert.to_string(), key.to_string());
+    if let Some(cfg) = RADSEC_CLIENTS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&cache_key).cloned())
+    {
+        return Ok(cfg);
+    }
+    let ca = (!ca.trim().is_empty()).then(|| std::path::Path::new(ca.trim()));
+    let cert = (!cert.trim().is_empty()).then(|| std::path::Path::new(cert.trim()));
+    let key = (!key.trim().is_empty()).then(|| std::path::Path::new(key.trim()));
+    let cfg = crate::transport::client_config_optional_client(ca, cert, key)?;
+    if let Ok(mut map) = RADSEC_CLIENTS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+    {
+        map.insert(cache_key, cfg.clone());
+    }
+    Ok(cfg)
 }
 
 #[cfg(test)]
@@ -67,6 +97,7 @@ pub fn test_set_target(
         secret: Arc::new(secret.to_vec()),
         radsec: false,
         tls_name: String::new(),
+        tls: None,
     });
 }
 
@@ -153,17 +184,38 @@ fn resolve_radius_target(
     if let Some(profile) = crate::ft::profile_for(store, ap_cn, iface, at) {
         let server = profile.radius_server.trim();
         if !server.is_empty() && !profile.radius_secret.is_empty() {
-            if let Ok((upstream, acct_upstream, radsec, tls_name)) = parse_radius_server(
+            if let Ok((upstream, acct_upstream, radsec, host)) = parse_radius_server(
                 server,
                 profile.radius_port,
                 &profile.radius_transport,
             ) {
+                let tls = if radsec {
+                    match radsec_client(
+                        &profile.radius_ca,
+                        &profile.radius_cert,
+                        &profile.radius_key,
+                    ) {
+                        Ok(tls) => Some(tls),
+                        Err(e) => {
+                            eprintln!("eap-relay: RadSec profile TLS config failed: {e}");
+                            return None;
+                        }
+                    }
+                } else {
+                    None
+                };
+                let tls_name = profile
+                    .radius_server_name
+                    .clone()
+                    .filter(|n| !n.trim().is_empty())
+                    .unwrap_or(host);
                 return Some(RadiusTarget {
                     upstream,
                     acct_upstream,
                     secret: Arc::new(profile.radius_secret.as_bytes().to_vec()),
                     radsec,
                     tls_name,
+                    tls,
                 });
             }
         }
@@ -324,7 +376,6 @@ pub fn test_init_timeout(upstream: std::net::SocketAddr, timeout: std::time::Dur
     init(EapRelayConfig {
         nas_identifier: "test-nas".into(),
         timeout,
-        tls: None,
     });
 }
 
@@ -339,7 +390,6 @@ pub fn test_init_target(
     init(EapRelayConfig {
         nas_identifier: "test-nas".into(),
         timeout,
-        tls: None,
     });
 }
 
@@ -2070,7 +2120,7 @@ async fn radsec_connect(
     cfg: &EapRelayConfig,
     target: &RadiusTarget,
 ) -> Result<TlsStream<TcpStream>, String> {
-    let Some(tls) = cfg.tls.clone() else {
+    let Some(tls) = target.tls.clone() else {
         return Err("RadSec client TLS config missing".into());
     };
     let connector = TlsConnector::from(tls);
@@ -4319,7 +4369,7 @@ pub(crate) mod eap_relay_tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn radsec_profile_authenticates_over_mtls() {
+    async fn radsec_profile_authenticates_with_server_cert_and_secret() {
         let _g = TEST_LOCK.lock().await;
         test_reset();
         let tmp = std::env::temp_dir().join(format!("radsec-eap-{}", std::process::id()));
@@ -4350,7 +4400,7 @@ pub(crate) mod eap_relay_tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let acceptor = tokio_rustls::TlsAcceptor::from(
-            crate::transport::server_config(&crt, &key, &ca_crt).unwrap(),
+            crate::transport::ui_server_config(&crt, &key).unwrap(),
         );
         let secret = b"radsec-secret".to_vec();
         let mock_secret = secret.clone();
@@ -4395,14 +4445,13 @@ pub(crate) mod eap_relay_tests {
                 "radius_server": addr.to_string(),
                 "radius_secret": "radsec-secret",
                 "radius_transport": "radsec",
+                "radius_ca": ca_crt.to_string_lossy(),
             }),
             None,
         );
-        let tls = crate::transport::client_config(&crt, &key, &ca_crt).unwrap();
         init(EapRelayConfig {
             nas_identifier: "test-nas".into(),
             timeout: Duration::from_secs(2),
-            tls: Some(tls),
         });
         let out = submit(&store, "ap2", "w2v5", CLIENT, BSSID, eap_identity_resp(1, "walter")).await;
         srv.await.unwrap();
@@ -4494,7 +4543,6 @@ pub(crate) mod eap_relay_tests {
         init(EapRelayConfig {
             nas_identifier: "test-nas".into(),
             timeout: Duration::from_millis(1000),
-            tls: None,
         });
         let out = submit(
             &store, "ap2", "w2v5", CLIENT, BSSID,
@@ -4609,7 +4657,6 @@ pub(crate) mod eap_relay_tests {
         init(EapRelayConfig {
             nas_identifier: "test-nas".into(),
             timeout: Duration::from_millis(150),
-            tls: None,
         });
         let out2 = submit(&store, "ap2", "w2v5", CLIENT, BSSID, eap_md5_resp()).await;
         assert!(out2.is_empty(), "no frames on upstream timeout: {out2:?}");
@@ -4627,7 +4674,6 @@ pub(crate) mod eap_relay_tests {
         init(EapRelayConfig {
             nas_identifier: "test-nas".into(),
             timeout: Duration::from_millis(2000),
-            tls: None,
         });
         let replay = submit(&store, "ap2", "w2v5", CLIENT, BSSID, eap_md5_resp()).await;
         assert_eq!(replay.len(), 1, "fresh challenge on retry");
@@ -4707,6 +4753,7 @@ pub(crate) mod eap_relay_tests {
             secret: Arc::new(SECRET.to_vec()),
             radsec: false,
             tls_name: String::new(),
+            tls: None,
         };
         let target = mktarget(addr);
         // Same target: one session socket per client, reused across calls.
@@ -4813,7 +4860,6 @@ pub(crate) mod eap_relay_tests {
         let cfg = EapRelayConfig {
             nas_identifier: "test-nas".into(),
             timeout,
-            tls: None,
         };
         test_set_target(upstream, acct_upstream, SECRET);
         init(cfg.clone());

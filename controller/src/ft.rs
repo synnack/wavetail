@@ -95,6 +95,10 @@ pub(crate) struct ProfileInfo {
     pub radius_secret: String,
     pub radius_port: Option<u16>,
     pub radius_transport: String,
+    pub radius_ca: String,
+    pub radius_cert: String,
+    pub radius_key: String,
+    pub radius_server_name: Option<String>,
     pub ft: bool,
     pub okc: bool,
     pub controller_handshake: bool,
@@ -161,6 +165,10 @@ fn profile_from_value(v: &serde_json::Value) -> Option<ProfileInfo> {
             .and_then(|x| x.as_str())
             .unwrap_or("udp")
             .to_string(),
+        radius_ca: v.get("radius_ca").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+        radius_cert: v.get("radius_cert").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+        radius_key: v.get("radius_key").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+        radius_server_name: v.get("radius_server_name").and_then(|x| x.as_str()).map(String::from),
         ft: v.get("ft").and_then(serde_json::Value::as_bool).unwrap_or(false),
         okc: v.get("okc").and_then(serde_json::Value::as_bool).unwrap_or(false),
         controller_handshake: v

@@ -105,7 +105,7 @@ agent maps MAC→BSS ifname and calls `wavetail_authorize`.
      (`handle_assoc_keyed`) and inject via the raw path.
   3. **EAP relay** (`eap_relay.rs`, controller-as-NAS): EAPoL type 0
      frames arriving on the raw uplink are routed by BSSID to the relay,
-     which terminates EAP toward the RADIUS server configured on the SSID/radius profile over UDP or RadSec (random Request
+     which terminates EAP toward the RADIUS server configured on the SSID/radius profile over UDP or RadSec with independent TLS credentials (random Request
      Authenticator + mandatory Message-Authenticator per RFC 3579,
      EAP-Message fragmentation, State-attribute session tracking,
      client-retransmit replay). On Access-Accept: MSK/PMK captured,

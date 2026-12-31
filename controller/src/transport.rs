@@ -257,6 +257,49 @@ pub fn client_config_no_cert(ca: &Path) -> Result<Arc<ClientConfig>, String> {
     Ok(Arc::new(cfg))
 }
 
+fn load_system_roots() -> Result<RootCertStore, String> {
+    let path = std::env::var_os("SSL_CERT_FILE").map_or_else(
+        || std::path::PathBuf::from("/etc/ssl/certs/ca-certificates.crt"),
+        std::path::PathBuf::from,
+    );
+    load_roots(&path)
+}
+
+/// TLS client config for an outbound service whose trust and optional client
+/// credentials are independent of the controller PKI. `ca` overrides the
+/// system trust store; `cert`/`key` add mutual TLS when both are supplied.
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
+pub fn client_config_optional_client(
+    ca: Option<&Path>,
+    cert: Option<&Path>,
+    key: Option<&Path>,
+) -> Result<Arc<ClientConfig>, String> {
+    let roots = if let Some(ca) = ca {
+        load_roots(ca)?
+    } else {
+        load_system_roots()?
+    };
+    let provider = ring_provider();
+    let builder = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("client protocol versions: {e}"))?
+        .with_root_certificates(roots);
+    let cfg = match (cert, key) {
+        (Some(cert), Some(key)) => {
+            let certs = load_certs(cert)?;
+            let key = load_key(key)?;
+            builder
+                .with_client_auth_cert(certs, key)
+                .map_err(|e| format!("client cert: {e}"))?
+        }
+        (None, None) => builder.with_no_client_auth(),
+        _ => return Err("TLS client cert and key must both be provided".into()),
+    };
+    Ok(Arc::new(cfg))
+}
+
 async fn write_body<W: AsyncWriteExt + Unpin>(w: &mut W, body: &[u8]) -> std::io::Result<()> {
     if body.len() > MAX_FRAME {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "frame too large"));
