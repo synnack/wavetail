@@ -28,18 +28,9 @@ PROTECTION=wireguard
 [ "$(raw_chunk_size 192.0.2.1 1492)" = 1360 ]
 [ "$(raw_chunk_size 2001:db8::1 1492)" = 1332 ]
 PROTECTION=none
-# IPv6 RA may clamp the effective MTU (e.g. 1500) below the device MTU
-# (2030); raw chunks must leave 80 bytes for IPv6/encap-limit/GRE/Ethernet/
-# chunk headers.
-ip() { echo "2: fake    inet6 2001:db8::1/64 scope global"; }
-cat() {
-    case "$1" in
-        /proc/sys/net/ipv6/conf/fake/mtu) echo 1500 ;;
-        *) command cat "$@" ;;
-    esac
-}
-[ "$(raw_chunk_size 2001:db8::1 2030)" = 1420 ]
-unset -f ip cat
+# IPv6 outer packets carry IPv6 (40) + tunnel encap-limit DSTOPT option (8)
+# + GRE key (8) + inner Ethernet (14) + chunk header (10) = 80 bytes.
+[ "$(raw_chunk_size 2001:db8::1 2030)" = 1900 ]
 detect_underlay_ip() {
     case "$1" in
         *:*) echo 2001:db8::1 ;;

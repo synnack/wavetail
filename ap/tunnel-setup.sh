@@ -543,7 +543,7 @@ restore_brlan_mtu() {
 # reconcile point that wants them, so it loads them explicitly. Failure is
 # non-fatal: the caller falls back to the stock gretap/vxlan path.
 raw_chunk_size() {
-    local mtu="${2:-}" base prot chunk dev v6mtu
+    local mtu="${2:-}" base prot chunk
     [ -n "$mtu" ] || mtu=$(cat /sys/class/net/eth0/mtu 2>/dev/null) || mtu=2030
     case "$mtu" in ''|*[!0-9]*) mtu=2030 ;; esac
     case "${1:-}" in
@@ -551,16 +551,6 @@ raw_chunk_size() {
             # IPv6 (40) + tunnel encap-limit DSTOPT option (8) + GRE key (8)
             # + inner Ethernet (14) + chunk header (10) = 80 bytes.
             base=80
-            # IPv6 router advertisements can clamp the effective MTU below
-            # the Ethernet device MTU; chunks must fit the IPv6 MTU too.
-            dev=$(ip -6 -o addr show 2>/dev/null | awk -v ip="$1" 'index($4, ip "/") == 1 {print $2; exit}')
-            if [ -n "$dev" ]; then
-                v6mtu=$(cat "/proc/sys/net/ipv6/conf/$dev/mtu" 2>/dev/null)
-                case "$v6mtu" in
-                    ''|*[!0-9]*) ;;
-                    *) [ "$v6mtu" -lt "$mtu" ] && mtu="$v6mtu" ;;
-                esac
-            fi
             ;;
         *) base=52 ;;
     esac

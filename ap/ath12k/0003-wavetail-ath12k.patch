@@ -257,7 +257,6 @@ diff --git a/drivers/net/wireless/ath/ath12k/wavetail.c b/drivers/net/wireless/a
 +	u16 id = 0;
 +	u16 flow = 0;
 +	u32 h;
-+	int i;
 +
 +	if (!ndev || !netif_running(ndev))
 +		return false;

@@ -379,45 +379,6 @@ pub fn client_is_splitmac(store: &StateStore, client: &str, at_ms: u64) -> bool 
     }
 }
 
-/// Effective IPv6 MTU of the controller's local underlay endpoint for an AP.
-/// Router advertisements may clamp the IPv6 MTU below the Ethernet device
-/// MTU (e.g. 1500 on a 2030 jumbo port), and an outer IPv6 tunnel packet
-/// larger than that is dropped before the AP can reassemble the raw chunks.
-fn local_ipv6_mtu(store: &StateStore, ap_key: &str, at_ms: u64) -> Option<u32> {
-    let key = format!("local_endpoint:{}", store.controller_id());
-    let local = store
-        .get(&StateKey::UserField { client: ap_key.to_string(), field: key }, at_ms)
-        .or_else(|| {
-            store.get(
-                &StateKey::UserField {
-                    client: ap_key.to_string(),
-                    field: "local_endpoint".into(),
-                },
-                at_ms,
-            )
-        })
-        .and_then(|v| v.as_str().map(str::to_owned))?;
-    let addr: std::net::Ipv6Addr = local.parse().ok()?;
-    let mut hex = String::with_capacity(32);
-    for byte in addr.octets() {
-        use std::fmt::Write as _;
-        write!(&mut hex, "{byte:02x}").ok()?;
-    }
-    let table = std::fs::read_to_string("/proc/net/if_inet6").ok()?;
-    let ifname = table.lines().find_map(|line| {
-        let mut fields = line.split_whitespace();
-        let addr_hex = fields.next()?;
-        let _ifindex = fields.next()?;
-        let _prefix = fields.next()?;
-        let _scope = fields.next()?;
-        let _flags = fields.next()?;
-        let name = fields.next()?;
-        addr_hex.eq_ignore_ascii_case(&hex).then(|| name.to_string())
-    })?;
-    let mtu = std::fs::read_to_string(format!("/proc/sys/net/ipv6/conf/{ifname}/mtu")).ok()?;
-    mtu.trim().parse::<u32>().ok().filter(|v| *v >= 1280)
-}
-
 fn raw_chunk_for_client(store: &StateStore, client: &str, at_ms: u64) -> u16 {
     // Worker shards mirror this field from the supervisor's crypto snapshot.
     if let Some(v) = store
@@ -453,14 +414,9 @@ fn raw_chunk_for_client(store: &StateStore, client: &str, at_ms: u64) -> u16 {
     let ipsec = fleet.get("ap_ipsec").and_then(serde_json::Value::as_bool).unwrap_or(false);
     let wireguard = fleet.get("ap_wireguard").and_then(serde_json::Value::as_bool).unwrap_or(false);
     let outer_v6 = store
-        .get(&StateKey::UserField { client: ap_key.clone(), field: "endpoint".into() }, at_ms)
+        .get(&StateKey::UserField { client: ap_key, field: "endpoint".into() }, at_ms)
         .and_then(|v| v.as_str().and_then(|s| s.parse::<std::net::IpAddr>().ok()))
         .is_some_and(|a| a.is_ipv6());
-    let mtu = if outer_v6 {
-        local_ipv6_mtu(store, &ap_key, at_ms).map_or(mtu, |v6| mtu.min(v6))
-    } else {
-        mtu
-    };
     raw_chunk_size(mtu, ipsec, wireguard, outer_v6) as u16
 }
 
@@ -1700,11 +1656,11 @@ mod tests {
         assert_eq!(raw_chunk_size(1492, false, true, false), 1360);
         assert_eq!(raw_chunk_size(1492, false, true, true), 1332);
         assert_eq!(raw_chunk_size(2030, false, false, false), 1900);
-        // An IPv6 underlay clamped to 1500 by router advertisements must
-        // leave room for IPv6 (40), the tunnel encap-limit DSTOPT option
-        // (8), GRE key header (8), inner Ethernet (14) and chunk header
-        // (10) = 80 bytes.
+        // IPv6 outer packets carry IPv6 (40), the tunnel encap-limit DSTOPT
+        // option (8), GRE key header (8), inner Ethernet (14) and chunk
+        // header (10) = 80 bytes of overhead.
         assert_eq!(raw_chunk_size(1500, false, false, true), 1420);
+        assert_eq!(raw_chunk_size(2030, false, false, true), 1900);
 
         let inline = vec![0x88u8; 1900];
         assert_eq!(chunk_raw_80211(&inline, 1900, 1), vec![inline.clone()]);
