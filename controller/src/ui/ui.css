@@ -5,13 +5,13 @@ header { position:sticky; top:0; z-index:100; display:flex; align-items:center; 
 header .brand img { height:26px; width:auto; display:block; }
 header h1 { font-size:16px; margin:0; color:#fff; }
 header .muted { color:#9fb0c0; }
-header #logout-btn { background:transparent; color:#d7e1ea; border-color:#3d4d5c; }
-header #logout-btn:hover { background:rgba(255,255,255,.08); color:#fff; }
+header #logout-btn { background:#2b3b4b; color:#e7eef5; border-color:#4a5d6f; }
+header #logout-btn:hover { background:#3a4f63; color:#fff; }
 header .pending-badge-btn { background:#f47721; color:#16212c; border-color:#f47721; font-weight:600; }
 header .pending-badge-btn:hover { background:#ff9550; border-color:#ff9550; }
 nav { display:flex; gap:4px; }
-nav button { background:transparent; color:#b8c7d6; border:1px solid transparent; padding:6px 10px; border-radius:6px; cursor:pointer; }
-nav button:hover { background:rgba(255,255,255,.08); color:#fff; }
+nav button { background:#1f2f3f; color:#c9d7e4; border:1px solid #33485b; padding:6px 10px; border-radius:6px; cursor:pointer; }
+nav button:hover { background:#2d4257; color:#fff; border-color:#496176; }
 nav button.active { color:#ffab74; border-color:rgba(244,119,33,.45); background:rgba(244,119,33,.14); font-weight:600; }
 main { padding:16px; }
 .hidden { display:none !important; }
@@ -31,12 +31,13 @@ th.sortable:hover { background:#eef4fb; }
 .panel h2 { font-size:14px; margin:0 0 8px; color:#102a43; }
 input,select,textarea,button { background:#fff; color:var(--fg); border:1px solid var(--line); border-radius:5px; padding:5px 7px; font:inherit; }
 input:focus,select:focus,textarea:focus { outline:2px solid #b9d4f2; border-color:var(--accent); }
-button { cursor:pointer; }
-button:hover { background:#f5f8fc; }
+button { cursor:pointer; background:#e4eefb; color:#102a43; border-color:#9cc0e8; font-weight:500; }
+button:hover { background:#d2e3f7; border-color:#7fb0e4; }
+button:disabled { opacity:.55; cursor:not-allowed; }
 button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
-button.primary:hover { background:#095aa8; }
-button.danger { background:#fff; border-color:#e3b4b4; color:var(--bad); }
-button.danger:hover { background:#fdf1f1; }
+button.primary:hover { background:#095aa8; border-color:#095aa8; }
+button.danger { background:var(--bad); border-color:var(--bad); color:#fff; font-weight:600; }
+button.danger:hover { background:#a51f1f; border-color:#a51f1f; }
 label { color:var(--muted); font-size:12px; display:inline-flex; gap:4px; align-items:center; margin:2px 8px 2px 0; }
 canvas { background:#fff; border:1px solid var(--line); max-width:100%; cursor:crosshair; }
 .mono { font-family:ui-monospace,monospace; }
@@ -114,7 +115,7 @@ pre { white-space:pre-wrap; word-break:break-word; background:#f8fafc; padding:8
 .seg button { border-radius:0; border-right-width:0; }
 .seg button:first-child { border-radius:6px 0 0 6px; }
 .seg button:last-child { border-radius:0 6px 6px 0; border-right-width:1px; }
-.seg button.active { background:var(--soft); color:var(--accent); border-color:#b9d4f2; font-weight:600; }
+.seg button.active { background:var(--accent); color:#fff; border-color:var(--accent); font-weight:600; }
 .w220 { width:220px; }
 .row-note td { color:var(--muted); font-size:11px; text-align:center; padding:6px; background:#f8fafc; }
 .rf-legend { max-width:520px; }
@@ -123,7 +124,7 @@ pre { white-space:pre-wrap; word-break:break-word; background:#f8fafc; padding:8
 .rf-legend-labels { display:flex; justify-content:space-between; font-size:11px; color:var(--muted); margin-top:2px; }
 .fp-toolbar { flex-wrap:wrap; }
 .floor-list { display:flex; gap:4px; flex-wrap:wrap; align-items:center; }
-.floor-list button.active { background:var(--soft); color:var(--accent); border-color:#b9d4f2; font-weight:600; }
+.floor-list button.active { background:var(--accent); color:#fff; border-color:var(--accent); font-weight:600; }
 .fp-panel-left { flex:0 1 360px; }
 .fp-panel-right { flex:1 1 720px; min-width:0; }
 #fp-canvas { width:100%; height:auto; cursor:default; }
@@ -132,8 +133,8 @@ pre { white-space:pre-wrap; word-break:break-word; background:#f8fafc; padding:8
 
 /* Floorplan editor: three-step workflow (walls / areas / APs). */
 .fp-step-nav { display:flex; gap:6px; flex-wrap:wrap; margin-bottom:12px; padding-bottom:10px; border-bottom:1px solid var(--line); }
-.fp-step-btn { flex:1 1 110px; text-align:center; background:#f8fafc; font-weight:600; }
-.fp-step-btn.active { background:var(--soft); color:var(--accent); border-color:#b9d4f2; }
+.fp-step-btn { flex:1 1 110px; text-align:center; font-weight:600; }
+.fp-step-btn.active { background:var(--accent); color:#fff; border-color:var(--accent); }
 .fp-step-panel h3 { font-size:13px; margin:0 0 6px; color:#102a43; }
 .fp-step-panel .fp-section { margin-top:14px; padding-top:12px; border-top:1px solid var(--line); }
 .fp-step-panel .fp-section h3:not(:first-child) { margin-top:12px; }

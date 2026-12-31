@@ -47,6 +47,8 @@
 #define BEARING_QUEUE_MAX 16
 #define BEARING_DEBUGFS_ROOT "/sys/kernel/debug/ieee80211"
 #define BEARING_CFR_TIMEOUT_MS 1800
+#define BEARING_CFR_MULTI_TIMEOUT_MS 300
+#define BEARING_CFR_MULTI_BUDGET_MS 4000
 #define BEARING_MT76_TIMEOUT_MS 1800
 #define BEARING_BG_TIMEOUT_MS 400
 #define BEARING_IDLE_COOLDOWN_MS 30000
@@ -65,6 +67,7 @@ struct bearing_req {
 	char bssid[18];
 	unsigned op_class;
 	unsigned channel;
+	unsigned frame_type;
 	bool background;
 	uint8_t n_macs;
 	char macs[BEARING_CAPTURE_MAX_TARGETS][18];
@@ -225,10 +228,11 @@ static bool write_text(const char *path, const char *text)
 static int capture_ath12k_cfr_pdev(const char *stream, const char *enable,
 				   const char *station, const char *unassoc,
 				   const char *canon, const uint8_t target[6],
+				   uint64_t timeout_ms,
 				   struct bearing_capture_result *out)
 {
 	bool station_set = false, unassoc_set = false;
-	uint64_t deadline = monotonic_ms() + BEARING_CFR_TIMEOUT_MS;
+	uint64_t deadline = monotonic_ms() + timeout_ms;
 	if (!write_text(enable, "1\n"))
 		return 0;
 	for (int sample = 0; sample < BEARING_CAPTURE_MAX_OBS; sample++) {
@@ -311,6 +315,7 @@ disarm:
 }
 
 static int capture_ath12k_cfr(const char *iface, const char *mac,
+			      uint64_t timeout_ms,
 			      struct bearing_capture_result *out)
 {
 	char canon[18];
@@ -340,10 +345,10 @@ static int capture_ath12k_cfr(const char *iface, const char *mac,
 			continue;
 		if (station[0]) {
 			capture_ath12k_cfr_pdev(stream, enable, station, NULL,
-						canon, target, out);
+						canon, target, timeout_ms, out);
 		} else if (access(unassoc, F_OK) == 0) {
 			capture_ath12k_cfr_pdev(stream, enable, NULL, unassoc,
-						canon, target, out);
+						canon, target, timeout_ms, out);
 		}
 	}
 	closedir(pd);
@@ -401,7 +406,6 @@ enum {
 #define MT76_CSI_CFG_FRAME_TYPE 3
 #define MT76_CSI_CFG_STA_FILTER 8
 #define MT76_CSI_CFG_OUTPUT_EVENT 9
-#define MT76_CSI_FRAME_TYPE_QOS_DATA 34
 
 struct mt76_csi_layout {
 	bool connac3;
@@ -770,7 +774,7 @@ static void mt76_collect_pairs(const struct mt76_dump_ctx *ctx,
 static int capture_mt76_csi_multi(const char *iface, const char *bssid,
 				  uint8_t (*targets)[6], int ntargets,
 				  unsigned op_class, unsigned channel,
-				  uint32_t timeout_ms,
+				  uint32_t timeout_ms, unsigned frame_type,
 				  struct bearing_capture_result *results,
 				  int max_results, bool idle_sweep)
 {
@@ -800,13 +804,15 @@ static int capture_mt76_csi_multi(const char *iface, const char *bssid,
 	if (filters_ok && !layout.connac3) {
 		ret = mt76_set_csi(&unl, ifindex, &layout, 2,
 				   MT76_CSI_CFG_FRAME_TYPE, 0,
-				   MT76_CSI_FRAME_TYPE_QOS_DATA, NULL, 0);
+				   frame_type, NULL, 0);
 		if (ret == 0)
 			ret = mt76_set_csi(&unl, ifindex, &layout, 2,
 					   MT76_CSI_CFG_OUTPUT_EVENT, 1, 0,
 					   NULL, 0);
 	}
 	if (filters_ok && layout.connac3) {
+		/* Connac3 uses the active-report type-9 command; the connac2
+		 * frame-type filter value is not exposed there. */
 		const uint8_t *first = ntargets > 0 ? targets[0] : NULL;
 		ret = mt76_set_csi(&unl, ifindex, &layout, 2, 9, 0, 1,
 				   first, 0);
@@ -962,25 +968,59 @@ static void *bearing_worker_main(void *arg)
 						  targets[ntargets]))
 					ntargets++;
 			}
-			struct bearing_capture_result results[BEARING_CAPTURE_MAX_TARGETS];
-			memset(results, 0, sizeof(results));
-			int n = capture_mt76_csi_multi(
-				req.iface, req.bssid,
-				ntargets > 0 ? targets : NULL, ntargets,
-				req.op_class, req.channel,
-				req.background ? BEARING_BG_TIMEOUT_MS :
-						 BEARING_MT76_TIMEOUT_MS,
-				results, BEARING_CAPTURE_MAX_TARGETS,
-				req.background && ntargets == 0);
-			for (int i = 0; i < n; i++)
-				write_result(&results[i]);
+			bool cfr_done = false;
+			if (!req.background && ntargets > 0 &&
+			    access("/sys/module/ath12k", F_OK) == 0) {
+				uint64_t deadline = monotonic_ms() +
+						    BEARING_CFR_MULTI_BUDGET_MS;
+				for (int i = 0; i < ntargets; i++) {
+					uint64_t now = monotonic_ms();
+					if (now >= deadline)
+						break;
+					uint64_t remaining = deadline - now;
+					uint64_t per_target = remaining <
+						BEARING_CFR_MULTI_TIMEOUT_MS ?
+						remaining : BEARING_CFR_MULTI_TIMEOUT_MS;
+					struct bearing_capture_result r;
+					memset(&r, 0, sizeof(r));
+					snprintf(r.mac, sizeof(r.mac), "%s",
+						 req.macs[i]);
+					snprintf(r.iface, sizeof(r.iface), "%s",
+						 req.iface);
+					snprintf(r.bssid, sizeof(r.bssid), "%s",
+						 req.bssid);
+					if (capture_ath12k_cfr(
+						    req.iface, req.macs[i],
+						    per_target, &r) > 0) {
+						cfr_done = true;
+						write_result(&r);
+					}
+				}
+			}
+			if (!cfr_done) {
+				struct bearing_capture_result results[BEARING_CAPTURE_MAX_TARGETS];
+				memset(results, 0, sizeof(results));
+				int n = capture_mt76_csi_multi(
+					req.iface, req.bssid,
+					ntargets > 0 ? targets : NULL, ntargets,
+					req.op_class, req.channel,
+					req.background ? BEARING_BG_TIMEOUT_MS :
+							 BEARING_MT76_TIMEOUT_MS,
+					req.background ? BEARING_FRAME_TYPE_QOS_DATA :
+							 req.frame_type,
+					results, BEARING_CAPTURE_MAX_TARGETS,
+					req.background && ntargets == 0);
+				for (int i = 0; i < n; i++)
+					write_result(&results[i]);
+			}
 		} else {
 			struct bearing_capture_result r;
 			memset(&r, 0, sizeof(r));
 			snprintf(r.mac, sizeof(r.mac), "%s", req.mac);
 			snprintf(r.iface, sizeof(r.iface), "%s", req.iface);
 			snprintf(r.bssid, sizeof(r.bssid), "%s", req.bssid);
-			if (capture_ath12k_cfr(req.iface, req.mac, &r) == 0) {
+			if (capture_ath12k_cfr(req.iface, req.mac,
+					       BEARING_CFR_TIMEOUT_MS, &r) == 0) {
 				uint8_t target[6];
 				char canon[18];
 				if (canonical_mac(req.mac, canon, target)) {
@@ -989,8 +1029,9 @@ static void *bearing_worker_main(void *arg)
 					int n = capture_mt76_csi_multi(
 						req.iface, req.bssid, &target, 1,
 						req.op_class, req.channel,
-						BEARING_MT76_TIMEOUT_MS, &tmp, 1,
-						false);
+						BEARING_MT76_TIMEOUT_MS,
+						BEARING_FRAME_TYPE_QOS_DATA,
+						&tmp, 1, false);
 					if (n > 0) {
 						r.count = tmp.count;
 						memcpy(r.obs, tmp.obs, sizeof(r.obs));
@@ -1086,12 +1127,16 @@ bool bearing_capture_background_request(const char *iface, const char *bssid,
 
 bool bearing_capture_multi_request(const char *iface, const char *bssid,
 				   unsigned op_class, unsigned channel,
-				   const char *const *macs, int n_macs)
+				   const char *const *macs, int n_macs,
+				   unsigned frame_type)
 {
 	if (!g_worker_started || !iface || !bssid || !macs ||
 	    n_macs < 1 || n_macs > BEARING_CAPTURE_MAX_TARGETS)
 		return false;
 	if (!valid_iface(iface) || !op_class || !channel)
+		return false;
+	if (frame_type != BEARING_FRAME_TYPE_BEACON &&
+	    frame_type != BEARING_FRAME_TYPE_QOS_DATA)
 		return false;
 	char cbssid[18], canon[18];
 	uint8_t bytes[6];
@@ -1112,6 +1157,7 @@ bool bearing_capture_multi_request(const char *iface, const char *bssid,
 		snprintf(r->bssid, sizeof(r->bssid), "%s", cbssid);
 		r->op_class = op_class;
 		r->channel = channel;
+		r->frame_type = frame_type;
 		r->n_macs = (uint8_t)n_macs;
 		for (int i = 0; i < n_macs; i++)
 			memcpy(r->macs[i], cmacs[i], sizeof(r->macs[i]));

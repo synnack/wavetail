@@ -1289,46 +1289,49 @@ pub fn floor_verify_progress(store: &StateStore, floor: &str, at: u64) -> Verify
         .filter(|(ap, _)| placements.get(ap).is_some_and(|(fl, _)| fl == floor))
         .collect();
     let total_aps = floor_aps.iter().filter(|(ap, _)| placements.contains_key(ap)).count();
-    let mut bss_info: HashMap<String, (String, String, u32, u32)> = HashMap::new();
+    let mut bss_info: HashMap<String, (String, u32, u32)> = HashMap::new();
+    let mut radio_keys: std::collections::HashSet<(String, u32, u32)> =
+        std::collections::HashSet::new();
     for (ap, bsses) in &floor_aps {
         for b in bsses {
-            if !b.bssid.is_empty() {
-                bss_info.insert(
-                    b.bssid.to_ascii_lowercase(),
-                    (ap.clone(), b.ssid.clone(), b.channel, b.op_class),
-                );
+            if b.bssid.is_empty() || b.channel == 0 || b.op_class == 0 {
+                continue;
             }
+            bss_info.insert(
+                b.bssid.to_ascii_lowercase(),
+                (ap.clone(), b.op_class, b.channel),
+            );
+            radio_keys.insert((ap.clone(), b.op_class, b.channel));
         }
     }
     let mut total_pairs = 0usize;
-    for (obs_ap, obs_ssid, obs_ch, obs_oc) in bss_info.values() {
-        if *obs_ch == 0 || *obs_oc == 0 {
-            continue;
-        }
-        for (target_ap, target_ssid, target_ch, target_oc) in bss_info.values() {
-            if target_ap == obs_ap {
-                continue;
-            }
-            if target_ssid == obs_ssid && target_ch == obs_ch && target_oc == obs_oc {
+    for (obs_ap, obs_op, obs_ch) in &radio_keys {
+        for (target_ap, target_op, target_ch) in &radio_keys {
+            if target_ap != obs_ap && target_op == obs_op && target_ch == obs_ch {
                 total_pairs += 1;
             }
         }
     }
     let mut observed_aps: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut observed_pairs: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+    let mut observed_pairs: std::collections::HashSet<(String, String, u32, u32)> =
+        std::collections::HashSet::new();
     let mut observations = 0usize;
-    for (target_bssid, (target_ap, _, _, _)) in &bss_info {
-        let Some((_, target_ssid, target_ch, target_oc)) = bss_info.get(target_bssid) else { continue };
+    for (target_bssid, (target_ap, target_op, target_ch)) in &bss_info {
         for o in client_bearing_observations(store, target_bssid, at) {
             let obs_bssid = o.bssid.to_ascii_lowercase();
-            let Some((obs_ap, obs_ssid, obs_ch, obs_oc)) = bss_info.get(&obs_bssid) else { continue };
+            let Some((obs_ap, obs_op, obs_ch)) = bss_info.get(&obs_bssid) else { continue };
             if obs_ap == target_ap {
                 continue;
             }
             observations += 1;
             observed_aps.insert(obs_ap.clone());
-            if obs_ssid == target_ssid && obs_ch == target_ch && obs_oc == target_oc {
-                observed_pairs.insert((obs_bssid, target_bssid.clone()));
+            if obs_op == target_op && obs_ch == target_ch {
+                observed_pairs.insert((
+                    obs_ap.clone(),
+                    target_ap.clone(),
+                    *obs_op,
+                    *obs_ch,
+                ));
             }
         }
     }

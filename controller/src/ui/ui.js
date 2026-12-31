@@ -3675,16 +3675,16 @@ document.addEventListener('click', ev => {
       const fl = currentFloor || (floors[0] && floors[0].floor);
       if (!fl) { status('no floorplan selected', 'bad'); break; }
       const ok = window.confirm(
-        'DESTRUCTIVE: Place every radio on floor ' + fl + ' on calibration channels?\n\n' +
-        '2.4 GHz = channel 1\n5 GHz = channel 36\n6 GHz = channel 1\n\n' +
-        'All APs on this floor will share one channel per band for calibration. ' +
+        'DESTRUCTIVE: Place every radio on floor ' + fl + ' on calibration channels and 20 dBm?\n\n' +
+        '2.4 GHz = channel 1 @ 20 dBm\n5 GHz = channel 36 @ 20 dBm\n6 GHz = channel 1 @ 20 dBm\n\n' +
+        'All APs on this floor will share one channel and transmit power per band for calibration. ' +
         'Client traffic may be disrupted until the candidate configuration is reverted or committed. Continue?'
       );
       if (!ok) break;
       api('/v1/ui/floorplans/' + encodeURIComponent(fl) + '/calibration-channels', {method:'POST', body:JSON.stringify({confirm:true})})
         .then(r => {
           const n = (r.changes || []).length;
-          const msg = 'calibration channels staged for ' + n + ' radio(s) on floor ' + fl + ' (2g=1, 5g=36, 6g=1)';
+          const msg = 'calibration channels staged for ' + n + ' radio(s) on floor ' + fl + ' (2g=1, 5g=36, 6g=1, txpower=20 dBm)';
           status(msg);
           const el = $('fp-verify-status');
           if (el) { el.textContent = msg; el.className = 'warn'; }

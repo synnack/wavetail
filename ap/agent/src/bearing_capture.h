@@ -15,6 +15,9 @@
 
 #define BEARING_CAPTURE_MAX_OBS 4
 #define BEARING_CAPTURE_MAX_TARGETS 16
+/* MediaTek CSI frame-type filter value: (subtype << 2) | type. */
+#define BEARING_FRAME_TYPE_BEACON 32u
+#define BEARING_FRAME_TYPE_QOS_DATA 34u
 
 struct bearing_capture_obs {
 	int32_t phase_mdeg;
@@ -43,6 +46,7 @@ bool bearing_capture_background_request(const char *iface, const char *bssid,
 					const char *const *macs, int n_macs);
 bool bearing_capture_multi_request(const char *iface, const char *bssid,
 				   unsigned op_class, unsigned channel,
-				   const char *const *macs, int n_macs);
+				   const char *const *macs, int n_macs,
+				   unsigned frame_type);
 
 #endif /* WAVETAIL_BEARING_CAPTURE_H */

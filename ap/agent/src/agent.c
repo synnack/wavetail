@@ -6815,7 +6815,9 @@ static void run_loc_req(json_object *root)
 				if (bearing_capture_multi_request(
 					    g_ifaces[i].name, g_ifaces[i].bssid,
 					    g_ifaces[i].op_class, g_ifaces[i].channel,
-					    macs, nmacs))
+					    macs, nmacs,
+					    multi_band ? BEARING_FRAME_TYPE_BEACON :
+							 BEARING_FRAME_TYPE_QOS_DATA))
 					any_ok = true;
 			} else if (bearing_capture_request(
 					   cmac, g_ifaces[i].name,

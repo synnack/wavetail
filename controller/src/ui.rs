@@ -1143,47 +1143,49 @@ async fn route_ui_mode(
             }
             let placements = ap_placements_snapshot(store, now);
             let all_bss = crate::neighbor::all_ap_bss(store, now);
+            // One representative BSSID per AP radio (op-class/channel), not
+            // every BSS on the radio.
+            let mut radios: std::collections::HashMap<(String, u32, u32), String> =
+                std::collections::HashMap::new();
+            for (ap, bsses) in &all_bss {
+                if !placements.get(ap).is_some_and(|(fl, _)| fl == floor) {
+                    continue;
+                }
+                for b in bsses {
+                    if b.bssid.is_empty() || b.channel == 0 || b.op_class == 0 {
+                        continue;
+                    }
+                    let key = (ap.clone(), b.op_class, b.channel);
+                    let bssid = b.bssid.to_ascii_lowercase();
+                    radios.entry(key)
+                        .and_modify(|cur| {
+                            if bssid < *cur {
+                                *cur = bssid.clone();
+                            }
+                        })
+                        .or_insert(bssid);
+                }
+            }
             let mut aps = Vec::new();
             for (ap, (fl, _)) in &placements {
                 if fl != *floor {
                     continue;
                 }
-                let Some(obs_bsses) = all_bss
-                    .iter()
-                    .find(|(name, _)| name == ap)
-                    .map(|(_, bsses)| bsses)
-                else {
-                    continue;
-                };
                 let mut targets: Vec<String> = Vec::new();
-                for obs_bss in obs_bsses {
-                    if obs_bss.bssid.is_empty() || obs_bss.channel == 0 || obs_bss.op_class == 0 {
+                for ((obs_ap, op, ch), _) in &radios {
+                    if obs_ap != ap {
                         continue;
                     }
-                    for (other_ap, other_bsses) in &all_bss {
-                        if other_ap == ap
-                            || !placements.get(other_ap).is_some_and(|(f, _)| f == floor)
-                        {
-                            continue;
-                        }
-                        for b in other_bsses {
-                            if b.bssid.is_empty()
-                                || b.ssid != obs_bss.ssid
-                                || b.channel != obs_bss.channel
-                                || b.op_class != obs_bss.op_class
-                            {
-                                continue;
-                            }
-                            let target = b.bssid.to_ascii_lowercase();
-                            if !targets.contains(&target) {
-                                targets.push(target);
-                            }
+                    for ((other_ap, oop, och), bssid) in &radios {
+                        if other_ap != ap && oop == op && och == ch && !targets.contains(bssid) {
+                            targets.push(bssid.clone());
                         }
                     }
                 }
                 if targets.is_empty() {
                     continue;
                 }
+                targets.sort();
                 // Agent protocol carries at most 16 range responders/targets.
                 targets.truncate(16);
                 let mac = targets[0].clone();
@@ -1202,7 +1204,7 @@ async fn route_ui_mode(
                 aps.push(ap.clone());
             }
             aps.sort();
-            json_resp("200 OK", &serde_json::json!({"ok": true, "aps": aps, "bands": "all"}))
+            json_resp("200 OK", &serde_json::json!({"ok": true, "aps": aps, "bands": "all", "bidirectional": true}))
         }
         ("POST", ["floorplans", floor, "calibration-channels"]) => {
             let now = now_ms();
@@ -1228,6 +1230,7 @@ async fn route_ui_mode(
                 Err(e) => return err_resp("400 Bad Request", format!("configuration parse: {e}")),
             };
             const CALIBRATION_CHANNELS: [(&str, u32); 3] = [("2g", 1), ("5g", 36), ("6g", 1)];
+            const CALIBRATION_TX_POWER_DBM: i32 = 20;
             let mut targets: Vec<(String, String, u32)> = Vec::new();
             for (ap_name, (fl, _)) in &placements {
                 if fl != *floor {
@@ -1271,9 +1274,17 @@ async fn route_ui_mode(
             let previous = backend.candidate_text();
             let mut apply_result = Ok(());
             for (ap_name, band, ch) in &targets {
+                let base = format!("ap.{ap_name}.radio.{band}");
                 if let Err(e) = backend.set_path(
-                    &format!("ap.{ap_name}.radio.{band}.channel"),
+                    &format!("{base}.channel"),
                     &ch.to_string(),
+                ) {
+                    apply_result = Err(e);
+                    break;
+                }
+                if let Err(e) = backend.set_path(
+                    &format!("{base}.txpower"),
+                    &CALIBRATION_TX_POWER_DBM.to_string(),
                 ) {
                     apply_result = Err(e);
                     break;
@@ -1292,7 +1303,12 @@ async fn route_ui_mode(
             }
             let changes: Vec<serde_json::Value> = targets
                 .iter()
-                .map(|(ap, band, ch)| serde_json::json!({"ap": ap, "band": band, "channel": ch}))
+                .map(|(ap, band, ch)| serde_json::json!({
+                    "ap": ap,
+                    "band": band,
+                    "channel": ch,
+                    "txpower_dbm": CALIBRATION_TX_POWER_DBM,
+                }))
                 .collect();
             json_resp("200 OK", &serde_json::json!({
                 "ok": true,
@@ -2420,6 +2436,10 @@ ap "ap1" {
                 iface: "w6v2".into(), bssid: "02:00:00:00:00:11".into(), ssid: "net".into(),
                 op_class: 81, channel: 1, ftm_responder: false,
             },
+            crate::neighbor::BssEntry {
+                iface: "w6v5_2".into(), bssid: "02:00:00:00:00:21".into(), ssid: "guest".into(),
+                op_class: 134, channel: 5, ftm_responder: false,
+            },
         ]);
         crate::neighbor::set_ap_bss(&store, "ap2", &[
             crate::neighbor::BssEntry {
@@ -2479,6 +2499,7 @@ ap "ap1" {
         peer_targets.extend(peer["range_responders"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()));
         assert!(peer_targets.iter().any(|v| v == "02:00:00:00:00:01"), "{peer}");
         assert!(peer_targets.iter().any(|v| v == "02:00:00:00:00:11"), "{peer}");
+        assert!(!peer_targets.iter().any(|v| v == "02:00:00:00:00:21"), "one BSS per radio: {peer}");
         let own = store
             .get(&StateKey::UserField { client: "ap:ap1".into(), field: "loc_req".into() }, now_ms())
             .expect("floor verify loc_req for ap1");
@@ -2530,11 +2551,12 @@ ap "ap1" {
         let v = json(&r);
         let changes = v["changes"].as_array().unwrap();
         assert_eq!(changes.len(), 2, "2g and 5g radios on ap1: {v}");
-        assert!(changes.iter().any(|c| c["band"] == "2g" && c["channel"] == 1));
-        assert!(changes.iter().any(|c| c["band"] == "5g" && c["channel"] == 36));
+        assert!(changes.iter().any(|c| c["band"] == "2g" && c["channel"] == 1 && c["txpower_dbm"] == 20));
+        assert!(changes.iter().any(|c| c["band"] == "5g" && c["channel"] == 36 && c["txpower_dbm"] == 20));
         let diff = v["diff"].as_str().unwrap_or("");
         assert!(diff.contains("channel 1"), "{diff}");
         assert!(diff.contains("channel 36"), "{diff}");
+        assert!(diff.contains("txpower 20"), "{diff}");
     }
 
     #[tokio::test]

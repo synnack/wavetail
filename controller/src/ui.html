@@ -299,7 +299,7 @@
             </div>
             <div class="fp-section">
               <h3>Validate AP placement &amp; calibrate CSI</h3>
-              <p class="muted m0">Verify requests location of every AP on this floor from every other AP sharing its channel, across all radio bands. Calibrate solves the bearing calibration for all APs on the floor together. RSSI or range conflicts block calibration until the floorplan or observations are corrected.</p>
+              <p class="muted m0">Verify requests location of every AP on this floor from every other AP sharing its radio channel, across all radio bands, using one representative BSS per radio and bidirectional AP pairs. Calibrate solves the bearing calibration for all APs on the floor together. RSSI or range conflicts block calibration until the floorplan or observations are corrected.</p>
               <div class="row mt8">
                 <button id="fp-verify-btn" data-action="verify-floorplan">Verify floor (all bands)</button>
                 <button id="fp-verify-stop-btn" class="hidden" data-action="stop-verify-floorplan">Stop waiting</button>
@@ -316,9 +316,9 @@
             </div>
             <div class="fp-section">
               <h3>Calibration channel override</h3>
-              <p class="muted m0">Destructive: places every radio on this floor on one shared channel per band (2.4 GHz channel 1, 5 GHz channel 36, 6 GHz channel 1) so APs can hear each other for calibration. This disrupts client traffic until reverted.</p>
+              <p class="muted m0">Destructive: places every radio on this floor on one shared channel per band (2.4 GHz channel 1, 5 GHz channel 36, 6 GHz channel 1) and sets transmit power to 20 dBm so APs can hear each other for calibration. This disrupts client traffic until reverted.</p>
               <div class="row mt8">
-                <button class="danger" data-action="set-calibration-channels">Place all radios on calibration channels (1 / 36 / 1)</button>
+                <button class="danger" data-action="set-calibration-channels">Place all radios on calibration channels (1 / 36 / 1) @ 20 dBm</button>
               </div>
             </div>
           </div>

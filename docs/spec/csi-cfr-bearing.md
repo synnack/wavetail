@@ -115,9 +115,10 @@ The controller broadcasts locate requests to every other AP that has a
 same-SSID BSS on the serving channel/op-class so all APs that can hear the
 client contribute bearings. In the floorplan edit view step 4, **Verify
 floor (all bands)** queues locate requests on every AP on the floor targeting
-every other AP sharing each BSS channel/op-class across all radio bands; the
-agent wildcard interface path selects one interface per distinct channel so
-each band is captured once instead of once per BSS. **Calibrate floor**
+one representative BSSID per other AP radio sharing each channel/op-class,
+in both directions for cross-verification; the agent wildcard interface path
+selects one interface per distinct channel so each band is captured once
+instead of once per BSS. **Calibrate floor**
 jointly solves the bearing calibration (spacing, phase offset and bearing
 offset) for all APs and bands on the floor from those AP-to-AP bearing
 observations and stages the result in the candidate configuration. **Calibrate
@@ -131,9 +132,10 @@ any conflict blocks all calibration updates. Solved updates show old/new phase
 and bearing offsets and are overlaid on the plan together with conflict lines.
 
 The destructive **Place all radios on calibration channels** action requires a
-confirmation dialog and stages per-AP channel overrides of 2.4 GHz channel 1,
-5 GHz channel 36 and 6 GHz channel 1 for every AP placed on the floor, so all
-APs on each band share one channel during calibration. It only stages the
+confirmation dialog and stages per-AP channel and TX-power overrides of
+2.4 GHz channel 1, 5 GHz channel 36, 6 GHz channel 1 and 20 dBm for every AP
+placed on the floor, so all APs on each band share one channel and power level
+during calibration. It only stages the
 candidate configuration; review, commit or discard through the normal pending
 configuration flow.
 
