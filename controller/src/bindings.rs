@@ -2402,6 +2402,9 @@ fn mt76_csi_patch_and_agent_sequence_are_present() {
     ] {
         assert!(patch.contains(marker), "mt76 CSI patch missing: {marker}");
     }
+    let cfr = include_str!("../../ap/agent/src/cfr_obs.h");
+    assert!(cfr.contains("if (len < sizeof(h) + 4u)"),
+        "CFR parser must reject records shorter than header+end magic");
     let agent = include_str!("../../ap/agent/src/bearing_capture.c");
     for marker in [
         "MT76_CSI_CFG_STA_FILTER",

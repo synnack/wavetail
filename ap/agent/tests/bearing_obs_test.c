@@ -214,6 +214,13 @@ static void test_cfr_payload_layouts_and_null(void)
 	memcpy(rec, &h, sizeof(h));
 	memcpy(rec + sizeof(h), &end, 4);
 	assert(!cfr_obs_parse(rec, sizeof(rec), mac, &phase, &sigma, &freq));
+	/* A record shorter than header+end magic must not read past the
+	 * supplied buffer even when metadata length is zero. */
+	h.meta.length = 0;
+	uint8_t shortbuf[sizeof(h)];
+	memcpy(shortbuf, &h, sizeof(h));
+	assert(!cfr_obs_parse(shortbuf, sizeof(shortbuf), mac,
+			      &phase, &sigma, &freq));
 }
 
 int main(void)
