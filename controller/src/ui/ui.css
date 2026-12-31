@@ -142,6 +142,9 @@ pre { white-space:pre-wrap; word-break:break-word; background:#f8fafc; padding:8
 .fp-locate-box { padding-bottom:10px; margin-bottom:10px; border-bottom:1px solid var(--line); }
 .fp-locate-box h3 { font-size:13px; margin:0 0 6px; color:#102a43; }
 .fp-locate-box .row { align-items:center; flex-wrap:wrap; }
+.fp-obs-wrap { max-height:260px; overflow:auto; margin-top:6px; }
+.fp-obs-wrap table { width:100%; font-size:11px; }
+.fp-obs-wrap th, .fp-obs-wrap td { padding:3px 4px; white-space:nowrap; }
 .fp-coverage { margin-top:10px; border-top:1px solid var(--line); padding-top:8px; }
 .fp-coverage > summary { cursor:pointer; color:var(--accent); font-weight:600; }
 .fp-coverage[open] > summary { margin-bottom:8px; }

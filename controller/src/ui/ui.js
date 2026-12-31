@@ -3369,6 +3369,42 @@ async function unblacklistMac(mac) {
   } catch(e) { status(e.message, 'bad'); }
 }
 let locatePollTimer = null;
+function renderLocateRows(rows) {
+  const el = $('fp-locate-obs');
+  const wrap = $('fp-locate-obs-wrap');
+  const empty = $('fp-locate-obs-empty');
+  if (!el || !wrap || !empty) return;
+  rows = Array.isArray(rows) ? rows : [];
+  if (!rows.length) {
+    wrap.classList.add('hidden');
+    empty.classList.remove('hidden');
+    return;
+  }
+  empty.classList.add('hidden');
+  wrap.classList.remove('hidden');
+  const fmt = (v, digits=1) => v == null || !Number.isFinite(Number(v)) ? '-' : Number(v).toFixed(digits);
+  const data = rows.map(a => {
+    const range = a.range_m != null
+      ? fmt(a.range_m, 2) + ' m' + (a.range_error_m != null ? ' ±' + fmt(a.range_error_m, 2) : '') +
+        (a.range_method ? ' (' + a.range_method + ')' : '')
+      : '-';
+    const rays = Array.isArray(a.bearing_rays_deg) && a.bearing_rays_deg.length
+      ? a.bearing_rays_deg.map(d => Math.round(d) + '°').join(' / ') +
+        ' ±' + Math.round(Number(a.bearing_sigma_deg) || 0) + '°' +
+        (a.bearing_method ? ' (' + a.bearing_method + ')' : '')
+      : '-';
+    return [
+      (a.ap || a.bssid || '-') + (a.ap && a.bssid ? '\n' + a.bssid : ''),
+      a.floor || '-',
+      range,
+      a.client_rssi_dbm != null ? fmt(a.client_rssi_dbm) + ' dBm' : '-',
+      a.ap_rssi_dbm != null ? fmt(a.ap_rssi_dbm) + ' dBm' : '-',
+      rays,
+    ];
+  });
+  table(el, ['AP', 'Floor', 'Range', 'Client RSSI (AP→STA)', 'AP RSSI (STA→AP)', 'Bearing vectors'], data, null, {maxRows: 64});
+}
+
 async function locateSta(mac) {
   const target = mac || activeSta || ($('fp-locate-client') ? $('fp-locate-client').value : '');
   if (!target) { status('select a client to locate', 'bad'); return; }
@@ -3377,6 +3413,7 @@ async function locateSta(mac) {
   locateFix = null;
   locateBearings = [];
   locateFocusFloor = null;
+  renderLocateRows([]);
   updateLocateNote();
   try {
     await api('/v1/ui/locate/' + encodeURIComponent(target), {method:'POST', body:'{}'});
@@ -3390,6 +3427,7 @@ async function locateStaPoll(mac) {
   try {
     const r = await api('/v1/ui/locate/' + encodeURIComponent(target));
     locateBearings = Array.isArray(r.bearing_vectors) ? r.bearing_vectors : [];
+    renderLocateRows(r.anchor_rows || []);
     if (r.fix && r.fix.floor) {
       const region = r.fix.region ? r.fix.region.map(poly => poly.map(p => [p[0] * 1000, p[1] * 1000])) : null;
       locateFix = { mac: target, floor: r.fix.floor, x: r.fix.x * 1000, y: r.fix.y * 1000, radius_mm: r.fix.radius_m * 1000, coarse: !!r.coarse, region, wall_aware: !!r.fix.wall_aware };
@@ -3399,9 +3437,13 @@ async function locateStaPoll(mac) {
       const bearingNote = locateBearings.length ? ' · ' + locateBearings.length + ' bearing' + (locateBearings.length === 1 ? '' : 's') : '';
       status('located on floor ' + r.fix.floor + ' ±' + Math.round(r.fix.radius_m * 1000) + ' mm' + bearingNote + coarseNote);
       const fp = floors.find(f=>f.floor===r.fix.floor);
-      if (fp && currentFloor === r.fix.floor) drawFloor(fp);
-      else if (!$('tab-floorplan').classList.contains('hidden')) { currentFloor = r.fix.floor; selectFloor(r.fix.floor); }
-      else goto('/floorplan/' + encodeURIComponent(r.fix.floor));
+      if (!$('tab-floorplan').classList.contains('hidden')) {
+        if (fp && currentFloor === r.fix.floor) drawFloor(fp);
+        else selectFloor(r.fix.floor);
+      } else {
+        locateFocusFloor = r.fix.floor;
+        goto('/floorplan/' + encodeURIComponent(r.fix.floor));
+      }
     } else {
       status('locating ' + target + '… ' + (r.observed || 0) + ' beacon, ' + (r.ranges || 0) + ' range, ' + (r.bearings || 0) + ' bearing observations — waiting for AP report');
       locatePollTimer = setTimeout(() => locateStaPoll(target), 3000);

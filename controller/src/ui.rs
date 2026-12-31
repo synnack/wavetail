@@ -898,6 +898,20 @@ async fn route_ui_mode(
             let ranges = crate::locate::client_range_observations(store, &canonical, now);
             let bearings = crate::locate::client_bearing_observations(store, &canonical, now);
             let bearing_vectors = crate::locate::client_bearing_vectors(store, &canonical, now);
+            let serving_ap = store
+                .get(
+                    &StateKey::UserField { client: canonical.clone(), field: "ap".into() },
+                    now,
+                )
+                .and_then(|v| v.as_str().map(String::from));
+            let ap_rssi_dbm = crate::telemetry::latest_station_signal(&canonical).await;
+            let anchor_rows = crate::locate::client_anchor_rows(
+                store,
+                &canonical,
+                now,
+                serving_ap.as_deref(),
+                ap_rssi_dbm,
+            );
             let anchors = crate::locate::anchor_table(store, now);
             let mut fix = crate::locate::localize_with_bearings(store, &obs, &ranges, &bearings, now)
                 .or_else(|| crate::locate::laterate(&obs, &anchors));
@@ -906,12 +920,6 @@ async fn route_ui_mode(
                 // Clients without 11k support never produce beacon reports.
                 // After one AP poll interval, fall back to the serving AP's
                 // floorplan position as a deliberately coarse fix.
-                let serving_ap = store
-                    .get(
-                        &StateKey::UserField { client: canonical.clone(), field: "ap".into() },
-                        now,
-                    )
-                    .and_then(|v| v.as_str().map(String::from));
                 if let Some(ap) = serving_ap {
                     let req = store.get(
                         &StateKey::UserField { client: format!("ap:{ap}"), field: "loc_req".into() },
@@ -944,7 +952,7 @@ async fn route_ui_mode(
                                     .map_or(3.0, super::rf::AntennaProfile::default_gain_dbi)
                             });
                             let eirp = p.tx_power_dbm.unwrap_or(20.0) + gain;
-                            let radius_m = match crate::telemetry::latest_station_signal(&canonical).await {
+                            let radius_m = match ap_rssi_dbm {
                                 Some(rssi) => crate::locate::rssi_range_m(rssi, eirp, pl_1m)
                                     .map_or(20.0, crate::locate::rssi_outer_radius_m),
                                 None => 20.0,
@@ -971,6 +979,7 @@ async fn route_ui_mode(
                     "ranges": ranges.len(),
                     "bearings": bearings.len(),
                     "bearing_vectors": bearing_vectors,
+                    "anchor_rows": anchor_rows,
                     "fix": fix,
                     "coarse": coarse,
                 }),
@@ -2088,6 +2097,7 @@ ap "ap1" {
         let v = json(&r);
         assert_eq!(v["observed"], 1);
         assert_eq!(v["bearings"], 1);
+        assert!(!v["anchor_rows"].as_array().unwrap().is_empty(), "{v}");
         assert!(v["fix"].is_null(), "one observation is not enough for a fix");
         assert_eq!(v["coarse"], false);
 

@@ -986,6 +986,91 @@ pub fn client_bearing_vectors(store: &StateStore, client: &str, at: u64) -> Vec<
     out
 }
 
+/// One per-AP row for the locate detail table: measured range, both RSSI
+/// directions (client-heard AP RCPI and AP-heard client signal) and the
+/// calibrated bearing ray solutions (two for a 2x2 array).
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct LocateAnchorRow {
+    pub bssid: String,
+    pub ap: String,
+    pub floor: Option<String>,
+    pub range_m: Option<f64>,
+    pub range_error_m: Option<f64>,
+    pub range_method: Option<String>,
+    pub client_rssi_dbm: Option<f64>,
+    pub ap_rssi_dbm: Option<f64>,
+    pub bearing_rays_deg: Vec<f64>,
+    pub bearing_sigma_deg: Option<f64>,
+    pub bearing_method: Option<String>,
+}
+
+/// Collect the per-AP measurements that contributed to a locate result.
+pub fn client_anchor_rows(
+    store: &StateStore,
+    client: &str,
+    at: u64,
+    serving_ap: Option<&str>,
+    ap_rssi_dbm: Option<f64>,
+) -> Vec<LocateAnchorRow> {
+    let anchors = anchor_table(store, at);
+    let mut bssid_to_ap = HashMap::new();
+    for (ap, bsses) in crate::neighbor::all_ap_bss(store, at) {
+        for b in bsses {
+            bssid_to_ap.insert(b.bssid.to_ascii_lowercase(), ap.clone());
+        }
+    }
+    let mut rows: HashMap<String, LocateAnchorRow> = HashMap::new();
+    let row = |bssid: &str| -> LocateAnchorRow {
+        let key = bssid.to_ascii_lowercase();
+        let ap = bssid_to_ap.get(&key).cloned().unwrap_or_default();
+        let floor = anchors.get(&key).map(|(f, _, _, _)| f.clone());
+        LocateAnchorRow {
+            bssid: key,
+            ap,
+            floor,
+            range_m: None,
+            range_error_m: None,
+            range_method: None,
+            client_rssi_dbm: None,
+            ap_rssi_dbm: None,
+            bearing_rays_deg: Vec::new(),
+            bearing_sigma_deg: None,
+            bearing_method: None,
+        }
+    };
+    for o in client_observations(store, client, at) {
+        if o.rcpi == 0 {
+            continue;
+        }
+        let entry = rows.entry(o.bssid.to_ascii_lowercase()).or_insert_with(|| row(&o.bssid));
+        entry.client_rssi_dbm = Some(rcpi_to_dbm(o.rcpi));
+    }
+    for r in client_range_observations(store, client, at) {
+        let entry = rows.entry(r.bssid.to_ascii_lowercase()).or_insert_with(|| row(&r.bssid));
+        entry.range_m = Some(r.distance_m);
+        entry.range_error_m = Some(r.error_m);
+        entry.range_method = Some(r.method);
+    }
+    for v in client_bearing_vectors(store, client, at) {
+        let entry = rows.entry(v.bssid.to_ascii_lowercase()).or_insert_with(|| row(&v.bssid));
+        entry.bearing_rays_deg = v.rays_deg;
+        entry.bearing_sigma_deg = Some(v.sigma_deg);
+        entry.bearing_method = Some(v.method);
+    }
+    if let Some(rssi) = ap_rssi_dbm {
+        if let Some(serving) = serving_ap {
+            for entry in rows.values_mut() {
+                if entry.ap == serving {
+                    entry.ap_rssi_dbm = Some(rssi);
+                }
+            }
+        }
+    }
+    let mut out: Vec<LocateAnchorRow> = rows.into_values().collect();
+    out.sort_by(|a, b| a.ap.cmp(&b.ap).then_with(|| a.bssid.cmp(&b.bssid)));
+    out
+}
+
 #[derive(Debug, Clone)]
 struct BearingAnchor {
     floor: String,
@@ -1425,6 +1510,34 @@ mod tests {
         let store2 = three_anchor_store();
         let fix_missing = localize_with_bearings(&store2, &[], &[], &bearings, now);
         assert!(fix_missing.is_none(), "uncalibrated APs must not invent bearings");
+    }
+
+    #[test]
+    fn anchor_rows_expose_range_rssi_and_bearing_vectors() {
+        let store = three_anchor_store();
+        let now = crate::now_ms();
+        let anchors = anchor_table(&store, now);
+        let truth = (7.0, 9.0);
+        seed_bearing_calibrations(&store, 30.0, 0.0);
+        let client = "02:00:00:00:00:78";
+        record_observations(&store, client, &rcpi_observations_at(&anchors, truth.0, truth.1));
+        record_range_observations(&store, client, &range_observations_at(&anchors, truth.0, truth.1));
+        record_bearing_observations(&store, client,
+            &bearing_observations_at(&anchors, truth.0, truth.1, 30.0, 0.0));
+        let rows = client_anchor_rows(&store, client, now, Some("ap1"), Some(-55.0));
+        assert_eq!(rows.len(), 3);
+        for row in &rows {
+            assert!(!row.ap.is_empty(), "AP name mapped from BSSID: {row:?}");
+            assert_eq!(row.floor.as_deref(), Some("0"));
+            assert!(row.range_m.is_some());
+            assert!(row.client_rssi_dbm.is_some());
+            assert_eq!(row.bearing_rays_deg.len(), 2, "2x2 array gives two solutions: {row:?}");
+            if row.ap == "ap1" {
+                assert_eq!(row.ap_rssi_dbm, Some(-55.0));
+            } else {
+                assert_eq!(row.ap_rssi_dbm, None);
+            }
+        }
     }
 
     #[test]
