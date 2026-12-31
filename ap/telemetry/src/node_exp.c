@@ -23,6 +23,7 @@
 #include <stdarg.h>
 #include <time.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <netdb.h>
 #include <linux/if_ether.h>
 #include <arpa/inet.h>
@@ -1305,6 +1306,7 @@ struct endpoint_state {
 	struct pending_batch batches[8];
 	int head;
 	int count;
+	BIO *bio; /* persistent mTLS connection, rebuilt on failure */
 };
 
 static struct endpoint_state g_endpoint_state[8];
@@ -2059,99 +2061,151 @@ static char *collect_otlp_logs(size_t *out_len)
 	return (char *)request.data;
 }
 
-static int post_https(const char *url, const struct config *cfg, const char *body, size_t body_len)
-{
-	int use_tls = strncmp(url, "https://", 8) == 0;
-	const char *p = strstr(url, "://");
-	if (!p) return -1;
-	p += 3;
-	const char *slash = strchr(p, '/');
-	char hostport[256];
-	const char *path = "/v1/metrics";
-	if (slash) {
-		size_t n = (size_t)(slash - p);
-		if (n >= sizeof(hostport)) return -1;
-		memcpy(hostport, p, n); hostport[n] = 0;
-		path = slash;
-	} else {
-		snprintf(hostport, sizeof(hostport), "%s", p);
-	}
-	char host[256];
-	snprintf(host, sizeof(host), "%s", hostport);
-	char port[16] = "443";
-	char *colon = strchr(host, ':');
-	if (colon) {
-		snprintf(port, sizeof(port), "%s", colon + 1);
-		*colon = 0;
-	}
+/* The OTLP receiver port and paths are fixed by the deployment; endpoints
+ * are bare hosts (IPv4/IPv6 literal or DNS name) delivered in the config
+ * (later: by the agent's desired state). No URL parsing: a previous
+ * host:port split cut bracketed IPv6 literals at the first colon and TLS
+ * verification then failed on host "[2a10". */
+#define OTLP_PORT "4318"
+#define OTLP_METRICS_PATH "/v1/metrics"
+#define OTLP_LOGS_PATH "/v1/logs"
+/* Server must answer within this window or the connection is rebuilt;
+ * pushes are periodic, so a stalled peer must not wedge the uloop loop. */
+#define OTLP_READ_TIMEOUT_S 30
 
-	SSL_CTX *ctx = NULL;
-	BIO *bio = NULL;
-	if (use_tls) {
-		ctx = SSL_CTX_new(TLS_client_method());
-		if (!ctx) return -1;
-		SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
-		SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
-		if (!cfg->ca || SSL_CTX_load_verify_locations(ctx, cfg->ca, NULL) != 1) {
-			SSL_CTX_free(ctx); return -1;
-		}
-		if (!cfg->cert || SSL_CTX_use_certificate_chain_file(ctx, cfg->cert) != 1) {
-			SSL_CTX_free(ctx); return -1;
-		}
-		if (!cfg->key || SSL_CTX_use_PrivateKey_file(ctx, cfg->key, SSL_FILETYPE_PEM) != 1) {
-			SSL_CTX_free(ctx); return -1;
-		}
-		bio = BIO_new_ssl_connect(ctx);
-		if (!bio) { SSL_CTX_free(ctx); return -1; }
-		SSL *ssl = NULL;
-		BIO_get_ssl(bio, &ssl);
-		SSL_set_mode(ssl, SSL_MODE_AUTO_RETRY);
-		SSL_set_tlsext_host_name(ssl, host);
-		struct in_addr v4;
-		struct in6_addr v6;
-		if (inet_pton(AF_INET, host, &v4) == 1 || inet_pton(AF_INET6, host, &v6) == 1) {
-			X509_VERIFY_PARAM *param = SSL_get0_param(ssl);
-			X509_VERIFY_PARAM_set1_ip_asc(param, host);
-		} else {
-			SSL_set1_host(ssl, host);
-		}
-		BIO_set_conn_hostname(bio, hostport);
-		if (BIO_do_connect(bio) <= 0 || BIO_do_handshake(bio) <= 0) {
-			BIO_free_all(bio); SSL_CTX_free(ctx); return -1;
-		}
-	} else {
-		bio = BIO_new_connect(host);
-		if (!bio) return -1;
-		BIO_set_conn_port(bio, port);
-		if (BIO_do_connect(bio) <= 0) {
-			BIO_free_all(bio); return -1;
-		}
+static void endpoint_disconnect(struct endpoint_state *st)
+{
+	if (st->bio) {
+		BIO_free_all(st->bio);
+		st->bio = NULL;
 	}
-	char hdr[1024];
-	int hlen = snprintf(hdr, sizeof(hdr),
-		"POST %s HTTP/1.1\r\nHost: %s\r\nContent-Type: application/x-protobuf\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
-		path, host, body_len);
-	if (BIO_write(bio, hdr, hlen) != hlen || BIO_write(bio, body, (int)body_len) != (int)body_len) {
-		BIO_free_all(bio); if (ctx) SSL_CTX_free(ctx); return -1;
-	}
-	char resp[512];
-	int r = BIO_read(bio, resp, sizeof(resp) - 1);
-	int ok = 0;
-	if (r > 0) { resp[r] = 0; ok = strstr(resp, " 200 ") != NULL; }
-	BIO_free_all(bio);
-	if (ctx) SSL_CTX_free(ctx);
-	return ok ? 0 : -1;
 }
 
-static void make_logs_url(const char *metrics_url, char *out, size_t outlen)
+static void endpoint_close_all(void)
 {
-	static const char suffix[] = "/v1/metrics";
-	size_t len = strlen(metrics_url);
-	size_t slen = sizeof(suffix) - 1;
-	if (len >= slen && !strcmp(metrics_url + len - slen, suffix))
-		snprintf(out, outlen, "%.*s/v1/logs", (int)(len - slen), metrics_url);
+	for (int i = 0; i < g_cfg.endpoint_count; i++)
+		endpoint_disconnect(&g_endpoint_state[i]);
+}
+
+static void set_read_timeout(BIO *bio)
+{
+	int fd = -1;
+	if (BIO_get_fd(bio, &fd) < 0 || fd < 0)
+		return;
+	struct timeval tv = { .tv_sec = OTLP_READ_TIMEOUT_S };
+	(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	(void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+}
+
+/* Dial one endpoint and stash the connection in its state. Host may be an
+ * IPv4/IPv6 literal (no brackets: there is no URL, so no bracket syntax) or
+ * a DNS name; certificate verification matches whichever form is given. */
+static int endpoint_connect(const char *host, struct endpoint_state *st)
+{
+	SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
+	if (!ctx) {
+		ERR_print_errors_fp(stderr);
+		return -1;
+	}
+	SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+	SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
+	if (!g_cfg.ca || SSL_CTX_load_verify_locations(ctx, g_cfg.ca, NULL) != 1 ||
+	    !g_cfg.cert || SSL_CTX_use_certificate_chain_file(ctx, g_cfg.cert) != 1 ||
+	    !g_cfg.key || SSL_CTX_use_PrivateKey_file(ctx, g_cfg.key, SSL_FILETYPE_PEM) != 1) {
+		fprintf(stderr, "TLS setup for %s failed: ", host);
+		ERR_print_errors_fp(stderr);
+		SSL_CTX_free(ctx);
+		return -1;
+	}
+	BIO *bio = BIO_new_ssl_connect(ctx);
+	SSL_CTX_free(ctx); /* BIO holds its own reference */
+	if (!bio) {
+		ERR_print_errors_fp(stderr);
+		return -1;
+	}
+	SSL *ssl = NULL;
+	BIO_get_ssl(bio, &ssl);
+	if (!ssl) {
+		BIO_free_all(bio);
+		return -1;
+	}
+	SSL_set_mode(ssl, SSL_MODE_AUTO_RETRY);
+	SSL_set_tlsext_host_name(ssl, host);
+	struct in_addr v4;
+	struct in6_addr v6;
+	if (inet_pton(AF_INET, host, &v4) == 1 || inet_pton(AF_INET6, host, &v6) == 1) {
+		X509_VERIFY_PARAM *param = SSL_get0_param(ssl);
+		X509_VERIFY_PARAM_set1_ip_asc(param, host);
+	} else {
+		SSL_set1_host(ssl, host);
+	}
+	char hostport[300];
+	/* Connect BIO parses "host:service" at the last colon; IPv6 literals
+	 * must be bracketed (RFC 3986 §3.2.2 form) or the parser yields NULL
+	 * host/service. */
+	if (strchr(host, ':'))
+		snprintf(hostport, sizeof(hostport), "[%s]:" OTLP_PORT, host);
 	else
-		snprintf(out, outlen, "%s", metrics_url);
+		snprintf(hostport, sizeof(hostport), "%s:" OTLP_PORT, host);
+	BIO_set_conn_hostname(bio, hostport);
+	if (BIO_do_connect(bio) <= 0 || BIO_do_handshake(bio) <= 0) {
+		fprintf(stderr, "TLS connect to %s failed: ", host);
+		ERR_print_errors_fp(stderr);
+		BIO_free_all(bio);
+		return -1;
+	}
+	set_read_timeout(bio);
+	st->bio = bio;
+	return 0;
+}
+
+/* Host header: IPv6 literals are bracketed per RFC 3986 §3.2.2 / RFC 9110
+ * Appendix B; everything else is emitted as-is. */
+static void host_header_value(const char *host, char *out, size_t outlen)
+{
+	if (strchr(host, ':'))
+		snprintf(out, outlen, "[%s]", host);
+	else
+		snprintf(out, outlen, "%s", host);
+}
+
+/* One POST over the endpoint's persistent connection. On any transport
+ * failure the connection is dropped; a single immediate redial-and-retry
+ * absorbs peers that closed the idle connection between cycles. */
+static int post_otlp(const char *host, size_t ep, const char *path,
+	const char *body, size_t body_len)
+{
+	struct endpoint_state *st = &g_endpoint_state[ep];
+	if (!st->bio && endpoint_connect(host, st) < 0)
+		return -1;
+	char hosthdr[320];
+	host_header_value(host, hosthdr, sizeof(hosthdr));
+	char hdr[1024];
+	int hlen = snprintf(hdr, sizeof(hdr),
+		"POST %s HTTP/1.1\r\nHost: %s\r\nContent-Type: application/x-protobuf\r\nContent-Length: %zu\r\n\r\n",
+		path, hosthdr, body_len);
+	char resp[512];
+	for (int attempt = 0; attempt < 2; attempt++) {
+		if (BIO_write(st->bio, hdr, hlen) == hlen &&
+		    BIO_write(st->bio, body, (int)body_len) == (int)body_len) {
+			int r = BIO_read(st->bio, resp, sizeof(resp) - 1);
+			if (r > 0) {
+				resp[r] = 0;
+				if (strstr(resp, " 200 ") != NULL)
+					return 0;
+				/* Rejections (413, 503, ...) must be visible: the
+				 * retry buffer would otherwise swallow them. */
+				char *nl = strchr(resp, '\n');
+				fprintf(stderr, "OTLP push to %s%s rejected: %.*s\n",
+					host, path, nl ? (int)(nl - resp) : (int)sizeof(resp) - 1, resp);
+				return -1;
+			}
+		}
+		endpoint_disconnect(st);
+		if (attempt == 1 || endpoint_connect(host, st) < 0)
+			break;
+	}
+	return -1;
 }
 
 static void clear_events(void)
@@ -2185,7 +2239,8 @@ static void flush_endpoint_metrics(int ep)
 	struct endpoint_state *st = &g_endpoint_state[ep];
 	while (st->count > 0) {
 		struct pending_batch *b = &st->batches[st->head];
-		if (post_https(g_cfg.endpoints[ep], &g_cfg, b->data, b->len) < 0) {
+		if (post_otlp(g_cfg.endpoints[ep], (size_t)ep, OTLP_METRICS_PATH,
+			    (const char *)b->data, b->len) < 0) {
 			fprintf(stderr, "OTLP metrics push failed: %s (queued=%d)\n",
 				g_cfg.endpoints[ep], st->count);
 			return;
@@ -2254,10 +2309,10 @@ static void collect_and_push(void)
 		g_last_event_flush_ms = monotonic_ms();
 		int all_ok = 1;
 		for (int i = 0; i < g_cfg.endpoint_count; i++) {
-			char logs_url[512];
-			make_logs_url(g_cfg.endpoints[i], logs_url, sizeof(logs_url));
-			if (post_https(logs_url, &g_cfg, logs, llen) < 0) {
-				fprintf(stderr, "OTLP logs push failed: %s\n", logs_url);
+			if (post_otlp(g_cfg.endpoints[i], (size_t)i, OTLP_LOGS_PATH,
+				    logs, llen) < 0) {
+				fprintf(stderr, "OTLP logs push failed: %s\n",
+					g_cfg.endpoints[i]);
 				all_ok = 0;
 			}
 		}
@@ -2272,10 +2327,10 @@ static void collect_and_push(void)
 		if (slogs) {
 			int all_ok = 1;
 			for (int i = 0; i < g_cfg.endpoint_count; i++) {
-				char logs_url[512];
-				make_logs_url(g_cfg.endpoints[i], logs_url, sizeof(logs_url));
-				if (post_https(logs_url, &g_cfg, slogs, slen) < 0) {
-					fprintf(stderr, "OTLP syslog push failed: %s\n", logs_url);
+				if (post_otlp(g_cfg.endpoints[i], (size_t)i, OTLP_LOGS_PATH,
+					    slogs, slen) < 0) {
+					fprintf(stderr, "OTLP syslog push failed: %s\n",
+						g_cfg.endpoints[i]);
 					all_ok = 0;
 				}
 			}
@@ -2338,5 +2393,6 @@ int main(int argc, char **argv)
 	timer.cb = collect_timer_cb;
 	uloop_timeout_set(&timer, 1000);
 	uloop_run();
+	endpoint_close_all();
 	return 0;
 }
