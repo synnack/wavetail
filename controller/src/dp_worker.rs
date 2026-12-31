@@ -473,6 +473,27 @@ fn process_uplink_group_worker(
     }
 }
 
+/// Read one downlink Ethernet frame from the TAP into `buf`. The buffer
+/// length must be restored to IO_BUF_SIZE before every read: truncating it
+/// to the previous (possibly tiny ARP/ND) frame would silently truncate every
+/// subsequent larger frame.
+fn read_tap_frame(fd: RawFd, buf: &mut Vec<u8>) -> isize {
+    if buf.len() != IO_BUF_SIZE {
+        buf.resize(IO_BUF_SIZE, 0);
+    }
+    let n = unsafe {
+        libc::read(
+            fd,
+            buf.as_mut_ptr().cast::<libc::c_void>(),
+            buf.len(),
+        )
+    };
+    if n > 0 {
+        buf.truncate(n as usize);
+    }
+    n
+}
+
 fn pin_to_cpu(cpu: usize) {
     unsafe {
         let mut set: libc::cpu_set_t = std::mem::zeroed();
@@ -623,17 +644,10 @@ pub fn run_from_args() -> Result<(), Box<dyn std::error::Error>> {
             let tap_fd = w.tap_fd;
             let mut count = 0usize;
             while count < TAP_BATCH_MAX {
-                let n = unsafe {
-                    libc::read(
-                        tap_fd,
-                        tap_bufs[count].as_mut_ptr().cast::<libc::c_void>(),
-                        tap_bufs[count].len(),
-                    )
-                };
+                let n = read_tap_frame(tap_fd, &mut tap_bufs[count]);
                 if n <= 0 {
                     break;
                 }
-                tap_bufs[count].truncate(n as usize);
                 let default_vlan = w.shared.split_default_vlan.load(Ordering::Relaxed);
                 tap_vids[count] =
                     dataplane::strip_tap_vlan_in_place(&mut tap_bufs[count], default_vlan);
@@ -816,6 +830,32 @@ mod tx_reset_tests {
     use super::*;
     use crate::dataplane::ClientTx;
     use crate::splitmac::CryptoKind;
+
+    #[test]
+    fn tap_read_restores_full_buffer_for_larger_frames() {
+        let mut fds = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let small = [0x55u8; 42];
+        let large = [0xaau8; 200];
+        assert_eq!(
+            unsafe { libc::write(fds[1], small.as_ptr().cast::<libc::c_void>(), small.len()) },
+            42
+        );
+        let mut buf = vec![0u8; IO_BUF_SIZE];
+        assert_eq!(read_tap_frame(fds[0], &mut buf), 42);
+        assert_eq!(buf.len(), 42);
+        assert_eq!(
+            unsafe { libc::write(fds[1], large.as_ptr().cast::<libc::c_void>(), large.len()) },
+            200
+        );
+        assert_eq!(read_tap_frame(fds[0], &mut buf), 200);
+        assert_eq!(buf.len(), 200, "buffer length must be restored between frames");
+        assert_eq!(&buf[..4], &[0xaa; 4]);
+        unsafe {
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
+    }
 
     #[test]
     fn crypto_removal_resets_downlink_pn_for_failback() {
