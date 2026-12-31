@@ -214,96 +214,110 @@ static bool write_text(const char *path, const char *text)
 	return off == len;
 }
 
-static bool capture_ath12k_cfr_pdev(const char *stream, const char *enable,
-				    const char *station, const char *unassoc,
-				    const char *canon, const uint8_t target[6],
-				    uint64_t timeout_ms,
-				    struct bearing_capture_result *out)
+static int capture_ath12k_cfr_pdev(const char *stream, const char *enable,
+				   const char *station, const char *unassoc,
+				   const char *canon, const uint8_t target[6],
+				   struct bearing_capture_result *out)
 {
 	bool station_set = false, unassoc_set = false;
-	int fd = -1;
-	bool got = false;
+	uint64_t deadline = monotonic_ms() + BEARING_CFR_TIMEOUT_MS;
 	if (!write_text(enable, "1\n"))
-		return false;
-	if (station && *station) {
-		station_set = true;
-		if (!write_text(station, BEARING_CFR_STATION_ARM))
-			goto out;
-	} else if (unassoc && *unassoc) {
-		unassoc_set = true;
-		char cmd[64];
-		snprintf(cmd, sizeof(cmd), "%s 1 0\n", canon);
-		if (!write_text(unassoc, cmd))
-			goto out;
-	} else {
-		goto out;
-	}
-	fd = open(stream, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
-	if (fd < 0)
-		goto out;
-	static uint8_t buf[BEARING_CFR_BUF_CAP];
-	size_t blen = 0;
-	uint64_t deadline = monotonic_ms() + timeout_ms;
-	while (!got) {
+		return 0;
+	for (int sample = 0; sample < BEARING_CAPTURE_MAX_OBS; sample++) {
 		uint64_t now = monotonic_ms();
 		if (now >= deadline)
 			break;
-		struct pollfd pfd = { .fd = fd, .events = POLLIN };
-		int pr = poll(&pfd, 1, (int)(deadline - now));
-		if (pr > 0 && (pfd.revents & POLLIN)) {
-			for (int reads = 0; reads < 64; reads++) {
-				if (monotonic_ms() >= deadline)
-					break;
-				if (blen >= sizeof(buf))
-					blen = 0;
-				ssize_t n = read(fd, buf + blen, sizeof(buf) - blen);
-				if (n <= 0)
-					break;
-				blen += (size_t)n;
-				if (cfr_obs_take_record(buf, &blen, sizeof(buf), target,
-							&out->phase_mdeg, &out->sigma_mdeg,
-							&out->freq_mhz)) {
-					got = true;
-					break;
+		int fd = -1;
+		bool got = false;
+		if (station && *station) {
+			station_set = true;
+			if (!write_text(station, BEARING_CFR_STATION_ARM))
+				goto disarm;
+		} else if (unassoc && *unassoc) {
+			unassoc_set = true;
+			char cmd[64];
+			snprintf(cmd, sizeof(cmd), "%s 1 0\n", canon);
+			if (!write_text(unassoc, cmd))
+				goto disarm;
+		} else {
+			break;
+		}
+		fd = open(stream, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+		if (fd < 0)
+			goto disarm;
+		static uint8_t buf[BEARING_CFR_BUF_CAP];
+		size_t blen = 0;
+		while (!got) {
+			now = monotonic_ms();
+			if (now >= deadline)
+				break;
+			struct pollfd pfd = { .fd = fd, .events = POLLIN };
+			int pr = poll(&pfd, 1, (int)(deadline - now));
+			if (pr > 0 && (pfd.revents & POLLIN)) {
+				for (int reads = 0; reads < 64; reads++) {
+					if (monotonic_ms() >= deadline)
+						break;
+					if (blen >= sizeof(buf))
+						blen = 0;
+					ssize_t n = read(fd, buf + blen, sizeof(buf) - blen);
+					if (n <= 0)
+						break;
+					blen += (size_t)n;
+					int32_t ph = 0;
+					uint32_t sg = 0, fr = 0;
+					if (cfr_obs_take_record(buf, &blen, sizeof(buf),
+								target, &ph, &sg, &fr)) {
+						struct bearing_capture_obs *o =
+							&out->obs[out->count++];
+						o->phase_mdeg = ph;
+						o->sigma_mdeg = sg;
+						o->freq_mhz = fr;
+						snprintf(o->method, sizeof(o->method), "cfr");
+						got = true;
+						break;
+					}
 				}
 			}
 		}
-	}
-out:
-	if (fd >= 0)
-		close(fd);
-	if (station_set && !write_text(station, BEARING_CFR_STATION_DISARM))
-		fprintf(stderr, "bearing: CFR station cleanup failed\n");
-	if (unassoc_set) {
-		char cmd[64];
-		snprintf(cmd, sizeof(cmd), "%s 0\n", canon);
-		if (!write_text(unassoc, cmd))
-			fprintf(stderr, "bearing: CFR unassoc cleanup failed\n");
+disarm:
+		if (fd >= 0)
+			close(fd);
+		if (station_set && !write_text(station, BEARING_CFR_STATION_DISARM)) {
+			fprintf(stderr, "bearing: CFR station cleanup failed\n");
+			break;
+		}
+		if (unassoc_set) {
+			char cmd[64];
+			snprintf(cmd, sizeof(cmd), "%s 0\n", canon);
+			if (!write_text(unassoc, cmd)) {
+				fprintf(stderr, "bearing: CFR unassoc cleanup failed\n");
+				break;
+			}
+		}
+		if (!got)
+			break;
 	}
 	if (!write_text(enable, "0\n"))
 		fprintf(stderr, "bearing: CFR enable cleanup failed\n");
-	if (got)
-		snprintf(out->method, sizeof(out->method), "cfr");
-	return got;
+	return out->count;
 }
 
-static bool capture_ath12k_cfr(const char *iface, const char *mac,
-			       struct bearing_capture_result *out)
+static int capture_ath12k_cfr(const char *iface, const char *mac,
+			      struct bearing_capture_result *out)
 {
 	char canon[18];
 	uint8_t target[6];
 	if (!canonical_mac(mac, canon, target))
-		return false;
+		return 0;
 	char phy[320] = "", station[768] = "";
 	if (!find_ath12k_phy(iface, canon, phy, sizeof(phy),
 			     station, sizeof(station)))
-		return false;
+		return 0;
 	DIR *pd = opendir(phy);
 	if (!pd)
-		return false;
-	bool got = false;
+		return 0;
 	struct dirent *pe;
-	while (!got && (pe = readdir(pd)) != NULL) {
+	while (out->count == 0 && (pe = readdir(pd)) != NULL) {
 		if (strncmp(pe->d_name, "ath12k", 6) != 0)
 			continue;
 		char pdev[640];
@@ -317,17 +331,15 @@ static bool capture_ath12k_cfr(const char *iface, const char *mac,
 		if (access(enable, F_OK) != 0)
 			continue;
 		if (station[0]) {
-			got = capture_ath12k_cfr_pdev(
-				stream, enable, station, NULL, canon, target,
-				BEARING_CFR_TIMEOUT_MS, out);
+			capture_ath12k_cfr_pdev(stream, enable, station, NULL,
+						canon, target, out);
 		} else if (access(unassoc, F_OK) == 0) {
-			got = capture_ath12k_cfr_pdev(
-				stream, enable, NULL, unassoc, canon, target,
-				BEARING_CFR_TIMEOUT_MS / 3, out);
+			capture_ath12k_cfr_pdev(stream, enable, NULL, unassoc,
+						canon, target, out);
 		}
 	}
 	closedir(pd);
-	return got;
+	return out->count;
 }
 
 /* ---- mt76 CSI (nl80211 vendor) ------------------------------------------ */
@@ -374,6 +386,14 @@ enum {
 
 #define MT76_CSI_MAX_TONES 512
 #define MT76_CSI_MAX_RECS 16
+
+/* MediaTek connac2 CSI control configuration types and values. The
+ * firmware only emits CSI reports when a frame-type filter and event
+ * output are configured in addition to the station MAC filter. */
+#define MT76_CSI_CFG_FRAME_TYPE 3
+#define MT76_CSI_CFG_STA_FILTER 8
+#define MT76_CSI_CFG_OUTPUT_EVENT 9
+#define MT76_CSI_FRAME_TYPE_QOS_DATA 34
 
 struct mt76_csi_layout {
 	bool connac3;
@@ -508,33 +528,37 @@ static int mt76_set_csi(struct unl *unl, int ifindex,
 		return -1;
 	}
 	struct nlattr *cfg = nla_nest_start(msg, MTK_CSI_CTRL_CFG | NLA_F_NESTED);
-	if (!cfg) {
-		nlmsg_free(msg);
-		return -1;
+	if (!cfg)
+		goto fail;
+	if (nla_put_u8(msg, MTK_CSI_CTRL_CFG_MODE, mode) ||
+	    nla_put_u8(msg, MTK_CSI_CTRL_CFG_TYPE, type) ||
+	    nla_put_u8(msg, MTK_CSI_CTRL_CFG_VAL1, v1))
+		goto fail;
+	if (layout->val2_u8) {
+		if (nla_put_u8(msg, MTK_CSI_CTRL_CFG_VAL2, (uint8_t)v2))
+			goto fail;
+	} else if (nla_put_u32(msg, MTK_CSI_CTRL_CFG_VAL2, v2)) {
+		goto fail;
 	}
-	nla_put_u8(msg, MTK_CSI_CTRL_CFG_MODE, mode);
-	nla_put_u8(msg, MTK_CSI_CTRL_CFG_TYPE, type);
-	nla_put_u8(msg, MTK_CSI_CTRL_CFG_VAL1, v1);
-	if (layout->val2_u8)
-		nla_put_u8(msg, MTK_CSI_CTRL_CFG_VAL2, (uint8_t)v2);
-	else
-		nla_put_u32(msg, MTK_CSI_CTRL_CFG_VAL2, v2);
 	nla_nest_end(msg, cfg);
 	if (mac) {
 		struct nlattr *ma = nla_nest_start(msg,
 						   MTK_CSI_CTRL_MAC_ADDR | NLA_F_NESTED);
-		if (!ma) {
-			nlmsg_free(msg);
-			return -1;
-		}
+		if (!ma)
+			goto fail;
 		for (int i = 0; i < 6; i++)
-			nla_put_u8(msg, i, mac[i]);
+			if (nla_put_u8(msg, i, mac[i]))
+				goto fail;
 		nla_nest_end(msg, ma);
 	}
-	if (sta_interval && !layout->connac3)
-		nla_put_u32(msg, 8, sta_interval); /* STA_INTERVAL */
+	if (sta_interval && !layout->connac3 &&
+	    nla_put_u32(msg, 8, sta_interval)) /* STA_INTERVAL */
+		goto fail;
 	nla_nest_end(msg, data);
 	return mt76_request(unl, msg, NULL, NULL, BEARING_MT76_REQ_TIMEOUT_MS);
+fail:
+	nlmsg_free(msg);
+	return -1;
 }
 
 static int mt76_dump_cb(struct nl_msg *msg, void *arg)
@@ -562,8 +586,12 @@ static int mt76_dump_cb(struct nl_msg *msg, void *arg)
 			ta_attr = cur;
 			break;
 		case MTK_CSI_DATA_NUM:
-			if (nla_len(cur) >= 4)
-				rec->data_num = (uint16_t)nla_get_u32(cur);
+			if (nla_len(cur) >= 4) {
+				uint32_t dn = nla_get_u32(cur);
+				if (dn == 0 || dn > MT76_CSI_MAX_TONES)
+					return NL_SKIP;
+				rec->data_num = (uint16_t)dn;
+			}
 			break;
 		case MTK_CSI_DATA_I:
 			i_attr = cur;
@@ -619,35 +647,6 @@ static int mt76_dump_cb(struct nl_msg *msg, void *arg)
 	return NL_SKIP;
 }
 
-static bool mt76_find_pair(const struct mt76_dump_ctx *ctx,
-			   const struct mt76_csi_rec **a,
-			   const struct mt76_csi_rec **b)
-{
-	/* Prefer two chains from the same PPDU timestamp; fall back to the
-	 * most recent distinct pair when timestamps are not populated. */
-	for (int i = 0; i < ctx->n; i++) {
-		for (int j = i + 1; j < ctx->n; j++) {
-			if (ctx->recs[i].rx_idx == ctx->recs[j].rx_idx)
-				continue;
-			if (ctx->recs[i].ts == ctx->recs[j].ts) {
-				*a = &ctx->recs[i];
-				*b = &ctx->recs[j];
-				return true;
-			}
-		}
-	}
-	for (int i = ctx->n - 1; i >= 0; i--) {
-		for (int j = i - 1; j >= 0; j--) {
-			if (ctx->recs[i].rx_idx == ctx->recs[j].rx_idx)
-				continue;
-			*a = &ctx->recs[i];
-			*b = &ctx->recs[j];
-			return true;
-		}
-	}
-	return false;
-}
-
 static uint32_t freq_mhz_for_channel(unsigned op_class, unsigned channel)
 {
 	uint32_t freq = 0;
@@ -674,30 +673,85 @@ static struct mt76_csi_layout mt76_detect_layout(void)
 	};
 }
 
-static bool capture_mt76_csi(const char *iface, const char *mac,
-			     unsigned op_class, unsigned channel,
-			     struct bearing_capture_result *out)
+static void mt76_collect_pairs(const struct mt76_dump_ctx *ctx,
+			       struct bearing_capture_result *out)
+{
+	uint32_t seen[BEARING_CAPTURE_MAX_OBS] = {0};
+	int seen_n = 0;
+	for (int i = 0; i < ctx->n && out->count < BEARING_CAPTURE_MAX_OBS; i++) {
+		const struct mt76_csi_rec *a = &ctx->recs[i];
+		const struct mt76_csi_rec *b = NULL;
+		for (int j = 0; j < ctx->n; j++) {
+			if (j == i || ctx->recs[j].rx_idx == a->rx_idx)
+				continue;
+			if (ctx->recs[j].ts != a->ts)
+				continue;
+			if (!b || ctx->recs[j].rx_idx < b->rx_idx)
+				b = &ctx->recs[j];
+		}
+		if (!b)
+			continue;
+		if (a->ts) {
+			bool dup = false;
+			for (int k = 0; k < seen_n; k++)
+				if (seen[k] == a->ts) { dup = true; break; }
+			if (dup)
+				continue;
+			if (seen_n < BEARING_CAPTURE_MAX_OBS)
+				seen[seen_n++] = a->ts;
+		}
+		const struct mt76_csi_rec *c0 = a->rx_idx < b->rx_idx ? a : b;
+		const struct mt76_csi_rec *c1 = a->rx_idx < b->rx_idx ? b : a;
+		size_t n = c0->data_num < c1->data_num ? c0->data_num : c1->data_num;
+		int32_t ph = 0;
+		uint32_t sg = 0;
+		if (!bearing_phase_from_iq(c0->i, c0->q, c1->i, c1->q,
+					   n, &ph, &sg))
+			continue;
+		if (!bearing_obs_valid(ph, sg, out->obs[0].freq_mhz) &&
+		    out->obs[0].freq_mhz != 0)
+			continue;
+		struct bearing_capture_obs *o = &out->obs[out->count++];
+		o->phase_mdeg = ph;
+		o->sigma_mdeg = sg;
+		o->freq_mhz = out->obs[0].freq_mhz;
+		snprintf(o->method, sizeof(o->method), "csi");
+	}
+}
+
+static int capture_mt76_csi(const char *iface, const char *mac,
+			    unsigned op_class, unsigned channel,
+			    struct bearing_capture_result *out)
 {
 	char canon[18];
 	uint8_t target[6];
 	if (!canonical_mac(mac, canon, target))
-		return false;
+		return 0;
 	uint32_t freq = freq_mhz_for_channel(op_class, channel);
 	if (!freq)
-		return false;
+		return 0;
 	int ifindex = if_nametoindex(iface);
 	if (!ifindex)
-		return false;
+		return 0;
 	struct mt76_csi_layout layout = mt76_detect_layout();
 	struct unl unl;
 	if (unl_genl_init(&unl, "nl80211") < 0)
-		return false;
-	bool ok = false;
+		return 0;
 	bool sta_added = false, active_added = false, started = false;
-	int ret = mt76_set_csi(&unl, ifindex, &layout, 2, 8, 1, 1,
+	int ret = mt76_set_csi(&unl, ifindex, &layout, 2,
+			       MT76_CSI_CFG_STA_FILTER, 1, 1,
 			       target, layout.connac3 ? 0 : 1000);
 	if (ret == 0)
 		sta_added = true;
+	if (!layout.connac3 && sta_added) {
+		ret = mt76_set_csi(&unl, ifindex, &layout, 2,
+				   MT76_CSI_CFG_FRAME_TYPE, 0,
+				   MT76_CSI_FRAME_TYPE_QOS_DATA, NULL, 0);
+		if (ret == 0)
+			ret = mt76_set_csi(&unl, ifindex, &layout, 2,
+					   MT76_CSI_CFG_OUTPUT_EVENT, 1, 0,
+					   NULL, 0);
+	}
 	if (layout.connac3 && sta_added) {
 		ret = mt76_set_csi(&unl, ifindex, &layout, 2, 9, 0, 1,
 				   target, 0);
@@ -714,8 +768,10 @@ static bool capture_mt76_csi(const char *iface, const char *mac,
 			started = true;
 	}
 	if (started) {
+		out->obs[0].freq_mhz = freq;
 		uint64_t deadline = monotonic_ms() + BEARING_MT76_TIMEOUT_MS;
-		while (monotonic_ms() < deadline) {
+		while (monotonic_ms() < deadline &&
+		       out->count < BEARING_CAPTURE_MAX_OBS) {
 			struct mt76_dump_ctx ctx = {
 				.unl = &unl, .layout = &layout, .n = 0,
 			};
@@ -732,51 +788,51 @@ static bool capture_mt76_csi(const char *iface, const char *mac,
 			}
 			struct nlattr *data = nla_nest_start(msg,
 							     NL80211_ATTR_VENDOR_DATA | NLA_F_NESTED);
-			if (data) {
-				nla_put_u16(msg, layout.attr_dump_num, 3);
-				nla_nest_end(msg, data);
+			if (!data) {
+				nlmsg_free(msg);
+				break;
 			}
+			if (nla_put_u16(msg, layout.attr_dump_num, 3)) {
+				nlmsg_free(msg);
+				break;
+			}
+			nla_nest_end(msg, data);
 			ret = mt76_request(&unl, msg, mt76_dump_cb, &ctx,
 					   BEARING_MT76_REQ_TIMEOUT_MS);
 			if (ret == 0 && ctx.n > 0) {
-				const struct mt76_csi_rec *a = NULL, *b = NULL;
-				if (mt76_find_pair(&ctx, &a, &b)) {
-					const struct mt76_csi_rec *c0 =
-						a->rx_idx < b->rx_idx ? a : b;
-					const struct mt76_csi_rec *c1 =
-						a->rx_idx < b->rx_idx ? b : a;
-					size_t n = c0->data_num < c1->data_num ?
-						c0->data_num : c1->data_num;
-					if (bearing_phase_from_iq(c0->i, c0->q, c1->i, c1->q,
-								  n, &out->phase_mdeg,
-								  &out->sigma_mdeg)) {
-						out->freq_mhz = freq;
-						if (bearing_obs_valid(out->phase_mdeg,
-								      out->sigma_mdeg,
-								      out->freq_mhz)) {
-							snprintf(out->method,
-								 sizeof(out->method), "csi");
-							ok = true;
-							break;
-						}
-					}
-				}
+				uint8_t before = out->count;
+				mt76_collect_pairs(&ctx, out);
+				if (out->count > before)
+					continue;
 			}
 			usleep(100000);
 		}
 	}
-	/* Single cleanup path: never leave a MAC filter / active bitmap or
-	 * CSI start behind on partial setup or failure. */
-	if (started)
-		ret = mt76_set_csi(&unl, ifindex, &layout, 0, 0, 0, 0, NULL, 0);
-	if (active_added)
-		ret = mt76_set_csi(&unl, ifindex, &layout, 2, 9, 0, 0, target, 0);
-	if (sta_added)
-		ret = mt76_set_csi(&unl, ifindex, &layout, 2, 8, 1, 0, target, 0);
-	if (ret != 0)
-		fprintf(stderr, "bearing: mt76 CSI cleanup failed: %d\n", ret);
+	/* Remove the station filter before stopping: mode 0 clears the
+	 * driver's filter list, so a later delete would return -ENOENT. */
+	int err = 0;
+	if (sta_added) {
+		int r = mt76_set_csi(&unl, ifindex, &layout, 2,
+				     MT76_CSI_CFG_STA_FILTER, 1, 0, target, 0);
+		if (r && !err)
+			err = r;
+	}
+	if (active_added) {
+		int r = mt76_set_csi(&unl, ifindex, &layout, 2, 9, 0, 0,
+				     target, 0);
+		if (r && !err)
+			err = r;
+	}
+	if (started) {
+		int r = mt76_set_csi(&unl, ifindex, &layout, 0, 0, 0, 0,
+				     NULL, 0);
+		if (r && !err)
+			err = r;
+	}
+	if (err)
+		fprintf(stderr, "bearing: mt76 CSI cleanup failed: %d\n", err);
 	unl_free(&unl);
-	return ok;
+	return out->count;
 }
 
 static void *bearing_worker_main(void *arg)
@@ -797,11 +853,10 @@ static void *bearing_worker_main(void *arg)
 		snprintf(r.mac, sizeof(r.mac), "%s", req.mac);
 		snprintf(r.iface, sizeof(r.iface), "%s", req.iface);
 		snprintf(r.bssid, sizeof(r.bssid), "%s", req.bssid);
-		bool ok = capture_ath12k_cfr(req.iface, req.mac, &r);
-		if (!ok)
-			ok = capture_mt76_csi(req.iface, req.mac, req.op_class,
-					      req.channel, &r);
-		if (ok)
+		if (capture_ath12k_cfr(req.iface, req.mac, &r) == 0)
+			capture_mt76_csi(req.iface, req.mac, req.op_class,
+					 req.channel, &r);
+		if (r.count > 0)
 			write_result(&r);
 	}
 	return NULL;

@@ -73,6 +73,102 @@ _Static_assert(sizeof(struct wavetail_cfr_enh_metadata) == 334,
 _Static_assert(sizeof(struct wavetail_cfr_header) == 358,
 	       "ath12k CFR header layout mismatch");
 
+/* Compute the cross-chain phase from the CFR payload (per-subcarrier I/Q).
+ * The DMA header at the start of the payload gives the header size and the
+ * CFR data length; the two-chain data is either interleaved per tone or
+ * stored in two per-chain blocks depending on the radio/firmware path.
+ * Fit both layouts and keep the one with the tighter phase-line residual.
+ * This also avoids the firmware chain_phase metadata, which can be a null
+ * sentinel or identical constants on some radios (reporting 0/180 deg). */
+static inline bool cfr_obs_parse_payload(const uint8_t *buf, size_t len,
+					 const struct wavetail_cfr_header *h,
+					 const uint8_t target_mac[6],
+					 int32_t *phase_mdeg,
+					 uint32_t *sigma_mdeg,
+					 uint32_t *freq_mhz)
+{
+	if (!buf || !h || !target_mac || !phase_mdeg || !sigma_mdeg ||
+	    !freq_mhz)
+		return false;
+	if (h->meta.length == 0 || len < sizeof(*h) + 4u ||
+	    h->meta.length > len - sizeof(*h) - 4u)
+		return false;
+	const uint8_t *data = buf + sizeof(*h);
+	size_t dlen = h->meta.length;
+	if (dlen < 12u)
+		return false;
+	uint16_t info0 = 0, total_bytes = 0;
+	memcpy(&info0, data, sizeof(info0));
+	memcpy(&total_bytes, data + 8, sizeof(total_bytes));
+	size_t hdr_bytes = (size_t)((info0 >> 8) & 0x3fu) * 4u;
+	if (hdr_bytes < 32u || hdr_bytes > dlen ||
+	    (size_t)total_bytes > dlen - hdr_bytes ||
+	    total_bytes < 8u || (total_bytes % 8u) != 0u)
+		return false;
+	/* This parser models the two-chain array case. */
+	if ((h->meta.num_rx_chain & 3u) != 3u)
+		return false;
+	size_t ncomplex = (size_t)total_bytes / 4u;
+	if (ncomplex < BEARING_MIN_TONES * 2u ||
+	    ncomplex > BEARING_MAX_TONES * 2u)
+		return false;
+	size_t n = ncomplex / 2u;
+	if (n < BEARING_MIN_TONES || n > BEARING_MAX_TONES)
+		return false;
+	const uint8_t *p = data + hdr_bytes;
+	int16_t i0[BEARING_MAX_TONES], q0[BEARING_MAX_TONES];
+	int16_t i1[BEARING_MAX_TONES], q1[BEARING_MAX_TONES];
+	bool have = false;
+	int32_t best_phase = 0;
+	uint32_t best_sigma = 0;
+	double best_rms = 0.0;
+	for (int layout = 0; layout < 2; layout++) {
+		for (size_t k = 0; k < n; k++) {
+			size_t idx0, idx1;
+			if (layout == 0) {
+				/* per-tone interleaved: tone k chain0, chain1 */
+				idx0 = 2u * k;
+				idx1 = 2u * k + 1u;
+			} else {
+				/* two contiguous per-chain blocks */
+				idx0 = k;
+				idx1 = n + k;
+			}
+			int16_t a_i, a_q, b_i, b_q;
+			memcpy(&a_i, p + idx0 * 4u, sizeof(a_i));
+			memcpy(&a_q, p + idx0 * 4u + 2u, sizeof(a_q));
+			memcpy(&b_i, p + idx1 * 4u, sizeof(b_i));
+			memcpy(&b_q, p + idx1 * 4u + 2u, sizeof(b_q));
+			i0[k] = a_i; q0[k] = a_q;
+			i1[k] = b_i; q1[k] = b_q;
+		}
+		int32_t ph = 0;
+		uint32_t sg = 0;
+		double rms = 0.0;
+		if (!bearing_phase_from_iq_fit(i0, q0, i1, q1, n, &ph, &sg,
+					       &rms))
+			continue;
+		if (!have || rms < best_rms) {
+			best_phase = ph;
+			best_sigma = sg;
+			best_rms = rms;
+			have = true;
+		}
+	}
+	if (!have)
+		return false;
+	uint32_t freq = h->meta.center_freq1 ? h->meta.center_freq1
+					    : h->meta.prim20_chan;
+	if (freq < 2400u || freq > 7125u)
+		return false;
+	if (!bearing_obs_valid(best_phase, best_sigma, freq))
+		return false;
+	*phase_mdeg = best_phase;
+	*sigma_mdeg = best_sigma;
+	*freq_mhz = freq;
+	return true;
+}
+
 static inline bool cfr_obs_parse(const uint8_t *buf, size_t len,
 				 const uint8_t target_mac[6],
 				 int32_t *phase_mdeg,
@@ -93,6 +189,8 @@ static inline bool cfr_obs_parse(const uint8_t *buf, size_t len,
 		return false;
 	if (h.meta.is_mu_ppdu)
 		return false;
+	if (len < sizeof(h) + 4u)
+		return false;
 	if (h.meta.length > len - sizeof(h) - 4u)
 		return false;
 	uint32_t end_magic;
@@ -103,6 +201,9 @@ static inline bool cfr_obs_parse(const uint8_t *buf, size_t len,
 		return false;
 	if ((h.meta.num_rx_chain & 3u) != 3u)
 		return false;
+	if (cfr_obs_parse_payload(buf, len, &h, target_mac, phase_mdeg,
+				  sigma_mdeg, freq_mhz))
+		return true;
 	uint32_t freq = h.meta.center_freq1 ? h.meta.center_freq1
 					    : h.meta.prim20_chan;
 	if (freq < 2400u || freq > 7125u)

@@ -2110,8 +2110,10 @@ fn ath12k_bearing_capture_probes_pdevs_and_requests_phase() {
     let src = include_str!("../../ap/agent/src/bearing_capture.c");
     assert!(src.contains("capture_ath12k_cfr_pdev"),
             "ath12k CFR capture must probe per-pdev");
-    assert!(src.contains("while (!got && (pe = readdir(pd)) != NULL)"),
+    assert!(src.contains("while (out->count == 0 && (pe = readdir(pd)) != NULL)"),
             "ath12k CFR capture must iterate the wiphy pdevs to find the owning radio");
+    assert!(src.contains("BEARING_CAPTURE_MAX_OBS"),
+            "CFR/CSI capture must collect a bounded multi-capture batch");
     assert!(src.contains("BEARING_CFR_STATION_ARM \"1 0 0 1\\n\""),
             "ath12k CFR capture must use NULL frame with phase (method 1)");
 }
@@ -2333,4 +2335,87 @@ fn ath12k_dp_irqs_spread_over_online_cpus() {
             "IRQ spreading must be invoked by tunnel reconciliation");
     assert!(script.contains("set_rps_all \"$1\""),
             "BSS/capture RPS must spread over all online CPUs on >2-core APs");
+}
+
+#[test]
+fn mt76_wavetail_patch_hunk_counts_match_content() {
+    for (name, patch) in [
+        ("999-wavetail-nokey.patch", include_str!("../../ap/mt76/999-wavetail-nokey.patch")),
+        ("1000-wavetail-mt7915-csi.patch", include_str!("../../ap/mt76/1000-wavetail-mt7915-csi.patch")),
+    ] {
+        let lines: Vec<&str> = patch.lines().collect();
+        let mut i = 0;
+        while i < lines.len() {
+            let line = lines[i];
+            if !line.starts_with("@@ -") {
+                i += 1;
+                continue;
+            }
+            let header = line;
+            let rest = &header[4..];
+            let (old_part, rest) = rest.split_once(" +").expect("hunk header old/new");
+            let (new_part, _) = rest.split_once(" @@").expect("hunk header tail");
+            let (_, old_count) = old_part.split_once(',').expect("old count");
+            let (_, new_count) = new_part.split_once(',').expect("new count");
+            let expect_old: usize = old_count.parse().expect("old count number");
+            let expect_new: usize = new_count.parse().expect("new count number");
+            let mut got_old = 0usize;
+            let mut got_new = 0usize;
+            i += 1;
+            while i < lines.len()
+                && !lines[i].starts_with("@@ -")
+                && !lines[i].starts_with("--- ")
+            {
+                match lines[i].as_bytes().first().copied() {
+                    Some(b' ') => { got_old += 1; got_new += 1; }
+                    Some(b'-') => got_old += 1,
+                    Some(b'+') => got_new += 1,
+                    Some(b'\\') => {}
+                    _ => break,
+                }
+                i += 1;
+            }
+            assert_eq!(got_old, expect_old,
+                "{name}: hunk {header} old line count mismatch");
+            assert_eq!(got_new, expect_new,
+                "{name}: hunk {header} new line count mismatch");
+        }
+    }
+}
+
+#[test]
+fn mt76_csi_patch_and_agent_sequence_are_present() {
+    let patch = include_str!("../../ap/mt76/1000-wavetail-mt7915-csi.patch");
+    for marker in [
+        "MCU_EXT_EVENT_CSI_REPORT = 0xc2",
+        "MCU_EXT_CMD_CSI_CTRL = 0xc2",
+        "mt7915_mcu_set_csi",
+        "mt7915_mcu_report_csi",
+        "cmd == MCU_EXT_CMD(CSI_CTRL)",
+        "mt7915_vendor_csi_ctrl",
+        "mt7915_vendor_csi_ctrl_dump",
+        "if (idx < ETH_ALEN)",
+        "if (nla_len(cur) < 1)",
+        "GFP_ATOMIC",
+        "MTK_VENDOR_ATTR_CSI_CTRL_DUMP_NUM",
+        "err = 1;",
+    ] {
+        assert!(patch.contains(marker), "mt76 CSI patch missing: {marker}");
+    }
+    let agent = include_str!("../../ap/agent/src/bearing_capture.c");
+    for marker in [
+        "MT76_CSI_CFG_STA_FILTER",
+        "MT76_CSI_CFG_FRAME_TYPE",
+        "MT76_CSI_CFG_OUTPUT_EVENT",
+        "MT76_CSI_FRAME_TYPE_QOS_DATA 34",
+        "mt76_collect_pairs",
+        "Remove the station filter before stopping",
+    ] {
+        assert!(agent.contains(marker), "agent mt76 CSI capture missing: {marker}");
+    }
+    let frame = agent.find("MT76_CSI_CFG_FRAME_TYPE, 0,").expect("frame-type setup");
+    let event = agent.find("MT76_CSI_CFG_OUTPUT_EVENT, 1, 0,").expect("event output setup");
+    let start = agent.find("&layout, 1, 0, 0, 0,").expect("CSI start");
+    assert!(frame < event && event < start,
+        "agent must configure frame-type filter and event output before starting CSI");
 }

@@ -8265,14 +8265,19 @@ static void bearing_report_cb(const struct bearing_capture_result *r)
 	wavetail_BearingReport msg = wavetail_BearingReport_init_zero;
 	copy_str(msg.iface, sizeof(msg.iface), r->iface);
 	copy_str(msg.client, sizeof(msg.client), r->mac);
-	if (msg.bearings_count < (pb_size_t)(sizeof(msg.bearings) /
-					     sizeof(msg.bearings[0]))) {
+	int count = (int)r->count;
+	if (count > BEARING_CAPTURE_MAX_OBS)
+		count = BEARING_CAPTURE_MAX_OBS;
+	for (int i = 0; i < count &&
+	     msg.bearings_count < (pb_size_t)(sizeof(msg.bearings) /
+					      sizeof(msg.bearings[0])); i++) {
+		const struct bearing_capture_obs *src = &r->obs[i];
 		wavetail_BearingObs *o = &msg.bearings[msg.bearings_count++];
 		copy_str(o->bssid, sizeof(o->bssid), r->bssid);
-		o->phase_mdeg = r->phase_mdeg;
-		o->sigma_mdeg = r->sigma_mdeg;
-		o->frequency_mhz = r->freq_mhz;
-		copy_str(o->method, sizeof(o->method), r->method);
+		o->phase_mdeg = src->phase_mdeg;
+		o->sigma_mdeg = src->sigma_mdeg;
+		o->frequency_mhz = src->freq_mhz;
+		copy_str(o->method, sizeof(o->method), src->method);
 	}
 	if (!msg.bearings_count)
 		return;

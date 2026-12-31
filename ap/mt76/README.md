@@ -25,6 +25,10 @@ With `options mt7915e wavetail_nokey=Y`:
 - `999-wavetail-sta-rate.patch` — optional STA-sim TX rate injection for
   legacy, HT, VHT and HE SU (`sta_he=1` by default; injected VHT MCS 10/11
   selects HE SU)
+- `1000-wavetail-mt7915-csi.patch` — MediaTek connac2 (mt7915e/mt798x)
+  nl80211 vendor CSI control and report path (`MTK_NL80211_VENDOR_SUBCMD_CSI_CTRL`,
+  subcmd 0xc2) used by the agent's bearing capture. Applies after
+  `999-wavetail-nokey.patch`.
 - Built via OpenWrt 25.12.6 SDK as `kmod-mt7915e` replacement
 - Test: AP-B (sta1, 5 GHz) associated to AP-A (wavetail-lab-5g)
 

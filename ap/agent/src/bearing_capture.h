@@ -13,14 +13,21 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-struct bearing_capture_result {
-	char mac[18];
-	char iface[64];
-	char bssid[18];
+#define BEARING_CAPTURE_MAX_OBS 4
+
+struct bearing_capture_obs {
 	int32_t phase_mdeg;
 	uint32_t sigma_mdeg;
 	uint32_t freq_mhz;
 	char method[8];
+};
+
+struct bearing_capture_result {
+	char mac[18];
+	char iface[64];
+	char bssid[18];
+	uint8_t count;
+	struct bearing_capture_obs obs[BEARING_CAPTURE_MAX_OBS];
 };
 
 typedef void (*bearing_capture_report_cb)(const struct bearing_capture_result *r);

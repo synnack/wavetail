@@ -831,7 +831,8 @@ pub fn client_range_observations(store: &StateStore, client: &str, at: u64) -> V
 }
 
 /// Record one bearing observation batch for a client. Entries live 10
-/// minutes, matching beacon and range observations.
+/// minutes, matching beacon and range observations. Multiple captures for
+/// one BSSID are kept as a batch and aggregated into a tighter estimate.
 pub fn record_bearing_observations(store: &StateStore, client: &str, obs: &[BearingObservation]) {
     if obs.is_empty() {
         return;
@@ -842,6 +843,7 @@ pub fn record_bearing_observations(store: &StateStore, client: &str, obs: &[Bear
         .get(&key, now)
         .and_then(|v| v.as_object().cloned())
         .unwrap_or_default();
+    let mut batches: HashMap<String, Vec<serde_json::Value>> = HashMap::new();
     for o in obs {
         if !o.phase_deg.is_finite()
             || !o.sigma_deg.is_finite()
@@ -851,21 +853,47 @@ pub fn record_bearing_observations(store: &StateStore, client: &str, obs: &[Bear
             continue;
         }
         let Some(method) = normalize_bearing_method(&o.method) else { continue };
-        map.insert(
-            o.bssid.to_ascii_lowercase(),
-            serde_json::json!({
+        batches
+            .entry(o.bssid.to_ascii_lowercase())
+            .or_default()
+            .push(serde_json::json!({
                 "phase_deg": wrap_angle_deg(o.phase_deg),
                 "sigma_deg": o.sigma_deg,
                 "frequency_mhz": o.frequency_mhz,
                 "method": method,
                 "at_ms": now,
-            }),
-        );
+            }));
+    }
+    for (bssid, list) in batches {
+        map.insert(bssid, serde_json::json!({"at_ms": now, "obs": list}));
     }
     let cutoff = now.saturating_sub(OBS_TTL_MS);
     map.retain(|_, v| v.get("at_ms").and_then(serde_json::Value::as_u64).unwrap_or(0) >= cutoff);
     let ttl = Some(now + OBS_STORE_TTL_MS);
     store.set_local(key, serde_json::Value::Object(map), ttl);
+}
+
+fn parse_bearing_entry(bssid: &str, e: &serde_json::Value) -> Option<BearingObservation> {
+    let phase_deg = e.get("phase_deg").and_then(serde_json::Value::as_f64)?;
+    let sigma_deg = e.get("sigma_deg").and_then(serde_json::Value::as_f64)?;
+    let frequency_mhz = e.get("frequency_mhz").and_then(serde_json::Value::as_f64)?;
+    let method = normalize_bearing_method(
+        e.get("method").and_then(serde_json::Value::as_str).unwrap_or(""),
+    )?;
+    if !phase_deg.is_finite()
+        || !sigma_deg.is_finite()
+        || !frequency_mhz.is_finite()
+        || !(BEARING_FREQ_MIN_MHZ..=BEARING_FREQ_MAX_MHZ).contains(&frequency_mhz)
+    {
+        return None;
+    }
+    Some(BearingObservation {
+        bssid: bssid.to_string(),
+        phase_deg,
+        sigma_deg,
+        frequency_mhz,
+        method,
+    })
 }
 
 /// The stored, unexpired bearing observations of a client.
@@ -878,34 +906,52 @@ pub fn client_bearing_observations(store: &StateStore, client: &str, at: u64) ->
     };
     let Some(obj) = v.as_object() else { return Vec::new() };
     let cutoff = at.saturating_sub(OBS_TTL_MS);
-    obj.iter()
-        .filter_map(|(bssid, e)| {
-            let at_ms = e.get("at_ms").and_then(serde_json::Value::as_u64)?;
-            if at_ms < cutoff {
-                return None;
+    let mut out = Vec::new();
+    for (bssid, e) in obj {
+        let Some(at_ms) = e.get("at_ms").and_then(serde_json::Value::as_u64) else { continue };
+        if at_ms < cutoff {
+            continue;
+        }
+        if let Some(arr) = e.get("obs").and_then(serde_json::Value::as_array) {
+            for item in arr {
+                if let Some(obs) = parse_bearing_entry(bssid, item) {
+                    out.push(obs);
+                }
             }
-            let phase_deg = e.get("phase_deg").and_then(serde_json::Value::as_f64)?;
-            let sigma_deg = e.get("sigma_deg").and_then(serde_json::Value::as_f64)?;
-            let frequency_mhz = e.get("frequency_mhz").and_then(serde_json::Value::as_f64)?;
-            let method = normalize_bearing_method(
-                e.get("method").and_then(serde_json::Value::as_str).unwrap_or(""),
-            )?;
-            if !phase_deg.is_finite()
-                || !sigma_deg.is_finite()
-                || !frequency_mhz.is_finite()
-                || !(BEARING_FREQ_MIN_MHZ..=BEARING_FREQ_MAX_MHZ).contains(&frequency_mhz)
-            {
-                return None;
-            }
-            Some(BearingObservation {
-                bssid: bssid.clone(),
-                phase_deg,
-                sigma_deg,
-                frequency_mhz,
-                method,
-            })
-        })
-        .collect()
+        } else if let Some(obs) = parse_bearing_entry(bssid, e) {
+            out.push(obs);
+        }
+    }
+    out
+}
+
+/// Aggregate a per-BSSID capture batch into one weighted circular phase and
+/// tighter uncertainty. Mirror/grating lobes remain in the controller model.
+fn aggregate_bearing_observations(group: &[BearingObservation]) -> Option<(f64, f64, f64, String)> {
+    let first = group.first()?;
+    if group.len() == 1 {
+        return Some((first.phase_deg, first.sigma_deg, first.frequency_mhz, first.method.clone()));
+    }
+    let mut sum_sin = 0.0;
+    let mut sum_cos = 0.0;
+    let mut sum_w = 0.0;
+    for b in group {
+        let sigma = b.sigma_deg.clamp(BEARING_SIGMA_MIN_DEG, BEARING_SIGMA_MAX_DEG).to_radians();
+        let w = 1.0 / (sigma * sigma);
+        let ph = b.phase_deg.to_radians();
+        sum_sin += w * ph.sin();
+        sum_cos += w * ph.cos();
+        sum_w += w;
+    }
+    if !(sum_w.is_finite() && sum_w > 0.0) {
+        return None;
+    }
+    let r = (sum_sin * sum_sin + sum_cos * sum_cos).sqrt() / sum_w;
+    let phase_deg = wrap_angle_deg(sum_sin.atan2(sum_cos).to_degrees());
+    let base_sigma_deg = (1.0 / sum_w).sqrt().to_degrees();
+    let sigma_deg = (base_sigma_deg / r.max(0.1))
+        .clamp(BEARING_SIGMA_MIN_DEG, BEARING_SIGMA_MAX_DEG);
+    Some((phase_deg, sigma_deg, first.frequency_mhz, first.method.clone()))
 }
 
 /// One calibrated bearing vector for visualization (rays in world degrees,
@@ -929,12 +975,18 @@ pub fn client_bearing_vectors(store: &StateStore, client: &str, at: u64) -> Vec<
     if obs.is_empty() {
         return Vec::new();
     }
+    let mut groups: HashMap<String, Vec<BearingObservation>> = HashMap::new();
+    for b in obs {
+        groups.entry(b.bssid.to_ascii_lowercase()).or_default().push(b);
+    }
     let anchors = bearing_anchor_table(store, at);
     let mut out = Vec::new();
-    for b in obs {
-        let key = b.bssid.to_ascii_lowercase();
+    for (key, group) in groups {
+        let Some((phase_deg, sigma_deg_raw, frequency_mhz, method)) =
+            aggregate_bearing_observations(&group)
+        else { continue };
         let Some(anchor) = anchors.get(&key) else { continue };
-        let band = band_for_frequency_mhz(b.frequency_mhz);
+        let band = band_for_frequency_mhz(frequency_mhz);
         let Some(cal) = anchor.calibrations.get(band) else { continue };
         let spacing_m = cal.antenna_spacing_mm / 1000.0;
         if !(spacing_m.is_finite() && spacing_m > 0.0) {
@@ -942,10 +994,10 @@ pub fn client_bearing_vectors(store: &StateStore, client: &str, at: u64) -> Vec<
         }
         let broadside_rad = (anchor.azimuth_deg + cal.bearing_offset_deg).to_radians();
         let phase_scale = 2.0 * std::f64::consts::PI * spacing_m
-            * (b.frequency_mhz * 1e6)
+            * (frequency_mhz * 1e6)
             / SPEED_OF_LIGHT_M_S;
-        let measured = wrap_angle_deg(b.phase_deg - cal.phase_offset_deg).to_radians();
-        let sigma_deg = b.sigma_deg.clamp(BEARING_SIGMA_MIN_DEG, BEARING_SIGMA_MAX_DEG);
+        let measured = wrap_angle_deg(phase_deg - cal.phase_offset_deg).to_radians();
+        let sigma_deg = sigma_deg_raw.clamp(BEARING_SIGMA_MIN_DEG, BEARING_SIGMA_MAX_DEG);
         let sigma_rad = sigma_deg.to_radians();
         let mut scores = [0.0_f64; 360];
         for (deg, score) in scores.iter_mut().enumerate() {
@@ -973,13 +1025,13 @@ pub fn client_bearing_vectors(store: &StateStore, client: &str, at: u64) -> Vec<
             }
         }
         out.push(BearingVector {
-            bssid: b.bssid,
+            bssid: key,
             floor: anchor.floor.clone(),
             x: anchor.x,
             y: anchor.y,
             rays_deg: rays,
             sigma_deg,
-            method: b.method,
+            method,
         });
     }
     out.sort_by(|a, b| a.bssid.cmp(&b.bssid));
@@ -1560,6 +1612,31 @@ mod tests {
                 assert_eq!(row.ap_rssi_dbm, None);
             }
         }
+    }
+
+    #[test]
+    fn multiple_bearing_observations_aggregate_to_tighter_vector() {
+        let store = three_anchor_store();
+        let now = crate::now_ms();
+        let anchors = anchor_table(&store, now);
+        let truth = (7.0, 9.0);
+        seed_bearing_calibrations(&store, 30.0, 0.0);
+        let client = "02:00:00:00:00:7b";
+        let bearings = bearing_observations_at(&anchors, truth.0, truth.1, 30.0, 0.0);
+        let ap1 = bearings.iter().find(|b| b.bssid == "02:00:00:00:00:01").unwrap().clone();
+        let batch = vec![
+            BearingObservation { sigma_deg: 20.0, ..ap1.clone() },
+            BearingObservation { sigma_deg: 20.0, ..ap1.clone() },
+            BearingObservation { sigma_deg: 20.0, ..ap1.clone() },
+            BearingObservation { sigma_deg: 20.0, ..ap1 },
+        ];
+        record_bearing_observations(&store, client, &batch);
+        let stored = client_bearing_observations(&store, client, now);
+        assert_eq!(stored.len(), 4);
+        let vectors = client_bearing_vectors(&store, client, now);
+        assert_eq!(vectors.len(), 1);
+        assert!(vectors[0].sigma_deg < 20.0, "batch must tighten sigma: {:?}", vectors[0]);
+        assert_eq!(vectors[0].rays_deg.len(), 2);
     }
 
     #[test]

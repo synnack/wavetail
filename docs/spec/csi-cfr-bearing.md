@@ -70,16 +70,41 @@ recalibrate after repairs or antenna changes.
 
 ## Capture paths
 
-- **ath12k CFR** (`method = "cfr"`): debugfs per-station `cfr_capture` arms a
-  single-shot capture and the driver's relayfs stream (`cfr_capture0`)
-  supplies metadata version 9 with peer MAC, centre frequency and
-  `chain_phase[]`. Requires the driver's `cfr_enable_bmap` module parameter
-  to include the chipset at boot.
+- **ath12k CFR** (`method = "cfr"`): debugfs per-station `cfr_capture` arms
+  up to four short captures within one locate request and the driver's
+  relayfs stream (`cfr_capture0`) supplies metadata version 9 plus a
+  per-subcarrier I/Q payload. The parser derives the cross-chain phase from
+  the payload for both per-tone-interleaved and per-chain-block layouts,
+  picking the layout with the lower phase-line residual, and rejects
+  null/sentinel metadata (`0xffff`, all-zero chains). The firmware metadata
+  `chain_phase[]` is only a fallback when the payload is absent or unusable.
+  Requires the driver's `cfr_enable_bmap` module parameter to include the
+  chipset at boot; the agent arms a method-1 NULL frame with phase
+  (`1 0 0 1`).
 - **mt76 CSI** (`method = "csi"`): nl80211 vendor subcommand
-  `MTK_NL80211_VENDOR_SUBCMD_CSI_CTRL` (0xc2, vendor id 0x0ce7) configures
-  per-STA active-mode capture (QoS-NULL ACK) and dumps per-chain I/Q
-  subcarriers. The agent pairs RX chains and fits the cross-chain phase
-  slope/intercept across subcarriers.
+  `MTK_NL80211_VENDOR_SUBCMD_CSI_CTRL` (0xc2, vendor id 0x0ce7) on
+  connac2 (mt7915e/mt798x). For each locate the agent configures the
+  station MAC filter, the QoS Data frame-type filter (type 3, value 34),
+  event output (type 9), and starts capture (mode 1); it dumps per-chain
+  I/Q subcarriers while traffic is flowing, then deletes the station
+  filter and stops capture. Firmware may segment 80 MHz reports; the driver
+  reassembles segments per chain before exposing complete chain records.
+  The agent pairs RX chains with the same timestamp and fits the
+  cross-chain phase slope/intercept across subcarriers, collecting up to
+  four observations per locate.
 
 The AP agent reports compact observations only (no raw per-subcarrier I/Q)
 to the controller over the mTLS agent bus at `/v1/agent/bearing-report`.
+Observations for one BSSID are kept as a batch and fused on the controller
+with a weighted circular mean, tightening the phase sigma when independent
+captures agree. The report carries at most eight bearing observations.
+
+### 802.11mc FTM responder status
+
+The controller and agent already propagate `ftm_responder` only to BSSes
+whose phy advertises `ENABLE_FTM_RESPONDER`, and request 11k FTM Range
+Reports from capable same-SSID responders. The mt76 driver in this tree
+does not yet implement an 802.11mc FTM responder offload (MediaTek firmware
+exposes no FTM responder command in the supported mt76 interfaces), so mt76
+APs do not advertise the capability and ranging falls back to CFR/CSI
+bearings, RSSI-derived ranges and client 11k beacon/range reports.

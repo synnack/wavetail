@@ -53,11 +53,12 @@ static inline int32_t bearing_rad_to_mdeg(double rad)
  * CFO; a weighted linear fit across subcarriers removes the chain delay
  * slope and evaluates the intercept at the channel centre. Returns false
  * when too few usable tones exist or the fit is degenerate. */
-static inline bool bearing_phase_from_iq(const int16_t *i0, const int16_t *q0,
-					 const int16_t *i1, const int16_t *q1,
-					 size_t n,
-					 int32_t *phase_mdeg,
-					 uint32_t *sigma_mdeg)
+static inline bool bearing_phase_from_iq_fit(const int16_t *i0, const int16_t *q0,
+					     const int16_t *i1, const int16_t *q1,
+					     size_t n,
+					     int32_t *phase_mdeg,
+					     uint32_t *sigma_mdeg,
+					     double *rms_deg_out)
 {
 	if (!i0 || !q0 || !i1 || !q1 || !phase_mdeg || !sigma_mdeg)
 		return false;
@@ -129,6 +130,8 @@ static inline bool bearing_phase_from_iq(const int16_t *i0, const int16_t *q0,
 		err += weight * diff * diff;
 	}
 	double rms_deg = sqrt(err / sw) * 180.0 / BEARING_PI;
+	if (rms_deg_out)
+		*rms_deg_out = rms_deg;
 	double sigma_deg = rms_deg;
 	if (sigma_deg < 5.0)
 		sigma_deg = 5.0;
@@ -139,6 +142,16 @@ static inline bool bearing_phase_from_iq(const int16_t *i0, const int16_t *q0,
 	return true;
 }
 
+static inline bool bearing_phase_from_iq(const int16_t *i0, const int16_t *q0,
+					 const int16_t *i1, const int16_t *q1,
+					 size_t n,
+					 int32_t *phase_mdeg,
+					 uint32_t *sigma_mdeg)
+{
+	return bearing_phase_from_iq_fit(i0, q0, i1, q1, n, phase_mdeg,
+					 sigma_mdeg, NULL);
+}
+
 /* Convert two firmware-reported chain phases (degrees, 0..360) into the
  * same signed cross-chain phase convention. */
 static inline bool bearing_phase_from_cfr_chains(uint16_t phase0_deg,
@@ -147,6 +160,11 @@ static inline bool bearing_phase_from_cfr_chains(uint16_t phase0_deg,
 						 uint32_t *sigma_mdeg)
 {
 	if (!phase_mdeg || !sigma_mdeg)
+		return false;
+	/* 0xffff is the firmware's "no phase measurement" sentinel; all-zero
+	 * chains are likewise a null capture, not a broadside bearing. */
+	if (phase0_deg == 0xffffu || phase1_deg == 0xffffu ||
+	    (phase0_deg == 0u && phase1_deg == 0u))
 		return false;
 	double p0 = (double)(phase0_deg % 360u);
 	double p1 = (double)(phase1_deg % 360u);
