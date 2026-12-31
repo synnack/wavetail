@@ -1744,7 +1744,7 @@ function stopFpVerifyPoll() {
 function startFpVerifyPoll(fl) {
   stopFpVerifyPoll();
   const token = ++fpVerifySeq;
-  const deadline = Date.now() + 30000;
+  const deadline = Date.now() + 90000;
   const stopBtn = $('fp-verify-stop-btn');
   if (stopBtn) stopBtn.classList.remove('hidden');
   const poll = async () => {

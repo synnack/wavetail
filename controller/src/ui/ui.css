@@ -6,12 +6,12 @@ header .brand img { height:26px; width:auto; display:block; }
 header h1 { font-size:16px; margin:0; color:#fff; }
 header .muted { color:#9fb0c0; }
 header #logout-btn { background:#2b3b4b; color:#e7eef5; border-color:#4a5d6f; }
-header #logout-btn:hover { background:#3a4f63; color:#fff; }
+header #logout-btn:hover { background:#4a3527; border-color:#f47721; color:#fff; }
 header .pending-badge-btn { background:#f47721; color:#16212c; border-color:#f47721; font-weight:600; }
 header .pending-badge-btn:hover { background:#ff9550; border-color:#ff9550; }
 nav { display:flex; gap:4px; }
 nav button { background:#1f2f3f; color:#c9d7e4; border:1px solid #33485b; padding:6px 10px; border-radius:6px; cursor:pointer; }
-nav button:hover { background:#2d4257; color:#fff; border-color:#496176; }
+nav button:hover { background:rgba(244,119,33,.18); color:#fff; border-color:rgba(244,119,33,.45); }
 nav button.active { color:#ffab74; border-color:rgba(244,119,33,.45); background:rgba(244,119,33,.14); font-weight:600; }
 main { padding:16px; }
 .hidden { display:none !important; }
