@@ -2771,22 +2771,12 @@ static const char *pairwise_for_encryption(const char *encryption)
 }
 
 static int apply_profile(const char *ifaces, const char *ssid, const char *encryption,
-			 const char *key, const char *auth_server, const char *auth_port,
-			 const char *auth_secret, const char *acct_server,
-			 const char *acct_port, const char *acct_secret,
-			 const char *dae_client, const char *dae_port,
-			 const char *dae_secret, const char *country, bool enabled,
+			 const char *key, const char *country, bool enabled,
 			 json_object *pf)
 {
 	if (!safe_ifaces(ifaces) || !safe_value(ssid) || !safe_value(encryption) || !safe_value(key))
 		return -1;
-	if ((country && !safe_value(country)) ||
-	    (auth_server && !safe_value(auth_server)) || (auth_port && !safe_value(auth_port)) ||
-	    (auth_secret && !safe_value(auth_secret)) ||
-	    (acct_server && !safe_value(acct_server)) || (acct_port && !safe_value(acct_port)) ||
-	    (acct_secret && !safe_value(acct_secret)) ||
-	    (dae_client && !safe_value(dae_client)) || (dae_port && !safe_value(dae_port)) ||
-	    (dae_secret && !safe_value(dae_secret)))
+	if (country && !safe_value(country))
 		return -1;
 	char copy[256];
 	copy_str(copy, sizeof(copy), ifaces);
@@ -2931,33 +2921,6 @@ static int apply_profile(const char *ifaces, const char *ssid, const char *encry
 			if (system(cmd) != 0)
 				goto rollback;
 		}
-		if (auth_server && *auth_server) {
-			fmt_buf(cmd, sizeof(cmd),
-				"uci set wireless.%s.auth_server='%s' && uci set wireless.%s.auth_port='%s' && "
-				"uci set wireless.%s.auth_secret='%s'",
-				old_iface[i], auth_server, old_iface[i], auth_port ? auth_port : "1812",
-				old_iface[i], auth_secret ? auth_secret : "");
-			if (system(cmd) != 0)
-				goto rollback;
-		}
-		if (acct_server && *acct_server) {
-			fmt_buf(cmd, sizeof(cmd),
-				"uci set wireless.%s.acct_server='%s' && uci set wireless.%s.acct_port='%s' && "
-				"uci set wireless.%s.acct_secret='%s'",
-				old_iface[i], acct_server, old_iface[i], acct_port ? acct_port : "1813",
-				old_iface[i], acct_secret ? acct_secret : "");
-			if (system(cmd) != 0)
-				goto rollback;
-		}
-		if (dae_client && *dae_client) {
-			fmt_buf(cmd, sizeof(cmd),
-				"uci set wireless.%s.dae_client='%s' && uci set wireless.%s.dae_port='%s' && "
-				"uci set wireless.%s.dae_secret='%s'",
-				old_iface[i], dae_client, old_iface[i], dae_port ? dae_port : "3799",
-				old_iface[i], dae_secret ? dae_secret : "");
-			if (system(cmd) != 0)
-				goto rollback;
-		}
 	}
 	if (country && *country) {
 		fmt_buf(cmd, sizeof(cmd), "uci set wireless.radio0.country='%s' && uci set wireless.radio1.country='%s' && iw reg set %s", country, country, country);
@@ -3053,9 +3016,6 @@ rollback:
 				old_iface[i], old_sae_track[i]);
 			(void)system(cmd);
 		}
-		/* Roll back RADIUS/DAS by clearing what may have been set */
-		if (auth_server && *auth_server)
-			(void)system("true"); /* old values already captured above via uci_get; re-read not needed since apply failed before commit */
 	}
 	(void)run_command_async("uci commit wireless && ubus call network reload && ubus call network.wireless reconf", 60000);
 	policy_on_iface_reconf();
@@ -3613,6 +3573,182 @@ static void controller_host_from_url(const char *url, char *out, size_t outlen)
 	if (n >= outlen) n = outlen - 1;
 	memcpy(out, h, n);
 	out[n] = 0;
+}
+
+/* The agent owns /etc/wavetail/telemetry.conf: its endpoints are the
+ * assigned controllers, derived from the provisioned controller URLs. The
+ * collector fixes the port (4318) and the /v1/metrics, /v1/logs paths
+ * itself, so only bare hosts are written. The file is rewritten (and the
+ * collector restarted) only when the endpoint set actually differs, so an
+ * unchanged boot neither rewrites nor restarts anything. */
+static void endpoint_host(const char *entry, char *out, size_t outlen)
+{
+	if (strstr(entry, "://")) {
+		controller_host_from_url(entry, out, outlen);
+		return;
+	}
+	copy_str(out, outlen, entry);
+}
+
+/* Trim whitespace and strip surrounding quotes/commas from a config value. */
+static char *clean_entry(char *s)
+{
+	while (*s == ' ' || *s == '\t' || *s == '"' || *s == ',')
+		s++;
+	size_t n = strlen(s);
+	while (n && (s[n - 1] == '\n' || s[n - 1] == '\r' || s[n - 1] == '"' ||
+	             s[n - 1] == ',' || s[n - 1] == ' ' || s[n - 1] == '\t'))
+		s[--n] = 0;
+	return s;
+}
+
+static void sync_telemetry_conf(void)
+{
+	static const char path[] = "/etc/wavetail/telemetry.conf";
+	char want[8][256];
+	int nwant = 0;
+	for (int i = 0; i < g_cfg.controller_count && nwant < 8; i++) {
+		char host[256];
+		controller_host_from_url(g_cfg.controllers[i], host, sizeof(host));
+		if (!host[0])
+			continue;
+		bool dup = false;
+		for (int j = 0; j < nwant; j++)
+			if (!strcmp(want[j], host)) dup = true;
+		if (!dup)
+			copy_str(want[nwant++], sizeof(want[0]), host);
+	}
+	/* Unconfigured agent: leave the file alone rather than blank it. */
+	if (nwant == 0)
+		return;
+
+	FILE *in = fopen(path, "r");
+	char rest[64][512];
+	int nrest = 0;
+	char have[8][256];
+	int nhave = 0;
+	if (in) {
+		char line[512];
+		bool in_array = false;
+		while (fgets(line, sizeof(line), in)) {
+			char *s = line;
+			while (*s == ' ' || *s == '\t') s++;
+			if (*s == '#' || *s == '\n' || *s == '\r' || !*s)
+				continue; /* comments and blanks are regenerated */
+			char *eq = strchr(s, '=');
+			if (!in_array && eq) {
+				char key[64];
+				size_t kn = (size_t)(eq - s);
+				if (kn >= sizeof(key)) kn = sizeof(key) - 1;
+				memcpy(key, s, kn);
+				key[kn] = 0;
+				char *ke = key + kn;
+				while (ke > key && (ke[-1] == ' ' || ke[-1] == '\t')) *--ke = 0;
+				bool key_is_endpoint = !strcmp(key, "endpoints") || !strcmp(key, "endpoint");
+				if (!key_is_endpoint) {
+					/* setting line: pass through untouched */
+					if (nrest < 64)
+						copy_str(rest[nrest++], sizeof(rest[0]), s);
+					continue;
+				}
+				const char *v = eq + 1;
+				while (*v == ' ' || *v == '\t') v++;
+				if (*v == '[') {
+					const char *close = strchr(v, ']');
+					/* inline entries: endpoints = ["a", "b"] */
+					char buf[512];
+					copy_str(buf, sizeof(buf), close ? v : v + 1);
+					if (close) {
+						char *b = strchr(buf, ']');
+						if (b) *b = 0;
+					}
+					for (char *tok = strtok(buf, ","); tok; tok = strtok(NULL, ",")) {
+						char *ent = clean_entry(tok);
+						if (*ent) {
+							endpoint_host(ent, have[nhave < 8 ? nhave : 7],
+							              sizeof(have[0]));
+							if (nhave < 8) nhave++;
+						}
+					}
+					in_array = !close;
+				} else {
+					char *ent = clean_entry(eq + 1);
+					if (*ent) {
+						endpoint_host(ent, have[nhave < 8 ? nhave : 7],
+						              sizeof(have[0]));
+						if (nhave < 8) nhave++;
+					}
+				}
+				continue;
+			} else if (in_array) {
+				/* the array's closing bracket line cleans to empty */
+				if (strcspn(s, "]") == 0) {
+					in_array = false;
+					continue;
+				}
+				char *ent = clean_entry(s);
+				if (!*ent) {
+					in_array = false;
+					continue;
+				}
+				endpoint_host(ent, have[nhave < 8 ? nhave : 7], sizeof(have[0]));
+				if (nhave < 8) nhave++;
+				continue;
+			}
+			/* pass through real settings only; stray entry/bracket lines
+			 * from a mangled file are dropped */
+			if (!eq)
+				continue;
+			if (nrest < 64)
+				copy_str(rest[nrest++], sizeof(rest[0]), s);
+		}
+		fclose(in);
+	}
+
+	/* Compare as sorted sets: order in the config is not semantic. */
+	for (int i = 0; i < nwant; i++)
+		for (int j = i + 1; j < nwant; j++)
+			if (strcmp(want[i], want[j]) > 0) {
+				char tmp[256];
+				copy_str(tmp, sizeof(tmp), want[i]);
+				copy_str(want[i], sizeof(want[i]), want[j]);
+				copy_str(want[j], sizeof(want[j]), tmp);
+			}
+	bool same = nwant == nhave;
+	if (same) {
+		for (int i = 0; i < nwant; i++)
+			if (strcmp(want[i], have[i])) same = false;
+	}
+	if (same)
+		return;
+
+	char tmp[300];
+	snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+	FILE *out = fopen(tmp, "w");
+	if (!out)
+		return;
+	fprintf(out,
+		"# wavetail-telemetry configuration (TOML)\n"
+		"# Endpoints are managed by wavetail-agent (the assigned controllers);\n"
+		"# the port (4318) and /v1/metrics, /v1/logs paths are fixed in the\n"
+		"# collector. Persistent mTLS.\n"
+		"endpoints = [\n");
+	for (int i = 0; i < nwant; i++)
+		fprintf(out, "  \"%s\",\n", want[i]);
+	fprintf(out, "]\n");
+	for (int i = 0; i < nrest; i++)
+		fputs(rest[i], out);
+	fclose(out);
+	if (rename(tmp, path) < 0) {
+		unlink(tmp);
+		return;
+	}
+	fprintf(stderr, "telemetry endpoints updated:");
+	for (int i = 0; i < nwant; i++)
+		fprintf(stderr, " %s", want[i]);
+	fprintf(stderr, "\n");
+	if (!access("/etc/init.d/wavetail-telemetry", X_OK))
+		system("/etc/init.d/wavetail-telemetry restart >/dev/null 2>&1 &");
 }
 
 /* Persist the active tunnel mode for load_runtime_state() on restart. */
@@ -5293,17 +5429,7 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 		const char *key = json_get_string(pf, "key");
 		const char *tm = canonical_tunnel_mode(json_get_string(pf, "tunnel_mode"));
 		const char *country = json_get_string(pf, "country");
-		const char *auth_server = json_get_string(pf, "auth_server");
-		const char *auth_port = json_get_string(pf, "auth_port");
-		const char *auth_secret = json_get_string(pf, "auth_secret");
-		const char *acct_server = json_get_string(pf, "acct_server");
-		const char *acct_port = json_get_string(pf, "acct_port");
-		const char *acct_secret = json_get_string(pf, "acct_secret");
-		const char *dae_client = json_get_string(pf, "dae_client");
-		const char *dae_port = json_get_string(pf, "dae_port");
-		const char *dae_secret = json_get_string(pf, "dae_secret");
-		if (!auth_server) auth_server = json_get_string(pf, "radius_server");
-		if (!auth_secret) auth_secret = json_get_string(pf, "radius_secret");
+		bool splitmac = tm && !strcmp(tm, "gre-raw-crypted");
 		json_object *vlan_o = NULL;
 		int vlan = -1;
 		if (json_object_object_get_ex(pf, "vlan", &vlan_o) && vlan_o)
@@ -5333,7 +5459,7 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 			copy_str(gre_ifnames[ngre], sizeof(gre_ifnames[ngre]), ifname);
 			ngre++;
 		}
-		/* Controller-keyed BSSes always ride the raw split-MAC path
+		/* Controller-handshake BSSes always ride the raw split-MAC path
 		 * (keyed ⊆ raw); they are tracked separately so the agent can
 		 * authorize stations on the controller's behalf. */
 		if (controller_handshake && nkeyed < (int)(sizeof(keyed_ifnames) / sizeof(keyed_ifnames[0]))) {
@@ -5349,7 +5475,7 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 			copy_str(sae_ifnames[nsae], sizeof(sae_ifnames[nsae]), ifname);
 			nsae++;
 		}
-		if ((ft || (okc && !controller_handshake)) &&
+		if (!splitmac && (ft || (okc && !controller_handshake)) &&
 		    npmksa < (int)(sizeof(pmksa_ifnames) / sizeof(pmksa_ifnames[0]))) {
 			snprintf(pmksa_ifnames[npmksa], sizeof(pmksa_ifnames[npmksa]),
 				 "%s", ifname);
@@ -5357,13 +5483,13 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 		}
 		if (fb && tm && safe_value(tm))
 			fprintf(fb, "%s %d %s %s %d %d\n", ifname, vlan, tm, sec,
-				json_get_bool_or(pf, "splitmac", false) ? 1 : 0,
+				splitmac ? 1 : 0,
 				controller_handshake ? 1 : 0);
 		if (fs) fprintf(fs, "%s\n", sec);
 		/* Dynamic VLAN (AP-authenticated BSS): hostapd creates one AP_VLAN
 		 * interface per declared allowlist VLAN up front from vlan_file;
 		 * tunnel-setup bridges each per its VLAN's tunnel mode via the
-		 * bss.runtime entries written here. Controller-keyed BSSes carry
+		 * bss.runtime entries written here. Controller-handshake BSSes carry
 		 * the VLAN in the controller dataplane instead (hostapd does not
 		 * authenticate them), so only non-keyed profiles get hostapd
 		 * dynamic_vlan. */
@@ -5634,6 +5760,14 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 				"uci -q delete wireless.%s.wavetail_controller_handshake", sec);
 		}
 		(void)system(cmd);
+		if (splitmac) {
+			fmt_buf(cmd, sizeof(cmd),
+				"uci set wireless.%s.wavetail_splitmac='1'", sec);
+		} else {
+			fmt_buf(cmd, sizeof(cmd),
+				"uci -q delete wireless.%s.wavetail_splitmac", sec);
+		}
+		(void)system(cmd);
 		/* OKC/FT PMKSA cache: non-keyed OKC uses hostapd's own PMKSA
 		 * cache, and controller-handshake FT preloads XXKey PMKSA entries via
 		 * PMKSA_ADD (hostapd rejects PMKSA_ADD when caching is disabled). */
@@ -5711,49 +5845,6 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 				"uci -q delete wireless.%s.isolate", sec);
 		}
 		(void)system(cmd);
-		/* Clear any RADIUS/DAS options a previous profile on this slot
-		 * may have left: hostapd validates DAS/Address syntax per-BSS
-		 * and one stale entry fails the whole phy config. */
-		fmt_buf(cmd, sizeof(cmd),
-			"for opt in auth_server auth_port auth_secret acct_server acct_port acct_secret dae_client dae_port dae_secret; do "
-			"uci -q delete wireless.%s.$opt; done", sec);
-		(void)system(cmd);
-		if (auth_server && *auth_server && safe_value(auth_server) &&
-		    (!auth_port || safe_value(auth_port)) &&
-		    (!auth_secret || safe_value(auth_secret))) {
-			fmt_buf(cmd, sizeof(cmd),
-				"uci set wireless.%s.auth_server='%s' && "
-				"uci set wireless.%s.auth_port='%s' && "
-				"uci set wireless.%s.auth_secret='%s'",
-				sec, auth_server, sec, auth_port ? auth_port : "1812",
-				sec, auth_secret ? auth_secret : "");
-			if (system(cmd) != 0)
-				fprintf(stderr, "multi profile %s radius auth apply failed\n", sec);
-		}
-		if (acct_server && *acct_server && safe_value(acct_server) &&
-		    (!acct_port || safe_value(acct_port)) &&
-		    (!acct_secret || safe_value(acct_secret))) {
-			fmt_buf(cmd, sizeof(cmd),
-				"uci set wireless.%s.acct_server='%s' && "
-				"uci set wireless.%s.acct_port='%s' && "
-				"uci set wireless.%s.acct_secret='%s'",
-				sec, acct_server, sec, acct_port ? acct_port : "1813",
-				sec, acct_secret ? acct_secret : "");
-			if (system(cmd) != 0)
-				fprintf(stderr, "multi profile %s radius acct apply failed\n", sec);
-		}
-		if (dae_client && *dae_client && safe_value(dae_client) &&
-		    (!dae_port || safe_value(dae_port)) &&
-		    (!dae_secret || safe_value(dae_secret))) {
-			fmt_buf(cmd, sizeof(cmd),
-				"uci set wireless.%s.dae_client='%s' && "
-				"uci set wireless.%s.dae_port='%s' && "
-				"uci set wireless.%s.dae_secret='%s'",
-				sec, dae_client, sec, dae_port ? dae_port : "3799",
-				sec, dae_secret ? dae_secret : "");
-			if (system(cmd) != 0)
-				fprintf(stderr, "multi profile %s radius dae apply failed\n", sec);
-		}
 		if (country && *country && safe_value(country)) {
 			fmt_buf(cmd, sizeof(cmd),
 				"uci set wireless.%s.country='%s'",
@@ -5905,7 +5996,7 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 			strncat(raw, mac, sizeof(raw) - strlen(raw) - 1);
 		}
 	}
-	/* Controller-keyed BSSes: their MACs are a subset of the raw list
+	/* Controller-handshake BSSes: their MACs are a subset of the raw list
 	 * (the agent enforces keyed ⊆ raw) and feed both the mt76 keyed
 	 * param and the static MAC→ifname map used by the authorize path. */
 	char keyed[2048] = "";
@@ -7395,15 +7486,6 @@ static json_object *desired_profile_to_json(const wavetail_DesiredProfile *p)
 	pb_obj_add_str(o, "encryption", p->encryption, true);
 	pb_obj_add_str(o, "key", p->key, true);
 	pb_obj_add_str(o, "country", p->country, false);
-	pb_obj_add_str(o, "auth_server", p->auth_server, false);
-	pb_obj_add_str(o, "auth_port", p->auth_port, false);
-	pb_obj_add_str(o, "auth_secret", p->auth_secret, false);
-	pb_obj_add_str(o, "acct_server", p->acct_server, false);
-	pb_obj_add_str(o, "acct_port", p->acct_port, false);
-	pb_obj_add_str(o, "acct_secret", p->acct_secret, false);
-	pb_obj_add_str(o, "dae_client", p->dae_client, false);
-	pb_obj_add_str(o, "dae_port", p->dae_port, false);
-	pb_obj_add_str(o, "dae_secret", p->dae_secret, false);
 	pb_obj_add_str(o, "tunnel_mode", p->tunnel_mode, false);
 	if (p->has_vlan) json_object_object_add(o, "vlan", json_object_new_int(p->vlan));
 	if (p->has_dynamic_vlan) json_object_object_add(o, "dynamic_vlan", json_object_new_boolean(p->dynamic_vlan));
@@ -7419,7 +7501,6 @@ static json_object *desired_profile_to_json(const wavetail_DesiredProfile *p)
 	if (p->has_ft) json_object_object_add(o, "ft", json_object_new_boolean(p->ft));
 	if (p->has_okc) json_object_object_add(o, "okc", json_object_new_boolean(p->okc));
 	if (p->has_hidden_ssid) json_object_object_add(o, "hidden_ssid", json_object_new_boolean(p->hidden_ssid));
-	if (p->has_splitmac) json_object_object_add(o, "splitmac", json_object_new_boolean(p->splitmac));
 	pb_obj_add_str(o, "owe_transition_ifname", p->owe_transition_ifname, false);
 	pb_obj_add_str(o, "mobility_domain", p->mobility_domain, false);
 	pb_obj_add_str(o, "r0kh_id", p->r0kh_id, false);
@@ -7743,24 +7824,12 @@ static void poll_desired(void)
 				const char *encryption = json_get_string(pf, "encryption");
 				const char *key = json_get_string(pf, "key");
 				const char *country = json_get_string(pf, "country");
-				const char *auth_server = json_get_string(pf, "auth_server");
-				const char *auth_port = json_get_string(pf, "auth_port");
-				const char *auth_secret = json_get_string(pf, "auth_secret");
-				const char *acct_server = json_get_string(pf, "acct_server");
-				const char *acct_port = json_get_string(pf, "acct_port");
-				const char *acct_secret = json_get_string(pf, "acct_secret");
-				const char *dae_client = json_get_string(pf, "dae_client");
-				const char *dae_port = json_get_string(pf, "dae_port");
-				const char *dae_secret = json_get_string(pf, "dae_secret");
 				bool enabled = true;
 				json_object *en = NULL;
 				if (json_object_object_get_ex(pf, "enabled", &en))
 					enabled = json_object_get_boolean(en);
 				int one = apply_profile(ifaces ? ifaces : "", ssid ? ssid : "",
 						       encryption ? encryption : "wpa2-psk", key ? key : "",
-						       auth_server, auth_port, auth_secret,
-						       acct_server, acct_port, acct_secret,
-						       dae_client, dae_port, dae_secret,
 						       country, enabled, pf);
 				apply_radio_opts(ifaces ? ifaces : "", pf);
 				if (one != 0)
@@ -8268,6 +8337,9 @@ int main(int argc, char **argv)
 	fprintf(stderr, "agent starting: controllers=%d bfd=%d\n",
 		g_cfg.controller_count,
 		g_cfg.bfd_enabled);
+	/* The collector's endpoints follow the assigned controllers; rewrite
+	 * (and restart it) only when the set actually changed. */
+	sync_telemetry_conf();
 	apply_flow_offloading();
 	load_runtime_state();
 	populate_keyed_map_from_runtime();
