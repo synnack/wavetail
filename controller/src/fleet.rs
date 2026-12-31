@@ -2249,21 +2249,36 @@ fn push_stmt_opt_f64(doc: &mut KdlDocument, name: &str, value: Option<f64>) {
 }
 
 /// Apply hierarchical KDL formatting to a floorplan subtree.
+///
+/// Mirrors `config::push_kdl_child`: every node carries its trailing newline,
+/// so only the first child of a document gets a leading newline. Subsequent
+/// siblings start with indentation alone; adding another leading newline
+/// would produce blank lines between every statement.
 pub(crate) fn format_kdl_node_tree(node: &mut KdlNode, leading: &str) {
     if let Some(fmt) = node.format_mut() {
         fmt.leading = leading.to_string();
         fmt.before_children = " ".into();
         fmt.trailing = "\n".into();
     }
-    let child_indent = format!("{}    ", leading.strip_prefix('\n').unwrap_or(leading));
     let parent_indent = leading.strip_prefix('\n').unwrap_or(leading).to_string();
+    let child_indent = format!("{parent_indent}    ");
     if let Some(children) = node.children_mut().as_mut() {
         if let Some(cf) = children.format_mut() {
             cf.leading.clear();
-            cf.trailing = parent_indent;
+            cf.trailing.clone_from(&parent_indent);
+        } else {
+            children.set_format(kdl::KdlDocumentFormat {
+                leading: String::new(),
+                trailing: parent_indent,
+            });
         }
-        for child in children.nodes_mut() {
-            format_kdl_node_tree(child, &format!("\n{child_indent}"));
+        for (idx, child) in children.nodes_mut().iter_mut().enumerate() {
+            let child_leading = if idx == 0 {
+                format!("\n{child_indent}")
+            } else {
+                child_indent.clone()
+            };
+            format_kdl_node_tree(child, &child_leading);
         }
     }
 }
@@ -2500,9 +2515,10 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
         }
         let mut cd = KdlDocument::new();
         let ap_names: HashSet<String> = fleet.aps.iter().map(|a| a.name.clone()).collect();
-        for floor in names {
+        for (idx, floor) in names.into_iter().enumerate() {
             let mut n = floorplan_to_kdl_node(floor, &fleet.floorplans[floor], &ap_names);
-            format_kdl_node_tree(&mut n, "\n    ");
+            let leading = if idx == 0 { "\n    " } else { "    " };
+            format_kdl_node_tree(&mut n, leading);
             cd.nodes_mut().push(n);
         }
         cont.set_children(cd);
@@ -3125,13 +3141,18 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, Str
     }
 
     // Publish floorplan geometry from config into state for UI/RF/proxy use.
+    // Peer controllers may not have the background asset on local disk yet;
+    // hydrate it from replicated state before overwriting the floorplan entry.
+    let now = crate::now_ms();
     for (floor, fp) in &fleet.floorplans {
+        let mut fp = fp.clone();
+        crate::floorplan_import::hydrate_floorplan_background(store, &mut fp, now);
         store.set_local(
             StateKey::UserField {
                 client: format!("floorplan:{floor}"),
                 field: "config".into(),
             },
-            serde_json::to_value(fp).map_err(|e| format!("floorplan '{floor}': {e}"))?,
+            serde_json::to_value(&fp).map_err(|e| format!("floorplan '{floor}': {e}"))?,
             None,
         );
     }

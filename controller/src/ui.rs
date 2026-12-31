@@ -232,7 +232,8 @@ fn profile_map(store: &StateStore) -> HashMap<String, WallProfile> {
 
 fn floor_map_backend(backend: &UiBackend<'_>) -> Vec<Floorplan> {
     let store = backend.store();
-    let mut map: HashMap<String, Floorplan> = rf::load_floorplans(store, now_ms())
+    let now = now_ms();
+    let mut map: HashMap<String, Floorplan> = rf::load_floorplans(store, now)
         .into_iter()
         .map(|f| (f.floor.clone(), f))
         .collect();
@@ -240,6 +241,9 @@ fn floor_map_backend(backend: &UiBackend<'_>) -> Vec<Floorplan> {
         for (floor, fp) in fleet.floorplans {
             map.insert(floor, fp);
         }
+    }
+    for fp in map.values_mut() {
+        floorplan_import::hydrate_floorplan_background(store, fp, now);
     }
     let mut out: Vec<Floorplan> = map.into_values().collect();
     out.sort_by(|a, b| a.floor.cmp(&b.floor));
@@ -280,8 +284,25 @@ fn default_site_name(backend: &UiBackend<'_>) -> String {
 }
 
 fn save_floor(backend: &UiBackend<'_>, fp: &Floorplan) -> Result<(), String> {
+    let store = backend.store();
+    let mut fp = fp.clone();
+    // Legacy state-only floorplans carry inline SVG without a content-addressed
+    // file reference. Persist the sanitized SVG before writing config so every
+    // controller can reload the background from fleet.kdl plus replicated state.
+    if fp.background.is_none() {
+        if let Some(svg) = fp.image_svg.as_deref() {
+            fp.background = Some(floorplan_import::save_svg_background_with_store(store, svg)?);
+        }
+    } else if let Some(name) = fp.background.clone() {
+        if fp.image_svg.is_none() {
+            fp.image_svg = floorplan_import::read_svg_background_with_store(store, &name, now_ms());
+        }
+        if let Some(svg) = fp.image_svg.as_deref() {
+            floorplan_import::register_svg_background(store, &name, svg);
+        }
+    }
     fp.validate()?;
-    let json = serde_json::to_string(fp).map_err(|e| e.to_string())?;
+    let json = serde_json::to_string(&fp).map_err(|e| e.to_string())?;
     let id = fp.floor.replace('\\', "\\\\").replace('"', "\\\"");
     backend.set_path(&format!("floorplan.\"{id}\""), &json)
 }
@@ -2545,6 +2566,63 @@ ap "ap1" {
     }
 
     #[tokio::test]
+    async fn config_floorplan_background_loads_from_replicated_state_without_local_file() {
+        let (mgr, _dir) = manager("fp-peer-bg");
+        let store = mgr.store.clone();
+        let svg = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 5'><path d='M0 0 L10 5'/></svg>";
+        let name = "peer-only.svg";
+        floorplan_import::register_svg_background(&store, name, svg);
+        let fp_json = serde_json::json!({
+            "floor":"0","site":"lab","holes":[],"name":"Ground",
+            "width_m":10.0,"height_m":5.0,"image_svg":null,"background":name,
+            "walls":[],"ap_placements":[],"areas":[],
+            "default_wall_profile":null,"default_wall_attenuation_db":6.0,
+            "floor_attenuation_db":12.0
+        }).to_string();
+        mgr.set_path("floorplan.\"0\"", &fp_json).unwrap();
+        let backend = UiBackend::Local { store: &store, config: &mgr };
+        let fp = find_floor_backend(&backend, "0").unwrap();
+        assert_eq!(fp.background.as_deref(), Some(name));
+        assert_eq!(fp.image_svg.as_deref(), Some(svg));
+        let bg = route_ui(&backend, "GET", "/v1/ui/floorplans/0/background", b"").await;
+        let text = String::from_utf8_lossy(&bg);
+        assert!(text.contains("200 OK") && text.contains("image/svg+xml") && text.contains("<path"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn legacy_inline_floorplan_background_is_persisted_to_asset_file_and_reloaded() {
+        let (mgr, _dir) = manager("fp-legacy-bg");
+        let store = mgr.store.clone();
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="10m" height="5m" viewBox="0 0 100 50"><path d="M0 0 L100 50"/></svg>"#;
+        let legacy = Floorplan {
+            floor: "0".into(), site: "lab".into(), holes: vec![], name: "Ground".into(),
+            width_m: 10.0, height_m: 5.0, image_svg: Some(svg.into()), background: None,
+            walls: Vec::new(), ap_placements: Vec::new(), areas: Vec::new(),
+            default_wall_profile: None, default_wall_attenuation_db: 6.0,
+            floor_attenuation_db: 12.0,
+        };
+        rf::save_floorplan(&store, &legacy).unwrap();
+        let backend = UiBackend::Local { store: &store, config: &mgr };
+        let patch = serde_json::json!({"name":"Ground edited","width_mm":10000,"height_mm":5000}).to_string();
+        let resp = route_ui(&backend, "POST", "/v1/ui/floorplans/0", patch.as_bytes()).await;
+        assert!(String::from_utf8_lossy(&resp).contains("200 OK"), "{}", String::from_utf8_lossy(&resp));
+        let candidate = mgr.candidate_text().expect("floorplan save must stage a candidate");
+        let parsed = crate::fleet::parse_kdl(&candidate).expect("candidate config must load");
+        let saved = &parsed.floorplans["0"];
+        let background = saved.background.clone().expect("background file reference required");
+        assert!(background.ends_with(".svg"));
+        assert_eq!(saved.image_svg.as_deref(), Some(svg), "controller must reload the background from the asset file");
+        assert!(candidate.contains(&format!("background \"{background}\"")), "{candidate}");
+        assert!(!candidate.contains("image_svg"), "inline SVG must not be written into fleet.kdl: {candidate}");
+        let resp = route_ui(&backend, "POST", "/v1/ui/config/commit", br#"{"confirm":true}"#).await;
+        assert!(String::from_utf8_lossy(&resp).contains("200 OK"), "{}", String::from_utf8_lossy(&resp));
+        let loaded = find_floor_backend(&backend, "0").unwrap();
+        assert_eq!(loaded.name, "Ground edited");
+        assert_eq!(loaded.background.as_deref(), Some(background.as_str()));
+        assert_eq!(loaded.image_svg.as_deref(), Some(svg));
+    }
+
+    #[tokio::test]
     async fn floorplan_edits_stage_candidate_and_commit_or_discard() {
         let (mgr, _dir) = manager("fp-candidate");
         let store = mgr.store.clone();
@@ -2567,6 +2645,15 @@ ap "ap1" {
         let candidate = mgr.candidate_text().expect("floorplan edit must create candidate");
         assert!(candidate.contains("floorplan {") && candidate.contains("floor \"1\""), "{candidate}");
         assert!(!candidate.contains("json \""), "floorplan must be structured KDL, not a JSON blob: {candidate}");
+        let floor_block = candidate.split("floorplan {").nth(1).unwrap_or("");
+        assert!(
+            !floor_block.contains("\n\n"),
+            "floorplan block must not contain blank lines: {candidate}"
+        );
+        assert!(
+            candidate.contains("floor \"1\" {\n        name Ground\n        site lab\n        width-mm 20000\n        height-mm 10000\n"),
+            "floorplan children must be compact and indented once: {candidate}"
+        );
         let diff = mgr.compare().unwrap();
         assert!(diff.contains("floorplan") && diff.contains("floor \"1\""), "{diff}");
         // Discard restores the pre-edit floorplan view (no active floorplan).

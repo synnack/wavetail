@@ -405,6 +405,56 @@ pub fn read_svg_background(name: &str) -> Option<String> {
     sanitize_svg(&svg).ok()
 }
 
+fn asset_state_key(name: &str) -> StateKey {
+    StateKey::UserField {
+        client: format!("floorplan_asset:{name}"),
+        field: "svg".into(),
+    }
+}
+
+/// Replicate a content-addressed floorplan background through the shared
+/// state store so every controller can load it, not only the one that wrote
+/// the local asset file.
+pub fn register_svg_background(store: &StateStore, name: &str, svg: &str) {
+    if !valid_name(name) { return; }
+    if let Ok(safe) = sanitize_svg(svg) {
+        store.set_local(asset_state_key(name), serde_json::Value::String(safe), None);
+    }
+}
+
+/// Store a sanitized SVG background locally and register it for replication.
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
+pub fn save_svg_background_with_store(store: &StateStore, svg: &str) -> Result<String, String> {
+    let safe = sanitize_svg(svg)?;
+    let name = save_svg_background(&safe)?;
+    register_svg_background(store, &name, &safe);
+    Ok(name)
+}
+
+/// Read a floorplan background from the local asset directory, falling back
+/// to the replicated state record on peer controllers.
+#[must_use]
+pub fn read_svg_background_with_store(store: &StateStore, name: &str, at_ms: u64) -> Option<String> {
+    read_svg_background(name).or_else(|| {
+        store
+            .get(&asset_state_key(name), at_ms)
+            .and_then(|v| v.as_str().map(str::to_string))
+            .and_then(|s| sanitize_svg(&s).ok())
+    })
+}
+
+/// Fill `image_svg` for a config floorplan whose background asset is not on
+/// this controller's local disk but is present in replicated state.
+pub fn hydrate_floorplan_background(store: &StateStore, fp: &mut Floorplan, at_ms: u64) {
+    if fp.image_svg.is_some() {
+        return;
+    }
+    let Some(name) = fp.background.as_deref() else { return; };
+    fp.image_svg = read_svg_background_with_store(store, name, at_ms);
+}
+
 fn valid_name(s: &str) -> bool {
     !s.is_empty() && s.len() <= 80 && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
 }
@@ -713,6 +763,9 @@ pub fn save_model(store: &StateStore, model: &ImportModel, site: &str) -> Result
         if let Some(existing) = existing_floors.iter().find(|x| x.floor == fp.floor) {
             fp.ap_placements = existing.ap_placements.clone();
         }
+        if let (Some(name), Some(svg)) = (fp.background.as_deref(), fp.image_svg.as_deref()) {
+            register_svg_background(store, name, svg);
+        }
         crate::rf::save_floorplan(store, &fp)?;
         store.set_local(
             StateKey::UserField { client: format!("floorplan_source:{}", fp.floor), field: "config".into() },
@@ -754,6 +807,27 @@ mod tests {
         ] {
             assert!(sanitize_svg(bad).is_err(), "should reject {bad}");
         }
+    }
+
+    #[test]
+    fn background_asset_replicates_via_state_when_local_file_is_missing() {
+        let store = StateStore::new("peer");
+        let svg = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 5'><path d='M0 0 L10 5'/></svg>";
+        let name = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.svg";
+        register_svg_background(&store, name, svg);
+        assert_eq!(
+            read_svg_background_with_store(&store, name, crate::now_ms()).as_deref(),
+            Some(svg)
+        );
+        let mut fp = Floorplan {
+            floor: "0".into(), site: "lab".into(), holes: vec![], name: "Ground".into(),
+            width_m: 10.0, height_m: 5.0, image_svg: None, background: Some(name.into()),
+            walls: Vec::new(), ap_placements: Vec::new(), areas: Vec::new(),
+            default_wall_profile: None, default_wall_attenuation_db: 6.0,
+            floor_attenuation_db: 12.0,
+        };
+        hydrate_floorplan_background(&store, &mut fp, crate::now_ms());
+        assert_eq!(fp.image_svg.as_deref(), Some(svg));
     }
 
     #[test]
