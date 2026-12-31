@@ -2702,31 +2702,31 @@ function drawFloor(fp) {
         const a0 = (ray - sigma) * Math.PI / 180;
         const a1 = (ray + sigma) * Math.PI / 180;
         const rWedge = 85;
-        ctx.fillStyle = 'rgba(123,97,255,0.12)';
+        ctx.fillStyle = 'rgba(0,137,123,0.14)';
         ctx.beginPath();
         ctx.moveTo(ax, ay);
         ctx.lineTo(ax + Math.sin(a0) * rWedge, ay - Math.cos(a0) * rWedge);
         ctx.arc(ax, ay, rWedge, a0 - Math.PI / 2, a1 - Math.PI / 2);
         ctx.closePath();
         ctx.fill();
-        ctx.strokeStyle = 'rgba(123,97,255,0.65)';
+        ctx.strokeStyle = 'rgba(0,137,123,0.85)';
         ctx.lineWidth = 2;
         ctx.setLineDash([9, 6]);
         ctx.beginPath(); ctx.moveTo(ax, ay); ctx.lineTo(ax + dx * len, ay + dy * len); ctx.stroke();
         ctx.setLineDash([]);
       }
-      ctx.fillStyle = '#5b3fd6';
+      ctx.fillStyle = '#00695c';
       ctx.beginPath(); ctx.arc(ax, ay, 4, 0, Math.PI * 2); ctx.fill();
       ctx.font = '600 12px sans-serif';
       const lbl = (bv.method || 'csi').toUpperCase() + ' ±' + Math.round(sigma) + '°';
       ctx.lineWidth = 3; ctx.strokeStyle = 'rgba(255,255,255,0.9)';
       ctx.strokeText(lbl, ax + 12, ay + 18);
-      ctx.fillStyle = '#5b3fd6'; ctx.fillText(lbl, ax + 12, ay + 18);
+      ctx.fillStyle = '#00695c'; ctx.fillText(lbl, ax + 12, ay + 18);
     }
     if (locateFix && locateFix.floor === fp.floor) {
       const r = Math.max(8, locateFix.radius_mm * scale);
-      ctx.fillStyle = 'rgba(198,40,40,0.18)';
-      ctx.strokeStyle = '#c62828';
+      ctx.fillStyle = 'rgba(173,20,87,0.18)';
+      ctx.strokeStyle = '#ad1457';
       ctx.lineWidth = 2;
       if (locateFix.region && locateFix.region.length) {
         ctx.beginPath();
@@ -2744,7 +2744,7 @@ function drawFloor(fp) {
         ctx.beginPath(); ctx.arc(tx(locateFix.x),ty(locateFix.y),r,0,Math.PI*2); ctx.stroke();
         ctx.setLineDash([]);
       }
-      ctx.fillStyle = '#c62828'; ctx.beginPath(); ctx.arc(tx(locateFix.x),ty(locateFix.y),5,0,Math.PI*2); ctx.fill();
+      ctx.fillStyle = '#ad1457'; ctx.beginPath(); ctx.arc(tx(locateFix.x),ty(locateFix.y),5,0,Math.PI*2); ctx.fill();
       const lbl = (locateFix.mac || 'client') + (locateFix.region ? ' (wall-aware)' : ' ±' + Math.round(locateFix.radius_mm) + ' mm');
       ctx.font = '600 13px sans-serif';
       ctx.lineWidth = 4; ctx.strokeStyle = 'rgba(255,255,255,0.9)'; ctx.strokeText(lbl, tx(locateFix.x)+10, ty(locateFix.y)-r-6);
